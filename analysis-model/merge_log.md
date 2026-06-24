@@ -1,5 +1,18 @@
 # Merge Log
 
+## 2026-06-25 Visual Baseball Snapshot Cache
+
+Merged into `main.md`:
+
+- Visual Baseball data should be cached by game date and analysis phase.
+- The final pregame analysis must preserve the Visual Baseball `final` snapshot timestamp.
+- Postgame review should grade against the pregame `final` snapshot, not a later refetch.
+
+Reason:
+
+- This speeds up lineup-confirmed analysis and prevents look-ahead data drift during review.
+- Visual Baseball response values can change after later games or data correction, so the model needs the exact pregame data context.
+
 ## 2026-05-20
 
 Merged into `main.md`:

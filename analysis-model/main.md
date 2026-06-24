@@ -1,6 +1,6 @@
 # KBO Analysis Model Main
 
-Updated: 2026-06-24
+Updated: 2026-06-25
 Status: active
 
 ## Non-Negotiable Rules
@@ -29,6 +29,7 @@ The original 50 checks are preserved as subchecks inside 10 modules. Evaluate mo
 - Confirmed-lineup delta, lower-third extension, and weak bottom-order risk. (former layer 28)
 - Missing-lineup confidence cap. (former layer 29)
 - Mark unavailable or weakly supported data as `미확보` or `약반영`.
+- Cache Visual Baseball data by game date and analysis phase. The final analysis must record the Visual Baseball `final` snapshot time, and postgame review must grade the pick against that pregame `final` snapshot rather than a later refetch.
 - Obtain U/O 기준점 from Betman first for both full-game and 5-inning totals when available. Use Totocan as backup. Use OddsPortal primarily to confirm full-game `±1.5` handicap availability and market shape. Never use odds, payout level, or line movement to alter the prediction.
 - If only market-source data is refreshed after an analysis, do not re-score side, handicap, or U/O from scratch. Keep the existing baseball-grade order, then apply only:
   - remove markets that do not match the active standard, such as full-game `±2.5`;
