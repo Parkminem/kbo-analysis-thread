@@ -1,0 +1,119 @@
+{
+  "date": "2026-06-17",
+  "status": "confirmed",
+  "source": "Naver preview confirmed lineups plus earlier user-provided cross-check",
+  "confirmedTeams": ["한화", "NC", "KT", "두산", "LG", "KIA", "롯데", "SSG", "키움", "삼성"],
+  "proxyTeams": [],
+  "lineups": {
+    "한화": [
+      {"order": 1, "pos": "CF", "name": "오재원", "code": "56754"},
+      {"order": 2, "pos": "RF", "name": "페라자", "code": "54730"},
+      {"order": 3, "pos": "LF", "name": "문현빈", "code": "53764"},
+      {"order": 4, "pos": "DH", "name": "강백호", "code": "68050"},
+      {"order": 5, "pos": "3B", "name": "노시환", "code": "69737"},
+      {"order": 6, "pos": "1B", "name": "김태연", "code": "66704"},
+      {"order": 7, "pos": "2B", "name": "이도윤", "code": "65703"},
+      {"order": 8, "pos": "C", "name": "최재훈", "code": "78288"},
+      {"order": 9, "pos": "SS", "name": "심우준", "code": "64006"}
+    ],
+    "KT": [
+      {"order": 1, "pos": "RF", "name": "최원준", "code": "66606"},
+      {"order": 2, "pos": "1B", "name": "김현수", "code": "76290"},
+      {"order": 3, "pos": "DH", "name": "안현민", "code": "52001"},
+      {"order": 4, "pos": "CF", "name": "힐리어드", "code": "56034"},
+      {"order": 5, "pos": "LF", "name": "김민혁", "code": "64004"},
+      {"order": 6, "pos": "3B", "name": "허경민", "code": "79240"},
+      {"order": 7, "pos": "2B", "name": "김상수", "code": "79402"},
+      {"order": 8, "pos": "C", "name": "한승택", "code": "63722"},
+      {"order": 9, "pos": "SS", "name": "권동진", "code": "51003"}
+    ],
+    "LG": [
+      {"order": 1, "pos": "RF", "name": "홍창기", "code": "66108"},
+      {"order": 2, "pos": "CF", "name": "박해민", "code": "62415"},
+      {"order": 3, "pos": "DH", "name": "오스틴", "code": "53123"},
+      {"order": 4, "pos": "3B", "name": "문보경", "code": "69102"},
+      {"order": 5, "pos": "SS", "name": "오지환", "code": "79109"},
+      {"order": 6, "pos": "LF", "name": "문성주", "code": "68119"},
+      {"order": 7, "pos": "1B", "name": "천성호", "code": "50054"},
+      {"order": 8, "pos": "C", "name": "박동원", "code": "79365"},
+      {"order": 9, "pos": "2B", "name": "신민재", "code": "65207"}
+    ],
+    "삼성": [
+      {"order": 1, "pos": "CF", "name": "김지찬", "code": "50458"},
+      {"order": 2, "pos": "RF", "name": "김성윤", "code": "67449"},
+      {"order": 3, "pos": "DH", "name": "구자욱", "code": "62404"},
+      {"order": 4, "pos": "1B", "name": "디아즈", "code": "54400"},
+      {"order": 5, "pos": "LF", "name": "박승규", "code": "69418"},
+      {"order": 6, "pos": "3B", "name": "전병우", "code": "65586"},
+      {"order": 7, "pos": "2B", "name": "김재상", "code": "53400"},
+      {"order": 8, "pos": "C", "name": "김도환", "code": "69442"},
+      {"order": 9, "pos": "SS", "name": "양우현", "code": "69403"}
+    ],
+    "키움": [
+      {"order": 1, "pos": "2B", "name": "서건창", "code": "78168"},
+      {"order": 2, "pos": "1B", "name": "최주환", "code": "76267"},
+      {"order": 3, "pos": "LF", "name": "히우라", "code": "56305"},
+      {"order": 4, "pos": "DH", "name": "김웅빈", "code": "65898"},
+      {"order": 5, "pos": "3B", "name": "어준서", "code": "55392"},
+      {"order": 6, "pos": "CF", "name": "원성준", "code": "54307"},
+      {"order": 7, "pos": "C", "name": "김동헌", "code": "53344"},
+      {"order": 8, "pos": "RF", "name": "박찬혁", "code": "52348"},
+      {"order": 9, "pos": "SS", "name": "권혁빈", "code": "55371"}
+    ],
+    "KIA": [
+      {"order": 1, "pos": "1B", "name": "윤도현", "code": "52667"},
+      {"order": 2, "pos": "CF", "name": "김호령", "code": "65653"},
+      {"order": 3, "pos": "3B", "name": "김도영", "code": "52605"},
+      {"order": 4, "pos": "RF", "name": "나성범", "code": "62947"},
+      {"order": 5, "pos": "DH", "name": "김선빈", "code": "78603"},
+      {"order": 6, "pos": "C", "name": "한준수", "code": "68646"},
+      {"order": 7, "pos": "LF", "name": "박재현", "code": "55636"},
+      {"order": 8, "pos": "SS", "name": "박민", "code": "50657"},
+      {"order": 9, "pos": "2B", "name": "김규성", "code": "66614"}
+    ],
+    "NC": [
+      {"order": 1, "pos": "SS", "name": "김주원", "code": "51907"},
+      {"order": 2, "pos": "LF", "name": "이우성", "code": "63260"},
+      {"order": 3, "pos": "2B", "name": "박민우", "code": "62907"},
+      {"order": 4, "pos": "DH", "name": "박건우", "code": "79215"},
+      {"order": 5, "pos": "LF", "name": "권희동", "code": "63963"},
+      {"order": 6, "pos": "1B", "name": "데이비슨", "code": "54944"},
+      {"order": 7, "pos": "CF", "name": "천재환", "code": "67905"},
+      {"order": 8, "pos": "3B", "name": "서호철", "code": "69995"},
+      {"order": 9, "pos": "C", "name": "김형준", "code": "68912"}
+    ],
+    "두산": [
+      {"order": 1, "pos": "CF", "name": "조수행", "code": "66209"},
+      {"order": 2, "pos": "RF", "name": "카메론", "code": "56251"},
+      {"order": 3, "pos": "DH", "name": "김민석", "code": "53554"},
+      {"order": 4, "pos": "C", "name": "양의지", "code": "76232"},
+      {"order": 5, "pos": "2B", "name": "오명진", "code": "50208"},
+      {"order": 6, "pos": "SS", "name": "박찬호", "code": "64646"},
+      {"order": 7, "pos": "LF", "name": "류승민", "code": "53404"},
+      {"order": 8, "pos": "3B", "name": "안재석", "code": "51203"},
+      {"order": 9, "pos": "2B", "name": "이유찬", "code": "67207"}
+    ],
+    "SSG": [
+      {"order": 1, "pos": "SS", "name": "박성한", "code": "67893"},
+      {"order": 2, "pos": "2B", "name": "정준재", "code": "54812"},
+      {"order": 3, "pos": "DH", "name": "최정", "code": "75847"},
+      {"order": 4, "pos": "LF", "name": "김재환", "code": "78224"},
+      {"order": 5, "pos": "LF", "name": "에레디아", "code": "53827"},
+      {"order": 6, "pos": "1B", "name": "전의산", "code": "50820"},
+      {"order": 7, "pos": "1B", "name": "고명준", "code": "51868"},
+      {"order": 8, "pos": "C", "name": "조형우", "code": "51865"},
+      {"order": 9, "pos": "CF", "name": "최지훈", "code": "50854"}
+    ],
+    "롯데": [
+      {"order": 1, "pos": "CF", "name": "윤동희", "code": "52591"},
+      {"order": 2, "pos": "2B", "name": "고승민", "code": "69517"},
+      {"order": 3, "pos": "LF", "name": "레이예스", "code": "54529"},
+      {"order": 4, "pos": "DH", "name": "한동희", "code": "68525"},
+      {"order": 5, "pos": "1B", "name": "나승엽", "code": "51551"},
+      {"order": 6, "pos": "SS", "name": "전민재", "code": "68205"},
+      {"order": 7, "pos": "RF", "name": "손호영", "code": "50150"},
+      {"order": 8, "pos": "C", "name": "손성빈", "code": "51528"},
+      {"order": 9, "pos": "3B", "name": "박승욱", "code": "62802"}
+    ]
+  }
+}

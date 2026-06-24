@@ -1,0 +1,17 @@
+pandas
+duckdb
+requests
+httpx
+beautifulsoup4
+lxml
+html5lib
+playwright
+pydantic
+scikit-learn
+statsmodels
+matplotlib
+plotly
+pyarrow
+openpyxl
+tabulate
+python-dotenv
