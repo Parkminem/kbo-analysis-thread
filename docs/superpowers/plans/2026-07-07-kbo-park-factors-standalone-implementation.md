@@ -83,6 +83,7 @@ Responsibilities:
 - Create: `/Users/minhyeok/workspaces/kbo-park-factors/tsconfig.json`
 - Create: `/Users/minhyeok/workspaces/kbo-park-factors/next-env.d.ts`
 - Create: `/Users/minhyeok/workspaces/kbo-park-factors/pyproject.toml`
+- Create: `/Users/minhyeok/workspaces/kbo-park-factors/pipeline/kbo_park_factors/__init__.py`
 
 **Interfaces:**
 - Consumes: no project files.
@@ -193,9 +194,18 @@ test = [
   "pytest>=8.2"
 ]
 
+[tool.setuptools.packages.find]
+where = ["pipeline"]
+
 [tool.pytest.ini_options]
 pythonpath = ["pipeline"]
 testpaths = ["tests"]
+```
+
+Create `pipeline/kbo_park_factors/__init__.py`:
+
+```python
+"""KBO Park Factors data pipeline."""
 ```
 
 Create `README.md`:
@@ -253,7 +263,7 @@ Expected: `npm run typecheck` may fail until `app/` files exist; `pytest` report
 
 ```bash
 cd /Users/minhyeok/workspaces/kbo-park-factors
-git add .gitignore README.md package.json tsconfig.json next-env.d.ts pyproject.toml package-lock.json
+git add .gitignore README.md package.json tsconfig.json next-env.d.ts pyproject.toml package-lock.json pipeline/kbo_park_factors/__init__.py
 git commit -m "chore: scaffold standalone project"
 ```
 
@@ -263,7 +273,6 @@ git commit -m "chore: scaffold standalone project"
 
 **Files:**
 - Create: `/Users/minhyeok/workspaces/kbo-park-factors/data/stadiums/kbo-stadiums.json`
-- Create: `/Users/minhyeok/workspaces/kbo-park-factors/pipeline/kbo_park_factors/__init__.py`
 - Create: `/Users/minhyeok/workspaces/kbo-park-factors/pipeline/kbo_park_factors/stadiums.py`
 - Create: `/Users/minhyeok/workspaces/kbo-park-factors/tests/test_stadiums.py`
 
@@ -302,12 +311,6 @@ pytest tests/test_stadiums.py -v
 Expected: FAIL with `ModuleNotFoundError` or missing file errors.
 
 - [ ] **Step 3: Create catalog and loader**
-
-Create `pipeline/kbo_park_factors/__init__.py`:
-
-```python
-"""KBO Park Factors data pipeline."""
-```
 
 Create `data/stadiums/kbo-stadiums.json`:
 
@@ -893,13 +896,15 @@ def parse_daily_schedule_html(html: str, date: str) -> list[GameSchedule]:
         time_match = re.search(r"\b(\d{2}:\d{2})\b", row)
         if not time_match:
             continue
-        teams = [token for token in TEAM_MAP if re.search(rf"\b{re.escape(token)}\b", row)]
+        team_matches = list(re.finditer(r"\b(DOOSAN|LG|SSG|KIA|LOTTE|SAMSUNG|HANWHA|KIWOOM|KT|NC)\b", row))
         stadium = next((code for code in STADIUM_MAP if code in row), None)
-        if len(teams) < 2 or stadium is None:
+        if len(team_matches) < 2 or stadium is None:
             continue
-        away = TEAM_MAP[teams[0]]
-        home = TEAM_MAP[teams[1]]
-        game_id = f"{date}-{teams[0]}-{teams[1]}"
+        away_code = team_matches[0].group(1)
+        home_code = team_matches[1].group(1)
+        away = TEAM_MAP[away_code]
+        home = TEAM_MAP[home_code]
+        game_id = f"{date}-{away_code}-{home_code}"
         games.append(
             GameSchedule(
                 game_id=game_id,
