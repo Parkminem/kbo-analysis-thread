@@ -62,7 +62,33 @@ Python data pipeline -> daily JSON artifact -> Next.js public site
 
 The Python side owns data collection and factor calculation. The Next.js side owns public rendering and simple API/static-file access.
 
-This keeps modeling work in Python, where the current repository already has KBO analysis utilities, while giving the public site a deployment-friendly frontend.
+This should be built as a standalone project, separate from `analytical_app`. The existing `analytical_app` repository may be used as reference material for KBO analysis conventions and cached-data ideas, but the public site should have its own project directory, git history, dependencies, tests, and deployment configuration.
+
+Recommended standalone project name:
+
+```text
+kbo-park-factors
+```
+
+Recommended top-level structure:
+
+```text
+kbo-park-factors/
+  app/ or src/
+  public/
+  data/
+    daily-factors/
+    stadiums/
+    samples/
+  pipeline/
+    kbo_park_factors/
+  tests/
+  package.json
+  pyproject.toml or requirements.txt
+  README.md
+```
+
+The standalone repo may still use the same split shape: Python for data/modeling, Next.js for the public site.
 
 ## Data Flow
 
@@ -114,7 +140,7 @@ Required fields:
 - wall height notes when available
 - baseline factor priors for HR, 2B/3B, 1B, and Runs
 
-The catalog is versioned in the repo and should be reviewed manually because stadium metadata changes rarely.
+The catalog is versioned in the standalone project repo and should be reviewed manually because stadium metadata changes rarely.
 
 ### Weather
 
@@ -239,7 +265,7 @@ For Vercel deployment, use one of these automation paths:
 - Preferred MVP path: GitHub Actions generates JSON on a schedule and commits or uploads artifacts used by the site.
 - Alternative path: Vercel Cron calls a serverless route that refreshes remote storage.
 
-The first implementation should prefer the simplest reliable path for the current repository. If the site stores JSON in-repo, commits should be limited to generated artifact files and should avoid noisy unrelated changes.
+The first implementation should prefer the simplest reliable path for the standalone project. If the site stores JSON in-repo, generated commits should be limited to artifact files and should avoid noisy unrelated changes.
 
 Suggested refresh cadence:
 
@@ -285,10 +311,11 @@ Manual visual verification:
 
 These decisions are intentionally left for the implementation plan, not for product scope:
 
+- Exact standalone project path on disk.
 - Exact KBO schedule source.
 - Exact first version of the stadium metadata values.
 - Whether the first deployment uses GitHub Actions artifact commits or Vercel Cron plus object storage.
-- Whether the Next.js app lives at the repository root or under a dedicated app directory.
+- Whether the standalone repo uses a single Next.js root app or a light monorepo-style layout with `web/` and `pipeline/`.
 
 ## Acceptance Criteria
 
