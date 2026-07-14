@@ -1,10 +1,12 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import FrozenInstanceError
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+import analysis_tools.model_v2.identities as identities
 from analysis_tools.model_v2.identities import (
     IdentityConflict,
     IdentityError,
@@ -69,6 +71,13 @@ class IdentityRegistryTest(unittest.TestCase):
                 external_ids={"kbo": "fixture-kbo-hh-park-jy-01"},
             )
 
+    def test_known_external_id_with_mismatched_name_is_a_conflict(self):
+        with self.assertRaisesRegex(IdentityConflict, "name"):
+            self.registry.resolve_player(
+                "다른 선수",
+                external_ids={"kbo": "fixture-kbo-hh-park-jy-01"},
+            )
+
     def test_unknown_player_and_external_id_raise_not_found(self):
         with self.assertRaisesRegex(IdentityNotFound, "name"):
             self.registry.resolve_player("없는 선수")
@@ -91,6 +100,24 @@ class IdentityRegistryTest(unittest.TestCase):
             registry.resolve_player(
                 "박준영", external_ids={"opaque": "fixture opaque ID"}
             )
+
+    def test_external_ids_preserve_unicode_compatibility_characters(self):
+        data = self.fixture_data()
+        data["players"][0]["external_ids"]["unicode"] = "fixture-Ａ"
+        data["players"][1]["external_ids"]["unicode"] = "fixture-A"
+        registry = IdentityRegistry.from_data(data)
+        self.assertEqual(
+            registry.resolve_player(
+                "박준영", external_ids={"unicode": "fixture-Ａ"}
+            ),
+            PARK_ONE,
+        )
+        self.assertEqual(
+            registry.resolve_player(
+                "박준영", external_ids={"unicode": "fixture-A"}
+            ),
+            PARK_TWO,
+        )
 
     def test_team_and_role_alone_remain_ambiguous(self):
         with self.assertRaisesRegex(IdentityConflict, "multiple players"):
@@ -139,6 +166,53 @@ class IdentityRegistryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate alias"):
             IdentityRegistry.from_data(alias)
 
+    def test_registry_rejects_normalized_alias_collision_between_players(self):
+        collision = self.fixture_data()
+        collision["players"][0]["aliases"] = ["공통  별명"]
+        collision["players"][1]["aliases"] = [" 공통 별명 "]
+        with self.assertRaisesRegex(ValueError, "alias"):
+            IdentityRegistry.from_data(collision)
+
+    def test_registry_rejects_duplicate_normalized_external_source(self):
+        data = self.fixture_data()
+        data["players"][0]["external_ids"][" KBO "] = "fixture-other"
+        with self.assertRaisesRegex(ValueError, "duplicate normalized external source"):
+            IdentityRegistry.from_data(data)
+
+    def test_registry_rejects_schema_versions_nested_fields_unsafe_ids_and_bounds(self):
+        for version in (0, "1", 2):
+            with self.subTest(version=version):
+                data = self.fixture_data()
+                data["schema_version"] = version
+                with self.assertRaisesRegex(ValueError, "schema_version"):
+                    IdentityRegistry.from_data(data)
+
+        for section in ("teams", "players", "games"):
+            with self.subTest(section=section):
+                data = self.fixture_data()
+                data[section][0]["unexpected"] = True
+                with self.assertRaisesRegex(ValueError, "unknown"):
+                    IdentityRegistry.from_data(data)
+
+        unsafe_id = self.fixture_data()
+        unsafe_id["players"][0]["stable_id"] = "unsafe/player"
+        with self.assertRaisesRegex(ValueError, "safe identifier"):
+            IdentityRegistry.from_data(unsafe_id)
+
+        too_many_aliases = self.fixture_data()
+        too_many_aliases["players"][0]["aliases"] = [
+            f"alias-{index}" for index in range(33)
+        ]
+        with self.assertRaisesRegex(ValueError, "alias.*maximum"):
+            IdentityRegistry.from_data(too_many_aliases)
+
+        too_many_external_ids = self.fixture_data()
+        too_many_external_ids["players"][0]["external_ids"] = {
+            f"source-{index}": f"fixture-{index}" for index in range(33)
+        }
+        with self.assertRaisesRegex(ValueError, "external ID count exceeds maximum"):
+            IdentityRegistry.from_data(too_many_external_ids)
+
     def test_from_path_rejects_duplicate_json_keys(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "registry.json"
@@ -161,6 +235,20 @@ class IdentityRegistryTest(unittest.TestCase):
             player.external_ids["kbo"] = "changed"
         with self.assertRaises(TypeError):
             registry.players[PARK_ONE] = player
+        with self.assertRaises(AttributeError):
+            registry.players = {}
+
+    def test_game_identity_is_public_immutable_and_used_for_locks(self):
+        game = identities.GameIdentity(
+            game_id="20260715-HH-LG-003",
+            game_date=date(2026, 7, 15),
+            home_team_id="HH",
+            away_team_id="LG",
+        )
+        with self.assertRaises(FrozenInstanceError):
+            game.home_team_id = "LG"
+        locked = self.registry.lock_game(game)
+        self.assertIsInstance(locked, identities.GameIdentity)
 
     def test_preloaded_game_exact_repeat_is_idempotent(self):
         first = self.registry.validate_game(GAME_ID, date(2026, 7, 14), "HH", "LG")

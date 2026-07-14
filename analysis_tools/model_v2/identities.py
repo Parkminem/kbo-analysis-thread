@@ -37,13 +37,17 @@ class PlayerIdentity:
 
 
 @dataclass(frozen=True, slots=True)
-class ScheduleGame:
+class GameIdentity:
     """An immutable KST schedule identity for one game."""
 
     game_id: str
     game_date: date
     home_team_id: str
     away_team_id: str
+
+
+# Retained as the schedule-facing name used by the initial Task 5 contract.
+ScheduleGame = GameIdentity
 
 
 _REGISTRY_FIELDS = frozenset({"schema_version", "teams", "players", "games"})
@@ -81,6 +85,11 @@ class IdentityRegistry:
         "_locked_games",
         "_lock",
     )
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name not in self.__slots__ or hasattr(self, name):
+            raise AttributeError("IdentityRegistry attributes are immutable")
+        object.__setattr__(self, name, value)
 
     def __init__(
         self,
@@ -140,11 +149,19 @@ class IdentityRegistry:
         name_index: dict[str, set[str]] = {}
         identity_index: dict[tuple[str, str, str], set[str]] = {}
         external_index: dict[tuple[str, str], str] = {}
+        alias_owners: dict[str, str] = {}
         for raw_player in players_data:
             player = _player_from_data(raw_player, teams)
             if player.stable_id in players:
                 raise ValueError("duplicate stable ID")
             players[player.stable_id] = player
+
+            for alias in player.aliases:
+                normalized_alias = _normalize_text(alias, "player alias", _MAX_NAME_LENGTH)
+                owner = alias_owners.get(normalized_alias)
+                if owner is not None and owner != player.stable_id:
+                    raise ValueError("normalized alias is assigned to multiple players")
+                alias_owners[normalized_alias] = player.stable_id
 
             for player_name in (player.name, *player.aliases):
                 normalized_name = _normalize_text(player_name, "player name", _MAX_NAME_LENGTH)
@@ -204,8 +221,6 @@ class IdentityRegistry:
 
         normalized_name = _normalize_text(name, "player name", _MAX_NAME_LENGTH)
         candidates = set(self._name_index.get(normalized_name, ()))
-        if not candidates:
-            raise IdentityNotFound("no player matches name")
 
         normalized_team = None
         if team_id is not None:
@@ -229,6 +244,9 @@ class IdentityRegistry:
                     "external ID conflicts with supplied name, team, or role"
                 )
             return stable_id
+
+        if not candidates:
+            raise IdentityNotFound("no player matches name")
 
         if normalized_team is not None:
             candidates.intersection_update(
@@ -474,7 +492,7 @@ def _normalize_source(value: Any) -> str:
 def _normalize_external_id(value: Any) -> str:
     if type(value) is not str:
         raise ValueError("external ID must be text")
-    normalized = unicodedata.normalize("NFKC", value).strip()
+    normalized = value.strip()
     if any(unicodedata.category(character).startswith("C") for character in normalized):
         raise ValueError("external ID must not contain control characters")
     if not normalized or len(normalized) > _MAX_EXTERNAL_ID_LENGTH:
@@ -513,6 +531,7 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 __all__ = [
+    "GameIdentity",
     "IdentityConflict",
     "IdentityError",
     "IdentityNotFound",
