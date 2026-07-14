@@ -173,6 +173,21 @@ class IdentityRegistryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "alias"):
             IdentityRegistry.from_data(collision)
 
+    def test_registry_rejects_alias_that_collides_with_later_canonical_name(self):
+        collision = self.fixture_data()
+        collision["players"][0]["aliases"] = ["공통 이름"]
+        collision["players"][1]["name"] = " 공통  이름 "
+        with self.assertRaisesRegex(ValueError, "alias"):
+            IdentityRegistry.from_data(collision)
+
+    def test_registry_rejects_canonical_name_that_collides_with_later_alias(self):
+        collision = self.fixture_data()
+        collision["players"][0]["name"] = "공통 이름"
+        collision["players"][0]["aliases"] = ["박 준영"]
+        collision["players"][1]["aliases"] = [" 공통  이름 "]
+        with self.assertRaisesRegex(ValueError, "alias"):
+            IdentityRegistry.from_data(collision)
+
     def test_registry_rejects_duplicate_normalized_external_source(self):
         data = self.fixture_data()
         data["players"][0]["external_ids"][" KBO "] = "fixture-other"
@@ -237,6 +252,11 @@ class IdentityRegistryTest(unittest.TestCase):
             registry.players[PARK_ONE] = player
         with self.assertRaises(AttributeError):
             registry.players = {}
+        with self.assertRaises(AttributeError):
+            del registry.players
+        with self.assertRaises(AttributeError):
+            registry.players = {}
+        self.assertEqual(registry.resolve_stable_id(PARK_ONE), player)
 
     def test_game_identity_is_public_immutable_and_used_for_locks(self):
         game = identities.GameIdentity(

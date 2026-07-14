@@ -91,6 +91,9 @@ class IdentityRegistry:
             raise AttributeError("IdentityRegistry attributes are immutable")
         object.__setattr__(self, name, value)
 
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("IdentityRegistry attributes are immutable")
+
     def __init__(
         self,
         teams: Mapping[str, str],
@@ -150,14 +153,24 @@ class IdentityRegistry:
         identity_index: dict[tuple[str, str, str], set[str]] = {}
         external_index: dict[tuple[str, str], str] = {}
         alias_owners: dict[str, str] = {}
+        canonical_names: set[str] = set()
         for raw_player in players_data:
             player = _player_from_data(raw_player, teams)
             if player.stable_id in players:
                 raise ValueError("duplicate stable ID")
             players[player.stable_id] = player
 
+            normalized_canonical_name = _normalize_text(
+                player.name, "player name", _MAX_NAME_LENGTH
+            )
+            if normalized_canonical_name in alias_owners:
+                raise ValueError("normalized alias collides with canonical name")
+            canonical_names.add(normalized_canonical_name)
+
             for alias in player.aliases:
                 normalized_alias = _normalize_text(alias, "player alias", _MAX_NAME_LENGTH)
+                if normalized_alias in canonical_names:
+                    raise ValueError("normalized alias collides with canonical name")
                 owner = alias_owners.get(normalized_alias)
                 if owner is not None and owner != player.stable_id:
                     raise ValueError("normalized alias is assigned to multiple players")
