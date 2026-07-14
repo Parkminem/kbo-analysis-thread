@@ -1,7 +1,8 @@
 """Stable player and schedule identities for the KBO V2 model."""
 
+from collections import namedtuple
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import FrozenInstanceError
 from datetime import date, datetime
 import json
 from pathlib import Path
@@ -24,26 +25,58 @@ class IdentityConflict(IdentityError):
     """Raised when supplied identity criteria are ambiguous or inconsistent."""
 
 
-@dataclass(frozen=True, slots=True)
-class PlayerIdentity:
-    """An immutable, stable player record."""
-
-    stable_id: str
-    name: str
-    team_id: str
-    role: str
-    aliases: tuple[str, ...]
-    external_ids: Mapping[str, str]
+_PlayerIdentityBase = namedtuple(
+    "_PlayerIdentityBase",
+    ("stable_id", "name", "team_id", "role", "aliases", "external_ids"),
+)
+_GameIdentityBase = namedtuple(
+    "_GameIdentityBase", ("game_id", "game_date", "home_team_id", "away_team_id")
+)
 
 
-@dataclass(frozen=True, slots=True)
-class GameIdentity:
-    """An immutable KST schedule identity for one game."""
+class PlayerIdentity(_PlayerIdentityBase):
+    """A tuple-backed stable player record with detached immutable mappings."""
 
-    game_id: str
-    game_date: date
-    home_team_id: str
-    away_team_id: str
+    __slots__ = ()
+
+    def __new__(
+        cls,
+        stable_id: str,
+        name: str,
+        team_id: str,
+        role: str,
+        aliases: tuple[str, ...],
+        external_ids: Mapping[str, str],
+    ) -> "PlayerIdentity":
+        if not isinstance(external_ids, Mapping):
+            raise TypeError("external_ids must be a mapping")
+        return _PlayerIdentityBase.__new__(
+            cls,
+            stable_id,
+            name,
+            team_id,
+            role,
+            tuple(aliases),
+            MappingProxyType(dict(external_ids)),
+        )
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise FrozenInstanceError("PlayerIdentity is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise FrozenInstanceError("PlayerIdentity is immutable")
+
+
+class GameIdentity(_GameIdentityBase):
+    """A tuple-backed immutable KST schedule identity for one game."""
+
+    __slots__ = ()
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise FrozenInstanceError("GameIdentity is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise FrozenInstanceError("GameIdentity is immutable")
 
 
 # Retained as the schedule-facing name used by the initial Task 5 contract.
@@ -68,19 +101,32 @@ _MAX_EXTERNAL_IDS_PER_PLAYER = 32
 _MAX_NAME_LENGTH = 200
 _MAX_ROLE_LENGTH = 64
 _MAX_EXTERNAL_ID_LENGTH = 256
+_RAW_TEXT_LENGTH_MULTIPLIER = 4
 _ID_RE = re.compile(r"^(?:[A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._:-]{0,126}[A-Za-z0-9])$")
 _SOURCE_RE = re.compile(r"^(?:[a-z0-9]|[a-z0-9][a-z0-9._:-]{0,62}[a-z0-9])$")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_GAME_ID_RE = re.compile(
+    r"^(?P<date>\d{8})-"
+    r"(?P<home>[A-Za-z0-9][A-Za-z0-9._:]*)-"
+    r"(?P<away>[A-Za-z0-9][A-Za-z0-9._:]*)-"
+    r"(?P<sequence>[A-Za-z0-9][A-Za-z0-9._:]*)$"
+)
 
 
 class IdentityRegistry:
-    """Indexes immutable player records and atomically locks schedule games."""
+    """Indexes immutable public records and atomically locks schedule games.
+
+    Runtime locks mutate only the private ``_locked_games`` mapping while held by
+    ``_lock``. Reflective mutation of private registry slots is unsupported.
+    """
 
     __slots__ = (
         "teams",
         "players",
         "_name_index",
         "_identity_index",
+        "_team_index",
+        "_role_index",
         "_external_index",
         "_locked_games",
         "_lock",
@@ -100,6 +146,8 @@ class IdentityRegistry:
         players: Mapping[str, PlayerIdentity],
         name_index: Mapping[str, frozenset[str]],
         identity_index: Mapping[tuple[str, str, str], frozenset[str]],
+        team_index: Mapping[str, frozenset[str]],
+        role_index: Mapping[str, frozenset[str]],
         external_index: Mapping[tuple[str, str], str],
         games: tuple[ScheduleGame, ...],
     ) -> None:
@@ -107,6 +155,8 @@ class IdentityRegistry:
         self.players = MappingProxyType(dict(players))
         self._name_index = MappingProxyType(dict(name_index))
         self._identity_index = MappingProxyType(dict(identity_index))
+        self._team_index = MappingProxyType(dict(team_index))
+        self._role_index = MappingProxyType(dict(role_index))
         self._external_index = MappingProxyType(dict(external_index))
         self._locked_games = {game.game_id: game for game in games}
         self._lock = Lock()
@@ -115,7 +165,8 @@ class IdentityRegistry:
     def from_path(cls, path: Path) -> "IdentityRegistry":
         """Load a strict JSON registry, rejecting duplicate JSON object keys."""
 
-        raw = Path(path).read_bytes()
+        with Path(path).open("rb") as source:
+            raw = source.read(_MAX_REGISTRY_BYTES + 1)
         if len(raw) > _MAX_REGISTRY_BYTES:
             raise ValueError("identity registry exceeds maximum size")
         try:
@@ -151,6 +202,8 @@ class IdentityRegistry:
         players: dict[str, PlayerIdentity] = {}
         name_index: dict[str, set[str]] = {}
         identity_index: dict[tuple[str, str, str], set[str]] = {}
+        team_index: dict[str, set[str]] = {}
+        role_index: dict[str, set[str]] = {}
         external_index: dict[tuple[str, str], str] = {}
         alias_owners: dict[str, str] = {}
         canonical_names: set[str] = set()
@@ -183,6 +236,9 @@ class IdentityRegistry:
                     (normalized_name, player.team_id, player.role), set()
                 ).add(player.stable_id)
 
+            team_index.setdefault(player.team_id, set()).add(player.stable_id)
+            role_index.setdefault(player.role, set()).add(player.stable_id)
+
             for source, external_id in player.external_ids.items():
                 key = (source, external_id)
                 if key in external_index:
@@ -203,6 +259,8 @@ class IdentityRegistry:
             players,
             {key: frozenset(value) for key, value in name_index.items()},
             {key: frozenset(value) for key, value in identity_index.items()},
+            {key: frozenset(value) for key, value in team_index.items()},
+            {key: frozenset(value) for key, value in role_index.items()},
             external_index,
             tuple(games),
         )
@@ -260,23 +318,24 @@ class IdentityRegistry:
 
         if not candidates:
             raise IdentityNotFound("no player matches name")
+        if normalized_team is not None and normalized_team not in self.teams:
+            raise IdentityNotFound("team ID is not registered")
+        if normalized_role is not None and normalized_role not in self._role_index:
+            raise IdentityNotFound("role is not registered")
 
-        if normalized_team is not None:
-            candidates.intersection_update(
-                stable_id
-                for stable_id in self._identity_candidates(
-                    normalized_name, normalized_team, normalized_role
+        if normalized_team is not None and normalized_role is not None:
+            candidates = set(
+                self._identity_index.get(
+                    (normalized_name, normalized_team, normalized_role), ()
                 )
             )
+        elif normalized_team is not None:
+            candidates.intersection_update(self._team_index.get(normalized_team, ()))
         elif normalized_role is not None:
-            candidates.intersection_update(
-                stable_id
-                for stable_id in candidates
-                if self.players[stable_id].role == normalized_role
-            )
+            candidates.intersection_update(self._role_index[normalized_role])
 
         if not candidates:
-            raise IdentityNotFound("no player matches supplied criteria")
+            raise IdentityConflict("known identity criteria do not intersect")
         if len(candidates) != 1:
             raise IdentityConflict("multiple players match supplied criteria")
         return candidates.pop()
@@ -360,20 +419,6 @@ class IdentityRegistry:
             candidates.add(stable_id)
         return candidates
 
-    def _identity_candidates(
-        self,
-        name: str,
-        team_id: str,
-        role: str | None,
-    ) -> frozenset[str]:
-        if role is not None:
-            return self._identity_index.get((name, team_id, role), frozenset())
-        return frozenset(
-            stable_id
-            for stable_id in self._name_index.get(name, ())
-            if self.players[stable_id].team_id == team_id
-        )
-
     def _lock_game(self, game: ScheduleGame) -> ScheduleGame:
         with self._lock:
             existing = self._locked_games.get(game.game_id)
@@ -425,7 +470,7 @@ def _player_from_data(raw_player: Any, teams: Mapping[str, str]) -> PlayerIdenti
         team_id=team_id,
         role=role,
         aliases=tuple(aliases),
-        external_ids=MappingProxyType(dict(external_ids)),
+        external_ids=external_ids,
     )
 
 
@@ -435,7 +480,10 @@ def _schedule_game_from_data(
     game = _object_with_fields(raw_game, "schedule game", _GAME_FIELDS)
     game_id = _safe_id(game["game_id"], "game ID")
     game_date = _game_date(game["game_date"])
-    if _game_id_date(game_id) != game_date:
+    game_id_date, encoded_home_team_id, encoded_away_team_id = _game_id_components(
+        game_id
+    )
+    if game_id_date != game_date:
         raise IdentityConflict("game ID game date does not match schedule date")
     home_team_id = _safe_id(game["home_team_id"], "home team ID")
     away_team_id = _safe_id(game["away_team_id"], "away team ID")
@@ -443,6 +491,11 @@ def _schedule_game_from_data(
         raise IdentityNotFound("schedule game team is not registered")
     if home_team_id == away_team_id:
         raise IdentityConflict("home and away team IDs must differ")
+    if (
+        encoded_home_team_id != home_team_id
+        or encoded_away_team_id != away_team_id
+    ):
+        raise IdentityConflict("game ID teams do not match schedule home/away orientation")
     return ScheduleGame(game_id, game_date, home_team_id, away_team_id)
 
 
@@ -484,8 +537,7 @@ def _normalize_text(value: Any, label: str, maximum: int) -> str:
 
 
 def _clean_text(value: Any, label: str, maximum: int) -> str:
-    if type(value) is not str:
-        raise ValueError(f"{label} must be text")
+    value = _raw_text(value, label, maximum)
     normalized = unicodedata.normalize("NFKC", value)
     if any(unicodedata.category(character).startswith("C") for character in normalized):
         raise ValueError(f"{label} must not contain control characters")
@@ -503,8 +555,7 @@ def _normalize_source(value: Any) -> str:
 
 
 def _normalize_external_id(value: Any) -> str:
-    if type(value) is not str:
-        raise ValueError("external ID must be text")
+    value = _raw_text(value, "external ID", _MAX_EXTERNAL_ID_LENGTH)
     normalized = value.strip()
     if any(unicodedata.category(character).startswith("C") for character in normalized):
         raise ValueError("external ID must not contain control characters")
@@ -524,14 +575,23 @@ def _game_date(value: Any) -> date:
         raise ValueError("game date is invalid") from error
 
 
-def _game_id_date(game_id: str) -> date:
-    prefix = game_id[:8]
-    if len(prefix) != 8 or not prefix.isdigit():
-        raise ValueError("game ID must start with YYYYMMDD")
+def _raw_text(value: Any, label: str, maximum: int) -> str:
+    if type(value) is not str:
+        raise ValueError(f"{label} must be text")
+    if len(value) > maximum * _RAW_TEXT_LENGTH_MULTIPLIER:
+        raise ValueError(f"{label} exceeds raw length limit")
+    return value
+
+
+def _game_id_components(game_id: str) -> tuple[date, str, str]:
+    match = _GAME_ID_RE.fullmatch(game_id)
+    if match is None:
+        raise ValueError("game ID must use YYYYMMDD-HOME-AWAY-SEQUENCE format")
     try:
-        return datetime.strptime(prefix, "%Y%m%d").date()
+        game_date = datetime.strptime(match["date"], "%Y%m%d").date()
     except ValueError as error:
         raise ValueError("game ID starts with an invalid date") from error
+    return game_date, match["home"], match["away"]
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

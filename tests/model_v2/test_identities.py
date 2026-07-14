@@ -5,6 +5,7 @@ from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import MagicMock, patch
 
 import analysis_tools.model_v2.identities as identities
 from analysis_tools.model_v2.identities import (
@@ -85,6 +86,24 @@ class IdentityRegistryTest(unittest.TestCase):
             self.registry.resolve_player(
                 "박준영", external_ids={"kbo": "fixture-missing"}
             )
+
+    def test_known_disjoint_criteria_conflict_without_external_ids(self):
+        with self.assertRaises(IdentityConflict):
+            self.registry.resolve_player("김민호", team_id="HH")
+        with self.assertRaises(IdentityConflict):
+            self.registry.resolve_player("박준영", role="starter")
+        with self.assertRaises(IdentityNotFound):
+            self.registry.resolve_player("없는 선수", team_id="HH")
+        with self.assertRaises(IdentityNotFound):
+            self.registry.resolve_player("김민호", team_id="ZZ")
+        with self.assertRaises(IdentityNotFound):
+            self.registry.resolve_player("김민호", role="batter")
+
+        no_roster_team = self.fixture_data()
+        no_roster_team["teams"].append({"team_id": "NC", "name": "NC Dinos"})
+        registry = IdentityRegistry.from_data(no_roster_team)
+        with self.assertRaises(IdentityConflict):
+            registry.resolve_player("김민호", team_id="NC")
 
     def test_external_ids_are_opaque_after_trimming(self):
         data = self.fixture_data()
@@ -235,6 +254,16 @@ class IdentityRegistryTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
                 IdentityRegistry.from_path(path)
 
+    def test_from_path_reads_at_most_the_configured_limit_plus_one_byte(self):
+        reader = MagicMock()
+        reader.read.return_value = b"x" * (identities._MAX_REGISTRY_BYTES + 1)
+        context = MagicMock()
+        context.__enter__.return_value = reader
+        with patch.object(Path, "open", return_value=context):
+            with self.assertRaisesRegex(ValueError, "exceeds maximum size"):
+                IdentityRegistry.from_path(Path("unused-registry.json"))
+        reader.read.assert_called_once_with(identities._MAX_REGISTRY_BYTES + 1)
+
     def test_registry_is_detached_from_caller_mutation_and_records_are_immutable(self):
         data = self.fixture_data()
         registry = IdentityRegistry.from_data(data)
@@ -258,6 +287,30 @@ class IdentityRegistryTest(unittest.TestCase):
             registry.players = {}
         self.assertEqual(registry.resolve_stable_id(PARK_ONE), player)
 
+    def test_exported_player_and_game_records_resist_reflective_mutation(self):
+        external_ids = {"kbo": "fixture-direct-player"}
+        player = identities.PlayerIdentity(
+            "fixture-direct-player",
+            "선수",
+            "HH",
+            "pitcher",
+            (),
+            external_ids,
+        )
+        external_ids["kbo"] = "changed"
+        self.assertEqual(player.external_ids["kbo"], "fixture-direct-player")
+        with self.assertRaises(TypeError):
+            player.external_ids["kbo"] = "changed"
+        with self.assertRaises((AttributeError, TypeError)):
+            object.__setattr__(player, "stable_id", "changed")
+
+        game = self.registry.validate_game(
+            "20260715-HH-LG-002", date(2026, 7, 15), "HH", "LG"
+        )
+        with self.assertRaises((AttributeError, TypeError)):
+            object.__setattr__(game, "home_team_id", "LG")
+        self.assertEqual(self.registry.locked_games[game.game_id].home_team_id, "HH")
+
     def test_game_identity_is_public_immutable_and_used_for_locks(self):
         game = identities.GameIdentity(
             game_id="20260715-HH-LG-003",
@@ -267,6 +320,8 @@ class IdentityRegistryTest(unittest.TestCase):
         )
         with self.assertRaises(FrozenInstanceError):
             game.home_team_id = "LG"
+        with self.assertRaises((AttributeError, TypeError)):
+            object.__setattr__(game, "home_team_id", "LG")
         locked = self.registry.lock_game(game)
         self.assertIsInstance(locked, identities.GameIdentity)
 
@@ -283,7 +338,7 @@ class IdentityRegistryTest(unittest.TestCase):
         self.assertEqual(first, second)
 
     def test_game_id_cannot_be_reused_with_reversed_teams(self):
-        with self.assertRaisesRegex(IdentityConflict, "already locked"):
+        with self.assertRaisesRegex(IdentityConflict, "home/away orientation"):
             self.registry.validate_game(GAME_ID, date(2026, 7, 14), "LG", "HH")
 
     def test_game_lock_rejects_date_prefix_mismatch_and_unknown_team(self):
@@ -291,6 +346,16 @@ class IdentityRegistryTest(unittest.TestCase):
             self.registry.validate_game("20260714-HH-LG-002", date(2026, 7, 15), "HH", "LG")
         with self.assertRaisesRegex(IdentityNotFound, "team"):
             self.registry.validate_game("20260714-HH-ZZ-002", date(2026, 7, 14), "HH", "ZZ")
+
+    def test_game_id_requires_parseable_authoritative_team_orientation(self):
+        with self.assertRaises(IdentityConflict):
+            self.registry.validate_game(
+                "20260715-HH-LG-004", date(2026, 7, 15), "LG", "HH"
+            )
+        with self.assertRaisesRegex(ValueError, "format"):
+            self.registry.validate_game(
+                "20260715-HH-LG", date(2026, 7, 15), "HH", "LG"
+            )
 
     def test_concurrent_conflicting_runtime_locks_leave_one_immutable_identity(self):
         game_id = "20260715-HH-LG-001"
@@ -302,9 +367,21 @@ class IdentityRegistryTest(unittest.TestCase):
                 return error
 
         with ThreadPoolExecutor(max_workers=2) as executor:
-            results = list(executor.map(lambda teams: lock(*teams), (("HH", "LG"), ("LG", "HH"))))
-        self.assertEqual(sum(not isinstance(result, IdentityError) for result in results), 1)
-        self.assertEqual(sum(isinstance(result, IdentityConflict) for result in results), 1)
+            results = list(executor.map(lambda teams: lock(*teams), (("LG", "HH"), ("HH", "LG"))))
+        self.assertIsInstance(results[0], IdentityConflict)
+        self.assertIsInstance(results[1], identities.GameIdentity)
+        self.assertEqual(self.registry.locked_games[game_id], results[1])
+
+    def test_raw_text_limits_are_checked_before_normalization(self):
+        oversized_name = self.fixture_data()
+        oversized_name["players"][0]["name"] = "x" * 10_000
+        with self.assertRaisesRegex(ValueError, "raw length"):
+            IdentityRegistry.from_data(oversized_name)
+
+        oversized_external_id = self.fixture_data()
+        oversized_external_id["players"][0]["external_ids"]["raw"] = "x" * 10_000
+        with self.assertRaisesRegex(ValueError, "raw length"):
+            IdentityRegistry.from_data(oversized_external_id)
 
 
 if __name__ == "__main__":
