@@ -14,6 +14,8 @@ from analysis_tools.model_v2.identities import (
     IdentityNotFound,
     IdentityRegistry,
 )
+from analysis_tools.model_v2.schemas import PregameArtifact
+from tests.model_v2.test_schemas import minimal_pregame_payload
 
 
 FIXTURE_PATH = (
@@ -21,7 +23,7 @@ FIXTURE_PATH = (
 )
 PARK_ONE = "fixture-hanwha-park-jy-01"
 PARK_TWO = "fixture-hanwha-park-jy-02"
-GAME_ID = "20260714-HH-LG-001"
+GAME_ID = "20260714-LG-HH"
 
 
 class IdentityRegistryTest(unittest.TestCase):
@@ -305,7 +307,7 @@ class IdentityRegistryTest(unittest.TestCase):
             object.__setattr__(player, "stable_id", "changed")
 
         game = self.registry.validate_game(
-            "20260715-HH-LG-002", date(2026, 7, 15), "HH", "LG"
+            "20260715-LG-HH", date(2026, 7, 15), "HH", "LG"
         )
         with self.assertRaises((AttributeError, TypeError)):
             object.__setattr__(game, "home_team_id", "LG")
@@ -313,7 +315,7 @@ class IdentityRegistryTest(unittest.TestCase):
 
     def test_game_identity_is_public_immutable_and_used_for_locks(self):
         game = identities.GameIdentity(
-            game_id="20260715-HH-LG-003",
+            game_id="20260715-LG-HH",
             game_date=date(2026, 7, 15),
             home_team_id="HH",
             away_team_id="LG",
@@ -324,6 +326,124 @@ class IdentityRegistryTest(unittest.TestCase):
             object.__setattr__(game, "home_team_id", "LG")
         locked = self.registry.lock_game(game)
         self.assertIsInstance(locked, identities.GameIdentity)
+
+    def test_public_record_constructors_validate_and_have_no_namedtuple_bypasses(self):
+        external_ids = {"kbo": "fixture-direct-player"}
+        player = identities.PlayerIdentity(
+            "fixture-direct-player",
+            "선수",
+            "HH",
+            "pitcher",
+            (),
+            external_ids,
+        )
+        external_ids["kbo"] = "changed"
+        self.assertEqual(player.external_ids["kbo"], "fixture-direct-player")
+        self.assertFalse(hasattr(identities.PlayerIdentity, "_make"))
+        self.assertFalse(hasattr(identities.PlayerIdentity, "_replace"))
+        self.assertFalse(hasattr(identities.GameIdentity, "_make"))
+        self.assertFalse(hasattr(identities.GameIdentity, "_replace"))
+        with self.assertRaises(TypeError):
+            identities.PlayerIdentity(
+                "fixture-direct-player", "선수", "HH", "pitcher", [], external_ids
+            )
+        with self.assertRaises(TypeError):
+            identities.PlayerIdentity(
+                "fixture-direct-player",
+                "선수",
+                "HH",
+                "pitcher",
+                ("별명", 1),
+                external_ids,
+            )
+        with self.assertRaises(ValueError):
+            identities.PlayerIdentity(
+                "fixture-direct-player",
+                "선수",
+                "HH",
+                "pitcher",
+                (),
+                {"kbo": {"nested": "mutable"}},
+            )
+        with self.assertRaises(TypeError):
+            identities.PlayerIdentity(
+                "fixture-direct-player", "선수", "HH", "pitcher", (), []
+            )
+        with self.assertRaises(ValueError):
+            identities.PlayerIdentity(
+                "fixture-direct-player",
+                "선수",
+                "HH",
+                "pitcher",
+                tuple(f"별명-{index}" for index in range(33)),
+                external_ids,
+            )
+        with self.assertRaises(ValueError):
+            identities.PlayerIdentity(
+                "fixture-direct-player",
+                "선수",
+                "HH",
+                "pitcher",
+                (),
+                {f"source-{index}": f"fixture-{index}" for index in range(33)},
+            )
+        with self.assertRaises(ValueError):
+            identities.GameIdentity(
+                "20260715-LG-HH", "2026-07-15", "HH", "LG"
+            )
+        with self.assertRaises(ValueError):
+            identities.GameIdentity(
+                "20260715-LG-HH", date(2026, 7, 15), {"HH"}, "LG"
+            )
+        with self.assertRaises(ValueError):
+            identities.GameIdentity(
+                "20260715-HH-LG", date(2026, 7, 15), "HH", "LG"
+            )
+
+    def test_schema_artifact_and_identity_registry_share_game_id_grammar(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        self.assertEqual(artifact.game_id, "20260714-LG-KT")
+        registry = IdentityRegistry.from_data(
+            {
+                "schema_version": 1,
+                "teams": [
+                    {"team_id": "KT", "name": "KT Wiz"},
+                    {"team_id": "LG", "name": "LG Twins"},
+                ],
+                "players": [
+                    {
+                        "stable_id": "fixture-kt-pitcher",
+                        "name": "KT 투수",
+                        "team_id": "KT",
+                        "role": "pitcher",
+                        "aliases": [],
+                        "external_ids": {"fixture": "fixture-kt-pitcher"},
+                    }
+                ],
+                "games": [
+                    {
+                        "game_id": artifact.game_id,
+                        "game_date": "2026-07-14",
+                        "home_team_id": "KT",
+                        "away_team_id": "LG",
+                    }
+                ],
+            }
+        )
+        locked = registry.validate_game(
+            artifact.game_id, date(2026, 7, 14), "KT", "LG"
+        )
+        self.assertEqual(locked.game_id, artifact.game_id)
+        with self.assertRaises(IdentityConflict):
+            registry.validate_game(
+                artifact.game_id, date(2026, 7, 14), "LG", "KT"
+            )
+        for malformed_game_id in ("20260714-LG", "20260714-LG-KT-001"):
+            with self.subTest(game_id=malformed_game_id):
+                with self.assertRaisesRegex(ValueError, "format"):
+                    registry.validate_game(
+                        malformed_game_id, date(2026, 7, 14), "KT", "LG"
+                    )
 
     def test_preloaded_game_exact_repeat_is_idempotent(self):
         first = self.registry.validate_game(GAME_ID, date(2026, 7, 14), "HH", "LG")
@@ -343,22 +463,22 @@ class IdentityRegistryTest(unittest.TestCase):
 
     def test_game_lock_rejects_date_prefix_mismatch_and_unknown_team(self):
         with self.assertRaisesRegex(IdentityConflict, "game date"):
-            self.registry.validate_game("20260714-HH-LG-002", date(2026, 7, 15), "HH", "LG")
+            self.registry.validate_game("20260714-LG-HH", date(2026, 7, 15), "HH", "LG")
         with self.assertRaisesRegex(IdentityNotFound, "team"):
-            self.registry.validate_game("20260714-HH-ZZ-002", date(2026, 7, 14), "HH", "ZZ")
+            self.registry.validate_game("20260714-ZZ-HH", date(2026, 7, 14), "HH", "ZZ")
 
     def test_game_id_requires_parseable_authoritative_team_orientation(self):
         with self.assertRaises(IdentityConflict):
             self.registry.validate_game(
-                "20260715-HH-LG-004", date(2026, 7, 15), "LG", "HH"
+                "20260715-LG-HH", date(2026, 7, 15), "LG", "HH"
             )
         with self.assertRaisesRegex(ValueError, "format"):
             self.registry.validate_game(
-                "20260715-HH-LG", date(2026, 7, 15), "HH", "LG"
+                "20260715-LG", date(2026, 7, 15), "HH", "LG"
             )
 
     def test_concurrent_conflicting_runtime_locks_leave_one_immutable_identity(self):
-        game_id = "20260715-HH-LG-001"
+        game_id = "20260715-LG-HH"
 
         def lock(home, away):
             try:

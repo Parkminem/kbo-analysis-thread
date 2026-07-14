@@ -1,6 +1,5 @@
 """Stable player and schedule identities for the KBO V2 model."""
 
-from collections import namedtuple
 from collections.abc import Mapping
 from dataclasses import FrozenInstanceError
 from datetime import date, datetime
@@ -25,16 +24,7 @@ class IdentityConflict(IdentityError):
     """Raised when supplied identity criteria are ambiguous or inconsistent."""
 
 
-_PlayerIdentityBase = namedtuple(
-    "_PlayerIdentityBase",
-    ("stable_id", "name", "team_id", "role", "aliases", "external_ids"),
-)
-_GameIdentityBase = namedtuple(
-    "_GameIdentityBase", ("game_id", "game_date", "home_team_id", "away_team_id")
-)
-
-
-class PlayerIdentity(_PlayerIdentityBase):
+class PlayerIdentity(tuple):
     """A tuple-backed stable player record with detached immutable mappings."""
 
     __slots__ = ()
@@ -48,17 +38,73 @@ class PlayerIdentity(_PlayerIdentityBase):
         aliases: tuple[str, ...],
         external_ids: Mapping[str, str],
     ) -> "PlayerIdentity":
-        if not isinstance(external_ids, Mapping):
+        stable_id = _safe_id(stable_id, "stable ID")
+        name = _display_text(name, "player name", _MAX_NAME_LENGTH)
+        team_id = _safe_id(team_id, "team ID")
+        role = _normalize_text(role, "role", _MAX_ROLE_LENGTH)
+        if type(aliases) is not tuple:
+            raise TypeError("aliases must be a tuple")
+        if len(aliases) > _MAX_ALIASES_PER_PLAYER:
+            raise ValueError("alias count exceeds maximum")
+        normalized_aliases: list[str] = []
+        seen_names = {_normalize_text(name, "player name", _MAX_NAME_LENGTH)}
+        for alias in aliases:
+            if type(alias) is not str:
+                raise TypeError("aliases must contain only strings")
+            normalized_alias = _display_text(alias, "player alias", _MAX_NAME_LENGTH)
+            normalized_alias_key = _normalize_text(
+                normalized_alias, "player alias", _MAX_NAME_LENGTH
+            )
+            if normalized_alias_key in seen_names:
+                raise ValueError("duplicate alias on player record")
+            seen_names.add(normalized_alias_key)
+            normalized_aliases.append(normalized_alias)
+
+        if not isinstance(external_ids, Mapping) or not external_ids:
             raise TypeError("external_ids must be a mapping")
-        return _PlayerIdentityBase.__new__(
+        if len(external_ids) > _MAX_EXTERNAL_IDS_PER_PLAYER:
+            raise ValueError("external ID count exceeds maximum")
+        copied_external_ids: dict[str, str] = {}
+        for source, external_id in external_ids.items():
+            normalized_source = _normalize_source(source)
+            if normalized_source in copied_external_ids:
+                raise ValueError("duplicate normalized external source")
+            copied_external_ids[normalized_source] = _normalize_external_id(external_id)
+        return tuple.__new__(
             cls,
-            stable_id,
-            name,
-            team_id,
-            role,
-            tuple(aliases),
-            MappingProxyType(dict(external_ids)),
+            (
+                stable_id,
+                name,
+                team_id,
+                role,
+                tuple(normalized_aliases),
+                MappingProxyType(copied_external_ids),
+            ),
         )
+
+    @property
+    def stable_id(self) -> str:
+        return self[0]
+
+    @property
+    def name(self) -> str:
+        return self[1]
+
+    @property
+    def team_id(self) -> str:
+        return self[2]
+
+    @property
+    def role(self) -> str:
+        return self[3]
+
+    @property
+    def aliases(self) -> tuple[str, ...]:
+        return self[4]
+
+    @property
+    def external_ids(self) -> Mapping[str, str]:
+        return self[5]
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise FrozenInstanceError("PlayerIdentity is immutable")
@@ -67,10 +113,50 @@ class PlayerIdentity(_PlayerIdentityBase):
         raise FrozenInstanceError("PlayerIdentity is immutable")
 
 
-class GameIdentity(_GameIdentityBase):
+class GameIdentity(tuple):
     """A tuple-backed immutable KST schedule identity for one game."""
 
     __slots__ = ()
+
+    def __new__(
+        cls,
+        game_id: str,
+        game_date: date,
+        home_team_id: str,
+        away_team_id: str,
+    ) -> "GameIdentity":
+        game_id = _safe_id(game_id, "game ID")
+        if type(game_date) is not date:
+            raise ValueError("game date must be a date")
+        home_team_id = _safe_id(home_team_id, "home team ID")
+        away_team_id = _safe_id(away_team_id, "away team ID")
+        game_id_date, encoded_home_team_id, encoded_away_team_id = _game_id_components(
+            game_id
+        )
+        if game_id_date != game_date:
+            raise ValueError("game ID game date does not match game date")
+        if (
+            encoded_home_team_id != home_team_id
+            or encoded_away_team_id != away_team_id
+        ):
+            raise ValueError("game ID teams do not match home/away orientation")
+        return tuple.__new__(cls, (game_id, game_date, home_team_id, away_team_id))
+
+    @property
+    def game_id(self) -> str:
+        return self[0]
+
+    @property
+    def game_date(self) -> date:
+        return self[1]
+
+    @property
+    def home_team_id(self) -> str:
+        return self[2]
+
+    @property
+    def away_team_id(self) -> str:
+        return self[3]
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise FrozenInstanceError("GameIdentity is immutable")
@@ -107,9 +193,8 @@ _SOURCE_RE = re.compile(r"^(?:[a-z0-9]|[a-z0-9][a-z0-9._:-]{0,62}[a-z0-9])$")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _GAME_ID_RE = re.compile(
     r"^(?P<date>\d{8})-"
-    r"(?P<home>[A-Za-z0-9][A-Za-z0-9._:]*)-"
     r"(?P<away>[A-Za-z0-9][A-Za-z0-9._:]*)-"
-    r"(?P<sequence>[A-Za-z0-9][A-Za-z0-9._:]*)$"
+    r"(?P<home>[A-Za-z0-9][A-Za-z0-9._:]*)$"
 )
 
 
@@ -586,7 +671,7 @@ def _raw_text(value: Any, label: str, maximum: int) -> str:
 def _game_id_components(game_id: str) -> tuple[date, str, str]:
     match = _GAME_ID_RE.fullmatch(game_id)
     if match is None:
-        raise ValueError("game ID must use YYYYMMDD-HOME-AWAY-SEQUENCE format")
+        raise ValueError("game ID must use YYYYMMDD-AWAY-HOME format")
     try:
         game_date = datetime.strptime(match["date"], "%Y%m%d").date()
     except ValueError as error:
