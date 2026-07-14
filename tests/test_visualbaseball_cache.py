@@ -247,6 +247,109 @@ class VisualBaseballCacheTest(unittest.TestCase):
             snapshot = cache.load_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH")
             self.assertEqual(snapshot["payload"]["batters"][0]["hitter"], "Fixture")
 
+    def test_reader_blocks_until_manifest_commits_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = VisualBaseballCache(tmp)
+            paths = cache.save_snapshot(
+                game_date="2026-06-25",
+                phase="final",
+                game_key="LG @ HH",
+                payload={"batters": [{"hitter": "Old"}]},
+                fetched_at="2026-06-25T17:00:00+09:00",
+            )
+            raw_published = threading.Event()
+            release_writer = threading.Event()
+            reader_finished = threading.Event()
+            real_replace = os.replace
+
+            def pause_after_raw(source, destination):
+                result = real_replace(source, destination)
+                if Path(destination) == paths.raw_path:
+                    raw_published.set()
+                    if not release_writer.wait(timeout=5):
+                        raise TimeoutError("reader/writer synchronization timed out")
+                return result
+
+            def load():
+                try:
+                    return cache.load_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH")
+                finally:
+                    reader_finished.set()
+
+            with patch("analysis_tools.visualbaseball_cache.os.replace", side_effect=pause_after_raw):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    writer = pool.submit(
+                        cache.save_snapshot,
+                        game_date="2026-06-25",
+                        phase="final",
+                        game_key="LG @ HH",
+                        payload={"batters": [{"hitter": "New"}]},
+                        fetched_at="2026-06-25T17:01:00+09:00",
+                        overwrite=True,
+                    )
+                    self.assertTrue(raw_published.wait(timeout=5))
+                    reader = pool.submit(load)
+                    try:
+                        self.assertFalse(reader_finished.wait(timeout=0.1))
+                    finally:
+                        release_writer.set()
+                    writer.result(timeout=5)
+                    snapshot = reader.result(timeout=5)
+
+            self.assertEqual(snapshot["payload"]["batters"][0]["hitter"], "New")
+
+    def test_load_snapshot_rejects_uncommitted_missing_and_hash_tampered_artifacts(self):
+        integrity_error = getattr(visualbaseball_cache, "VisualBaseballCacheIntegrityError", RuntimeError)
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = VisualBaseballCache(tmp)
+            paths = cache._paths(game_date="2026-06-25", phase="final", game_key="LG @ HH")
+            paths.raw_path.parent.mkdir(parents=True)
+            paths.raw_path.write_text('{"payload": {}}\n', encoding="utf-8")
+            with self.assertRaises(integrity_error):
+                cache.load_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH")
+
+        for damage in ("normalized_missing", "raw_tampered", "manifest_hash_tampered"):
+            with self.subTest(damage=damage), tempfile.TemporaryDirectory() as tmp:
+                cache = VisualBaseballCache(tmp)
+                paths = cache.save_snapshot(
+                    game_date="2026-06-25",
+                    phase="final",
+                    game_key="LG @ HH",
+                    payload={"batters": [{"hitter": "Fixture"}]},
+                    fetched_at="2026-06-25T17:00:00+09:00",
+                )
+                if damage == "normalized_missing":
+                    paths.normalized_path.unlink()
+                elif damage == "raw_tampered":
+                    paths.raw_path.write_text('{"payload": {"tampered": true}}\n', encoding="utf-8")
+                else:
+                    records = cache.manifest_records(game_date="2026-06-25")
+                    records[0]["raw_sha256"] = "0" * 64
+                    paths.manifest_path.write_text(
+                        "".join(json.dumps(record, sort_keys=True) + "\n" for record in records),
+                        encoding="utf-8",
+                    )
+                with self.assertRaises(integrity_error):
+                    cache.load_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH")
+
+    def test_overwrite_replaces_unique_manifest_entry_and_preserves_unrelated_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = VisualBaseballCache(tmp)
+            cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH", payload={"batters": [{"hitter": "First"}]}, fetched_at="2026-06-25T17:00:00+09:00")
+            cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="KT @ LT", payload={"batters": [{"hitter": "Unrelated"}]}, fetched_at="2026-06-25T17:00:00+09:00")
+            cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH", payload={"batters": [{"hitter": "Second"}]}, fetched_at="2026-06-25T17:01:00+09:00", overwrite=True)
+            paths = cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH", payload={"batters": [{"hitter": "Latest"}]}, fetched_at="2026-06-25T17:02:00+09:00", overwrite=True)
+
+            records = cache.manifest_records(game_date="2026-06-25")
+            matching = [record for record in records if record["raw_path"] == str(paths.raw_path)]
+            snapshot = cache.load_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH")
+
+            self.assertEqual(len(records), 2)
+            self.assertEqual(len(matching), 1)
+            self.assertEqual(matching[0]["raw_sha256"], visualbaseball_cache.hashlib.sha256(paths.raw_path.read_bytes()).hexdigest())
+            self.assertEqual(matching[0]["normalized_sha256"], visualbaseball_cache.hashlib.sha256(paths.normalized_path.read_bytes()).hexdigest())
+            self.assertEqual(snapshot["payload"]["batters"][0]["hitter"], "Latest")
+
     def test_final_snapshot_is_immutable_unless_overwrite_is_explicit(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = VisualBaseballCache(Path(tmp))

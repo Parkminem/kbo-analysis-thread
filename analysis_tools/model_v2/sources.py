@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import date, datetime, time, timedelta, timezone
@@ -1069,15 +1069,22 @@ def _candidate_local_payload(payload: Any, source_kind: str, game: ScheduleRecor
         if type(games) is dict:
             same_pair_unscoped = False
             for raw in games.values():
-                if type(raw) is dict and _mapping_matches_game(raw, game):
+                if type(raw) is not dict:
+                    continue
+                scope = _mapping_scope_status(raw, game)
+                if scope == "conflict":
+                    return {"game_id": game.game_id}, "candidate_scope_conflict"
+                if scope == "match":
                     return {"away_team_id": game.away_team_id, "home_team_id": game.home_team_id, "game": raw}, None
-                if type(raw) is dict and _mapping_team_pair(raw) == (game.away_team_id, game.home_team_id):
+                if _mapping_team_pair(raw) == (game.away_team_id, game.home_team_id):
                     same_pair_unscoped = True
             if same_pair_unscoped and _doubleheader_number(game.game_id) is not None:
                 return {"game_id": game.game_id}, "candidate_scope_unproven"
             return {"game_id": game.game_id}, "candidate_not_present"
 
-    matched_game = _matched_game_mapping(payload, game)
+    matched_game, matched_scope_flag = _matched_game_mapping(payload, game)
+    if matched_scope_flag is not None:
+        return {"game_id": game.game_id}, matched_scope_flag
     if source_kind == "lineup":
         teams = payload.get("teams")
         if type(teams) is dict:
@@ -1105,8 +1112,12 @@ def _candidate_local_payload(payload: Any, source_kind: str, game: ScheduleRecor
 
     if source_kind == "visual_baseball":
         metadata = payload.get("metadata")
-        if type(metadata) is dict and _mapping_matches_game(metadata, game, allow_game_key=True):
-            return {"game_id": game.game_id, "metadata": metadata, "payload": payload.get("payload")}, None
+        if type(metadata) is dict:
+            scope = _mapping_scope_status(metadata, game, allow_game_key=True)
+            if scope == "conflict":
+                return {"game_id": game.game_id}, "candidate_scope_conflict"
+            if scope == "match":
+                return {"game_id": game.game_id, "metadata": metadata, "payload": payload.get("payload")}, None
         return {"game_id": game.game_id}, "candidate_scope_unproven"
 
     if source_kind == "box_score":
@@ -1122,43 +1133,99 @@ def _candidate_local_payload(payload: Any, source_kind: str, game: ScheduleRecor
     return {"game_id": game.game_id}, "candidate_scope_unproven"
 
 
-def _matched_game_mapping(payload: Mapping[str, Any], game: ScheduleRecord) -> Mapping[str, Any] | None:
+def _matched_game_mapping(
+    payload: Mapping[str, Any], game: ScheduleRecord
+) -> tuple[Mapping[str, Any] | None, str | None]:
+    matched: Mapping[str, Any] | None = None
+    conflict = False
     game_meta = payload.get("game_meta")
     if type(game_meta) is dict:
         for key, raw in game_meta.items():
-            if type(raw) is dict and (key in {game.game_id, game.source_game_id} or _mapping_matches_game(raw, game)):
-                return raw
+            if type(raw) is not dict:
+                continue
+            scoped = dict(raw)
+            if _GAME_ID.fullmatch(key):
+                scoped.setdefault("game_id", key)
+            elif key == game.source_game_id:
+                scoped.setdefault("source_game_id", key)
+            status = _mapping_scope_status(scoped, game)
+            conflict = conflict or status == "conflict"
+            if status == "match":
+                matched = raw
     games = payload.get("games")
     candidates = games.values() if type(games) is dict else games if type(games) is list else ()
     for raw in candidates:
-        if type(raw) is dict and _mapping_matches_game(raw, game):
-            return raw
-    if _mapping_matches_game(payload, game):
-        return payload
-    return None
+        if type(raw) is not dict:
+            continue
+        status = _mapping_scope_status(raw, game)
+        conflict = conflict or status == "conflict"
+        if status == "match":
+            matched = raw
+    status = _mapping_scope_status(payload, game)
+    conflict = conflict or status == "conflict"
+    if status == "match":
+        matched = payload
+    if conflict:
+        return None, "candidate_scope_conflict"
+    return matched, None
 
 
 def _mapping_matches_game(value: Mapping[str, Any], game: ScheduleRecord, *, allow_game_key: bool = False) -> bool:
-    identifiers = []
-    for key in ("game_id", "gameId", "source_game_id", "sourceGameId"):
+    return _mapping_scope_status(value, game, allow_game_key=allow_game_key) == "match"
+
+
+def _mapping_scope_status(
+    value: Mapping[str, Any],
+    game: ScheduleRecord,
+    *,
+    allow_game_key: bool = False,
+) -> str:
+    game_matches: list[bool] = []
+    team_matches: list[bool] = []
+    for key in ("game_id",):
         if value.get(key) is not None:
-            identifiers.append(value.get(key))
-    if identifiers:
-        return any(identifier in {game.game_id, game.source_game_id} for identifier in identifiers)
-    pair_matches = _mapping_team_pair(value) == (game.away_team_id, game.home_team_id)
-    game_number = _doubleheader_number(game.game_id)
-    if pair_matches:
-        return game_number is None or _declared_doubleheader_number(value) == game_number
+            game_matches.append(value.get(key) == game.game_id)
+    for key in ("gameId", "source_game_id", "sourceGameId"):
+        if value.get(key) is not None:
+            game_matches.append(value.get(key) in {game.source_game_id, game.game_id})
+    try:
+        declared_number = _declared_doubleheader_number(value)
+    except SourceValidationError:
+        return "conflict"
+    if declared_number is not None:
+        game_matches.append(declared_number == _doubleheader_number(game.game_id))
+
+    pair_supplied = any(
+        key in value
+        for key in ("away", "awayTeam", "awayTeamCode", "home", "homeTeam", "homeTeamCode")
+    )
+    if pair_supplied:
+        team_matches.append(
+            _mapping_team_pair(value) == (game.away_team_id, game.home_team_id)
+        )
     if allow_game_key and type(value.get("game_key")) is str:
-        parts = [part.strip() for part in re.split(r"\s*(?:@|:|\bvs\.?\b)\s*", value["game_key"], flags=re.IGNORECASE) if part.strip()]
+        game_key = re.sub(r"(?:^|\s)(?:G[12]|[12]차전)(?=\s|$)", " ", value["game_key"], flags=re.IGNORECASE).strip()
+        parts = [part.strip() for part in re.split(r"\s*(?:@|:|\bvs\.?\b)\s*", game_key, flags=re.IGNORECASE) if part.strip()]
         if len(parts) == 2:
             first, second = _optional_team(parts[0]), _optional_team(parts[1])
-            pair_matches = (first, second) in {
+            team_matches.append((first, second) in {
                 (game.away_team_id, game.home_team_id),
                 (game.home_team_id, game.away_team_id),
-            }
-            return pair_matches and (game_number is None or _declared_doubleheader_number(value) == game_number)
-    return False
+            })
+
+    if game_matches and any(game_matches) and not all(game_matches):
+        return "conflict"
+    if team_matches and any(team_matches) and not all(team_matches):
+        return "conflict"
+    game_agrees = all(game_matches) if game_matches else None
+    team_agrees = all(team_matches) if team_matches else None
+    if game_agrees is True and team_agrees is False:
+        return "conflict"
+    if game_matches:
+        return "match" if game_agrees and team_agrees is not False else "unmatched"
+    if team_agrees:
+        return "match" if _doubleheader_number(game.game_id) is None else "unproven"
+    return "unmatched" if team_matches else "unproven"
 
 
 def _mapping_team_pair(value: Mapping[str, Any]) -> tuple[str | None, str | None]:
@@ -1173,18 +1240,22 @@ def _doubleheader_number(game_id: str) -> int | None:
 
 
 def _declared_doubleheader_number(value: Mapping[str, Any]) -> int | None:
-    for key in ("doubleheader", "doubleheader_game", "game_number", "gameNumber", "slot"):
+    declared: list[int] = []
+    for key in ("doubleheader", "doubleheader_game", "game_number", "gameNumber"):
         marker = value.get(key)
         if marker in (1, "1", "G1", "1차전"):
-            return 1
-        if marker in (2, "2", "G2", "2차전"):
-            return 2
+            declared.append(1)
+        elif marker in (2, "2", "G2", "2차전"):
+            declared.append(2)
+        elif marker is not None:
+            raise SourceValidationError("doubleheader marker is invalid")
     game_key = value.get("game_key")
     if type(game_key) is str:
         markers = re.findall(r"(?:^|\s)(G[12]|[12]차전)(?:\s|$)", game_key.upper())
-        if len(markers) == 1:
-            return 1 if markers[0] in {"G1", "1차전"} else 2
-    return None
+        declared.extend(1 if marker in {"G1", "1차전"} else 2 for marker in markers)
+    if len(set(declared)) > 1:
+        raise SourceValidationError("doubleheader markers conflict")
+    return declared[0] if declared else None
 
 
 def _optional_team(value: Any) -> str | None:
@@ -1225,7 +1296,7 @@ def inventory_session(
         for game_id, terms in candidate_terms.items()
     }
     clusters: dict[str, dict[int, SessionMessageLocation]] = {game_id: {} for game_id in normalized_terms}
-    mirror_index: dict[str, dict[tuple[str, str, str, int], list[tuple[int, SessionMessageLocation]]]] = {
+    mirror_index: dict[str, dict[tuple[str, str, str, int], deque[tuple[int, SessionMessageLocation]]]] = {
         game_id: {} for game_id in normalized_terms
     }
     first: datetime | None = None
@@ -1285,22 +1356,11 @@ def inventory_session(
                 text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
                 location = SessionMessageLocation(timestamp, role, record_type, line_number, start_offset)
                 bucket = int(timestamp.timestamp())
-                candidate_entries: list[tuple[int, SessionMessageLocation]] = []
-                for opposite_type in ("response_item", "message", "event_msg"):
-                    if opposite_type == record_type:
-                        continue
-                    for candidate_bucket in (bucket - 1, bucket, bucket + 1):
-                        candidate_entries.extend(
-                            mirror_index[game_id].get((role, text_hash, opposite_type, candidate_bucket), ())
-                        )
-                mirror_entries = [
-                    entry for entry in candidate_entries if _is_session_mirror(entry[1], location)
-                ]
-                if mirror_entries:
-                    cluster_id, previous = min(
-                        mirror_entries,
-                        key=lambda entry: _mirror_match_key(entry[1], location),
-                    )
+                mirror_entry = _take_session_mirror(
+                    mirror_index[game_id], role, text_hash, record_type, bucket, location
+                )
+                if mirror_entry is not None:
+                    cluster_id, previous = mirror_entry
                     clusters[game_id][cluster_id] = _canonical_session_location(
                         clusters[game_id][cluster_id], location
                     )
@@ -1309,9 +1369,9 @@ def inventory_session(
                     next_cluster_id += 1
                     clusters[game_id][cluster_id] = location
                     location_count += 1
-                mirror_index[game_id].setdefault(
-                    (role, text_hash, record_type, bucket), []
-                ).append((cluster_id, location))
+                    mirror_index[game_id].setdefault(
+                        (role, text_hash, record_type, bucket), deque()
+                    ).append((cluster_id, location))
                 indexed_count += 1
                 if location_count > MAX_SESSION_MESSAGES:
                     raise SourceValidationError("session candidate message count exceeds maximum")
@@ -2278,6 +2338,49 @@ def _is_session_mirror(left: SessionMessageLocation, right: SessionMessageLocati
         and left.record_type != right.record_type
         and abs(left.timestamp - right.timestamp) <= _SESSION_MIRROR_TOLERANCE
     )
+
+
+def _take_session_mirror(
+    index: dict[tuple[str, str, str, int], deque[tuple[int, SessionMessageLocation]]],
+    role: str,
+    text_hash: str,
+    record_type: str,
+    bucket: int,
+    location: SessionMessageLocation,
+) -> tuple[int, SessionMessageLocation] | None:
+    candidates: list[
+        tuple[
+            tuple[str, str, str, int],
+            bool,
+            tuple[int, SessionMessageLocation],
+        ]
+    ] = []
+    for opposite_type in ("response_item", "message", "event_msg"):
+        if opposite_type == record_type:
+            continue
+        for candidate_bucket in (bucket - 1, bucket, bucket + 1):
+            key = (role, text_hash, opposite_type, candidate_bucket)
+            entries = index.get(key)
+            if not entries:
+                continue
+            endpoints = ((True, entries[0]),)
+            if candidate_bucket != bucket and len(entries) > 1:
+                endpoints += ((False, entries[-1]),)
+            for from_left, entry in endpoints:
+                if _is_session_mirror(entry[1], location):
+                    candidates.append((key, from_left, entry))
+    if not candidates:
+        return None
+    key, from_left, entry = min(
+        candidates,
+        key=lambda candidate: _mirror_match_key(candidate[2][1], location),
+    )
+    entries = index[key]
+    removed = entries.popleft() if from_left else entries.pop()
+    if not entries:
+        del index[key]
+    assert removed == entry
+    return entry
 
 
 def _mirror_match_key(left: SessionMessageLocation, right: SessionMessageLocation) -> tuple[Any, ...]:

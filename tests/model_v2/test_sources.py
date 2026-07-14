@@ -692,6 +692,75 @@ class LocalCacheAdapterTest(unittest.TestCase):
         self.assertFalse(evidence.available)
         self.assertIn("candidate_scope_unproven", evidence.flags)
 
+    def test_contradictory_doubleheader_identifiers_match_neither_candidate(self):
+        games = normalize_schedule({"result": {"games": [
+            {"gameId": "20250517KTLG12025", "gameDateTime": "2025-05-17T14:00:00+09:00", "gameStatusCode": "END", "awayTeamCode": "KT", "homeTeamCode": "LG"},
+            {"gameId": "20250517KTLG22025", "gameDateTime": "2025-05-17T18:40:00+09:00", "gameStatusCode": "END", "awayTeamCode": "KT", "homeTeamCode": "LG"},
+        ]}})
+        contradictory = {
+            "game_id": games[1].game_id,
+            "source_game_id": games[0].source_game_id,
+            "away": "KT",
+            "home": "LG",
+        }
+        payload = {"metadata": {"fetched_at": "2025-05-17T12:00:00+09:00"}, "games": {"contradictory": contradictory}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "market.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            evidence = [
+                LocalCacheAdapter().inspect_file(path, target_first_pitch=game.first_pitch, source_kind="market", priority=40, game=game)
+                for game in games
+            ]
+
+        self.assertTrue(all(not row.available for row in evidence))
+        self.assertTrue(all("candidate_scope_conflict" in row.flags for row in evidence))
+
+    def test_conflicting_explicit_dh_markers_reject_and_generic_slot_does_not_scope(self):
+        games = normalize_schedule({"result": {"games": [
+            {"gameId": "20250517KTLG12025", "gameDateTime": "2025-05-17T14:00:00+09:00", "gameStatusCode": "END", "awayTeamCode": "KT", "homeTeamCode": "LG"},
+            {"gameId": "20250517KTLG22025", "gameDateTime": "2025-05-17T18:40:00+09:00", "gameStatusCode": "END", "awayTeamCode": "KT", "homeTeamCode": "LG"},
+        ]}})
+        cases = (
+            ({"game_id": games[0].game_id, "game_number": "G2", "away": "KT", "home": "LG"}, "candidate_scope_conflict"),
+            ({"doubleheader": "G1", "game_number": "G2", "away": "KT", "home": "LG"}, "candidate_scope_conflict"),
+            ({"slot": 1, "away": "KT", "home": "LG"}, "candidate_scope_unproven"),
+        )
+        for record, expected_flag in cases:
+            with self.subTest(record=record), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "market.json"
+                path.write_text(json.dumps({"metadata": {"fetched_at": "2025-05-17T12:00:00+09:00"}, "games": {"candidate": record}}), encoding="utf-8")
+                evidence = [
+                    LocalCacheAdapter().inspect_file(path, target_first_pitch=game.first_pitch, source_kind="market", priority=40, game=game)
+                    for game in games
+                ]
+
+            self.assertTrue(all(not row.available for row in evidence))
+            self.assertTrue(all(expected_flag in row.flags for row in evidence))
+
+    def test_consistent_doubleheader_declarations_match_exactly_one_candidate(self):
+        games = normalize_schedule({"result": {"games": [
+            {"gameId": "20250517KTLG12025", "gameDateTime": "2025-05-17T14:00:00+09:00", "gameStatusCode": "END", "awayTeamCode": "KT", "homeTeamCode": "LG"},
+            {"gameId": "20250517KTLG22025", "gameDateTime": "2025-05-17T18:40:00+09:00", "gameStatusCode": "END", "awayTeamCode": "KT", "homeTeamCode": "LG"},
+        ]}})
+        record = {
+            "game_id": games[0].game_id,
+            "source_game_id": games[0].source_game_id,
+            "doubleheader_game": "G1",
+            "away": "KT",
+            "home": "LG",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "market.json"
+            path.write_text(json.dumps({"metadata": {"fetched_at": "2025-05-17T12:00:00+09:00"}, "games": {"candidate": record}}), encoding="utf-8")
+            evidence = [
+                LocalCacheAdapter().inspect_file(path, target_first_pitch=game.first_pitch, source_kind="market", priority=40, game=game)
+                for game in games
+            ]
+
+        self.assertTrue(evidence[0].available)
+        self.assertFalse(evidence[1].available)
+        self.assertNotIn("candidate_scope_conflict", evidence[1].flags)
+
 
 class SessionInventoryTest(unittest.TestCase):
     def test_doubleheader_candidate_messages_require_slot_specific_evidence(self):
@@ -795,6 +864,49 @@ class SessionInventoryTest(unittest.TestCase):
 
         self.assertEqual(len(result.candidate_messages["20260709-LG-HH"]), repeated)
         self.assertLess(mirror_check.call_count, repeated * 5)
+
+    def test_mirror_pair_is_consumed_and_cannot_transitively_merge_later_message(self):
+        text = "Chain candidate 20260709-LG-HH"
+        event_0 = {"timestamp": "2026-07-09T17:00:00+09:00", "type": "event_msg", "payload": {"type": "user_message", "message": text}}
+        response_09 = {"timestamp": "2026-07-09T17:00:00.900000+09:00", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}}
+        event_18 = {"timestamp": "2026-07-09T17:00:01.800000+09:00", "type": "event_msg", "payload": {"type": "user_message", "message": text}}
+        for candidate_rows in ((event_0, response_09, event_18), (response_09, event_0, event_18)):
+            with self.subTest(first_type=candidate_rows[0]["type"]), tempfile.TemporaryDirectory() as tmp:
+                rows = [
+                    {"timestamp": "2026-07-08T23:59:00+09:00", "type": "message", "role": "assistant", "content": "start"},
+                    *candidate_rows,
+                    {"timestamp": "2026-07-10T00:01:00+09:00", "type": "message", "role": "assistant", "content": "end"},
+                ]
+                path = Path(tmp) / "session.jsonl"
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+                result = inventory_session(path, start=date(2026, 7, 9), end=date(2026, 7, 9), candidate_terms={"20260709-LG-HH": ("20260709-LG-HH",)})
+
+            locations = result.candidate_messages["20260709-LG-HH"]
+            self.assertEqual([location.timestamp for location in locations], [
+                datetime(2026, 7, 9, 17, tzinfo=KST),
+                datetime(2026, 7, 9, 17, 0, 1, 800000, tzinfo=KST),
+            ])
+
+    def test_dense_same_second_mirrors_pair_one_to_one_with_linear_comparisons(self):
+        pairs = 400
+        text = "Dense candidate 20260709-LG-HH"
+        event = {"timestamp": "2026-07-09T17:00:00.500000+09:00", "type": "event_msg", "payload": {"type": "user_message", "message": text}}
+        response = {"timestamp": "2026-07-09T17:00:00.500000+09:00", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}}
+        for first, second in ((event, response), (response, event)):
+            with self.subTest(first_type=first["type"]), tempfile.TemporaryDirectory() as tmp:
+                rows = [
+                    {"timestamp": "2026-07-08T23:59:00+09:00", "type": "message", "role": "assistant", "content": "start"},
+                    *([first] * pairs),
+                    *([second] * pairs),
+                    {"timestamp": "2026-07-10T00:01:00+09:00", "type": "message", "role": "assistant", "content": "end"},
+                ]
+                path = Path(tmp) / "session.jsonl"
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+                with patch.object(sources, "_is_session_mirror", wraps=sources._is_session_mirror) as mirror_check:
+                    result = inventory_session(path, start=date(2026, 7, 9), end=date(2026, 7, 9), candidate_terms={"20260709-LG-HH": ("20260709-LG-HH",)})
+
+            self.assertEqual(len(result.candidate_messages["20260709-LG-HH"]), pairs)
+            self.assertLessEqual(mirror_check.call_count, pairs * 6)
 
     def test_session_index_bound_counts_each_candidate_record_once(self):
         rows = [

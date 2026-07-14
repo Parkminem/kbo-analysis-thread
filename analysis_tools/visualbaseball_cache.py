@@ -22,6 +22,10 @@ class SnapshotPaths:
     manifest_path: Path
 
 
+class VisualBaseballCacheIntegrityError(RuntimeError):
+    """The Visual Baseball files do not match one unique manifest commit."""
+
+
 class VisualBaseballCache:
     """Persist Visual Baseball snapshots for analysis and postgame review."""
 
@@ -65,15 +69,20 @@ class VisualBaseballCache:
             "raw_sha256": hashlib.sha256(raw_bytes).hexdigest(),
             "normalized_sha256": hashlib.sha256(normalized_bytes).hexdigest(),
         }
-        manifest_line = (json.dumps(manifest_record, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
-
         paths.manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        with _manifest_lock(paths.manifest_path):
+        with _manifest_lock(paths.manifest_path, exclusive=True):
             manifest_bytes = paths.manifest_path.read_bytes() if paths.manifest_path.exists() else b""
             records = _manifest_records_from_bytes(manifest_bytes)
-            committed = _manifest_commits_paths(records, paths)
+            matching_records = _manifest_records_for_paths(records, paths)
+            committed = bool(matching_records)
+            if len(matching_records) > 1 and not overwrite:
+                raise VisualBaseballCacheIntegrityError(
+                    "Visual Baseball snapshot has duplicate manifest commits"
+                )
             if committed and (not paths.raw_path.is_file() or not paths.normalized_path.is_file()):
-                raise RuntimeError("Visual Baseball manifest claims missing snapshot files")
+                raise VisualBaseballCacheIntegrityError(
+                    "Visual Baseball manifest claims missing snapshot files"
+                )
             if committed and not overwrite:
                 raise FileExistsError(
                     f"snapshot already exists: {paths.raw_path}. "
@@ -84,6 +93,9 @@ class VisualBaseballCache:
             if not committed:
                 _remove_if_file(paths.raw_path)
                 _remove_if_file(paths.normalized_path)
+            next_manifest_bytes = _manifest_bytes_with_replacement(
+                records, paths, manifest_record
+            )
 
             raw_temp: Path | None = None
             normalized_temp: Path | None = None
@@ -97,7 +109,7 @@ class VisualBaseballCache:
                 publication_started = True
                 os.replace(normalized_temp, paths.normalized_path)
                 normalized_temp = None
-                manifest_temp = _write_temp(paths.manifest_path, manifest_bytes + manifest_line)
+                manifest_temp = _write_temp(paths.manifest_path, next_manifest_bytes)
                 os.replace(manifest_temp, paths.manifest_path)
                 manifest_temp = None
             except Exception:
@@ -118,19 +130,42 @@ class VisualBaseballCache:
 
     def load_snapshot(self, *, game_date: str, phase: str, game_key: str) -> dict[str, Any]:
         paths = self._paths(game_date=game_date, phase=phase, game_key=game_key)
-        if not paths.raw_path.exists():
+        if not paths.manifest_path.parent.exists():
             raise FileNotFoundError(f"snapshot not found: {paths.raw_path}")
-        return json.loads(paths.raw_path.read_text(encoding="utf-8"))
+        with _manifest_lock(paths.manifest_path, exclusive=False):
+            if not paths.manifest_path.is_file():
+                if paths.raw_path.exists() or paths.normalized_path.exists():
+                    raise VisualBaseballCacheIntegrityError(
+                        "Visual Baseball snapshot files exist without a manifest commit"
+                    )
+                raise FileNotFoundError(f"snapshot not found: {paths.raw_path}")
+            records = _manifest_records_from_bytes(paths.manifest_path.read_bytes())
+            matching = _manifest_records_for_paths(records, paths)
+            if len(matching) != 1:
+                raise VisualBaseballCacheIntegrityError(
+                    "Visual Baseball snapshot requires one unique manifest commit"
+                )
+            raw_bytes = _verified_snapshot_bytes(paths, matching[0])
+            try:
+                snapshot = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise VisualBaseballCacheIntegrityError(
+                    "Visual Baseball raw snapshot is not valid JSON"
+                ) from error
+            if not isinstance(snapshot, dict):
+                raise VisualBaseballCacheIntegrityError(
+                    "Visual Baseball raw snapshot envelope must be an object"
+                )
+            return snapshot
 
     def manifest_records(self, *, game_date: str) -> list[dict[str, Any]]:
         manifest_path = self.root / game_date / "manifest.jsonl"
-        if not manifest_path.exists():
+        if not manifest_path.parent.exists():
             return []
-        return [
-            json.loads(line)
-            for line in manifest_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        with _manifest_lock(manifest_path, exclusive=False):
+            if not manifest_path.exists():
+                return []
+            return _manifest_records_from_bytes(manifest_path.read_bytes())
 
     def _paths(self, *, game_date: str, phase: str, game_key: str) -> SnapshotPaths:
         safe_key = self.safe_game_key(game_key)
@@ -332,10 +367,12 @@ class VisualBaseballCache:
 
 
 @contextmanager
-def _manifest_lock(manifest_path: Path):
+def _manifest_lock(manifest_path: Path, *, exclusive: bool):
+    """Lock one date manifest; callers never acquire more than one date lock."""
     lock_path = manifest_path.with_name(f".{manifest_path.name}.lock")
     with lock_path.open("a+b") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        fcntl.flock(lock.fileno(), operation)
         try:
             yield
         finally:
@@ -347,19 +384,87 @@ def _manifest_records_from_bytes(raw: bytes) -> list[dict[str, Any]]:
     for line in raw.splitlines():
         if not line.strip():
             continue
-        record = json.loads(line.decode("utf-8"))
+        try:
+            record = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise VisualBaseballCacheIntegrityError(
+                "Visual Baseball manifest is not valid JSONL"
+            ) from error
         if not isinstance(record, dict):
-            raise ValueError("Visual Baseball manifest rows must be objects")
+            raise VisualBaseballCacheIntegrityError(
+                "Visual Baseball manifest rows must be objects"
+            )
         records.append(record)
     return records
 
 
-def _manifest_commits_paths(records: list[dict[str, Any]], paths: SnapshotPaths) -> bool:
-    return any(
-        record.get("raw_path") == str(paths.raw_path)
-        and record.get("normalized_path") == str(paths.normalized_path)
+def _manifest_records_for_paths(
+    records: list[dict[str, Any]], paths: SnapshotPaths
+) -> list[dict[str, Any]]:
+    return [
+        record
         for record in records
-    )
+        if record.get("raw_path") == str(paths.raw_path)
+        and record.get("normalized_path") == str(paths.normalized_path)
+    ]
+
+
+def _manifest_bytes_with_replacement(
+    records: list[dict[str, Any]],
+    paths: SnapshotPaths,
+    replacement: dict[str, Any],
+) -> bytes:
+    result: list[dict[str, Any]] = []
+    replaced = False
+    for record in records:
+        matches = (
+            record.get("raw_path") == str(paths.raw_path)
+            and record.get("normalized_path") == str(paths.normalized_path)
+        )
+        if matches:
+            if not replaced:
+                result.append(replacement)
+                replaced = True
+            continue
+        result.append(record)
+    if not replaced:
+        result.append(replacement)
+    return "".join(
+        json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+        for record in result
+    ).encode("utf-8")
+
+
+def _verified_snapshot_bytes(paths: SnapshotPaths, record: dict[str, Any]) -> bytes:
+    if not paths.raw_path.is_file() or not paths.normalized_path.is_file():
+        raise VisualBaseballCacheIntegrityError(
+            "Visual Baseball manifest claims missing snapshot files"
+        )
+    raw_bytes = paths.raw_path.read_bytes()
+    normalized_bytes = paths.normalized_path.read_bytes()
+    for field, content in (
+        ("raw_sha256", raw_bytes),
+        ("normalized_sha256", normalized_bytes),
+    ):
+        expected = record.get(field)
+        if (
+            not isinstance(expected, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", expected)
+            or hashlib.sha256(content).hexdigest() != expected
+        ):
+            raise VisualBaseballCacheIntegrityError(
+                f"Visual Baseball snapshot {field} mismatch"
+            )
+    row_count = record.get("row_count")
+    if type(row_count) is not int or row_count < 0:
+        raise VisualBaseballCacheIntegrityError(
+            "Visual Baseball manifest row count is invalid"
+        )
+    if len([line for line in normalized_bytes.splitlines() if line.strip()]) != row_count:
+        raise VisualBaseballCacheIntegrityError(
+            "Visual Baseball normalized row count mismatch"
+        )
+    return raw_bytes
 
 
 def _write_temp(destination: Path, data: bytes) -> Path:
