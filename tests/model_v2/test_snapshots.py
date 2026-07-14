@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+import analysis_tools.model_v2.snapshots as snapshots
 from analysis_tools.model_v2.schemas import (
     AuditArtifact,
     FittedArtifact,
@@ -51,6 +52,33 @@ def manifest_rows(root, kind):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+def write_manifest_row(root, kind, row):
+    path = root / "manifests" / f"{kind}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            row,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def canonical_bytes_for_row(row):
+    return (
+        json.dumps(
+            row,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+
+
 class ArtifactStoreTest(unittest.TestCase):
     def make_store(self, root):
         return ArtifactStore(root, clock=lambda: FIXED_NOW)
@@ -70,6 +98,11 @@ class ArtifactStoreTest(unittest.TestCase):
             self.assertEqual(first.path.stat().st_mtime_ns, modified_ns)
             self.assertEqual(len(manifest_rows(root, "pregame")), 1)
             self.assertTrue(first.path.is_relative_to(root))
+            self.assertEqual(
+                first.path,
+                root / "pregame" / "2026-07-14" / f"{artifact.game_id}.json",
+            )
+            self.assertFalse((root / "data").exists())
             with self.assertRaises(FrozenInstanceError):
                 first.revision = HASH_A
 
@@ -213,6 +246,9 @@ class ArtifactStoreTest(unittest.TestCase):
             self.assertEqual(stored.stored_at, FIXED_NOW)
             self.assertEqual(row["stored_at"], FIXED_NOW.isoformat())
             self.assertEqual(row["path"], stored.path.relative_to(root).as_posix())
+            self.assertEqual(
+                row["path"], f"pregame/2026-07-14/{artifact.game_id}.json"
+            )
             expected_line = (
                 json.dumps(
                     row,
@@ -290,7 +326,6 @@ class ArtifactStoreTest(unittest.TestCase):
                 root = Path(tmp)
                 target = (
                     root
-                    / "data"
                     / "pregame"
                     / "2026-07-14"
                     / f"{artifact.game_id}.json"
@@ -316,7 +351,7 @@ class ArtifactStoreTest(unittest.TestCase):
             root = Path(tmp)
             outside = root / "outside"
             outside.mkdir()
-            (root / "data").symlink_to(outside, target_is_directory=True)
+            (root / "pregame").symlink_to(outside, target_is_directory=True)
 
             with self.assertRaises((FileExistsError, ValueError, OSError)):
                 self.make_store(root).write("pregame", artifact)
@@ -331,7 +366,6 @@ class ArtifactStoreTest(unittest.TestCase):
             root = Path(tmp)
             target = (
                 root
-                / "data"
                 / "pregame"
                 / "2026-07-14"
                 / f"{artifact.game_id}.json"
@@ -403,7 +437,7 @@ class ArtifactStoreTest(unittest.TestCase):
                 with self.assertRaises(OSError):
                     store.write("pregame", artifact)
 
-            date_dir = root / "data" / "pregame" / "2026-07-14"
+            date_dir = root / "pregame" / "2026-07-14"
             final = date_dir / f"{artifact.game_id}.json"
             self.assertFalse(final.exists())
             self.assertEqual(list(date_dir.glob(".artifact-tmp-*")), [])
@@ -425,7 +459,7 @@ class ArtifactStoreTest(unittest.TestCase):
                 with self.assertRaises(OSError):
                     store.write("pregame", artifact)
 
-            date_dir = root / "data" / "pregame" / "2026-07-14"
+            date_dir = root / "pregame" / "2026-07-14"
             final = date_dir / f"{artifact.game_id}.json"
             self.assertFalse(final.exists())
             self.assertEqual(list(date_dir.glob(".artifact-tmp-*")), [])
@@ -449,6 +483,219 @@ class ArtifactStoreTest(unittest.TestCase):
 
             self.assertEqual(stored.path.read_bytes(), canonical_bytes(artifact))
             self.assertEqual(manifest.read_bytes(), before)
+
+    def test_malformed_manifest_prevents_artifact_publication(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "manifests" / "pregame.jsonl"
+            manifest.parent.mkdir()
+            manifest.write_bytes(b"{broken\n")
+            final = root / "pregame" / "2026-07-14" / f"{artifact.game_id}.json"
+
+            with self.assertRaises(ValueError):
+                self.make_store(root).write("pregame", artifact)
+
+            self.assertFalse(final.exists())
+            self.assertFalse((root / "pregame").exists())
+            self.assertEqual(list(root.rglob(f"{artifact.game_id}.json")), [])
+            self.assertEqual(manifest.read_bytes(), b"{broken\n")
+
+    def test_existing_artifact_without_manifest_row_is_repaired_once(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            final = root / "pregame" / "2026-07-14" / f"{artifact.game_id}.json"
+            final.parent.mkdir(parents=True)
+            final.write_bytes(canonical_bytes(artifact))
+            manifest = root / "manifests" / "pregame.jsonl"
+            manifest.parent.mkdir()
+            manifest.write_bytes(b"")
+            store = self.make_store(root)
+
+            first = store.write("pregame", artifact)
+            second = store.write("pregame", artifact)
+
+            self.assertEqual(first, second)
+            self.assertEqual(first.path, final)
+            self.assertEqual(len(manifest_rows(root, "pregame")), 1)
+
+    def test_manifest_path_replacement_before_publication_fails_closed(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "manifests" / "pregame.jsonl"
+            manifest.parent.mkdir()
+            manifest.write_bytes(b"")
+            date_dir = root / "pregame" / "2026-07-14"
+            final = date_dir / f"{artifact.game_id}.json"
+            original_validate = snapshots._validate_manifest_file
+            replaced = False
+
+            def replace_path_then_validate(*args):
+                nonlocal replaced
+                if not replaced and date_dir.exists():
+                    manifest.unlink()
+                    manifest.write_bytes(b"")
+                    replaced = True
+                return original_validate(*args)
+
+            with mock.patch(
+                "analysis_tools.model_v2.snapshots._validate_manifest_file",
+                side_effect=replace_path_then_validate,
+            ):
+                with self.assertRaises(FileExistsError):
+                    self.make_store(root).write("pregame", artifact)
+
+            self.assertTrue(replaced)
+            self.assertFalse(final.exists())
+            self.assertEqual(manifest.read_bytes(), b"")
+
+    def test_manifest_path_replacement_after_append_is_repaired_on_retry(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "manifests" / "pregame.jsonl"
+            final = root / "pregame" / "2026-07-14" / f"{artifact.game_id}.json"
+            original_fsync_directory = snapshots._fsync_directory
+            replaced = False
+
+            def replace_after_manifest_fsync(fd):
+                nonlocal replaced
+                original_fsync_directory(fd)
+                if (
+                    not replaced
+                    and final.exists()
+                    and manifest.exists()
+                    and manifest.stat().st_size > 0
+                    and manifest.parent.exists()
+                    and os.fstat(fd).st_ino == manifest.parent.stat().st_ino
+                ):
+                    manifest.unlink()
+                    manifest.write_bytes(b"")
+                    replaced = True
+
+            with mock.patch(
+                "analysis_tools.model_v2.snapshots._fsync_directory",
+                side_effect=replace_after_manifest_fsync,
+            ):
+                with self.assertRaises(FileExistsError):
+                    self.make_store(root).write("pregame", artifact)
+
+            self.assertTrue(replaced)
+            self.assertEqual(final.read_bytes(), canonical_bytes(artifact))
+            self.assertEqual(manifest.read_bytes(), b"")
+
+            stored = self.make_store(root).write("pregame", artifact)
+            self.assertEqual(stored.path, final)
+            self.assertEqual(len(manifest_rows(root, "pregame")), 1)
+
+    def test_swapped_temp_path_is_not_published_as_success_or_deleted(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        raced_bytes = b"raced temp replacement\n"
+        original_link = os.link
+
+        def swap_before_link(source, destination, **kwargs):
+            source_fd = kwargs["src_dir_fd"]
+            os.unlink(source, dir_fd=source_fd)
+            replacement_fd = os.open(
+                source,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o644,
+                dir_fd=source_fd,
+            )
+            try:
+                os.write(replacement_fd, raced_bytes)
+                os.fsync(replacement_fd)
+            finally:
+                os.close(replacement_fd)
+            return original_link(source, destination, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            final = root / "pregame" / "2026-07-14" / f"{artifact.game_id}.json"
+
+            with mock.patch(
+                "analysis_tools.model_v2.snapshots.os.link",
+                side_effect=swap_before_link,
+            ):
+                with self.assertRaises(FileExistsError):
+                    self.make_store(root).write("pregame", artifact)
+
+            replacements = list(root.rglob(".artifact-tmp-*"))
+            self.assertEqual(len(replacements), 1)
+            self.assertTrue(final.exists())
+            self.assertEqual(replacements[0].read_bytes(), raced_bytes)
+            self.assertEqual(final.read_bytes(), raced_bytes)
+            self.assertTrue(replacements[0].samefile(final))
+
+    def test_postgame_and_audit_manifest_dates_must_match_game_ids(self):
+        cases = (
+            (
+                "postgame",
+                PostgameArtifact.model_validate(minimal_postgame_payload()),
+                {"game_date": "2026-07-15"},
+            ),
+            (
+                "audits",
+                AuditArtifact.model_validate(minimal_audit_payload()),
+                {"game_id": "not-date-bearing"},
+            ),
+        )
+        for kind, artifact, updates in cases:
+            with (
+                self.subTest(kind=kind),
+                tempfile.TemporaryDirectory() as source_tmp,
+                tempfile.TemporaryDirectory() as target_tmp,
+            ):
+                source_root = Path(source_tmp)
+                self.make_store(source_root).write(kind, artifact)
+                row = dict(manifest_rows(source_root, kind)[0])
+                row.update(updates)
+                row["path"] = (
+                    f"{kind}/{row['game_date']}/{row['game_id']}.json"
+                )
+                target_root = Path(target_tmp)
+                write_manifest_row(target_root, kind, row)
+                final = (
+                    target_root
+                    / kind
+                    / "2026-07-14"
+                    / f"{artifact.game_id}.json"
+                )
+
+                with self.assertRaises(ValueError):
+                    self.make_store(target_root).write(kind, artifact)
+
+                self.assertFalse(final.exists())
+
+    def test_correction_manifest_must_reference_same_game_canonical_row(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        changed = artifact.model_copy(update={"model_version": "kbo-v2.0.1"})
+        with (
+            tempfile.TemporaryDirectory() as source_tmp,
+            tempfile.TemporaryDirectory() as target_tmp,
+        ):
+            source_root = Path(source_tmp)
+            store = self.make_store(source_root)
+            store.write("pregame", artifact)
+            store.write("pregame", changed, correction=True)
+            rows = manifest_rows(source_root, "pregame")
+            rows[1]["original_revision"] = HASH_D
+
+            target_root = Path(target_tmp)
+            manifest = target_root / "manifests" / "pregame.jsonl"
+            manifest.parent.mkdir()
+            manifest.write_bytes(
+                b"".join(canonical_bytes_for_row(row) for row in rows)
+            )
+
+            with self.assertRaisesRegex(ValueError, "original"):
+                self.make_store(target_root).write(
+                    "pregame", changed, correction=True
+                )
+
+            self.assertFalse((target_root / "pregame").exists())
 
     def test_duplicate_conflicting_manifest_record_is_rejected(self):
         artifact = PregameArtifact.model_validate(minimal_pregame_payload())
