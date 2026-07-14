@@ -173,6 +173,28 @@ class NaverNormalizerTest(unittest.TestCase):
             ["fixture-lg-p-01", "fixture-lg-p-02", "fixture-lg-p-03", "fixture-hh-p-01", "fixture-hh-p-02"],
         )
 
+    def test_record_requires_pitchers_and_one_declared_starter_for_each_team(self):
+        valid = fixture("naver_record.json")
+        record = normalize_record(valid, self.schedule)
+        self.assertEqual(len(record.pitcher_appearances), 5)
+        self.assertEqual(
+            {(team, sum(row.starter for row in record.pitcher_appearances if row.team_id == team)) for team in ("LG", "HH")},
+            {("LG", 1), ("HH", 1)},
+        )
+
+        one_team = copy.deepcopy(valid)
+        one_team["result"]["pitchers"] = [row for row in one_team["result"]["pitchers"] if row["teamCode"] == "LG"]
+        no_home_starter = copy.deepcopy(valid)
+        for row in no_home_starter["result"]["pitchers"]:
+            if row["teamCode"] == "HH":
+                row["starter"] = False
+        duplicate_home_starters = copy.deepcopy(valid)
+        duplicate_home_starters["result"]["pitchers"][-1]["starter"] = True
+
+        for case in (one_team, no_home_starter, duplicate_home_starters):
+            with self.subTest(pitchers=case["result"]["pitchers"]), self.assertRaises(SourceValidationError):
+                normalize_record(case, self.schedule)
+
     def test_current_record_contract_preserves_all_ordered_pitchers_and_fractional_innings(self):
         payload = {"result": {"recordData": {
             "gameInfo": {"aCode": "LG", "hCode": "HH"},
@@ -563,6 +585,44 @@ class SessionInventoryTest(unittest.TestCase):
         self.assertEqual(result.candidate_messages["20260709-LG-HH"][0].record_type, "response_item")
         self.assertEqual(result.candidate_messages["20260709-LG-HH"][0].line_number, 2)
 
+    def test_session_mirror_dedupe_keeps_earliest_and_is_order_independent(self):
+        text = "Pregame candidate 20260709-LG-HH"
+        event = {"timestamp": "2026-07-09T17:00:00+09:00", "type": "event_msg", "payload": {"type": "user_message", "message": text}}
+        response = {"timestamp": "2026-07-09T17:00:00.100000+09:00", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}}
+        for mirror_rows in ((event, response), (response, event)):
+            with self.subTest(first_type=mirror_rows[0]["type"]), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "session.jsonl"
+                rows = [
+                    {"timestamp": "2026-07-08T23:59:00+09:00", "type": "message", "role": "assistant", "content": "start"},
+                    *mirror_rows,
+                    {"timestamp": "2026-07-10T00:01:00+09:00", "type": "message", "role": "assistant", "content": "end"},
+                ]
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+                result = inventory_session(path, start=date(2026, 7, 9), end=date(2026, 7, 9), candidate_terms={"20260709-LG-HH": ("20260709-LG-HH",)})
+                locations = result.candidate_messages["20260709-LG-HH"]
+
+                self.assertEqual(len(locations), 1)
+                self.assertEqual(locations[0].timestamp, datetime(2026, 7, 9, 17, tzinfo=KST))
+                self.assertEqual(locations[0].record_type, "event_msg")
+
+    def test_identical_pregame_and_postgame_messages_are_distinct_events(self):
+        text = "Repeated candidate 20260709-LG-HH"
+        rows = [
+            {"timestamp": "2026-07-08T23:59:00+09:00", "type": "message", "role": "assistant", "content": "start"},
+            {"timestamp": "2026-07-09T17:00:00+09:00", "type": "event_msg", "payload": {"type": "user_message", "message": text}},
+            {"timestamp": "2026-07-09T19:00:00+09:00", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}},
+            {"timestamp": "2026-07-10T00:01:00+09:00", "type": "message", "role": "assistant", "content": "end"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+            result = inventory_session(path, start=date(2026, 7, 9), end=date(2026, 7, 9), candidate_terms={"20260709-LG-HH": ("20260709-LG-HH",)})
+            locations = result.candidate_messages["20260709-LG-HH"]
+
+        self.assertEqual([location.timestamp for location in locations], [datetime(2026, 7, 9, 17, tzinfo=KST), datetime(2026, 7, 9, 19, tzinfo=KST)])
+
     def test_large_irrelevant_records_are_skipped_with_per_line_bound(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "session.jsonl"
@@ -801,7 +861,7 @@ class ApprovedExclusionsAndPreflightTest(unittest.TestCase):
 
     def test_official_postgame_requires_final_schedule_and_complete_exact_evidence(self):
         final_game = normalize_schedule(fixture("naver_schedule.json"))[0]
-        invalid_cases = ("empty_record", "wrong_game_record", "pregame_relay")
+        invalid_cases = ("empty_record", "wrong_game_record", "one_team_pitchers", "missing_home_starter", "pregame_relay")
         for case in invalid_cases:
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -810,6 +870,15 @@ class ApprovedExclusionsAndPreflightTest(unittest.TestCase):
                     cache.store(source="naver", game_date=final_game.game_date, game_id=final_game.game_id, kind="record", endpoint="https://example.test/record", params={}, payload={"result": {}}, http_metadata={}, normalized=())
                 elif case == "wrong_game_record":
                     cache.store(source="naver", game_date=final_game.game_date, game_id=final_game.game_id, kind="record", endpoint="https://example.test/record", params={}, payload={"result": {}}, http_metadata={}, normalized=({"game_id": "20260709-NC-KT", "team_batting": [], "pitcher_appearances": []},))
+                elif case in {"one_team_pitchers", "missing_home_starter"}:
+                    payload = self._record_payload(final_game)
+                    record = normalize_record(payload, final_game)
+                    if case == "one_team_pitchers":
+                        appearances = tuple(row for row in record.pitcher_appearances if row.team_id == final_game.away_team_id)
+                    else:
+                        appearances = tuple(replace(row, starter=False) if row.team_id == final_game.home_team_id else row for row in record.pitcher_appearances)
+                    incomplete = replace(record, pitcher_appearances=appearances)
+                    cache.store(source="naver", game_date=final_game.game_date, game_id=final_game.game_id, kind="record", endpoint="https://example.test/record", params={}, payload=payload, http_metadata={}, normalized=(incomplete,))
                 else:
                     relay = fixture("naver_relay.json")
                     cache.store(source="naver", game_date=final_game.game_date, game_id=final_game.game_id, kind="relay", endpoint="https://example.test/relay", params={}, payload=relay, http_metadata={}, normalized=normalize_relay(relay, final_game))

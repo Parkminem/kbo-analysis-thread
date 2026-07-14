@@ -21,6 +21,7 @@ import requests
 
 
 KST = timezone(timedelta(hours=9))
+_SESSION_MIRROR_TOLERANCE = timedelta(seconds=1)
 NAVER_BASE_URL = "https://api-gw.sports.naver.com/schedule/games"
 USER_AGENT = "KBO-Model-Audit/2.0 (cache-fill; contact: local-operator)"
 
@@ -775,6 +776,7 @@ def normalize_record(payload: Any, game: ScheduleRecord) -> RecordRecord:
             raise SourceValidationError("pitcher starter must be boolean")
         pitchers.append(PitcherAppearance(team, source_id, _text(row.get("name"), "pitcher name"), starter, _nonnegative_int(row.get("outs"), "pitcher outs"), _nonnegative_int(row.get("runs"), "pitcher runs")))
         seen.add(source_id)
+    _require_complete_pitcher_contract(pitchers, game)
     return RecordRecord(game.game_id, tuple(batting), tuple(pitchers))
 
 
@@ -1163,11 +1165,12 @@ def inventory_session(
         game_id: _candidate_term_groups(terms)
         for game_id, terms in candidate_terms.items()
     }
-    locations: dict[str, dict[tuple[str, str], SessionMessageLocation]] = {game_id: {} for game_id in normalized_terms}
+    locations: dict[str, dict[tuple[str, str], list[SessionMessageLocation]]] = {game_id: {} for game_id in normalized_terms}
     first: datetime | None = None
     last: datetime | None = None
     skipped = 0
     malformed = 0
+    location_count = 0
     offset = 0
     line_number = 0
     with Path(path).open("rb") as session:
@@ -1214,16 +1217,30 @@ def inventory_session(
                     continue
                 key = (role, hashlib.sha256(text.encode("utf-8")).hexdigest())
                 location = SessionMessageLocation(timestamp, role, record_type, line_number, start_offset)
-                previous = locations[game_id].get(key)
-                if previous is None or _message_preference(record_type) < _message_preference(previous.record_type):
-                    locations[game_id][key] = location
-                if sum(map(len, locations.values())) > MAX_SESSION_MESSAGES:
+                clusters = locations[game_id].setdefault(key, [])
+                mirror_indexes = [
+                    index for index, previous in enumerate(clusters)
+                    if _is_session_mirror(previous, location)
+                ]
+                if mirror_indexes:
+                    index = min(mirror_indexes, key=lambda item: _mirror_match_key(clusters[item], location))
+                    clusters[index] = _canonical_session_location(clusters[index], location)
+                else:
+                    clusters.append(location)
+                    location_count += 1
+                if location_count > MAX_SESSION_MESSAGES:
                     raise SourceValidationError("session candidate message count exceeds maximum")
     if first is None or last is None:
         raise SourceValidationError("session contains no accepted user/assistant message timestamps")
     window_start = datetime.combine(start, time.min, tzinfo=KST)
     window_end = datetime.combine(end + timedelta(days=1), time.min, tzinfo=KST)
-    frozen_locations = MappingProxyType({game_id: tuple(sorted(rows.values(), key=lambda item: (item.timestamp, item.line_number))) for game_id, rows in sorted(locations.items())})
+    frozen_locations = MappingProxyType({
+        game_id: tuple(sorted(
+            (location for clusters in messages.values() for location in clusters),
+            key=lambda item: (item.timestamp, item.line_number),
+        ))
+        for game_id, messages in sorted(locations.items())
+    })
     return SessionInventory(first, last, first <= window_start and last >= window_end, frozen_locations, skipped, malformed)
 
 
@@ -1499,7 +1516,24 @@ def _record_snapshot_complete(envelope: RawEnvelope, game: ScheduleRecord) -> bo
     batting_teams = {row.get("team_id") for row in batting if isinstance(row, Mapping)}
     if batting_teams != scheduled or len(batting_teams) != len(batting):
         return False
-    return all(isinstance(row, Mapping) and row.get("team_id") in scheduled and type(row.get("outs")) is int and row["outs"] >= 0 for row in pitchers)
+    pitcher_teams: set[str] = set()
+    starter_counts: dict[str, int] = defaultdict(int)
+    player_ids: set[str] = set()
+    for row in pitchers:
+        if not isinstance(row, Mapping):
+            return False
+        team = row.get("team_id")
+        player_id = row.get("source_player_id")
+        starter = row.get("starter")
+        outs = row.get("outs")
+        if team not in scheduled or type(player_id) is not str or not player_id or player_id in player_ids:
+            return False
+        if type(starter) is not bool or type(outs) is not int or outs < 0:
+            return False
+        pitcher_teams.add(team)
+        player_ids.add(player_id)
+        starter_counts[team] += int(starter)
+    return pitcher_teams == scheduled and all(starter_counts[team] == 1 for team in scheduled)
 
 
 def _relay_snapshot_complete(envelope: RawEnvelope, game: ScheduleRecord) -> bool:
@@ -1605,7 +1639,21 @@ def _normalize_current_record(record_data: dict[str, Any], game: ScheduleRecord)
                 _nonnegative_int(row.get("r"), "pitcher runs"),
             ))
             seen.add(source_id)
+    _require_complete_pitcher_contract(appearances, game)
     return RecordRecord(game.game_id, batting, tuple(appearances))
+
+
+def _require_complete_pitcher_contract(appearances: Sequence[PitcherAppearance], game: ScheduleRecord) -> None:
+    scheduled = {game.away_team_id, game.home_team_id}
+    teams = {row.team_id for row in appearances}
+    starter_counts = {
+        team: sum(row.starter for row in appearances if row.team_id == team)
+        for team in scheduled
+    }
+    if teams != scheduled:
+        raise SourceValidationError("record must contain pitcher appearances for both scheduled teams")
+    if any(count != 1 for count in starter_counts.values()):
+        raise SourceValidationError("record must contain exactly one starting pitcher for each scheduled team")
 
 
 def _current_relay_options(payload: Any) -> list[tuple[str, dict[str, Any], dict[str, Any]]] | None:
@@ -2082,6 +2130,31 @@ def _game_message_terms(game: ScheduleRecord) -> tuple[str | tuple[str, ...], ..
 
 def _message_preference(record_type: str) -> int:
     return {"response_item": 0, "message": 1, "event_msg": 2}.get(record_type, 9)
+
+
+def _is_session_mirror(left: SessionMessageLocation, right: SessionMessageLocation) -> bool:
+    """Treat cross-format copies within one second as one emitted message."""
+    return (
+        left.role == right.role
+        and left.record_type != right.record_type
+        and abs(left.timestamp - right.timestamp) <= _SESSION_MIRROR_TOLERANCE
+    )
+
+
+def _mirror_match_key(left: SessionMessageLocation, right: SessionMessageLocation) -> tuple[Any, ...]:
+    return (
+        abs(left.timestamp - right.timestamp),
+        min(left.timestamp, right.timestamp),
+        _message_preference(left.record_type),
+        left.line_number,
+    )
+
+
+def _canonical_session_location(left: SessionMessageLocation, right: SessionMessageLocation) -> SessionMessageLocation:
+    return min(
+        (left, right),
+        key=lambda item: (item.timestamp, _message_preference(item.record_type), item.line_number, item.byte_offset),
+    )
 
 
 def _validate_date_range(start: date, end: date) -> None:
