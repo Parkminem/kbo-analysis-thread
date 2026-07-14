@@ -1,8 +1,10 @@
 import math
 import tempfile
 import unittest
+import warnings
 from copy import deepcopy
 from datetime import date
+from json import loads
 from pathlib import Path
 
 import yaml
@@ -18,7 +20,7 @@ class ModelConfigTest(unittest.TestCase):
         self.assertEqual(config.schema_version, "2.0")
         self.assertEqual(config.audit.expected_candidates, 73)
         self.assertEqual(
-            config.audit.component_weights,
+            config.audit.component_weights.model_dump(),
             {
                 "starter_survival": 25,
                 "scoring_environment": 20,
@@ -68,11 +70,116 @@ class ModelConfigTest(unittest.TestCase):
             config.promotion.sensitivity.c_rate_margin_percentage_points, 1.0
         )
 
+    def test_complete_config_serializes_and_deep_copies(self):
+        config = load_config(Path("config/model_v2.yaml"))
+
+        with warnings.catch_warnings(record=True) as caught_warnings:
+            warnings.simplefilter("always")
+            dumped = config.model_dump()
+            dumped_json = config.model_dump_json()
+            copied = config.model_copy(deep=True)
+
+        self.assertEqual(caught_warnings, [])
+        self.assertEqual(
+            loads(dumped_json)["audit"]["component_weights"],
+            dumped["audit"]["component_weights"],
+        )
+        self.assertEqual(copied.model_dump(), dumped)
+
     def test_component_weights_are_immutable_after_validation(self):
         config = ModelConfig.model_validate(self.repository_config_data())
 
         with self.assertRaises(TypeError):
             config.audit.component_weights["starter_survival"] = 24
+
+    def test_component_weights_offer_mapping_style_access(self):
+        weights = load_config(Path("config/model_v2.yaml")).audit.component_weights
+
+        self.assertEqual(weights["starter_survival"], 25)
+        self.assertEqual(sum(weights.values()), 100)
+
+    def test_rejects_missing_yaml_owned_fields(self):
+        missing_paths = (
+            ("schema version", ("schema_version",)),
+            ("audit expected candidates", ("audit", "expected_candidates")),
+            ("audit starter weight", ("audit", "component_weights", "starter_survival")),
+            (
+                "audit scoring weight",
+                ("audit", "component_weights", "scoring_environment"),
+            ),
+            ("audit side weight", ("audit", "component_weights", "side_margin")),
+            (
+                "audit traffic weight",
+                ("audit", "component_weights", "traffic_creation"),
+            ),
+            (
+                "audit conversion weight",
+                ("audit", "component_weights", "run_conversion"),
+            ),
+            (
+                "audit bullpen weight",
+                ("audit", "component_weights", "bullpen_timing_effect"),
+            ),
+            ("audit minimum components", ("audit", "minimum_components")),
+            ("audit original weight", ("audit", "minimum_original_weight")),
+            ("simulation draws", ("simulation", "draws")),
+            ("simulation seed", ("simulation", "seed")),
+            ("simulation low interval", ("simulation", "interval_low")),
+            ("simulation high interval", ("simulation", "interval_high")),
+            ("market handicap", ("market", "full_game_handicap")),
+            ("market odds isolation", ("market", "allow_odds_as_features")),
+            ("training audit start", ("training", "audit_window", "start")),
+            ("training audit end", ("training", "audit_window", "end")),
+            (
+                "training initial start",
+                ("training", "initial_training", "start"),
+            ),
+            ("training initial end", ("training", "initial_training", "end")),
+            (
+                "training validation start",
+                ("training", "initial_validation", "start"),
+            ),
+            (
+                "training validation end",
+                ("training", "initial_validation", "end"),
+            ),
+            ("training half life", ("training", "ewma_half_life_days")),
+            ("response prior", ("sample_prior", "initial_response_strength")),
+            ("promotion block size", ("promotion", "shadow_block_size")),
+            ("promotion games", ("promotion", "minimum_shadow_games")),
+            ("promotion completed blocks", ("promotion", "minimum_completed_blocks")),
+            (
+                "promotion aggregate improvement",
+                ("promotion", "aggregate_c_rate_improvement_percentage_points"),
+            ),
+            (
+                "promotion required improvements",
+                ("promotion", "minimum_improved_first_three_blocks"),
+            ),
+            (
+                "promotion regression",
+                ("promotion", "maximum_block_regression_percentage_points"),
+            ),
+            (
+                "sensitivity represented games",
+                ("promotion", "sensitivity", "minimum_represented_games"),
+            ),
+            (
+                "sensitivity remaining games",
+                ("promotion", "sensitivity", "minimum_remaining_games"),
+            ),
+            (
+                "sensitivity margin",
+                ("promotion", "sensitivity", "c_rate_margin_percentage_points"),
+            ),
+        )
+
+        for name, path in missing_paths:
+            with self.subTest(name=name):
+                config_data = self.repository_config_data()
+                self.remove_path(config_data, path)
+                with self.assertRaises(ValidationError):
+                    ModelConfig.model_validate(config_data)
 
     def test_rejects_unknown_nested_key(self):
         config_data = self.repository_config_data()
@@ -86,6 +193,8 @@ class ModelConfigTest(unittest.TestCase):
             ("wrong total", self.change_component_weight_total),
             ("wrong key", self.replace_component_weight_key),
             ("non-integer", self.set_non_integer_component_weight),
+            ("negative compensating weight", self.set_negative_compensating_weight),
+            ("weight above one hundred", self.set_weight_above_one_hundred),
         )
 
         for name, change in invalid_cases:
@@ -126,12 +235,19 @@ class ModelConfigTest(unittest.TestCase):
             ("training and validation overlap", self.overlap_training_and_validation),
             ("window chronology", self.overlap_validation_and_audit),
             ("non-positive half life", self.zero_half_life),
+            ("no expected candidates", self.zero_expected_candidates),
+            ("too few audit components", self.zero_minimum_components),
+            ("too many audit components", self.exceed_minimum_components),
+            ("negative original audit weight", self.negative_original_weight),
+            ("original audit weight above one hundred", self.exceed_original_weight),
             ("non-positive prior", self.zero_prior_strength),
             ("non-positive promotion block", self.zero_shadow_block_size),
             ("non-positive promotion games", self.zero_shadow_games),
             ("non-positive completed blocks", self.zero_completed_blocks),
             ("non-positive required improvements", self.zero_required_improvements),
             ("improved blocks exceed completed", self.exceed_completed_blocks),
+            ("four improved first-three blocks", self.set_four_improved_blocks),
+            ("fewer than three completed blocks", self.set_two_completed_blocks),
             ("non-positive sensitivity group", self.zero_represented_games),
             ("non-positive sensitivity remainder", self.zero_remaining_games),
             ("percentage above range", self.exceed_aggregate_percentage),
@@ -139,6 +255,7 @@ class ModelConfigTest(unittest.TestCase):
             ("margin below range", self.set_negative_sensitivity_margin),
             ("invalid schema version", self.clear_schema_version),
             ("invalid schema format", self.set_invalid_schema_format),
+            ("unsupported schema version", self.set_unsupported_schema_version),
         )
 
         for name, change in invalid_cases:
@@ -170,6 +287,18 @@ class ModelConfigTest(unittest.TestCase):
     @staticmethod
     def change_component_weight_total(config_data):
         config_data["audit"]["component_weights"]["starter_survival"] = 24
+
+    @staticmethod
+    def set_negative_compensating_weight(config_data):
+        weights = config_data["audit"]["component_weights"]
+        weights["starter_survival"] = -1
+        weights["scoring_environment"] = 46
+
+    @staticmethod
+    def set_weight_above_one_hundred(config_data):
+        weights = config_data["audit"]["component_weights"]
+        weights["starter_survival"] = 101
+        weights["scoring_environment"] = -56
 
     @staticmethod
     def replace_component_weight_key(config_data):
@@ -220,6 +349,26 @@ class ModelConfigTest(unittest.TestCase):
         config_data["training"]["ewma_half_life_days"] = 0
 
     @staticmethod
+    def zero_expected_candidates(config_data):
+        config_data["audit"]["expected_candidates"] = 0
+
+    @staticmethod
+    def zero_minimum_components(config_data):
+        config_data["audit"]["minimum_components"] = 0
+
+    @staticmethod
+    def exceed_minimum_components(config_data):
+        config_data["audit"]["minimum_components"] = 7
+
+    @staticmethod
+    def negative_original_weight(config_data):
+        config_data["audit"]["minimum_original_weight"] = -1
+
+    @staticmethod
+    def exceed_original_weight(config_data):
+        config_data["audit"]["minimum_original_weight"] = 101
+
+    @staticmethod
     def zero_prior_strength(config_data):
         config_data["sample_prior"]["initial_response_strength"] = 0.0
 
@@ -242,6 +391,15 @@ class ModelConfigTest(unittest.TestCase):
     @staticmethod
     def exceed_completed_blocks(config_data):
         config_data["promotion"]["minimum_improved_first_three_blocks"] = 4
+
+    @staticmethod
+    def set_four_improved_blocks(config_data):
+        config_data["promotion"]["minimum_completed_blocks"] = 4
+        config_data["promotion"]["minimum_improved_first_three_blocks"] = 4
+
+    @staticmethod
+    def set_two_completed_blocks(config_data):
+        config_data["promotion"]["minimum_completed_blocks"] = 2
 
     @staticmethod
     def zero_represented_games(config_data):
@@ -270,6 +428,17 @@ class ModelConfigTest(unittest.TestCase):
     @staticmethod
     def set_invalid_schema_format(config_data):
         config_data["schema_version"] = "v2"
+
+    @staticmethod
+    def set_unsupported_schema_version(config_data):
+        config_data["schema_version"] = "2.1"
+
+    @staticmethod
+    def remove_path(config_data, path):
+        target = config_data
+        for segment in path[:-1]:
+            target = target[segment]
+        del target[path[-1]]
 
     @staticmethod
     def temporary_config(content):

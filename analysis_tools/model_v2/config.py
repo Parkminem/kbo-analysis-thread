@@ -1,26 +1,13 @@
 """Typed configuration contract for the KBO V2 audit model."""
 
-from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
-from types import MappingProxyType
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from yaml.constructor import ConstructorError
 from yaml.resolver import BaseResolver
-
-
-APPROVED_COMPONENT_WEIGHT_KEYS = frozenset(
-    {
-        "starter_survival",
-        "scoring_environment",
-        "side_margin",
-        "traffic_creation",
-        "run_conversion",
-        "bullpen_timing_effect",
-    }
-)
 
 
 class StrictModel(BaseModel):
@@ -42,33 +29,48 @@ class DateWindow(StrictModel):
         return self
 
 
-class AuditConfig(StrictModel):
-    expected_candidates: int = 73
-    component_weights: Mapping[str, int]
-    minimum_components: int = 4
-    minimum_original_weight: int = 70
+class AuditWeights(StrictModel):
+    starter_survival: int = Field(ge=0, le=100)
+    scoring_environment: int = Field(ge=0, le=100)
+    side_margin: int = Field(ge=0, le=100)
+    traffic_creation: int = Field(ge=0, le=100)
+    run_conversion: int = Field(ge=0, le=100)
+    bullpen_timing_effect: int = Field(ge=0, le=100)
 
     @model_validator(mode="after")
     def weights_total_one_hundred(self):
-        actual_keys = frozenset(self.component_weights)
-        if actual_keys != APPROVED_COMPONENT_WEIGHT_KEYS:
-            raise ValueError(
-                "audit component weight keys must be exactly "
-                f"{sorted(APPROVED_COMPONENT_WEIGHT_KEYS)}; got {sorted(actual_keys)}"
-            )
-        if sum(self.component_weights.values()) != 100:
+        if sum(self.values()) != 100:
             raise ValueError("audit component weights must total 100")
-        object.__setattr__(
-            self, "component_weights", MappingProxyType(dict(self.component_weights))
-        )
         return self
+
+    def __getitem__(self, name: str) -> int:
+        try:
+            return getattr(self, name)
+        except AttributeError as error:
+            raise KeyError(name) from error
+
+    def values(self):
+        return self.model_dump().values()
+
+    def items(self):
+        return self.model_dump().items()
+
+    def keys(self):
+        return self.model_dump().keys()
+
+
+class AuditConfig(StrictModel):
+    expected_candidates: int = Field(gt=0)
+    component_weights: AuditWeights
+    minimum_components: int = Field(ge=1, le=6)
+    minimum_original_weight: int = Field(ge=0, le=100)
 
 
 class SimulationConfig(StrictModel):
     draws: int = Field(ge=10_000)
     seed: int
-    interval_low: float = Field(default=0.15, ge=0, le=1)
-    interval_high: float = Field(default=0.85, ge=0, le=1)
+    interval_low: float = Field(ge=0, le=1)
+    interval_high: float = Field(ge=0, le=1)
 
     @model_validator(mode="after")
     def interval_is_ordered(self):
@@ -78,46 +80,34 @@ class SimulationConfig(StrictModel):
 
 
 class MarketConfig(StrictModel):
-    full_game_handicap: float = 1.5
-    allow_odds_as_features: bool = False
-
-    @model_validator(mode="after")
-    def preserves_market_isolation(self):
-        if self.full_game_handicap != 1.5:
-            raise ValueError("market full_game_handicap must be 1.5")
-        if self.allow_odds_as_features:
-            raise ValueError("market allow_odds_as_features must be false")
-        return self
+    full_game_handicap: Literal[1.5]
+    allow_odds_as_features: Literal[False]
 
 
 class TrainingConfig(StrictModel):
     audit_window: DateWindow
     initial_training: DateWindow
     initial_validation: DateWindow
-    ewma_half_life_days: int = Field(default=14, gt=0)
+    ewma_half_life_days: int = Field(gt=0)
 
 
 class SamplePriorConfig(StrictModel):
-    initial_response_strength: float = Field(default=40.0, gt=0)
+    initial_response_strength: float = Field(gt=0)
 
 
 class SensitivityConfig(StrictModel):
-    minimum_represented_games: int = Field(default=5, gt=0)
-    minimum_remaining_games: int = Field(default=60, gt=0)
-    c_rate_margin_percentage_points: float = Field(default=1.0, ge=0, le=100)
+    minimum_represented_games: int = Field(gt=0)
+    minimum_remaining_games: int = Field(gt=0)
+    c_rate_margin_percentage_points: float = Field(ge=0, le=100)
 
 
 class PromotionConfig(StrictModel):
-    shadow_block_size: int = Field(default=30, gt=0)
-    minimum_shadow_games: int = Field(default=100, gt=0)
-    minimum_completed_blocks: int = Field(default=3, gt=0)
-    aggregate_c_rate_improvement_percentage_points: float = Field(
-        default=3.0, ge=0, le=100
-    )
-    minimum_improved_first_three_blocks: int = Field(default=2, gt=0)
-    maximum_block_regression_percentage_points: float = Field(
-        default=5.0, ge=0, le=100
-    )
+    shadow_block_size: int = Field(gt=0)
+    minimum_shadow_games: int = Field(gt=0)
+    minimum_completed_blocks: int = Field(ge=3)
+    aggregate_c_rate_improvement_percentage_points: float = Field(ge=0, le=100)
+    minimum_improved_first_three_blocks: int = Field(ge=1, le=3)
+    maximum_block_regression_percentage_points: float = Field(ge=0, le=100)
     sensitivity: SensitivityConfig
 
     @model_validator(mode="after")
@@ -131,7 +121,7 @@ class PromotionConfig(StrictModel):
 
 
 class ModelConfig(StrictModel):
-    schema_version: str = Field(min_length=3, pattern=r"^[1-9]\d*\.\d+$")
+    schema_version: Literal["2.0"]
     audit: AuditConfig
     simulation: SimulationConfig
     market: MarketConfig
