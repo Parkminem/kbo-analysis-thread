@@ -430,6 +430,57 @@ class FreezeV1Test(unittest.TestCase):
                 with self.assertRaises(FileExistsError):
                     freeze_v1(source, snapshot, metadata, "abc123")
 
+    def test_source_mutation_after_stable_read_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, snapshot, metadata = self.paths(root)
+            source.write_bytes(b"v1 rules\n")
+            from analysis_tools.model_v2 import freeze as freeze_module
+
+            original_stable = freeze_module._require_stable_bytes
+            changed = False
+
+            def mutate_after_source_read(fd, owner, expected):
+                nonlocal changed
+                result = original_stable(fd, owner, expected)
+                if owner.path == source and not changed:
+                    changed = True
+                    source.write_bytes(b"v2 rules\n")
+                return result
+
+            with mock.patch(
+                "analysis_tools.model_v2.freeze._require_stable_bytes",
+                side_effect=mutate_after_source_read,
+            ):
+                with self.assertRaises(FileExistsError):
+                    freeze_v1(source, snapshot, metadata, "abc123")
+
+    def test_existing_snapshot_mutation_after_stable_read_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, snapshot, metadata = self.paths(root)
+            source.write_bytes(b"v1 rules\n")
+            freeze_v1(source, snapshot, metadata, "abc123")
+            from analysis_tools.model_v2 import freeze as freeze_module
+
+            original_stable = freeze_module._require_stable_bytes
+            changed = False
+
+            def mutate_after_snapshot_read(fd, owner, expected):
+                nonlocal changed
+                result = original_stable(fd, owner, expected)
+                if owner.path == snapshot and not changed:
+                    changed = True
+                    snapshot.write_bytes(b"tampered\n")
+                return result
+
+            with mock.patch(
+                "analysis_tools.model_v2.freeze._require_stable_bytes",
+                side_effect=mutate_after_snapshot_read,
+            ):
+                with self.assertRaises(FileExistsError):
+                    freeze_v1(source, snapshot, metadata, "abc123")
+
     def test_case_folded_output_names_fail_closed_without_overwriting(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

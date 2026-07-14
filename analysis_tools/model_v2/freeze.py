@@ -93,16 +93,24 @@ def freeze_v1(
                     "partial V1 freeze exists; manual recovery is required"
                 )
             snapshot_fd, snapshot_owner = _open_regular(snapshot)
-            metadata_fd, metadata_owner = _open_regular(metadata)
+            try:
+                metadata_fd, metadata_owner = _open_regular(metadata)
+            except BaseException:
+                os.close(snapshot_fd)
+                raise
             try:
                 record, snapshot_bytes, metadata_bytes = _read_existing_record(snapshot_fd, metadata_fd)
                 if record != expected:
                     raise FileExistsError("existing V1 freeze conflicts with the requested freeze")
                 _verify_existing_identities(source, source_owner, snapshot_owner, metadata_owner)
-                _require_stable_bytes(source_fd, source_owner, source_bytes)
-                _require_stable_bytes(snapshot_fd, snapshot_owner, snapshot_bytes)
-                _require_stable_bytes(metadata_fd, metadata_owner, metadata_bytes)
-                _verify_existing_identities(source, source_owner, snapshot_owner, metadata_owner)
+                source_version = _require_stable_bytes(source_fd, source_owner, source_bytes)
+                snapshot_version = _require_stable_bytes(snapshot_fd, snapshot_owner, snapshot_bytes)
+                metadata_version = _require_stable_bytes(metadata_fd, metadata_owner, metadata_bytes)
+                _aggregate_versions(
+                    (source_fd, source_owner, source_version),
+                    (snapshot_fd, snapshot_owner, snapshot_version),
+                    (metadata_fd, metadata_owner, metadata_version),
+                )
                 return expected
             finally:
                 os.close(metadata_fd)
@@ -195,8 +203,24 @@ def _publish_new_freeze(
         source_owner,
     )
     _verify_source_path(source, source_owner, snapshot_owner, metadata_owner)
-    _require_stable_bytes(source_fd, source_owner, source_bytes)
-    _verify_source_path(source, source_owner, snapshot_owner, metadata_owner)
+    snapshot_fd, final_snapshot_owner = _open_regular(snapshot)
+    try:
+        metadata_fd, final_metadata_owner = _open_regular(metadata)
+    except BaseException:
+        os.close(snapshot_fd)
+        raise
+    try:
+        source_version = _require_stable_bytes(source_fd, source_owner, source_bytes)
+        snapshot_version = _require_stable_bytes(snapshot_fd, final_snapshot_owner, source_bytes)
+        metadata_version = _require_stable_bytes(metadata_fd, final_metadata_owner, metadata_bytes)
+        _aggregate_versions(
+            (source_fd, source_owner, source_version),
+            (snapshot_fd, final_snapshot_owner, snapshot_version),
+            (metadata_fd, final_metadata_owner, metadata_version),
+        )
+    finally:
+        os.close(metadata_fd)
+        os.close(snapshot_fd)
     _fsync_output_parents(snapshot, metadata)
     _verify_published_outputs(
         snapshot,
@@ -251,17 +275,35 @@ def _read_all_at(fd: int) -> bytes:
     return _read_all(fd)
 
 
-def _require_stable_bytes(fd: int, owner: _OwnedPath, expected: bytes) -> None:
+def _stat_signature(file_stat: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (
+        file_stat.st_dev, file_stat.st_ino, file_stat.st_mode,
+        file_stat.st_size, file_stat.st_mtime_ns, file_stat.st_ctime_ns,
+    )
+
+
+def _require_stable_bytes(fd: int, owner: _OwnedPath, expected: bytes) -> tuple[int, int, int, int, int, int]:
     before = os.fstat(fd)
     actual = _read_all_at(fd)
     after = os.fstat(fd)
-    fields = ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")
     if (
         actual != expected
-        or any(getattr(before, field) != getattr(after, field) for field in fields)
+        or _stat_signature(before) != _stat_signature(after)
         or (after.st_dev, after.st_ino) != (owner.device, owner.inode)
     ):
         raise FileExistsError("freeze input changed while it was verified")
+    return _stat_signature(after)
+
+
+def _aggregate_versions(*entries: tuple[int, _OwnedPath, tuple[int, int, int, int, int, int]]) -> None:
+    """The final descriptor/path version check is freeze validation's linearization point."""
+    for fd, owner, version in entries:
+        try:
+            path_stat = owner.path.lstat()
+        except OSError as error:
+            raise FileExistsError("freeze path changed during final validation") from error
+        if _stat_signature(os.fstat(fd)) != version or _stat_signature(path_stat) != version:
+            raise FileExistsError("freeze path changed during final validation")
 
 
 def _verify_published_outputs(
