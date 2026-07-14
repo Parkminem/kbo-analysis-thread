@@ -159,6 +159,9 @@ class _ManifestIndex:
     kind: str
     byte_size: int = 0
     row_count: int = 0
+    prefix_size: int = 0
+    prefix_digest: bytes = field(default_factory=lambda: hashlib.sha256().digest())
+    prefix_signature: tuple[int, int, int, int, int, int, int] | None = None
     by_path: dict[str, _IndexedRecord] = field(default_factory=dict)
     by_revision: dict[str, _IndexedRecord] = field(default_factory=dict)
     canonical_by_game: dict[tuple[str, str], _CanonicalRecord] = field(
@@ -285,6 +288,7 @@ class _ManifestBinding:
         self.validate()
         if _stat_signature(before) != _stat_signature(after):
             raise ArtifactConflictError("manifest changed while it was read")
+        index.prefix_signature = _stat_signature(after)
         return index
 
     def append_row(
@@ -301,25 +305,19 @@ class _ManifestBinding:
         index.require_capacity((encoded,))
         self.validate()
         before_append()
-        before = os.fstat(self.fd)
-        if before.st_size != index.byte_size:
-            raise ArtifactConflictError("manifest size changed before append")
+        _verify_manifest_prefix(self, index)
         _write_all(self.fd, encoded)
         os.fsync(self.fd)
-        after = os.fstat(self.fd)
-        if (
-            _identity(after) != self.identity
-            or after.st_size != before.st_size + len(encoded)
-        ):
-            raise ArtifactConflictError(
-                "manifest append did not retain descriptor identity"
-            )
-        appended = _pread_bytes(self.fd, len(encoded), before.st_size)
-        if appended != encoded:
-            raise ArtifactCorruptionError("manifest appended bytes differ from row")
         _fsync_directory(self.directory.fd)
-        self.validate()
+        final_signature, final_digest = _verify_manifest_append(
+            self,
+            index,
+            encoded,
+        )
         index.add(row, encoded_size=len(encoded))
+        index.prefix_size = index.byte_size
+        index.prefix_digest = final_digest
+        index.prefix_signature = final_signature
 
 
 class ArtifactStore:
@@ -769,7 +767,9 @@ def _validate_root_directory(binding: _DirectoryBinding) -> None:
         descriptor_stat = os.fstat(binding.fd)
         path_stat = binding.path.lstat()
     except OSError as error:
-        raise FileExistsError("artifact store root pathname changed") from error
+        raise ArtifactConflictError(
+            "artifact store root pathname changed"
+        ) from error
     if (
         not stat.S_ISDIR(descriptor_stat.st_mode)
         or not stat.S_ISDIR(path_stat.st_mode)
@@ -777,7 +777,7 @@ def _validate_root_directory(binding: _DirectoryBinding) -> None:
         or _identity(descriptor_stat) != binding.identity
         or _identity(path_stat) != binding.identity
     ):
-        raise FileExistsError("artifact store root pathname changed")
+        raise ArtifactConflictError("artifact store root pathname changed")
 
 
 def _validate_child_directory(
@@ -789,7 +789,9 @@ def _validate_child_directory(
         descriptor_stat = os.fstat(child.fd)
         path_stat = os.stat(name, dir_fd=parent.fd, follow_symlinks=False)
     except OSError as error:
-        raise FileExistsError(f"store directory {name!r} pathname changed") from error
+        raise ArtifactConflictError(
+            f"store directory {name!r} pathname changed"
+        ) from error
     if (
         not stat.S_ISDIR(descriptor_stat.st_mode)
         or not stat.S_ISDIR(path_stat.st_mode)
@@ -797,7 +799,7 @@ def _validate_child_directory(
         or _identity(descriptor_stat) != child.identity
         or _identity(path_stat) != child.identity
     ):
-        raise FileExistsError(f"store directory {name!r} pathname changed")
+        raise ArtifactConflictError(f"store directory {name!r} pathname changed")
 
 
 def _validate_directory_chain(chain: _DirectoryChain) -> None:
@@ -908,7 +910,7 @@ def _validate_manifest_file(
         descriptor_stat = os.fstat(fd)
         path_stat = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
     except OSError as error:
-        raise FileExistsError("manifest pathname changed") from error
+        raise ArtifactConflictError("manifest pathname changed") from error
     if (
         not stat.S_ISREG(descriptor_stat.st_mode)
         or not stat.S_ISREG(path_stat.st_mode)
@@ -917,7 +919,9 @@ def _validate_manifest_file(
         or _identity(descriptor_stat) != identity
         or _identity(path_stat) != identity
     ):
-        raise FileExistsError("manifest pathname no longer names the locked file")
+        raise ArtifactConflictError(
+            "manifest pathname no longer names the locked file"
+        )
 
 
 def _open_or_create_artifact(
@@ -943,13 +947,17 @@ def _open_or_create_artifact(
     except FileExistsError:
         return _open_existing_artifact(chain, final_name, expected=data)
     except OSError as error:
-        raise FileExistsError("artifact final cannot be created safely") from error
+        raise UnsafeArtifactPathError(
+            "artifact final cannot be created safely"
+        ) from error
 
     reader_fd: int | None = None
     try:
         initial = os.fstat(writer_fd)
         if not stat.S_ISREG(initial.st_mode) or initial.st_nlink != 1:
-            raise FileExistsError("new artifact final is not a private regular file")
+            raise ArtifactConflictError(
+                "new artifact final is not a private regular file"
+            )
         _write_all(writer_fd, data)
         os.fsync(writer_fd)
         written = os.fstat(writer_fd)
@@ -958,7 +966,7 @@ def _open_or_create_artifact(
             or written.st_nlink != 1
             or written.st_size != len(data)
         ):
-            raise FileExistsError("new artifact final changed while writing")
+            raise ArtifactConflictError("new artifact final changed while writing")
 
         _validate_directory_chain(chain)
         manifest.validate()
@@ -992,7 +1000,9 @@ def _open_existing_artifact(
     try:
         opened = os.fstat(reader_fd)
         if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
-            raise FileExistsError("artifact target must be a single-link regular file")
+            raise ArtifactConflictError(
+                "artifact target must be a single-link regular file"
+            )
         data = _read_stable_fd(reader_fd)
         if expected is not None and data != expected:
             raise ManualRecoveryRequiredError(
@@ -1030,7 +1040,7 @@ def _make_artifact_binding(
             follow_symlinks=False,
         )
     except OSError as error:
-        raise FileExistsError("artifact final pathname changed") from error
+        raise ArtifactConflictError("artifact final pathname changed") from error
     stats = [reader_stat, path_stat]
     if writer_fd is not None:
         stats.append(os.fstat(writer_fd))
@@ -1044,7 +1054,9 @@ def _make_artifact_binding(
         )
         or _read_stable_fd(reader_fd) != data
     ):
-        raise FileExistsError("artifact final is not bound to retained descriptors")
+        raise ArtifactConflictError(
+            "artifact final is not bound to retained descriptors"
+        )
     return _ArtifactBinding(
         directory_fd=chain.date.fd,
         name=name,
@@ -1062,7 +1074,9 @@ def _verify_artifact_binding(
 ) -> None:
     _validate_directory_chain(chain)
     if binding.directory_fd != chain.date.fd:
-        raise FileExistsError("artifact final directory descriptor changed")
+        raise ArtifactConflictError(
+            "artifact final directory descriptor changed"
+        )
     try:
         path_stat = os.stat(
             binding.name,
@@ -1073,7 +1087,7 @@ def _verify_artifact_binding(
         if binding.writer_fd is not None:
             stats.append(os.fstat(binding.writer_fd))
     except OSError as error:
-        raise FileExistsError("artifact final pathname changed") from error
+        raise ArtifactConflictError("artifact final pathname changed") from error
     if (
         any(
             not stat.S_ISREG(file_stat.st_mode)
@@ -1085,7 +1099,7 @@ def _verify_artifact_binding(
         or _read_stable_fd(binding.reader_fd) != binding.data
         or _stat_signature(os.fstat(binding.reader_fd)) != binding.signature
     ):
-        raise FileExistsError("artifact final changed during transaction")
+        raise ArtifactConflictError("artifact final changed during transaction")
     _validate_directory_chain(chain)
 
 
@@ -1112,7 +1126,9 @@ def _open_readonly_nofollow(directory_fd: int, name: str) -> int:
     except FileNotFoundError:
         raise
     except OSError as error:
-        raise FileExistsError("artifact target cannot be opened safely") from error
+        raise UnsafeArtifactPathError(
+            "artifact target cannot be opened safely"
+        ) from error
 
 
 def _read_stable_fd(fd: int) -> bytes:
@@ -1120,7 +1136,7 @@ def _read_stable_fd(fd: int) -> bytes:
     data = _read_all_at(fd)
     after = os.fstat(fd)
     if _stat_signature(before) != _stat_signature(after):
-        raise FileExistsError("file changed while its bytes were read")
+        raise ArtifactConflictError("file changed while its bytes were read")
     return data
 
 
@@ -1134,19 +1150,27 @@ def _validate_canonical_artifact(
     try:
         artifact = artifact_type.model_validate_json(data)
     except (ValidationError, ValueError) as error:
-        raise FileExistsError("existing canonical artifact is invalid") from error
+        raise ManualRecoveryRequiredError(
+            "existing canonical artifact is invalid"
+        ) from error
     if (
         type(artifact) is not artifact_type
         or artifact.game_id != game_id
         or _canonical_bytes(artifact) != data
     ):
-        raise FileExistsError("existing artifact bytes are not exact canonical JSON")
+        raise ManualRecoveryRequiredError(
+            "existing artifact bytes are not exact canonical JSON"
+        )
     try:
         actual_date = _artifact_date(kind, artifact)
     except ValueError as error:
-        raise FileExistsError("existing artifact has an invalid storage date") from error
+        raise ManualRecoveryRequiredError(
+            "existing artifact has an invalid storage date"
+        ) from error
     if actual_date != game_date:
-        raise FileExistsError("existing artifact belongs under a different date")
+        raise ManualRecoveryRequiredError(
+            "existing artifact belongs under a different date"
+        )
     return artifact
 
 
@@ -1220,7 +1244,9 @@ def _read_manifest_index(
     if manifest_size > _MAX_MANIFEST_BYTES:
         raise ArtifactCorruptionError("manifest exceeds byte limit")
     index = _ManifestIndex(expected_kind)
+    prefix_hasher = hashlib.sha256()
     for raw_line in _iter_manifest_lines(fd, manifest_size):
+        prefix_hasher.update(raw_line)
         if index.row_count >= _MAX_MANIFEST_ROWS:
             raise ArtifactCorruptionError("manifest exceeds row limit")
         try:
@@ -1245,7 +1271,105 @@ def _read_manifest_index(
         index.add(row, encoded_size=len(raw_line))
     if index.byte_size != manifest_size:
         raise ArtifactCorruptionError("manifest scan did not consume exact bytes")
+    index.prefix_size = manifest_size
+    index.prefix_digest = prefix_hasher.digest()
+    index.prefix_signature = _stat_signature(os.fstat(fd))
     return index
+
+
+def _manifest_prefix_hasher(fd: int, prefix_size: int):
+    hasher = hashlib.sha256()
+    offset = 0
+    while offset < prefix_size:
+        read_size = min(_MANIFEST_READ_CHUNK, prefix_size - offset)
+        chunk = _pread_bytes(fd, read_size, offset)
+        if len(chunk) != read_size:
+            raise ArtifactCorruptionError(
+                "manifest prefix ended during digest verification"
+            )
+        hasher.update(chunk)
+        offset += read_size
+    return hasher
+
+
+def _manifest_path_stat(binding: _ManifestBinding) -> os.stat_result:
+    try:
+        return os.stat(
+            binding.name,
+            dir_fd=binding.directory.fd,
+            follow_symlinks=False,
+        )
+    except OSError as error:
+        raise ArtifactConflictError("manifest pathname changed") from error
+
+
+def _verify_manifest_prefix(
+    binding: _ManifestBinding,
+    index: _ManifestIndex,
+) -> None:
+    expected_signature = index.prefix_signature
+    if expected_signature is None:
+        raise ArtifactCorruptionError("manifest index is missing its file signature")
+
+    before = os.fstat(binding.fd)
+    if (
+        index.prefix_size != index.byte_size
+        or before.st_size != index.prefix_size
+        or _stat_signature(before) != expected_signature
+    ):
+        raise ArtifactCorruptionError("manifest changed before append")
+    digest = _manifest_prefix_hasher(binding.fd, index.prefix_size).digest()
+    after = os.fstat(binding.fd)
+    binding.validate()
+    path_stat = _manifest_path_stat(binding)
+    if (
+        _stat_signature(after) != expected_signature
+        or _stat_signature(path_stat) != expected_signature
+        or digest != index.prefix_digest
+    ):
+        raise ArtifactCorruptionError("manifest prefix changed before append")
+
+
+def _verify_manifest_append(
+    binding: _ManifestBinding,
+    index: _ManifestIndex,
+    encoded: bytes,
+) -> tuple[tuple[int, int, int, int, int, int, int], bytes]:
+    if index.prefix_size != index.byte_size:
+        raise ArtifactCorruptionError("manifest index prefix size is inconsistent")
+    expected_size = index.prefix_size + len(encoded)
+    after_fsync = os.fstat(binding.fd)
+    if (
+        _identity(after_fsync) != binding.identity
+        or after_fsync.st_size != expected_size
+    ):
+        raise ArtifactCorruptionError(
+            "manifest append did not retain descriptor identity and size"
+        )
+
+    appended = _pread_bytes(binding.fd, len(encoded), index.prefix_size)
+    if appended != encoded:
+        raise ArtifactCorruptionError("manifest appended bytes differ from row")
+    prefix_hasher = _manifest_prefix_hasher(binding.fd, index.prefix_size)
+    if prefix_hasher.digest() != index.prefix_digest:
+        raise ArtifactCorruptionError("manifest prefix changed during append")
+
+    binding.validate()
+    final_fd_stat = os.fstat(binding.fd)
+    final_path_stat = _manifest_path_stat(binding)
+    final_signature = _stat_signature(final_fd_stat)
+    if (
+        final_signature != _stat_signature(after_fsync)
+        or _stat_signature(final_path_stat) != final_signature
+        or final_fd_stat.st_size != expected_size
+    ):
+        raise ArtifactCorruptionError(
+            "manifest changed during post-append verification"
+        )
+
+    # This exact prefix-and-range verification is the append linearization point.
+    prefix_hasher.update(encoded)
+    return final_signature, prefix_hasher.digest()
 
 
 def _iter_manifest_lines(fd: int, manifest_size: int) -> Iterator[bytes]:

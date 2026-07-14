@@ -799,6 +799,8 @@ class ArtifactStoreTest(unittest.TestCase):
                 os.close(fd)
 
         self.assertEqual(index.byte_size, len(encoded))
+        self.assertEqual(index.prefix_size, len(encoded))
+        self.assertEqual(index.prefix_digest, hashlib.sha256(encoded).digest())
         self.assertEqual(index.row_count, 1)
         self.assertIsNotNone(index.canonical("pregame", row["game_id"]))
 
@@ -843,6 +845,95 @@ class ArtifactStoreTest(unittest.TestCase):
             self.assertTrue(stored.path.exists())
             self.assertEqual(read_index.call_count, 1)
             self.assertEqual(len(manifest_rows(root, "pregame")), 3_001)
+
+    def test_manifest_prefix_same_inode_mutation_before_append_fails_closed(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        another = artifact.model_copy(update={"game_id": "another-game-id"})
+        for mutation_kind in ("malformed", "valid-row"):
+            with (
+                self.subTest(mutation=mutation_kind),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                root = Path(tmp)
+                store = self.make_store(root)
+                store.write("pregame", artifact)
+                manifest = root / "manifests" / "pregame.jsonl"
+                prefix = manifest.read_bytes()
+                original_inode = manifest.stat().st_ino
+
+                if mutation_kind == "malformed":
+                    mutated = b"[" + prefix[1:]
+                else:
+                    row = manifest_rows(root, "pregame")[0]
+                    revision = row["revision"].encode("ascii")
+                    replacement = revision[:-1] + (
+                        b"0" if revision[-1:] != b"0" else b"1"
+                    )
+                    mutated = prefix.replace(revision, replacement, 1)
+                self.assertEqual(len(mutated), len(prefix))
+
+                original_verify = snapshots._verify_manifest_prefix
+                mutated_once = False
+
+                def mutate_then_verify(binding, index):
+                    nonlocal mutated_once
+                    if not mutated_once:
+                        mutation_fd = os.open(manifest, os.O_RDWR)
+                        try:
+                            os.pwrite(mutation_fd, mutated, 0)
+                            os.fsync(mutation_fd)
+                        finally:
+                            os.close(mutation_fd)
+                        mutated_once = True
+                    return original_verify(binding, index)
+
+                with mock.patch(
+                    "analysis_tools.model_v2.snapshots._verify_manifest_prefix",
+                    side_effect=mutate_then_verify,
+                ):
+                    with self.assertRaises(snapshots.ArtifactCorruptionError):
+                        store.write("pregame", another)
+
+                self.assertTrue(mutated_once)
+                self.assertEqual(manifest.stat().st_ino, original_inode)
+                self.assertEqual(manifest.stat().st_size, len(prefix))
+
+    def test_manifest_appended_range_mutation_before_postcheck_fails_closed(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        another = artifact.model_copy(update={"game_id": "another-game-id"})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = self.make_store(root)
+            store.write("pregame", artifact)
+            manifest = root / "manifests" / "pregame.jsonl"
+            prefix_size = manifest.stat().st_size
+            original_inode = manifest.stat().st_ino
+            original_verify = snapshots._verify_manifest_append
+            mutated = False
+
+            def mutate_then_verify(*args, **kwargs):
+                nonlocal mutated
+                if not mutated:
+                    mutation_fd = os.open(manifest, os.O_RDWR)
+                    try:
+                        final_size = os.fstat(mutation_fd).st_size
+                        os.pwrite(mutation_fd, b" ", final_size - 1)
+                        os.fsync(mutation_fd)
+                    finally:
+                        os.close(mutation_fd)
+                    mutated = True
+                return original_verify(*args, **kwargs)
+
+            with mock.patch(
+                "analysis_tools.model_v2.snapshots._verify_manifest_append",
+                side_effect=mutate_then_verify,
+            ):
+                with self.assertRaises(snapshots.ArtifactCorruptionError):
+                    store.write("pregame", another)
+
+            self.assertTrue(mutated)
+            self.assertEqual(manifest.stat().st_ino, original_inode)
+            self.assertGreater(manifest.stat().st_size, prefix_size)
 
     def test_existing_artifact_without_manifest_row_is_repaired_once(self):
         artifact = PregameArtifact.model_validate(minimal_pregame_payload())
@@ -1055,6 +1146,23 @@ class ArtifactStoreTest(unittest.TestCase):
                 os.close(root.fd)
 
     def test_typed_store_errors_preserve_builtin_compatibility(self):
+        self.assertTrue(issubclass(snapshots.ArtifactConflictError, FileExistsError))
+        self.assertTrue(issubclass(snapshots.ArtifactCorruptionError, ValueError))
+        self.assertTrue(issubclass(snapshots.UnsafeArtifactPathError, ValueError))
+        self.assertTrue(
+            issubclass(
+                snapshots.ManualRecoveryRequiredError,
+                snapshots.ArtifactConflictError,
+            )
+        )
+        for error_type in (
+            snapshots.ArtifactConflictError,
+            snapshots.ArtifactCorruptionError,
+            snapshots.UnsafeArtifactPathError,
+            snapshots.ManualRecoveryRequiredError,
+        ):
+            self.assertTrue(issubclass(error_type, snapshots.ArtifactStoreError))
+
         artifact = PregameArtifact.model_validate(minimal_pregame_payload())
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
