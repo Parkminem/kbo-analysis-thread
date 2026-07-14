@@ -172,20 +172,37 @@ def explicit_market_payloads():
 
 
 def ambiguous_market_compound_payloads():
-    keys = (
-        "betoddsratio",
-        "betline",
-        "betprice",
-        "betpayout",
-        "betspread",
-        "bettotal",
-        "bethandicap",
-        "vigrate",
-        "vigpercent",
-        "vigpercentage",
-        "juicerate",
-        "juicepercent",
-        "juicepercentage",
+    suffix_spellings = (
+        ("odds", "Odds", "odds"),
+        ("oddsratio", "OddsRatio", "odds_ratio"),
+        ("oddsratios", "OddsRatios", "odds_ratios"),
+        ("logodds", "LogOdds", "log_odds"),
+        ("line", "Line", "line"),
+        ("price", "Price", "price"),
+        ("spread", "Spread", "spread"),
+        ("total", "Total", "total"),
+        ("payout", "Payout", "payout"),
+        ("handicap", "Handicap", "handicap"),
+        ("movement", "Movement", "movement"),
+        ("threshold", "Threshold", "threshold"),
+        ("vig", "Vig", "vig"),
+        ("juice", "Juice", "juice"),
+    )
+    keys = [
+        spelling
+        for prefix in ("bet", "vig", "juice")
+        for compact, camel, snake in suffix_spellings
+        for spelling in (prefix + compact, prefix + camel, f"{prefix}_{snake}")
+    ]
+    keys.extend(
+        (
+            "vigrate",
+            "vigpercent",
+            "vigpercentage",
+            "juicerate",
+            "juicepercent",
+            "juicepercentage",
+        )
     )
     return tuple((key, {"nested": {key: 1.5}}) for key in keys)
 
@@ -194,10 +211,15 @@ def ambiguous_market_prefix_baseball_payloads():
     keys = (
         "beta",
         "beta_coefficient",
+        "better",
         "beta_log_odds",
+        "between",
         "between_team_variance",
         "better_pitching_score",
+        "betweenness",
         "betweenness_centrality",
+        "juiced",
+        "juiced_ball",
         "juiced_ball_index",
     )
     return tuple((key, {"statistics": {key: 0.5}}) for key in keys)

@@ -352,13 +352,34 @@ _UNAMBIGUOUS_MARKET_CONTEXT_PREFIXES = (
     "moneyline",
     "oddsportal",
 )
+_EXPLICIT_MARKET_COMPOUND_SUFFIXES = (
+    "odds",
+    "oddsratio",
+    "oddsratios",
+    "logodds",
+    "line",
+    "price",
+    "spread",
+    "total",
+    "payout",
+    "handicap",
+    "movement",
+    "threshold",
+    "vig",
+    "juice",
+)
 _AMBIGUOUS_MARKET_COMPOUNDS = (
+    ("bet", _EXPLICIT_MARKET_COMPOUND_SUFFIXES),
     (
-        "bet",
-        ("odds", "line", "price", "payout", "spread", "total", "handicap"),
+        "vig",
+        _EXPLICIT_MARKET_COMPOUND_SUFFIXES
+        + ("rate", "percent", "percentage"),
     ),
-    ("vig", ("rate", "percent", "percentage")),
-    ("juice", ("rate", "percent", "percentage")),
+    (
+        "juice",
+        _EXPLICIT_MARKET_COMPOUND_SUFFIXES
+        + ("rate", "percent", "percentage"),
+    ),
 )
 _PROTECTED_MARKET_COMPACTS = (
     "moneyline",
