@@ -185,6 +185,11 @@ def _freeze_json(
 
     if isinstance(value, Mapping):
         frozen = []
+        detect_duplicate_items = type(value) is not dict and not isinstance(
+            value, FrozenJsonMapping
+        )
+        exact_keys = set() if detect_duplicate_items else None
+        normalized_keys = set() if detect_duplicate_items else None
         for key, item in value.items():
             if type(key) is not str:
                 raise ValueError(f"JSON object key at {path} must be a string")
@@ -193,6 +198,24 @@ def _freeze_json(
                     f"JSON key length at {path} exceeds maximum of "
                     f"{JSON_MAX_KEY_LENGTH}"
                 )
+            if detect_duplicate_items:
+                normalized_key = "".join(
+                    character
+                    for character in key.casefold()
+                    if character.isalnum()
+                )
+                assert exact_keys is not None
+                assert normalized_keys is not None
+                if key in exact_keys:
+                    raise ValueError(
+                        f"duplicate exact JSON object key at {path}: {key}"
+                    )
+                if normalized_key in normalized_keys:
+                    raise ValueError(
+                        f"duplicate normalized JSON object key at {path}: {key}"
+                    )
+                exact_keys.add(key)
+                normalized_keys.add(normalized_key)
             frozen.append(
                 (
                     key,
@@ -305,13 +328,32 @@ _MARKET_PRODUCT_KEYS = frozenset(
     }
 )
 _MARKET_CONTEXT_TOKENS = frozenset(
-    {"market", "bookmaker", "sportsbook"}
+    {
+        "bet",
+        "betting",
+        "wager",
+        "bookmaker",
+        "sportsbook",
+        "market",
+        "moneyline",
+        "betman",
+        "oddsportal",
+        "vig",
+        "juice",
+    }
 )
-_MARKET_CONTEXT_COMPACTS = (
+_MARKET_CONTEXT_PREFIXES = (
+    "betting",
+    "betman",
+    "bet",
+    "wager",
     "bookmaker",
     "sportsbook",
-    "betman",
+    "market",
+    "moneyline",
     "oddsportal",
+    "vig",
+    "juice",
 )
 _PROTECTED_MARKET_COMPACTS = (
     "moneyline",
@@ -335,6 +377,9 @@ _PROTECTED_MARKET_COMPACTS = (
     "marketmovement",
     "linemovement",
     "oddsmovement",
+    "pointspread",
+    "openingtotal",
+    "closingtotal",
     "fullgametotal",
     "firstfivetotal",
     "fullgamehandicap",
@@ -372,8 +417,14 @@ def _compact_key(key: str) -> str:
 
 
 def _is_allowed_statistical_odds(compact: str) -> bool:
-    return compact == "logodds" or compact.endswith(
-        ("oddsratio", "oddsratios")
+    return compact.endswith(("logodds", "oddsratio", "oddsratios"))
+
+
+def _has_market_context(key: str) -> bool:
+    token_set = frozenset(_normalized_key_tokens(key))
+    compact = _compact_key(key)
+    return bool(token_set & _MARKET_CONTEXT_TOKENS) or compact.startswith(
+        _MARKET_CONTEXT_PREFIXES
     )
 
 
@@ -384,10 +435,9 @@ def _is_forbidden_market_path(
     compact = _compact_key(key)
     key_tokens = _normalized_key_tokens(key)
     token_set = frozenset(key_tokens)
+    path_keys = (*ancestor_keys, key)
 
-    if token_set & _MARKET_CONTEXT_TOKENS:
-        return True
-    if any(context in compact for context in _MARKET_CONTEXT_COMPACTS):
+    if any(_has_market_context(path_key) for path_key in path_keys):
         return True
     if "payout" in key_tokens or "payout" in compact:
         return True
@@ -397,13 +447,15 @@ def _is_forbidden_market_path(
         return True
     if key_tokens in _MARKET_PRODUCT_KEYS:
         return True
+    if "handicap" in key_tokens or "handicap" in compact:
+        return True
     if "moneyline" in key_tokens:
         return True
     if "price" in key_tokens and token_set & _PRICE_CONTEXT_TOKENS:
         return True
     if _is_allowed_statistical_odds(compact):
         return False
-    if "odds" in key_tokens or compact == "odds":
+    if "odds" in compact:
         return True
 
     ancestor_sets = tuple(

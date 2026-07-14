@@ -1,5 +1,6 @@
 import unittest
 import warnings
+from collections.abc import Mapping
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -119,12 +120,32 @@ def explicit_market_payloads():
         "fractionalodds",
         "impliedOdds",
         "impliedodds",
+        "homeodds",
+        "awayodds",
+        "bestodds",
+        "closingodds",
         "marketmovement",
         "lineMovement",
         "oddsmovement",
         "bet_odds_ratio",
+        "betoddsratio",
+        "bettingoddsratio",
+        "wageroddsratio",
         "wagerOddsRatio",
         "moneylineOddsRatio",
+        "bookmakerOddsRatio",
+        "sportsbookOddsRatio",
+        "marketOddsRatio",
+        "betmanOddsRatio",
+        "oddsportalOddsRatio",
+        "vigOddsRatio",
+        "juiceOddsRatio",
+        "pointspread",
+        "point_spread",
+        "handicap",
+        "home_handicap",
+        "openingtotal",
+        "closingTotal",
     )
     payloads = [
         (f"direct {key}", {"nested": {key: 1.5}}) for key in direct_keys
@@ -164,11 +185,17 @@ def legitimate_baseball_json():
         "statistics": {
             "log_odds": -0.42,
             "logodds": -0.42,
+            "home_log_odds": -0.38,
+            "pitcher_log_odds": -0.31,
+            "conditional_log_odds": -0.27,
             "odds_ratio": 1.08,
             "odds_ratios": [1.08, 0.96],
+            "home_odds_ratio": 1.05,
+            "home_odds_ratios": [1.05, 0.98],
             "adjusted_batting_odds_ratio": 1.04,
             "parkAdjustedOddsRatios": [1.01, 0.99],
             "total_bases": 12,
+            "home_total_runs": 5,
             "thresholds": {"minimum_sample_size": 30},
         },
         "replacement_price_index": 0.42,
@@ -476,6 +503,39 @@ def minimal_fitted_payload():
 
 
 class ArtifactImmutabilityContractTest(unittest.TestCase):
+    def test_freezer_rejects_duplicate_exact_and_normalized_mapping_keys(self):
+        class HostileMapping(Mapping):
+            def __init__(self, items):
+                self._items = tuple(items)
+
+            def __getitem__(self, key):
+                for candidate, value in reversed(self._items):
+                    if candidate == key:
+                        return value
+                raise KeyError(key)
+
+            def __iter__(self):
+                return (key for key, _ in self._items)
+
+            def __len__(self):
+                return len(self._items)
+
+            def items(self):
+                return self._items
+
+        cases = (
+            (("duplicate_key", 1), ("duplicate_key", 2)),
+            (("Duplicate-Key", 1), ("duplicate_key", 2)),
+        )
+        for items in cases:
+            with self.subTest(items=items):
+                payload = minimal_pregame_payload()
+                payload["features"] = {"hostile": HostileMapping(items)}
+                with self.assertRaisesRegex(
+                    ValidationError, "duplicate .*JSON object key"
+                ):
+                    PregameArtifact.model_validate(payload)
+
     def test_frozen_json_mapping_uses_indexed_lookup_and_ordered_iteration(self):
         class CountingItems(tuple):
             iterations = 0
