@@ -92,12 +92,23 @@ def freeze_v1(
                 raise FileExistsError(
                     "partial V1 freeze exists; manual recovery is required"
                 )
-            if _read_existing_record(snapshot, metadata) != expected:
-                raise FileExistsError("existing V1 freeze conflicts with the requested freeze")
-            _verify_existing_identities(source, source_owner, snapshot, metadata)
-            return expected
+            snapshot_fd, snapshot_owner = _open_regular(snapshot)
+            metadata_fd, metadata_owner = _open_regular(metadata)
+            try:
+                record, snapshot_bytes, metadata_bytes = _read_existing_record(snapshot_fd, metadata_fd)
+                if record != expected:
+                    raise FileExistsError("existing V1 freeze conflicts with the requested freeze")
+                _verify_existing_identities(source, source_owner, snapshot_owner, metadata_owner)
+                _require_stable_bytes(source_fd, source_owner, source_bytes)
+                _require_stable_bytes(snapshot_fd, snapshot_owner, snapshot_bytes)
+                _require_stable_bytes(metadata_fd, metadata_owner, metadata_bytes)
+                _verify_existing_identities(source, source_owner, snapshot_owner, metadata_owner)
+                return expected
+            finally:
+                os.close(metadata_fd)
+                os.close(snapshot_fd)
 
-        _publish_new_freeze(snapshot, metadata, source, source_owner, source_bytes, expected)
+        _publish_new_freeze(snapshot, metadata, source, source_fd, source_owner, source_bytes, expected)
         return expected
     finally:
         os.close(source_fd)
@@ -145,10 +156,26 @@ def _open_source(source: Path) -> tuple[int, _OwnedPath, bytes]:
         raise
 
 
+def _open_regular(path: Path) -> tuple[int, _OwnedPath]:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        file_stat = os.fstat(fd)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise FileExistsError("existing freeze outputs must be regular files")
+        return fd, _OwnedPath(path, file_stat.st_dev, file_stat.st_ino)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _publish_new_freeze(
     snapshot: Path,
     metadata: Path,
     source: Path,
+    source_fd: int,
     source_owner: _OwnedPath,
     source_bytes: bytes,
     record: FreezeRecord,
@@ -167,6 +194,8 @@ def _publish_new_freeze(
         metadata_bytes,
         source_owner,
     )
+    _verify_source_path(source, source_owner, snapshot_owner, metadata_owner)
+    _require_stable_bytes(source_fd, source_owner, source_bytes)
     _verify_source_path(source, source_owner, snapshot_owner, metadata_owner)
     _fsync_output_parents(snapshot, metadata)
     _verify_published_outputs(
@@ -215,6 +244,24 @@ def _read_all(fd: int) -> bytes:
             break
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+def _read_all_at(fd: int) -> bytes:
+    os.lseek(fd, 0, os.SEEK_SET)
+    return _read_all(fd)
+
+
+def _require_stable_bytes(fd: int, owner: _OwnedPath, expected: bytes) -> None:
+    before = os.fstat(fd)
+    actual = _read_all_at(fd)
+    after = os.fstat(fd)
+    fields = ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")
+    if (
+        actual != expected
+        or any(getattr(before, field) != getattr(after, field) for field in fields)
+        or (after.st_dev, after.st_ino) != (owner.device, owner.inode)
+    ):
+        raise FileExistsError("freeze input changed while it was verified")
 
 
 def _verify_published_outputs(
@@ -282,26 +329,19 @@ def _read_owned(path: Path, owner: _OwnedPath) -> bytes:
 
 
 def _verify_existing_identities(
-    source: Path, source_owner: _OwnedPath, snapshot: Path, metadata: Path
+    source: Path,
+    source_owner: _OwnedPath,
+    snapshot_owner: _OwnedPath,
+    metadata_owner: _OwnedPath,
 ) -> None:
-    snapshot_owner = _identity_from_path(snapshot)
-    metadata_owner = _identity_from_path(metadata)
+    _assert_owned(snapshot_owner)
+    _assert_owned(metadata_owner)
     if (snapshot_owner.device, snapshot_owner.inode) == (
         metadata_owner.device,
         metadata_owner.inode,
     ):
         raise FileExistsError("snapshot and metadata must be distinct files")
     _verify_source_path(source, source_owner, snapshot_owner, metadata_owner)
-
-
-def _identity_from_path(path: Path) -> _OwnedPath:
-    try:
-        file_stat = path.lstat()
-    except OSError as error:
-        raise FileExistsError("published output is no longer available") from error
-    if not stat.S_ISREG(file_stat.st_mode):
-        raise FileExistsError("published output was replaced")
-    return _OwnedPath(path, file_stat.st_dev, file_stat.st_ino)
 
 
 def _verify_source_path(
@@ -357,11 +397,9 @@ def _fsync_output_parents(*outputs: Path) -> None:
             os.close(fd)
 
 
-def _read_existing_record(snapshot: Path, metadata: Path) -> FreezeRecord:
-    if not snapshot.is_file() or not metadata.is_file():
-        raise FileExistsError("existing snapshot and metadata must be regular files")
+def _read_existing_record(snapshot_fd: int, metadata_fd: int) -> tuple[FreezeRecord, bytes, bytes]:
     try:
-        metadata_bytes = metadata.read_bytes()
+        metadata_bytes = _read_all_at(metadata_fd)
         record = FreezeRecord.from_dict(
             json.loads(
                 metadata_bytes.decode("utf-8"), object_pairs_hook=_without_duplicates
@@ -372,7 +410,7 @@ def _read_existing_record(snapshot: Path, metadata: Path) -> FreezeRecord:
     if metadata_bytes != _metadata_bytes(record):
         raise FileExistsError("existing freeze metadata is not canonical")
 
-    snapshot_bytes = snapshot.read_bytes()
+    snapshot_bytes = _read_all_at(snapshot_fd)
     actual = FreezeRecord(
         source_commit=record.source_commit,
         sha256=hashlib.sha256(snapshot_bytes).hexdigest(),
@@ -381,7 +419,7 @@ def _read_existing_record(snapshot: Path, metadata: Path) -> FreezeRecord:
     )
     if actual != record:
         raise FileExistsError("existing freeze metadata does not match snapshot bytes")
-    return record
+    return record, snapshot_bytes, metadata_bytes
 
 
 def _without_duplicates(pairs: list[tuple[object, object]]) -> dict[object, object]:

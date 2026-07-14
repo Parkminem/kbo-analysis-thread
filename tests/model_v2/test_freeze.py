@@ -356,6 +356,80 @@ class FreezeV1Test(unittest.TestCase):
 
             self.assertTrue(snapshot.exists())
 
+    def test_in_place_source_mutation_during_new_publication_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, snapshot, metadata = self.paths(root)
+            source.write_bytes(b"v1 rules\n")
+            from analysis_tools.model_v2 import freeze as freeze_module
+
+            original_verify = freeze_module._verify_published_outputs
+            mutated = False
+
+            def mutate_after_validation(*args):
+                nonlocal mutated
+                result = original_verify(*args)
+                if not mutated:
+                    mutated = True
+                    source.write_bytes(b"v2 rules\n")
+                return result
+
+            with mock.patch(
+                "analysis_tools.model_v2.freeze._verify_published_outputs",
+                side_effect=mutate_after_validation,
+            ):
+                with self.assertRaises(FileExistsError):
+                    freeze_v1(source, snapshot, metadata, "abc123")
+
+    def test_in_place_source_mutation_during_existing_validation_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, snapshot, metadata = self.paths(root)
+            source.write_bytes(b"v1 rules\n")
+            freeze_v1(source, snapshot, metadata, "abc123")
+            from analysis_tools.model_v2 import freeze as freeze_module
+
+            original_read = freeze_module._read_existing_record
+
+            def mutate_after_validation(*args):
+                result = original_read(*args)
+                source.write_bytes(b"v2 rules\n")
+                return result
+
+            with mock.patch(
+                "analysis_tools.model_v2.freeze._read_existing_record",
+                side_effect=mutate_after_validation,
+            ):
+                with self.assertRaises(FileExistsError):
+                    freeze_v1(source, snapshot, metadata, "abc123")
+
+    def test_existing_snapshot_replacement_after_validation_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, snapshot, metadata = self.paths(root)
+            source.write_bytes(b"v1 rules\n")
+            freeze_v1(source, snapshot, metadata, "abc123")
+            from analysis_tools.model_v2 import freeze as freeze_module
+
+            original_verify = freeze_module._verify_existing_identities
+            replaced = False
+
+            def replace_after_first_identity_check(*args):
+                nonlocal replaced
+                result = original_verify(*args)
+                if not replaced:
+                    replaced = True
+                    snapshot.unlink()
+                    snapshot.write_bytes(b"replacement\n")
+                return result
+
+            with mock.patch(
+                "analysis_tools.model_v2.freeze._verify_existing_identities",
+                side_effect=replace_after_first_identity_check,
+            ):
+                with self.assertRaises(FileExistsError):
+                    freeze_v1(source, snapshot, metadata, "abc123")
+
     def test_case_folded_output_names_fail_closed_without_overwriting(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
