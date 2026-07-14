@@ -152,6 +152,38 @@ class ArtifactStoreTest(unittest.TestCase):
             self.assertEqual(len(rows), 2)
             self.assertEqual(rows[1]["original_revision"], first.revision)
 
+    def test_manifest_canonical_revision_controls_missing_file_repair(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        changed = artifact.model_copy(update={"model_version": "kbo-v2.0.1"})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = self.make_store(root)
+            first = store.write("pregame", artifact)
+            manifest = root / "manifests" / "pregame.jsonl"
+            manifest_before = manifest.read_bytes()
+            first.path.unlink()
+
+            with self.assertRaises(FileExistsError):
+                store.write("pregame", changed)
+
+            self.assertFalse(first.path.exists())
+            self.assertEqual(list(first.path.parent.glob("*.rev-*.json")), [])
+            self.assertEqual(manifest.read_bytes(), manifest_before)
+
+            with self.assertRaises(FileNotFoundError):
+                store.write("pregame", changed, correction=True)
+
+            self.assertFalse(first.path.exists())
+            self.assertEqual(list(first.path.parent.glob("*.rev-*.json")), [])
+            self.assertEqual(manifest.read_bytes(), manifest_before)
+
+            repaired = store.write("pregame", artifact)
+
+            self.assertEqual(repaired, first)
+            self.assertEqual(first.path.read_bytes(), canonical_bytes(artifact))
+            self.assertEqual(manifest.read_bytes(), manifest_before)
+            self.assertEqual(len(manifest_rows(root, "pregame")), 1)
+
     def test_correction_equal_to_original_returns_canonical(self):
         artifact = PregameArtifact.model_validate(minimal_pregame_payload())
         with tempfile.TemporaryDirectory() as tmp:

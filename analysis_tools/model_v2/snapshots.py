@@ -227,6 +227,15 @@ class ArtifactStore:
 
                 canonical_name = f"{artifact.game_id}.json"
                 canonical_path = self.root / kind / date_name / canonical_name
+                manifest_canonical = _preflight_canonical_record(
+                    rows,
+                    kind=kind,
+                    game_id=artifact.game_id,
+                    game_date=game_date,
+                    canonical_path=canonical_path.relative_to(self.root).as_posix(),
+                    requested_revision=revision,
+                    correction=correction,
+                )
 
                 if not correction:
                     canonical = _open_or_create_artifact(
@@ -285,6 +294,13 @@ class ArtifactStore:
                         kind,
                     )
                     original_revision = _revision(original_bytes)
+                    if (
+                        manifest_canonical is not None
+                        and manifest_canonical["revision"] != original_revision
+                    ):
+                        raise FileExistsError(
+                            "canonical artifact revision conflicts with manifest"
+                        )
                     original_hashes = _source_hashes(original)
                     original_stored_at = _ensure_manifest_record(
                         manifest,
@@ -986,6 +1002,38 @@ def _ensure_manifest_record(
         before_append=before_append,
     )
     return datetime.fromisoformat(str(desired["stored_at"]))
+
+
+def _preflight_canonical_record(
+    rows: list[dict[str, object]],
+    *,
+    kind: str,
+    game_id: str,
+    game_date: date,
+    canonical_path: str,
+    requested_revision: str,
+    correction: bool,
+) -> dict[str, object] | None:
+    game_date_text = game_date.isoformat()
+    matches = [
+        row
+        for row in rows
+        if not row["correction"]
+        and row["kind"] == kind
+        and row["game_id"] == game_id
+        and row["game_date"] == game_date_text
+    ]
+    if not matches:
+        return None
+    if len(matches) != 1 or matches[0]["path"] != canonical_path:
+        raise FileExistsError("manifest canonical record is conflicting")
+
+    canonical = matches[0]
+    if not correction and canonical["revision"] != requested_revision:
+        raise FileExistsError(
+            "requested canonical revision conflicts with manifest"
+        )
+    return canonical
 
 
 def _parse_manifest(data: bytes, expected_kind: str) -> list[dict[str, object]]:
