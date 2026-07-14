@@ -425,6 +425,8 @@ class VisualBaseballCacheTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cache = VisualBaseballCache(tmp)
             paths = cache._paths(game_date="2026-06-25", phase="final", game_key="LG @ HH")
+            paths.raw_path.parent.mkdir(parents=True)
+            paths.normalized_path.parent.mkdir(parents=True)
             events = []
             real_replace = os.replace
 
@@ -462,10 +464,194 @@ class VisualBaseballCacheTest(unittest.TestCase):
                 "dir_fsync:manifest",
             ])
 
+    def test_fresh_hierarchy_creation_is_parent_fsynced_before_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            root = parent / "visual-cache"
+            cache = VisualBaseballCache(root)
+            paths = cache._paths(game_date="2026-06-25", phase="final", game_key="LG @ HH")
+            events = []
+            real_mkdir = os.mkdir
+            real_replace = os.replace
+
+            def tracked_mkdir(path, mode=0o777):
+                result = real_mkdir(path, mode)
+                events.append(f"mkdir:{Path(path)}")
+                return result
+
+            def tracked_replace(source, destination):
+                destination = Path(destination)
+                if destination == paths.raw_path:
+                    events.append("replace:raw")
+                elif destination == paths.normalized_path:
+                    events.append("replace:normalized")
+                elif destination == paths.manifest_path:
+                    events.append("replace:manifest")
+                return real_replace(source, destination)
+
+            with patch("analysis_tools.visualbaseball_cache.os.mkdir", side_effect=tracked_mkdir), patch("analysis_tools.visualbaseball_cache.os.replace", side_effect=tracked_replace), patch.object(visualbaseball_cache, "_fsync_directory", side_effect=lambda path: events.append(f"fsync:{Path(path)}")):
+                cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH", payload={"batters": [{"hitter": "Fixture"}]}, fetched_at="2026-06-25T17:00:00+09:00")
+
+            self.assertEqual(events, [
+                f"mkdir:{root}",
+                f"fsync:{parent}",
+                f"mkdir:{root / '2026-06-25'}",
+                f"fsync:{root}",
+                f"mkdir:{root / '2026-06-25' / 'final'}",
+                f"fsync:{root / '2026-06-25'}",
+                f"mkdir:{paths.raw_path.parent}",
+                f"fsync:{root / '2026-06-25' / 'final'}",
+                f"mkdir:{paths.normalized_path.parent}",
+                f"fsync:{root / '2026-06-25' / 'final'}",
+                "replace:raw",
+                "replace:normalized",
+                f"fsync:{paths.raw_path.parent}",
+                f"fsync:{paths.normalized_path.parent}",
+                "replace:manifest",
+                f"fsync:{paths.manifest_path.parent}",
+            ])
+
+    def test_partial_hierarchy_syncs_only_new_directory_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "visual-cache"
+            game_date_root = root / "2026-06-25"
+            game_date_root.mkdir(parents=True)
+            cache = VisualBaseballCache(root)
+            paths = cache._paths(game_date="2026-06-25", phase="final", game_key="LG @ HH")
+            events = []
+            real_mkdir = os.mkdir
+
+            def tracked_mkdir(path, mode=0o777):
+                result = real_mkdir(path, mode)
+                events.append(f"mkdir:{Path(path)}")
+                return result
+
+            with patch("analysis_tools.visualbaseball_cache.os.mkdir", side_effect=tracked_mkdir), patch.object(visualbaseball_cache, "_fsync_directory", side_effect=lambda path: events.append(f"fsync:{Path(path)}")):
+                cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH", payload={"batters": [{"hitter": "Fixture"}]}, fetched_at="2026-06-25T17:00:00+09:00")
+
+            phase_root = game_date_root / "final"
+            self.assertEqual(events[:6], [
+                f"mkdir:{phase_root}",
+                f"fsync:{game_date_root}",
+                f"mkdir:{paths.raw_path.parent}",
+                f"fsync:{phase_root}",
+                f"mkdir:{paths.normalized_path.parent}",
+                f"fsync:{phase_root}",
+            ])
+
+            mkdir_calls = []
+            with patch("analysis_tools.visualbaseball_cache.os.mkdir", side_effect=lambda path, mode=0o777: mkdir_calls.append(Path(path)) or real_mkdir(path, mode)):
+                cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="KT @ LT", payload={"batters": [{"hitter": "Other"}]}, fetched_at="2026-06-25T17:01:00+09:00")
+            self.assertEqual(mkdir_calls, [])
+
+    def test_directory_fsync_failure_prevents_manifest_commit_and_retry_recovers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            root = parent / "visual-cache"
+            cache = VisualBaseballCache(root)
+            paths = cache._paths(game_date="2026-06-25", phase="final", game_key="LG @ HH")
+            real_sync = visualbaseball_cache._fsync_directory
+            failed = False
+
+            def fail_first_parent_sync(path):
+                nonlocal failed
+                if Path(path) == parent and not failed:
+                    failed = True
+                    raise visualbaseball_cache.VisualBaseballCacheDurabilityError(
+                        "injected directory creation fsync failure"
+                    )
+                return real_sync(path)
+
+            with patch.object(visualbaseball_cache, "_fsync_directory", side_effect=fail_first_parent_sync):
+                with self.assertRaisesRegex(visualbaseball_cache.VisualBaseballCacheDurabilityError, "injected"):
+                    cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH", payload={"batters": [{"hitter": "First"}]}, fetched_at="2026-06-25T17:00:00+09:00")
+
+            self.assertFalse(paths.manifest_path.exists())
+            cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH", payload={"batters": [{"hitter": "Recovered"}]}, fetched_at="2026-06-25T17:01:00+09:00")
+            snapshot = cache.load_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH")
+            self.assertEqual(snapshot["payload"]["batters"][0]["hitter"], "Recovered")
+
+    def test_directory_creation_race_accepts_real_directory_and_rejects_impostors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "raced-cache"
+            cache = VisualBaseballCache(root)
+            real_mkdir = os.mkdir
+            raced = False
+
+            def race_root_creation(path, mode=0o777):
+                nonlocal raced
+                if Path(path) == root and not raced:
+                    raced = True
+                    real_mkdir(path, mode)
+                    raise FileExistsError(path)
+                return real_mkdir(path, mode)
+
+            with patch("analysis_tools.visualbaseball_cache.os.mkdir", side_effect=race_root_creation):
+                paths = cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH", payload={"batters": [{"hitter": "Fixture"}]}, fetched_at="2026-06-25T17:00:00+09:00")
+            self.assertTrue(paths.manifest_path.is_file())
+
+        for kind in ("symlink", "file"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "visual-cache"
+                if kind == "symlink":
+                    target = Path(tmp) / "target"
+                    target.mkdir()
+                    root.symlink_to(target, target_is_directory=True)
+                else:
+                    root.write_text("not a directory", encoding="utf-8")
+                cache = VisualBaseballCache(root)
+                caught = None
+                try:
+                    cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH", payload={"batters": [{"hitter": "Fixture"}]}, fetched_at="2026-06-25T17:00:00+09:00")
+                except Exception as error:
+                    caught = error
+                self.assertIsInstance(caught, visualbaseball_cache.VisualBaseballCacheIntegrityError)
+                self.assertIn("real directory", str(caught))
+
+    def test_raced_directory_fsync_failure_persists_retained_entry_before_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            root = parent / "raced-cache"
+            cache = VisualBaseballCache(root)
+            paths = cache._paths(game_date="2026-06-25", phase="final", game_key="LG @ HH")
+            real_mkdir = os.mkdir
+            real_sync = visualbaseball_cache._fsync_directory
+            raced = False
+            parent_syncs = 0
+
+            def race_root_creation(path, mode=0o777):
+                nonlocal raced
+                if Path(path) == root and not raced:
+                    raced = True
+                    real_mkdir(path, mode)
+                    raise FileExistsError(path)
+                return real_mkdir(path, mode)
+
+            def fail_first_parent_sync(path):
+                nonlocal parent_syncs
+                if Path(path) == parent:
+                    parent_syncs += 1
+                    if parent_syncs == 1:
+                        raise visualbaseball_cache.VisualBaseballCacheDurabilityError(
+                            "injected raced-directory fsync failure"
+                        )
+                return real_sync(path)
+
+            with patch("analysis_tools.visualbaseball_cache.os.mkdir", side_effect=race_root_creation), patch.object(visualbaseball_cache, "_fsync_directory", side_effect=fail_first_parent_sync):
+                with self.assertRaisesRegex(visualbaseball_cache.VisualBaseballCacheDurabilityError, "injected"):
+                    cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH", payload={"batters": [{"hitter": "First"}]}, fetched_at="2026-06-25T17:00:00+09:00")
+
+            self.assertGreaterEqual(parent_syncs, 2)
+            self.assertFalse(paths.manifest_path.exists())
+            cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH", payload={"batters": [{"hitter": "Recovered"}]}, fetched_at="2026-06-25T17:01:00+09:00")
+            self.assertTrue(paths.manifest_path.is_file())
+
     def test_manifest_directory_fsync_failure_rolls_back_and_allows_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = VisualBaseballCache(tmp)
             paths = cache._paths(game_date="2026-06-25", phase="final", game_key="LG @ HH")
+            paths.raw_path.parent.mkdir(parents=True)
+            paths.normalized_path.parent.mkdir(parents=True)
             durability_error = getattr(visualbaseball_cache, "VisualBaseballCacheDurabilityError", OSError)
             failed = False
 

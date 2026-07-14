@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import stat
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime
@@ -94,8 +95,11 @@ class VisualBaseballCache:
             "raw_sha256": hashlib.sha256(raw_bytes).hexdigest(),
             "normalized_sha256": hashlib.sha256(normalized_bytes).hexdigest(),
         }
-        paths.manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_durable_directory(self.root)
+        _ensure_durable_directory(paths.manifest_path.parent)
         with _manifest_lock(paths.manifest_path, exclusive=True):
+            _ensure_durable_directory(paths.raw_path.parent)
+            _ensure_durable_directory(paths.normalized_path.parent)
             records = _read_manifest(paths.manifest_path) if paths.manifest_path.exists() else []
             matching_records = _manifest_records_for_paths(records, paths)
             committed = bool(matching_records)
@@ -423,6 +427,85 @@ def _manifest_lock(manifest_path: Path, *, exclusive: bool):
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
+def _ensure_durable_directory(path: Path) -> None:
+    """Create a real directory chain and persist each new parent entry."""
+    target = Path(os.path.abspath(os.fspath(path)))
+    missing: list[Path] = []
+    current = target
+    while True:
+        try:
+            _require_real_directory(current)
+            break
+        except FileNotFoundError:
+            if current.parent == current:
+                raise VisualBaseballCacheIntegrityError(
+                    f"Visual Baseball cache path has no existing directory ancestor: {target}"
+                )
+            missing.append(current)
+            current = current.parent
+
+    created: list[Path] = []
+    retained_parent: Path | None = None
+    try:
+        for directory in reversed(missing):
+            created_directory = False
+            try:
+                os.mkdir(directory)
+            except FileExistsError:
+                pass
+            except OSError as error:
+                raise VisualBaseballCacheIntegrityError(
+                    f"Visual Baseball cache path could not become a real directory: {directory}"
+                ) from error
+            else:
+                created.append(directory)
+                created_directory = True
+            _require_real_directory(directory)
+            if not created_directory:
+                retained_parent = directory.parent
+            _fsync_directory(directory.parent)
+            retained_parent = None
+    except Exception:
+        try:
+            _rollback_created_directories(created)
+            if retained_parent is not None:
+                _fsync_directory(retained_parent)
+        except Exception as rollback_error:
+            raise VisualBaseballCacheDurabilityError(
+                "Visual Baseball directory creation rollback could not be made durable"
+            ) from rollback_error
+        raise
+
+
+def _require_real_directory(path: Path) -> None:
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        raise
+    except OSError as error:
+        raise VisualBaseballCacheIntegrityError(
+            f"Visual Baseball cache path is not a real directory: {path}"
+        ) from error
+    if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+        raise VisualBaseballCacheIntegrityError(
+            f"Visual Baseball cache path is not a real directory: {path}"
+        )
+
+
+def _rollback_created_directories(created: list[Path]) -> None:
+    for directory in reversed(created):
+        try:
+            directory.rmdir()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            # A concurrent creator may have begun using the directory. Persist
+            # the retained entry rather than removing another writer's state.
+            _fsync_directory(directory.parent)
+        else:
+            _fsync_directory(directory.parent)
+
+
 def _read_manifest(path: Path) -> list[dict[str, Any]]:
     try:
         with path.open("rb") as source:
@@ -663,7 +746,7 @@ def _verified_snapshot_bytes(paths: SnapshotPaths, record: dict[str, Any]) -> by
 
 
 def _write_temp(destination: Path, data: bytes) -> Path:
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    _require_real_directory(destination.parent)
     descriptor, name = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
     try:
         with os.fdopen(descriptor, "wb") as target:
