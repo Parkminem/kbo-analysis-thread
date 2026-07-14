@@ -7,6 +7,18 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
+APPROVED_COMPONENT_WEIGHT_KEYS = frozenset(
+    {
+        "starter_survival",
+        "scoring_environment",
+        "side_margin",
+        "traffic_creation",
+        "run_conversion",
+        "bullpen_timing_effect",
+    }
+)
+
+
 class StrictModel(BaseModel):
     """Immutable configuration model that rejects undeclared settings."""
 
@@ -32,6 +44,12 @@ class AuditConfig(StrictModel):
 
     @model_validator(mode="after")
     def weights_total_one_hundred(self):
+        actual_keys = frozenset(self.component_weights)
+        if actual_keys != APPROVED_COMPONENT_WEIGHT_KEYS:
+            raise ValueError(
+                "audit component weight keys must be exactly "
+                f"{sorted(APPROVED_COMPONENT_WEIGHT_KEYS)}; got {sorted(actual_keys)}"
+            )
         if sum(self.component_weights.values()) != 100:
             raise ValueError("audit component weights must total 100")
         return self
@@ -60,8 +78,6 @@ class TrainingConfig(StrictModel):
     initial_training: DateWindow
     initial_validation: DateWindow
     ewma_half_life_days: int = 14
-    shadow_block_size: int = 30
-    minimum_shadow_games: int = 100
 
 
 class SamplePriorConfig(StrictModel):
@@ -75,6 +91,8 @@ class SensitivityConfig(StrictModel):
 
 
 class PromotionConfig(StrictModel):
+    shadow_block_size: int = 30
+    minimum_shadow_games: int = 100
     minimum_completed_blocks: int = 3
     aggregate_c_rate_improvement_percentage_points: float = 3.0
     minimum_improved_first_three_blocks: int = 2

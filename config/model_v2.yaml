@@ -29,11 +29,11 @@ training:
     start: 2026-03-01
     end: 2026-06-18
   ewma_half_life_days: 14
-  shadow_block_size: 30
-  minimum_shadow_games: 100
 sample_prior:
   initial_response_strength: 40.0
 promotion:
+  shadow_block_size: 30
+  minimum_shadow_games: 100
   minimum_completed_blocks: 3
   aggregate_c_rate_improvement_percentage_points: 3.0
   minimum_improved_first_three_blocks: 2
