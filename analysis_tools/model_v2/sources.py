@@ -36,8 +36,16 @@ MAX_TEXT = 2048
 _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._:-]{0,126}[A-Za-z0-9])?$")
 _GAME_ID = re.compile(r"^\d{8}-[A-Z0-9]+-[A-Z0-9]+$")
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
-_FINAL_RESULTS = frozenset({"single", "double", "triple", "home_run", "out", "field_out", "strikeout", "error", "walk", "hit_by_pitch", "sacrifice"})
 _HIT_RESULTS = frozenset({"single", "double", "triple", "home_run"})
+_OUT_RESULTS = frozenset({"out", "field_out", "strikeout", "error", "fielders_choice"})
+_AT_BAT_RESULTS = _HIT_RESULTS | _OUT_RESULTS
+_UNKNOWN_RELAY_RESULTS = frozenset({"unknown", "unknown_terminal", "in_play_unresolved"})
+_PITCH_RESULT_CODES = MappingProxyType({
+    "B": "ball", "T": "called_strike", "S": "swinging_strike",
+    "F": "foul", "H": "in_play",
+    "볼": "ball", "스트라이크": "called_strike", "헛스윙": "swinging_strike",
+    "파울": "foul", "타격": "in_play",
+})
 
 TEAM_ALIASES = {
     "HH": "HH", "한화": "HH", "HANWHA": "HH", "HANWHA EAGLES": "HH",
@@ -53,14 +61,23 @@ TEAM_ALIASES = {
 }
 
 SOURCE_PRIORITY = MappingProxyType({
-    "naver_record": 100,
-    "naver_relay": 95,
-    "naver_schedule": 90,
-    "naver_lineup": 80,
+    "box_score": 50,
+    "play_by_play": 50,
+    "schedule": 50,
     "lineup": 70,
-    "visualbaseball": 60,
+    "visual_baseball": 60,
     "batting_cycle": 55,
+    "bullpen": 50,
+    "defense_catcher": 50,
+    "park_weather": 45,
     "market": 40,
+})
+
+NAVER_SOURCE_PRIORITY = MappingProxyType({
+    "box_score": 100,
+    "play_by_play": 95,
+    "schedule": 90,
+    "lineup": 80,
 })
 
 TEAM_MESSAGE_ALIASES = MappingProxyType({
@@ -183,6 +200,7 @@ class PitchEvent:
     velocity: float | None
     velocity_band: str | None
     result: str
+    raw_result: str
     event_at: datetime | None
 
     def canonical_data(self) -> dict[str, Any]:
@@ -219,6 +237,7 @@ class HistoricalResponseReconstruction:
 class CachedSnapshot:
     path: Path
     payload_hash: str
+    normalized_hash: str
     written: bool
 
 
@@ -240,8 +259,10 @@ class RawEnvelope:
     fetched_at: datetime
     http_metadata: Mapping[str, Any]
     payload_hash: str
+    normalized_hash: str | None
     payload: Any
     normalized: tuple[Any, ...]
+    quality_flags: tuple[str, ...]
 
     @property
     def params(self) -> Mapping[str, Any]:
@@ -335,8 +356,10 @@ class SourceSnapshotCache:
         rows = tuple(normalized)
         if len(rows) > MAX_ROWS:
             raise SourceValidationError("normalized row count exceeds maximum")
+        normalized_rows = [_jsonable(row) for row in rows]
         fetched_at = _kst(self._clock(), "fetched_at")
         payload_hash = "sha256:" + hashlib.sha256(payload_bytes).hexdigest()
+        normalized_hash = canonical_json_hash(normalized_rows)
         bounded_http = _bounded_http_metadata(http_metadata)
         envelope = {
             "endpoint": endpoint,
@@ -344,23 +367,29 @@ class SourceSnapshotCache:
             "fetched_at": fetched_at.isoformat(),
             "http_metadata": bounded_http,
             "payload_hash": payload_hash,
+            "normalized_hash": normalized_hash,
             "payload": _jsonable(payload),
-            "normalized": [_jsonable(row) for row in rows],
+            "normalized": normalized_rows,
         }
         path = self.path_for(source, game_date, game_id, kind)
         if path.exists():
             existing = self.read(source, game_date, game_id, kind)
             if existing.payload_hash != payload_hash:
                 raise FileExistsError(f"snapshot path contains a different payload: {path}")
-            return CachedSnapshot(path, payload_hash, False)
+            if existing.normalized_hash is None:
+                raise FileExistsError(f"snapshot path has unverified legacy normalization: {path}")
+            if existing.normalized_hash != normalized_hash:
+                raise FileExistsError(f"snapshot path contains different normalized evidence: {path}")
+            return CachedSnapshot(path, payload_hash, normalized_hash, False)
         _publish_create_once(path, _canonical_bytes(envelope) + b"\n")
-        return CachedSnapshot(path, payload_hash, True)
+        return CachedSnapshot(path, payload_hash, normalized_hash, True)
 
     def read(self, source: str, game_date: date, game_id: str, kind: str) -> RawEnvelope:
         path = self.path_for(source, game_date, game_id, kind)
         raw = _read_bounded_json(path, MAX_SNAPSHOT_BYTES)
-        required = {"endpoint", "request_params", "fetched_at", "http_metadata", "payload_hash", "payload", "normalized"}
-        if type(raw) is not dict or set(raw) != required:
+        legacy_fields = {"endpoint", "request_params", "fetched_at", "http_metadata", "payload_hash", "payload", "normalized"}
+        verified_fields = legacy_fields | {"normalized_hash"}
+        if type(raw) is not dict or set(raw) not in (legacy_fields, verified_fields):
             raise SourceCacheError(f"source snapshot has invalid envelope fields: {path}")
         if not _SHA256.fullmatch(raw["payload_hash"] if type(raw["payload_hash"]) is str else ""):
             raise SourceCacheError(f"source snapshot has invalid payload hash: {path}")
@@ -372,14 +401,25 @@ class SourceSnapshotCache:
             raise SourceCacheError(str(error)) from error
         if type(raw["normalized"]) is not list or len(raw["normalized"]) > MAX_ROWS:
             raise SourceCacheError("source snapshot normalized rows are invalid")
+        quality_flags: tuple[str, ...] = ()
+        normalized_hash = raw.get("normalized_hash")
+        if normalized_hash is None:
+            quality_flags = ("legacy_normalized_hash_missing",)
+        else:
+            if not _SHA256.fullmatch(normalized_hash if type(normalized_hash) is str else ""):
+                raise SourceCacheError(f"source snapshot has invalid normalized hash: {path}")
+            if canonical_json_hash(raw["normalized"]) != normalized_hash:
+                raise SourceCacheError(f"source snapshot normalized hash mismatch: {path}")
         return RawEnvelope(
             endpoint=_text(raw["endpoint"], "endpoint"),
             request_params=_freeze_json(raw["request_params"]),
             fetched_at=fetched_at,
             http_metadata=_freeze_json(raw["http_metadata"]),
             payload_hash=raw["payload_hash"],
+            normalized_hash=normalized_hash,
             payload=_freeze_json(raw["payload"]),
             normalized=tuple(_freeze_json(row) for row in raw["normalized"]),
+            quality_flags=quality_flags,
         )
 
 
@@ -588,7 +628,52 @@ def normalize_lineup(payload: Any, game: ScheduleRecord) -> tuple[LineupPlayer, 
     if type(result_data) is dict and "lineUpData" in result_data:
         if result_data["lineUpData"] is None:
             return ()
-        raise SourceValidationError("unsupported non-null result.lineUpData contract")
+        lineup_data = _mapping(result_data["lineUpData"], "result.lineUpData")
+        sides = (
+            ("awayTeamLineUp", game.away_team_id),
+            ("homeTeamLineUp", game.home_team_id),
+        )
+        result: list[LineupPlayer] = []
+        seen_players: set[str] = set()
+        for side_name, team in sides:
+            side = _mapping(lineup_data.get(side_name), f"result.lineUpData.{side_name}")
+            rows = side.get("fullLineUp")
+            if type(rows) is not list or len(rows) != 10:
+                raise SourceValidationError(f"{side_name}.fullLineUp must contain one starter and nine batters")
+            batting_orders: set[int] = set()
+            starter_count = 0
+            for raw in rows:
+                row = _mapping(raw, "lineup player")
+                source_id = _safe_external_id(row.get("playerCode"), "lineup player ID")
+                if source_id in seen_players:
+                    raise SourceValidationError("duplicate lineup player ID")
+                position = _text(row.get("positionName"), "lineup position")
+                is_pitcher = position == "선발투수"
+                order = row.get("batorder")
+                if is_pitcher:
+                    if order is not None:
+                        raise SourceValidationError("starting pitcher cannot have a batting order")
+                    starter_count += 1
+                else:
+                    if type(order) is not int or not 1 <= order <= 9:
+                        raise SourceValidationError("batting order must be an integer from 1 to 9")
+                    if order in batting_orders:
+                        raise SourceValidationError("duplicate batting order")
+                    batting_orders.add(order)
+                result.append(LineupPlayer(
+                    game.game_id,
+                    source_id,
+                    _text(row.get("playerName"), "player name"),
+                    team,
+                    order,
+                    _lineup_hand(row.get("hitType"), pitcher=is_pitcher),
+                    position,
+                    True,
+                ))
+                seen_players.add(source_id)
+            if starter_count != 1 or batting_orders != set(range(1, 10)):
+                raise SourceValidationError(f"{side_name} must contain one starter and batting slots 1 through 9")
+        return tuple(result)
     rows = _nested_list(payload, "result", "lineups")
     result = []
     seen: set[str] = set()
@@ -747,9 +832,8 @@ def normalize_relay_pitch_events(payload: Any) -> tuple[PitchEvent, ...]:
     if current_rows is not None:
         result = []
         identity_counts: dict[str, int] = defaultdict(int)
-        result_names = {"스트라이크": "strike", "볼": "ball", "헛스윙": "swinging_strike", "파울": "foul", "타격": "in_play"}
-        for source_game_id, relay, option in current_rows:
-            if not any(key in option for key in ("pitchResult", "stuff", "speed", "ptsPitchId")):
+        for index, (source_game_id, relay, option) in enumerate(current_rows):
+            if option.get("type") != 1 and not any(key in option for key in ("pitchResult", "speed", "ptsPitchId")):
                 continue
             inning = _positive_int(relay.get("inn"), "inning", maximum=30)
             half = _current_half(relay.get("homeOrAway"))
@@ -769,7 +853,14 @@ def normalize_relay_pitch_events(payload: Any) -> tuple[PitchEvent, ...]:
                 pitch_type = _text(pitch_type, "pitch type") if pitch_type.strip() else None
             result_value = option.get("pitchResult")
             raw_result = _text(result_value, "pitch result") if result_value is not None else "unknown"
-            normalized_result = result_names.get(raw_result, raw_result.casefold())
+            pitch_call = _PITCH_RESULT_CODES.get(raw_result.upper(), _PITCH_RESULT_CODES.get(raw_result, "unknown"))
+            terminal_result = _following_plate_result(current_rows, index, state.get("batter"))
+            if terminal_result is not None:
+                normalized_result = terminal_result if pitch_call != "unknown" else "unknown_terminal"
+            elif pitch_call == "in_play":
+                normalized_result = "in_play_unresolved"
+            else:
+                normalized_result = pitch_call
             timestamp_value = option.get("ptsPitchId")
             pitch_timestamp = _pitch_id_timestamp(timestamp_value) if timestamp_value is not None else None
             result.append(PitchEvent(
@@ -784,6 +875,7 @@ def normalize_relay_pitch_events(payload: Any) -> tuple[PitchEvent, ...]:
                 velocity,
                 _velocity_band(velocity) if velocity is not None else None,
                 normalized_result,
+                raw_result,
                 pitch_timestamp,
             ))
         return tuple(result)
@@ -811,6 +903,7 @@ def normalize_relay_pitch_events(payload: Any) -> tuple[PitchEvent, ...]:
         outs = row.get("outs")
         if outs is not None and (type(outs) is not int or not 0 <= outs <= 2):
             raise SourceValidationError("pitch event outs must be 0, 1, or 2")
+        raw_result = _text(row.get("result"), "pitch result")
         result.append(PitchEvent(
             event_id,
             _safe_external_id(row.get("gameId"), "source game ID"),
@@ -822,7 +915,8 @@ def normalize_relay_pitch_events(payload: Any) -> tuple[PitchEvent, ...]:
             pitch_type,
             velocity,
             band,
-            _text(row.get("result"), "pitch result").lower(),
+            raw_result.lower(),
+            raw_result,
             _parse_timestamp(row.get("timestamp"), require_kst=True),
         ))
         seen.add(event_id)
@@ -835,7 +929,9 @@ def reconstruct_historical_responses(events: Iterable[PitchEvent], batter_id: st
     event_rows = tuple(events)
     if any(type(event) is not PitchEvent for event in event_rows):
         raise SourceValidationError("historical reconstruction requires PitchEvent rows")
-    terminal = tuple(event for event in event_rows if event.batter_id == batter_id and event.result in _FINAL_RESULTS)
+    batter_events = tuple(event for event in event_rows if event.batter_id == batter_id)
+    unknown_prior = tuple(event for event in batter_events if event.result in _UNKNOWN_RELAY_RESULTS and (event.event_at is None or event.event_at < target))
+    terminal = tuple(event for event in batter_events if event.result in _AT_BAT_RESULTS)
     if any(event.event_at is None for event in terminal):
         hashes = tuple(sorted(canonical_json_hash(event.canonical_data()) for event in terminal))
         known_times = sorted(event.event_at for event in terminal if event.event_at is not None)
@@ -844,6 +940,9 @@ def reconstruct_historical_responses(events: Iterable[PitchEvent], batter_id: st
     relevant = sorted((event for event in terminal if event.event_at is not None and event.event_at < target), key=lambda item: (item.event_at, item.source_game_id, item.source_event_id))
     coverage = ReconstructionCoverage(len(relevant), relevant[0].event_at if relevant else None, relevant[-1].event_at if relevant else None, target)
     hashes = tuple(sorted(canonical_json_hash(event.canonical_data()) for event in relevant))
+    if unknown_prior:
+        unknown_hashes = tuple(canonical_json_hash(event.canonical_data()) for event in unknown_prior)
+        return HistoricalResponseReconstruction(False, batter_id, (), (), coverage, tuple(sorted((*hashes, *unknown_hashes))), "relay_result_unknown")
     if not relevant:
         return HistoricalResponseReconstruction(False, batter_id, (), (), coverage, (), "no_prior_relay_pitch_events")
     if any(event.pitch_type is None or event.velocity is None for event in relevant):
@@ -873,7 +972,16 @@ class LocalCacheAdapter:
         ("timestamp",),
     )
 
-    def inspect_file(self, path: str | os.PathLike[str], *, target_first_pitch: datetime, source_kind: str, priority: int, naive_timezone: ZoneInfo | None = None) -> SourceEvidence:
+    def inspect_file(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        target_first_pitch: datetime,
+        source_kind: str,
+        priority: int,
+        naive_timezone: ZoneInfo | None = None,
+        game: ScheduleRecord | None = None,
+    ) -> SourceEvidence:
         source_path = Path(path)
         data_bytes = _read_bounded_bytes(source_path, MAX_LOCAL_FILE_BYTES)
         raw_hash = "sha256:" + hashlib.sha256(data_bytes).hexdigest()
@@ -881,11 +989,18 @@ class LocalCacheAdapter:
             payload = json.loads(data_bytes.decode("utf-8"), object_pairs_hook=_unique_object)
         except (UnicodeDecodeError, json.JSONDecodeError, SourceValidationError) as error:
             raise SourceValidationError(f"local cache file is not valid JSON: {source_path}: {error}") from error
-        normalized_hash = canonical_json_hash(payload)
+        scoped_payload = payload
+        scope_flag = None
+        if game is not None:
+            scoped_payload, scope_flag = _candidate_local_payload(payload, source_kind, game)
+        normalized_hash = canonical_json_hash(scoped_payload)
         timestamp_value = _first_nested(payload, self.TIMESTAMP_PATHS)
         flags: list[str] = []
         embedded = None
         available = True
+        if scope_flag is not None:
+            available = False
+            flags.append(scope_flag)
         if timestamp_value is None:
             available = False
             flags.append("timestamp_missing")
@@ -917,6 +1032,120 @@ def merge_source_evidence(evidence: Iterable[SourceEvidence]) -> MergedSourceEvi
         flags.add("source_disagreement")
     selected = next((row for row in ordered if row.available), ordered[0])
     return MergedSourceEvidence(selected, ordered, tuple(sorted(flags)))
+
+
+def _candidate_local_payload(payload: Any, source_kind: str, game: ScheduleRecord) -> tuple[Any, str | None]:
+    if type(payload) is not dict:
+        return {"game_id": game.game_id}, "candidate_scope_unproven"
+
+    if source_kind == "market":
+        games = payload.get("games")
+        if type(games) is dict:
+            for raw in games.values():
+                if type(raw) is dict and _mapping_matches_game(raw, game):
+                    return {"away_team_id": game.away_team_id, "home_team_id": game.home_team_id, "game": raw}, None
+            return {"game_id": game.game_id}, "candidate_not_present"
+
+    matched_game = _matched_game_mapping(payload, game)
+    if source_kind == "lineup":
+        teams = payload.get("teams")
+        if type(teams) is dict:
+            selected = _selected_team_mapping(teams, game)
+            if selected is None:
+                return {"game_id": game.game_id}, "candidate_not_present"
+            urls = [row.get("source_url") for row in selected.values() if type(row) is dict]
+            if len(urls) == 2 and all(type(url) is str and game.source_game_id in url for url in urls):
+                return {"game_id": game.game_id, "teams": selected}, None
+            if matched_game is None:
+                return {"game_id": game.game_id, "teams": selected}, "candidate_scope_unproven"
+            return {"game": matched_game, "teams": selected}, None
+        lineups = payload.get("lineups")
+        if type(lineups) is dict and matched_game is not None:
+            selected = _selected_team_mapping(lineups, game)
+            if selected is not None:
+                return {"game": matched_game, "lineups": selected}, None
+
+    if source_kind == "batting_cycle":
+        teams = payload.get("teams") if type(payload.get("teams")) is dict else payload
+        selected = _selected_team_mapping(teams, game)
+        if selected is not None:
+            return {"away_team_id": game.away_team_id, "home_team_id": game.home_team_id, "teams": selected}, None
+        return {"game_id": game.game_id}, "candidate_not_present"
+
+    if source_kind == "visual_baseball":
+        metadata = payload.get("metadata")
+        if type(metadata) is dict and _mapping_matches_game(metadata, game, allow_game_key=True):
+            return {"game_id": game.game_id, "metadata": metadata, "payload": payload.get("payload")}, None
+        return {"game_id": game.game_id}, "candidate_scope_unproven"
+
+    if source_kind == "box_score":
+        for key in (game.source_game_id, game.game_id):
+            if key in payload:
+                return {"game_id": game.game_id, "record": payload[key]}, None
+        if matched_game is not None:
+            return {"game": matched_game}, None
+        return {"game_id": game.game_id}, "candidate_not_present"
+
+    if matched_game is not None:
+        return {"game": matched_game}, None
+    return {"game_id": game.game_id}, "candidate_scope_unproven"
+
+
+def _matched_game_mapping(payload: Mapping[str, Any], game: ScheduleRecord) -> Mapping[str, Any] | None:
+    game_meta = payload.get("game_meta")
+    if type(game_meta) is dict:
+        for key, raw in game_meta.items():
+            if type(raw) is dict and (key in {game.game_id, game.source_game_id} or _mapping_matches_game(raw, game)):
+                return raw
+    games = payload.get("games")
+    candidates = games.values() if type(games) is dict else games if type(games) is list else ()
+    for raw in candidates:
+        if type(raw) is dict and _mapping_matches_game(raw, game):
+            return raw
+    if _mapping_matches_game(payload, game):
+        return payload
+    return None
+
+
+def _mapping_matches_game(value: Mapping[str, Any], game: ScheduleRecord, *, allow_game_key: bool = False) -> bool:
+    for key in ("game_id", "gameId", "source_game_id", "sourceGameId"):
+        if value.get(key) in {game.game_id, game.source_game_id}:
+            return True
+    away = _optional_team(value.get("away", value.get("awayTeam", value.get("awayTeamCode"))))
+    home = _optional_team(value.get("home", value.get("homeTeam", value.get("homeTeamCode"))))
+    if (away, home) == (game.away_team_id, game.home_team_id):
+        return True
+    if allow_game_key and type(value.get("game_key")) is str:
+        parts = [part.strip() for part in re.split(r"\s*(?:@|:|\bvs\.?\b)\s*", value["game_key"], flags=re.IGNORECASE) if part.strip()]
+        if len(parts) == 2:
+            first, second = _optional_team(parts[0]), _optional_team(parts[1])
+            return (first, second) in {
+                (game.away_team_id, game.home_team_id),
+                (game.home_team_id, game.away_team_id),
+            }
+    return False
+
+
+def _optional_team(value: Any) -> str | None:
+    if value is None:
+        return None
+    try:
+        return _team(value)
+    except SourceValidationError:
+        return None
+
+
+def _selected_team_mapping(teams: Mapping[str, Any], game: ScheduleRecord) -> dict[str, Any] | None:
+    selected: dict[str, Any] = {}
+    for key, value in teams.items():
+        team = _optional_team(key)
+        if team in {game.away_team_id, game.home_team_id}:
+            if team in selected:
+                return None
+            selected[team] = value
+    if set(selected) != {game.away_team_id, game.home_team_id}:
+        return None
+    return {team: selected[team] for team in (game.away_team_id, game.home_team_id)}
 
 
 def inventory_session(
@@ -972,14 +1201,14 @@ def inventory_session(
                 timestamp = _parse_timestamp(timestamp_raw, require_kst=False).astimezone(KST)
             except SourceValidationError:
                 continue
-            first = timestamp if first is None or timestamp < first else first
-            last = timestamp if last is None or timestamp > last else last
             message = _session_message(record)
             if message is None:
                 continue
             record_type, role, text = message
             if role not in {"user", "assistant"}:
                 continue
+            first = timestamp if first is None or timestamp < first else first
+            last = timestamp if last is None or timestamp > last else last
             for game_id, term_groups in normalized_terms.items():
                 if not any(all(term in text for term in group) for group in term_groups):
                     continue
@@ -991,7 +1220,7 @@ def inventory_session(
                 if sum(map(len, locations.values())) > MAX_SESSION_MESSAGES:
                     raise SourceValidationError("session candidate message count exceeds maximum")
     if first is None or last is None:
-        raise SourceValidationError("session contains no parseable timestamps")
+        raise SourceValidationError("session contains no accepted user/assistant message timestamps")
     window_start = datetime.combine(start, time.min, tzinfo=KST)
     window_end = datetime.combine(end + timedelta(days=1), time.min, tzinfo=KST)
     frozen_locations = MappingProxyType({game_id: tuple(sorted(rows.values(), key=lambda item: (item.timestamp, item.line_number))) for game_id, rows in sorted(locations.items())})
@@ -1053,63 +1282,85 @@ class SourcePreflight:
                 continue
             games.extend(_schedule_from_envelope(self.source_cache.read("naver", day, "_daily", "schedule")))
         games = sorted({game.game_id: game for game in games}.values(), key=lambda item: (item.first_pitch, item.game_id))
-        if not games:
+        audit_games = tuple(game for game in games if game.official_status == "final")
+        if not audit_games:
             global_flags.append("no_candidate_games")
-        terms = {game.game_id: _game_message_terms(game) for game in games}
+        terms = {game.game_id: _game_message_terms(game) for game in audit_games}
         session = inventory_session(session_path, start=start, end=end, candidate_terms=terms)
         if not session.audit_window_covered:
             global_flags.append("session_window_incomplete")
         exclusions = read_approved_exclusions(approved_exclusions_path, set(terms))
         rows = []
         for game in games:
+            audit_candidate = game.official_status == "final"
             source_status = {kind: False for kind in self.SOURCE_KINDS}
             local_evidence = {
                 kind: self._local_evidence(game, kind)
                 for kind in (*self.OPTIONAL_KINDS, "box_score")
             }
-            source_status["schedule"] = True
-            messages = tuple(location for location in session.candidate_messages[game.game_id] if location.timestamp < game.first_pitch)
+            snapshot_evidence = {
+                kind: self._snapshot_evidence(game, kind)
+                for kind in ("schedule", "lineup", "box_score", "play_by_play")
+            }
+            merged_by_kind: dict[str, MergedSourceEvidence] = {}
+            evidence_contract: dict[str, Any] = {}
+            for kind in self.SOURCE_KINDS:
+                evidence_rows = tuple((*snapshot_evidence.get(kind, ()), *local_evidence.get(kind, ())))
+                if evidence_rows:
+                    merged = merge_source_evidence(evidence_rows)
+                    merged_by_kind[kind] = merged
+                    evidence_contract[kind] = {
+                        "selected": _jsonable(merged.selected),
+                        "evidence": [_jsonable(item) for item in merged.evidence],
+                        "flags": list(merged.flags),
+                    }
+                else:
+                    evidence_contract[kind] = {"selected": None, "evidence": [], "flags": []}
+
+            source_status["schedule"] = any(item.available for item in snapshot_evidence["schedule"])
+            messages = tuple(location for location in session.candidate_messages.get(game.game_id, ()) if location.timestamp < game.first_pitch)
             source_status["session"] = bool(messages)
-            source_status["lineup"] = self._source_snapshot_pregame(game, "lineup") or any(item.available for item in local_evidence["lineup"])
+            source_status["lineup"] = bool(merged_by_kind.get("lineup") and merged_by_kind["lineup"].selected.available)
             for kind in ("visual_baseball", "batting_cycle", "bullpen", "defense_catcher", "park_weather", "market"):
-                source_status[kind] = any(item.available for item in local_evidence[kind])
-            source_status["box_score"] = self.source_cache.exists("naver", game.game_date, game.game_id, "record")
-            source_status["play_by_play"] = self.source_cache.exists("naver", game.game_date, game.game_id, "relay")
+                source_status[kind] = bool(merged_by_kind.get(kind) and merged_by_kind[kind].selected.available)
+            source_status["box_score"] = audit_candidate and any(item.available for item in snapshot_evidence["box_score"])
+            source_status["play_by_play"] = audit_candidate and any(item.available for item in snapshot_evidence["play_by_play"])
             missing_required = []
-            if not source_status["schedule"]:
-                missing_required.append("schedule")
-            if not (source_status["box_score"] or source_status["play_by_play"]):
-                missing_required.append("official_postgame")
-            if not source_status["session"]:
-                missing_required.append("timestamped_pregame_claim")
+            if audit_candidate:
+                if not source_status["schedule"]:
+                    missing_required.append("schedule")
+                if not (source_status["box_score"] or source_status["play_by_play"]):
+                    missing_required.append("official_postgame")
+                if not source_status["session"]:
+                    missing_required.append("timestamped_pregame_claim")
             missing_optional = sorted(kind for kind in self.OPTIONAL_KINDS if not source_status[kind])
             flags = [f"optional_source_missing:{kind}" for kind in missing_optional]
             flags.extend(
-                f"{kind}:{flag}"
-                for kind, evidence_rows in local_evidence.items()
-                for evidence in evidence_rows
-                for flag in evidence.flags
+                f"{kind}:{flag}" for kind, merged in merged_by_kind.items() for flag in merged.flags
             )
-            if session.candidate_messages[game.game_id] and not messages:
+            if not audit_candidate:
+                flags.append(f"non_audit_candidate:{game.official_status}")
+            if session.candidate_messages.get(game.game_id) and not messages:
                 flags.append("candidate_message_not_pregame")
-            excluded = game.game_id in exclusions
+            excluded = audit_candidate and game.game_id in exclusions
             rows.append({
                 "game_id": game.game_id,
                 "source_game_id": game.source_game_id,
                 "first_pitch": game.first_pitch.isoformat(),
+                "official_status": game.official_status,
+                "audit_candidate": audit_candidate,
+                "candidate_classification": "final" if audit_candidate else f"non_final:{game.official_status}",
                 "sources": source_status,
-                "source_evidence": {
-                    kind: [_jsonable(evidence) for evidence in evidence_rows]
-                    for kind, evidence_rows in sorted(local_evidence.items())
-                },
+                "source_evidence": evidence_contract,
                 "missing_required": missing_required,
                 "missing_optional": missing_optional,
                 "data_quality_flags": sorted(flags),
                 "pregame_message_locations": [_jsonable(location) for location in messages],
                 "approved_exclusion": excluded,
-                "ready": not missing_required or excluded,
+                "ready": not audit_candidate or not missing_required or excluded,
             })
-        ready = bool(rows) and not global_flags and all(row["ready"] for row in rows)
+        candidate_rows = [row for row in rows if row["audit_candidate"]]
+        ready = bool(candidate_rows) and not global_flags and all(row["ready"] for row in candidate_rows)
         # Reviewed game exclusions do not waive a globally incomplete/partial session.
         if global_flags:
             ready = False
@@ -1117,7 +1368,7 @@ class SourcePreflight:
             "schema_version": 1,
             "audit_window": {"start": start.isoformat(), "end": end.isoformat()},
             "ready": ready,
-            "candidate_game_count": len(rows),
+            "candidate_game_count": len(candidate_rows),
             "excluded_game_count": sum(bool(row["approved_exclusion"]) for row in rows),
             "session": {
                 "first_timestamp": session.first_timestamp.isoformat(),
@@ -1130,10 +1381,40 @@ class SourcePreflight:
             "games": rows,
         }
 
-    def _source_snapshot_pregame(self, game: ScheduleRecord, kind: str) -> bool:
-        if not self.source_cache.exists("naver", game.game_date, game.game_id, kind):
-            return False
-        return self.source_cache.read("naver", game.game_date, game.game_id, kind).fetched_at < game.first_pitch
+    def _snapshot_evidence(self, game: ScheduleRecord, kind: str) -> tuple[SourceEvidence, ...]:
+        snapshot_kind = {"schedule": "schedule", "lineup": "lineup", "box_score": "record", "play_by_play": "relay"}[kind]
+        game_id = "_daily" if kind == "schedule" else game.game_id
+        if not self.source_cache.exists("naver", game.game_date, game_id, snapshot_kind):
+            return ()
+        envelope = self.source_cache.read("naver", game.game_date, game_id, snapshot_kind)
+        flags = list(envelope.quality_flags)
+        available = envelope.normalized_hash is not None
+        normalized: Any = envelope.normalized
+        if kind == "schedule":
+            normalized = _jsonable(game)
+        elif kind == "lineup":
+            if not _lineup_snapshot_exact(envelope, game):
+                available = False
+                flags.append("normalized_evidence_incomplete")
+            if envelope.fetched_at >= game.first_pitch:
+                available = False
+                flags.append("timestamp_not_pregame")
+        elif kind == "box_score" and not _record_snapshot_complete(envelope, game):
+            available = False
+            flags.append("normalized_evidence_incomplete")
+        elif kind == "play_by_play" and not _relay_snapshot_complete(envelope, game):
+            available = False
+            flags.append("normalized_evidence_incomplete")
+        return (SourceEvidence(
+            kind,
+            envelope.payload_hash,
+            canonical_json_hash(normalized),
+            self.source_cache.path_for("naver", game.game_date, game_id, snapshot_kind),
+            envelope.fetched_at,
+            NAVER_SOURCE_PRIORITY[kind],
+            available,
+            tuple(sorted(set(flags))),
+        ),)
 
     def _local_evidence(self, game: ScheduleRecord, kind: str) -> tuple[SourceEvidence, ...]:
         candidates: list[tuple[Path, ZoneInfo | None]] = []
@@ -1169,10 +1450,82 @@ class SourcePreflight:
                 continue
             seen_paths.add(path)
             try:
-                evidence_rows.append(self.local.inspect_file(path, target_first_pitch=game.first_pitch, source_kind=kind, priority=SOURCE_PRIORITY.get(kind, 0), naive_timezone=naive_zone))
+                evidence_rows.append(self.local.inspect_file(path, target_first_pitch=game.first_pitch, source_kind=kind, priority=SOURCE_PRIORITY.get(kind, 0), naive_timezone=naive_zone, game=game))
             except (OSError, SourceError):
                 continue
         return tuple(sorted(evidence_rows, key=lambda item: (-item.priority, str(item.source_path))))
+
+
+def _lineup_snapshot_exact(envelope: RawEnvelope, game: ScheduleRecord) -> bool:
+    if not envelope.normalized:
+        return False
+    teams: set[str] = set()
+    orders: dict[str, set[int]] = defaultdict(set)
+    starters: dict[str, int] = defaultdict(int)
+    for row in envelope.normalized:
+        if not isinstance(row, Mapping) or row.get("game_id") != game.game_id:
+            return False
+        team = row.get("team_id")
+        if team not in {game.away_team_id, game.home_team_id}:
+            return False
+        teams.add(team)
+        order = row.get("batting_order")
+        if order is None:
+            if row.get("position") != "선발투수" or row.get("starter") is not True:
+                return False
+            starters[team] += 1
+        elif type(order) is int and 1 <= order <= 9:
+            orders[team].add(order)
+        else:
+            return False
+    return teams == {game.away_team_id, game.home_team_id} and all(
+        starters[team] == 1 and orders[team] == set(range(1, 10)) for team in teams
+    )
+
+
+def _record_snapshot_complete(envelope: RawEnvelope, game: ScheduleRecord) -> bool:
+    if len(envelope.normalized) != 1 or not isinstance(envelope.normalized[0], Mapping):
+        return False
+    record = envelope.normalized[0]
+    if record.get("game_id") != game.game_id:
+        return False
+    batting = record.get("team_batting")
+    pitchers = record.get("pitcher_appearances")
+    if not isinstance(batting, Sequence) or isinstance(batting, (str, bytes)) or len(batting) != 2:
+        return False
+    if not isinstance(pitchers, Sequence) or isinstance(pitchers, (str, bytes)) or not pitchers:
+        return False
+    scheduled = {game.away_team_id, game.home_team_id}
+    batting_teams = {row.get("team_id") for row in batting if isinstance(row, Mapping)}
+    if batting_teams != scheduled or len(batting_teams) != len(batting):
+        return False
+    return all(isinstance(row, Mapping) and row.get("team_id") in scheduled and type(row.get("outs")) is int and row["outs"] >= 0 for row in pitchers)
+
+
+def _relay_snapshot_complete(envelope: RawEnvelope, game: ScheduleRecord) -> bool:
+    """Accept an exact-game relay only after a terminal ninth-or-later half-inning."""
+    relay_rows = [row for row in envelope.normalized if isinstance(row, Mapping) and "game_id" in row]
+    if not relay_rows or any(row.get("game_id") != game.game_id for row in relay_rows):
+        return False
+    payload = envelope.payload
+    if not isinstance(payload, Mapping):
+        return False
+    result = payload.get("result")
+    relay = result.get("textRelayData") if isinstance(result, Mapping) else None
+    if not isinstance(relay, Mapping) or relay.get("gameId") != game.source_game_id:
+        return False
+    try:
+        inning = _integer_text(relay.get("inn"), "terminal relay inning", minimum=9, maximum=30)
+        state = relay.get("currentGameState")
+        metric = relay.get("lastValidMetricOption")
+        if not isinstance(state, Mapping) or _integer_text(state.get("out"), "terminal relay outs", minimum=0, maximum=3) != 3:
+            return False
+        if not isinstance(metric, Mapping):
+            return False
+        rates = (metric.get("awayTeamWinRate"), metric.get("homeTeamWinRate"))
+        return inning >= 9 and set(rates) == {0, 100}
+    except SourceValidationError:
+        return False
 
 
 def write_inventory(path: str | os.PathLike[str], report: Mapping[str, Any]) -> None:
@@ -1278,6 +1631,58 @@ def _current_relay_options(payload: Any) -> list[tuple[str, dict[str, Any], dict
     return flattened
 
 
+def _following_plate_result(
+    rows: Sequence[tuple[str, dict[str, Any], dict[str, Any]]],
+    pitch_index: int,
+    batter_id: Any,
+) -> str | None:
+    """Map Naver's post-pitch relay text to the preceding terminal pitch.
+
+    B/T/S/F/H are pitch calls, not batting-average opportunities. Only a
+    subsequent plate-appearance result before the next pitch can make the
+    current pitch an at-bat result.
+    """
+    for _, _, option in rows[pitch_index + 1:]:
+        if any(key in option for key in ("pitchResult", "speed", "ptsPitchId")):
+            return None
+        state = option.get("currentGameState")
+        if type(state) is dict and state.get("batter") not in (None, batter_id):
+            return None
+        if option.get("type") == 8:
+            return None
+        text_value = option.get("text")
+        if type(text_value) is not str:
+            continue
+        text = " ".join(text_value.split())
+        if not text:
+            continue
+        if "볼넷" in text or "고의4구" in text:
+            return "walk"
+        if "몸에 맞" in text:
+            return "hit_by_pitch"
+        if "희생" in text:
+            return "sacrifice"
+        if "타격방해" in text:
+            return "interference"
+        if "홈런" in text:
+            return "home_run"
+        if "3루타" in text:
+            return "triple"
+        if "2루타" in text:
+            return "double"
+        if "안타" in text or "1루타" in text:
+            return "single"
+        if "실책" in text:
+            return "error"
+        if "야수선택" in text:
+            return "fielders_choice"
+        if "삼진" in text:
+            return "strikeout"
+        if any(label in text for label in ("아웃", "병살타", "땅볼", "뜬공", "라인드라이브")):
+            return "out"
+    return None
+
+
 def _baseball_innings_to_outs(value: Any) -> int:
     if type(value) is int:
         return _nonnegative_int(value, "pitcher innings") * 3
@@ -1308,6 +1713,25 @@ def _hand_from_text(value: Any) -> str | None:
     if text.startswith("우"):
         return "R"
     raise SourceValidationError("handedness descriptor is ambiguous")
+
+
+def _lineup_hand(value: Any, *, pitcher: bool) -> str | None:
+    if value is None:
+        return None
+    descriptor = _text(value, "lineup handedness")
+    if pitcher:
+        if descriptor.startswith("좌"):
+            return "L"
+        if descriptor.startswith("우"):
+            return "R"
+    else:
+        if descriptor.endswith("좌타"):
+            return "L"
+        if descriptor.endswith("우타"):
+            return "R"
+        if descriptor.endswith("양타"):
+            return "S"
+    raise SourceValidationError("lineup handedness is ambiguous")
 
 
 def _integer_text(value: Any, label: str, *, minimum: int, maximum: int) -> int:

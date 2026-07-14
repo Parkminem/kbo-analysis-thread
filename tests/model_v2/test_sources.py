@@ -19,6 +19,7 @@ from analysis_tools.model_v2.sources import (
     LocalCacheAdapter,
     NaverHttpClient,
     NaverSourceAdapter,
+    SourceCacheError,
     SourceEvidence,
     SourcePreflight,
     SourceSnapshotCache,
@@ -110,16 +111,36 @@ class NaverNormalizerTest(unittest.TestCase):
     def test_lineup_preserves_source_ids_order_handedness_position_and_starters(self):
         rows = normalize_lineup(fixture("naver_lineup.json"), self.schedule)
 
-        self.assertEqual(rows[0].source_player_id, "fixture-lg-batter-01")
-        self.assertEqual(rows[0].batting_order, 1)
-        self.assertEqual(rows[0].handedness, "L")
-        self.assertEqual((rows[0].position, rows[0].team_id), ("CF", "LG"))
-        self.assertTrue(rows[0].starter)
-        self.assertEqual(rows[1].source_player_id, "fixture-hh-pitcher-01")
-        self.assertEqual(rows[1].handedness, "R")
+        batter = next(row for row in rows if row.source_player_id == "fixture-lg-batter-01")
+        pitcher = next(row for row in rows if row.source_player_id == "fixture-hh-pitcher-01")
+        self.assertEqual(len(rows), 20)
+        self.assertEqual(batter.batting_order, 1)
+        self.assertEqual(batter.handedness, "L")
+        self.assertEqual((batter.position, batter.team_id), ("중견수", "LG"))
+        self.assertTrue(batter.starter)
+        self.assertEqual(pitcher.batting_order, None)
+        self.assertEqual(pitcher.handedness, "R")
+        self.assertEqual(pitcher.position, "선발투수")
+        self.assertTrue(pitcher.starter)
 
     def test_current_lineup_contract_can_explicitly_report_unavailable(self):
         self.assertEqual(normalize_lineup({"result": {"lineUpData": None}}, self.schedule), ())
+
+    def test_current_lineup_rejects_partial_duplicate_and_ambiguous_real_contracts(self):
+        cases = []
+        partial = fixture("naver_lineup.json")
+        partial["result"]["lineUpData"]["awayTeamLineUp"]["fullLineUp"].pop()
+        cases.append(partial)
+        duplicate_order = fixture("naver_lineup.json")
+        duplicate_order["result"]["lineUpData"]["awayTeamLineUp"]["fullLineUp"][2]["batorder"] = 1
+        cases.append(duplicate_order)
+        ambiguous = fixture("naver_lineup.json")
+        ambiguous["result"]["lineUpData"]["homeTeamLineUp"] = ambiguous["result"]["lineUpData"]["awayTeamLineUp"]
+        cases.append(ambiguous)
+
+        for payload in cases:
+            with self.subTest(payload=payload), self.assertRaises(SourceValidationError):
+                normalize_lineup(payload, self.schedule)
 
     def test_preview_is_normalized_instead_of_retaining_unbounded_payload(self):
         preview = normalize_preview(
@@ -182,12 +203,16 @@ class NaverNormalizerTest(unittest.TestCase):
     def test_relay_pitch_events_preserve_reconstruction_fields(self):
         events = normalize_relay_pitch_events(fixture("naver_relay_pitch_events.json"))
 
-        self.assertEqual(events[0].batter_id, "fixture-batter-01")
-        self.assertEqual(events[0].pitcher_id, "fixture-pitcher-01")
-        self.assertEqual(events[0].pitch_type, "forkball")
-        self.assertEqual(events[0].velocity, 132.4)
-        self.assertEqual(events[0].result, "single")
-        self.assertEqual(events[0].event_at.utcoffset(), timedelta(hours=9))
+        terminal = [event for event in events if event.result in {"single", "out", "strikeout", "walk", "double"}]
+        self.assertFalse(any(event.raw_result == "unknown" for event in events))
+        self.assertEqual(events[0].raw_result, "B")
+        self.assertEqual(events[0].result, "ball")
+        self.assertEqual(terminal[0].batter_id, "fixture-batter-01")
+        self.assertEqual(terminal[0].pitcher_id, "fixture-pitcher-01")
+        self.assertEqual(terminal[0].pitch_type, "포크")
+        self.assertEqual(terminal[0].velocity, 133.0)
+        self.assertEqual(terminal[0].result, "single")
+        self.assertEqual(terminal[0].event_at.utcoffset(), timedelta(hours=9))
 
     def test_current_relay_contract_normalizes_state_and_timestamped_pitch_rows(self):
         payload = {"result": {"textRelayData": {
@@ -205,7 +230,7 @@ class NaverNormalizerTest(unittest.TestCase):
         relay = normalize_relay(payload, self.schedule)
         pitches = normalize_relay_pitch_events(payload)
         self.assertEqual((relay[0].inning, relay[0].half, relay[0].outs, relay[0].bases), (3, "top", 2, (False, True, False)))
-        self.assertEqual((pitches[0].pitch_type, pitches[0].velocity, pitches[0].result), ("FAST", 145.0, "strike"))
+        self.assertEqual((pitches[0].pitch_type, pitches[0].velocity, pitches[0].result), ("FAST", 145.0, "called_strike"))
         self.assertEqual(pitches[0].event_at, datetime(2026, 7, 9, 17, 15, tzinfo=KST))
 
     def test_current_relay_blank_pitch_label_is_explicitly_missing(self):
@@ -258,7 +283,9 @@ class NaverNormalizerTest(unittest.TestCase):
             normalize_schedule(bad)
 
         duplicate = fixture("naver_lineup.json")
-        duplicate["result"]["lineups"].append(copy.deepcopy(duplicate["result"]["lineups"][0]))
+        duplicate["result"]["lineUpData"]["awayTeamLineUp"]["fullLineUp"][-1] = copy.deepcopy(
+            duplicate["result"]["lineUpData"]["awayTeamLineUp"]["fullLineUp"][1]
+        )
         with self.assertRaisesRegex(SourceValidationError, "duplicate"):
             normalize_lineup(duplicate, self.schedule)
 
@@ -297,8 +324,11 @@ class SourceSnapshotCacheTest(unittest.TestCase):
             self.assertTrue(first.written)
             self.assertFalse(second.written)
             self.assertEqual(first.payload_hash, canonical_json_hash(payload))
+            self.assertEqual(first.normalized_hash, canonical_json_hash(normalize_schedule(payload)))
             self.assertEqual(second.path.stat().st_mtime_ns, stat.st_mtime_ns)
             envelope = cache.read("naver", date(2026, 7, 9), "_daily", "schedule")
+            self.assertEqual(envelope.normalized_hash, first.normalized_hash)
+            self.assertEqual(envelope.quality_flags, ())
             self.assertEqual(envelope.fetched_at.utcoffset(), timedelta(hours=9))
             self.assertLessEqual(len(envelope.http_metadata), 8)
             with self.assertRaises(TypeError):
@@ -316,13 +346,34 @@ class SourceSnapshotCacheTest(unittest.TestCase):
             with self.assertRaisesRegex(FileExistsError, "different payload"):
                 cache.store(payload={"a": 2}, normalized=(), **common)
 
+    def test_normalized_hash_detects_tampering_conflicts_and_legacy_unverified_envelopes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = SourceSnapshotCache(tmp, clock=lambda: datetime(2026, 7, 9, 17, tzinfo=KST))
+            common = dict(source="naver", game_date=date(2026, 7, 9), game_id="_daily", kind="schedule", endpoint="https://example.test/schedule", params={}, http_metadata={"status": 200})
+            snapshot = cache.store(payload={"stable": True}, normalized=({"value": 1},), **common)
+
+            with self.assertRaisesRegex(FileExistsError, "different normalized"):
+                cache.store(payload={"stable": True}, normalized=({"value": 2},), **common)
+
+            raw = json.loads(snapshot.path.read_text(encoding="utf-8"))
+            raw["normalized"][0]["value"] = 9
+            snapshot.path.write_text(json.dumps(raw), encoding="utf-8")
+            with self.assertRaisesRegex(SourceCacheError, "normalized hash mismatch"):
+                cache.read("naver", date(2026, 7, 9), "_daily", "schedule")
+
+            del raw["normalized_hash"]
+            snapshot.path.write_text(json.dumps(raw), encoding="utf-8")
+            legacy = cache.read("naver", date(2026, 7, 9), "_daily", "schedule")
+            self.assertIsNone(legacy.normalized_hash)
+            self.assertEqual(legacy.quality_flags, ("legacy_normalized_hash_missing",))
+
     def test_source_disagreement_retains_both_hashes_and_uses_priority(self):
-        first = SourceEvidence("naver_record", "sha256:" + "1" * 64, "sha256:" + "a" * 64, Path("record.json"), None, 100, True, ())
-        second = SourceEvidence("visualbaseball", "sha256:" + "2" * 64, "sha256:" + "b" * 64, Path("visual.json"), None, 60, True, ("source_disagreement",))
+        first = SourceEvidence("box_score", "sha256:" + "1" * 64, "sha256:" + "a" * 64, Path("record.json"), None, 100, True, ())
+        second = SourceEvidence("visual_baseball", "sha256:" + "2" * 64, "sha256:" + "b" * 64, Path("visual.json"), None, 60, True, ("source_disagreement",))
 
         merged = merge_source_evidence((second, first))
 
-        self.assertEqual(merged.selected.source_kind, "naver_record")
+        self.assertEqual(merged.selected.source_kind, "box_score")
         self.assertEqual(tuple(item.raw_hash for item in merged.evidence), (first.raw_hash, second.raw_hash))
         self.assertIn("source_disagreement", merged.flags)
 
@@ -396,16 +447,28 @@ class HistoricalReconstructionTest(unittest.TestCase):
         second = reconstruct_historical_responses(tuple(reversed(events)), "fixture-batter-01", target)
 
         self.assertTrue(first.available)
-        self.assertEqual([(x.label, x.opportunities, x.avg) for x in first.pitch_responses], [("forkball", 2, 0.5), ("sweeper", 1, 1.0)])
-        self.assertEqual([(x.label, x.opportunities, x.avg) for x in first.velocity_responses], [("130-139", 2, 0.5), ("140-149", 1, 1.0)])
+        self.assertEqual([(x.label, x.opportunities, x.avg) for x in first.pitch_responses], [("스위퍼", 1, 0.0), ("포크", 2, 0.5)])
+        self.assertEqual([(x.label, x.opportunities, x.avg) for x in first.velocity_responses], [("130-139", 2, 0.5), ("140-149", 1, 0.0)])
         self.assertEqual(first.coverage.event_count, 3)
-        self.assertTrue(all(event.event_at < target for event in events[:3]))
+        self.assertGreater(len(events), first.coverage.event_count)
         self.assertEqual(first.source_event_hashes, second.source_event_hashes)
-        self.assertNotIn(canonical_json_hash(events[3].canonical_data()), first.source_event_hashes)
+        at_target = next(event for event in events if event.event_at == target)
+        self.assertNotIn(canonical_json_hash(at_target.canonical_data()), first.source_event_hashes)
+
+    def test_unknown_terminal_naver_result_makes_reconstruction_unavailable(self):
+        payload = fixture("naver_relay_pitch_events.json")
+        payload["result"]["textRelayData"]["textRelays"][0]["textOptions"][6]["pitchResult"] = "X"
+        events = normalize_relay_pitch_events(payload)
+
+        result = reconstruct_historical_responses(events, "fixture-batter-01", datetime(2025, 5, 4, 18, 30, tzinfo=KST))
+
+        self.assertFalse(result.available)
+        self.assertEqual(result.unavailable_reason, "relay_result_unknown")
 
     def test_missing_required_relay_pitch_metadata_is_unavailable(self):
         events = list(normalize_relay_pitch_events(fixture("naver_relay_pitch_events.json")))
-        events[0] = replace(events[0], velocity=None)
+        terminal_index = next(index for index, event in enumerate(events) if event.result in {"single", "out", "strikeout"})
+        events[terminal_index] = replace(events[terminal_index], velocity=None)
 
         result = reconstruct_historical_responses(events, "fixture-batter-01", datetime(2025, 5, 4, 18, 30, tzinfo=KST))
 
@@ -457,12 +520,31 @@ class LocalCacheAdapterTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "visual.json"
             path.write_text(json.dumps({"metadata": {"fetched_at": "2026-07-09T17:00:00+09:00"}, "payload": {"a": 1}}), encoding="utf-8")
-            evidence = LocalCacheAdapter().inspect_file(path, target_first_pitch=datetime(2026, 7, 9, 18, 30, tzinfo=KST), source_kind="visualbaseball", priority=60)
+            evidence = LocalCacheAdapter().inspect_file(path, target_first_pitch=datetime(2026, 7, 9, 18, 30, tzinfo=KST), source_kind="visual_baseball", priority=60)
 
             self.assertRegex(evidence.raw_hash, r"^sha256:[0-9a-f]{64}$")
             self.assertRegex(evidence.normalized_hash, r"^sha256:[0-9a-f]{64}$")
             self.assertEqual(evidence.source_path, path)
             self.assertEqual(evidence.priority, 60)
+
+    def test_daily_local_file_is_hashed_and_available_only_for_exact_candidate_membership(self):
+        first = normalize_schedule(fixture("naver_schedule.json"))[0]
+        second = replace(first, game_id="20260709-NC-KT", source_game_id="fixture-game-20260709-nc-kt", away_team_id="NC", home_team_id="KT")
+        payload = {
+            "metadata": {"fetched_at": "2026-07-09T17:40:00+09:00"},
+            "games": {"HH:LG": {"away": "LG", "home": "HH", "moneyline": {"away": 2.1, "home": 1.7}}},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "2026-07-09.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            adapter = LocalCacheAdapter()
+            matching = adapter.inspect_file(path, target_first_pitch=first.first_pitch, source_kind="market", priority=40, game=first)
+            absent = adapter.inspect_file(path, target_first_pitch=second.first_pitch, source_kind="market", priority=40, game=second)
+
+        self.assertTrue(matching.available)
+        self.assertFalse(absent.available)
+        self.assertIn("candidate_not_present", absent.flags)
+        self.assertEqual(matching.normalized_hash, canonical_json_hash({"away_team_id": "LG", "home_team_id": "HH", "game": payload["games"]["HH:LG"]}))
 
 
 class SessionInventoryTest(unittest.TestCase):
@@ -508,8 +590,66 @@ class SessionInventoryTest(unittest.TestCase):
             self.assertEqual(len(result.candidate_messages["20260709-LG-HH"]), 1)
             self.assertEqual(result.candidate_messages["20260709-LG-HH"][0].line_number, 3)
 
+    def test_irrelevant_timestamped_noise_cannot_establish_session_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            rows = [
+                {"timestamp": "2026-06-18T20:00:00+09:00", "type": "tool_result", "payload": {"encrypted": True}},
+                {"timestamp": "2026-06-19T12:00:00+09:00", "type": "message", "role": "user", "content": "middle"},
+                {"timestamp": "2026-07-10T03:00:00+09:00", "type": "encrypted_content", "payload": "opaque"},
+            ]
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            result = inventory_session(path, start=date(2026, 6, 19), end=date(2026, 7, 9), candidate_terms={})
+
+            self.assertFalse(result.audit_window_covered)
+            self.assertEqual(result.first_timestamp, datetime(2026, 6, 19, 12, tzinfo=KST))
+            self.assertEqual(result.last_timestamp, datetime(2026, 6, 19, 12, tzinfo=KST))
+
+            rows.extend([
+                {"timestamp": "2026-06-18T23:59:00+09:00", "type": "message", "role": "assistant", "content": "real start"},
+                {"timestamp": "2026-07-10T00:01:00+09:00", "type": "message", "role": "assistant", "content": "real end"},
+            ])
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            self.assertTrue(inventory_session(path, start=date(2026, 6, 19), end=date(2026, 7, 9), candidate_terms={}).audit_window_covered)
+
 
 class ApprovedExclusionsAndPreflightTest(unittest.TestCase):
+    @staticmethod
+    def _second_game(first):
+        return replace(first, game_id="20260709-NC-KT", source_game_id="fixture-game-20260709-nc-kt", away_team_id="NC", home_team_id="KT")
+
+    @staticmethod
+    def _record_payload(game):
+        payload = fixture("naver_record.json")
+        for row in payload["result"]["teamBatting"]:
+            row["teamCode"] = game.away_team_id if row["teamCode"] == "LG" else game.home_team_id
+        for index, row in enumerate(payload["result"]["pitchers"]):
+            row["teamCode"] = game.away_team_id if row["teamCode"] == "LG" else game.home_team_id
+            row["pCode"] = f"{game.source_game_id}-pitcher-{index}"
+        return payload
+
+    def _cache_games(self, root, games, *, records=True, clock_hour=17):
+        cache = SourceSnapshotCache(root, clock=lambda: datetime(2026, 7, 9, clock_hour, tzinfo=KST))
+        cache.store(source="naver", game_date=date(2026, 7, 9), game_id="_daily", kind="schedule", endpoint="https://example.test/schedule", params={}, payload={"result": {"games": []}}, http_metadata={"status": 200}, normalized=games)
+        if records:
+            for game in games:
+                payload = self._record_payload(game)
+                cache.store(source="naver", game_date=game.game_date, game_id=game.game_id, kind="record", endpoint="https://example.test/record", params={}, payload=payload, http_metadata={"status": 200}, normalized=(normalize_record(payload, game),))
+        return cache
+
+    @staticmethod
+    def _write_session(path, games):
+        rows = [
+            {"timestamp": "2026-07-08T23:59:00+09:00", "type": "message", "role": "assistant", "content": "start"},
+            *({"timestamp": "2026-07-09T17:00:00+09:00", "type": "message", "role": "user", "content": game.game_id} for game in games),
+            {"timestamp": "2026-07-10T00:01:00+09:00", "type": "message", "role": "assistant", "content": "end"},
+        ]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    @staticmethod
+    def _write_empty_exclusions(path):
+        path.write_text(json.dumps({"schema_version": 1, "reviewed_exclusions": []}), encoding="utf-8")
+
     def _cache_complete_game(self, root, *, include_record=True, include_relay=False):
         cache = SourceSnapshotCache(root, clock=lambda: datetime(2026, 7, 9, 22, tzinfo=KST))
         schedule_payload = fixture("naver_schedule.json")
@@ -606,10 +746,105 @@ class ApprovedExclusionsAndPreflightTest(unittest.TestCase):
             self.assertIn("market:timestamp_missing", game["data_quality_flags"])
             self.assertIn("lineup:timestamp_not_pregame", game["data_quality_flags"])
             self.assertIn("box_score:timestamp_missing", game["data_quality_flags"])
-            self.assertRegex(game["source_evidence"]["market"][0]["raw_hash"], r"^sha256:[0-9a-f]{64}$")
-            self.assertRegex(game["source_evidence"]["lineup"][0]["normalized_hash"], r"^sha256:[0-9a-f]{64}$")
-            self.assertEqual(game["source_evidence"]["lineup"][0]["embedded_timestamp"], "2026-07-09T19:25:26+09:00")
-            self.assertRegex(game["source_evidence"]["box_score"][0]["raw_hash"], r"^sha256:[0-9a-f]{64}$")
+            self.assertRegex(game["source_evidence"]["market"]["evidence"][0]["raw_hash"], r"^sha256:[0-9a-f]{64}$")
+            self.assertRegex(game["source_evidence"]["lineup"]["evidence"][0]["normalized_hash"], r"^sha256:[0-9a-f]{64}$")
+            self.assertEqual(game["source_evidence"]["lineup"]["evidence"][0]["embedded_timestamp"], "2026-07-09T19:25:26+09:00")
+            self.assertRegex(game["source_evidence"]["box_score"]["evidence"][0]["raw_hash"], r"^sha256:[0-9a-f]{64}$")
+
+    def test_preflight_scopes_daily_evidence_per_candidate(self):
+        first = normalize_schedule(fixture("naver_schedule.json"))[0]
+        second = self._second_game(first)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = self._cache_games(root / "sources", (first, second))
+            session = root / "session.jsonl"
+            exclusions = root / "exclusions.json"
+            self._write_session(session, (first, second))
+            self._write_empty_exclusions(exclusions)
+            market = root / "primary" / "market-lines" / "2026-07-09.json"
+            market.parent.mkdir(parents=True)
+            market.write_text(json.dumps({"metadata": {"fetched_at": "2026-07-09T17:30:00+09:00"}, "games": {"HH:LG": {"away": "LG", "home": "HH", "moneyline": {"away": 2.0, "home": 1.8}}}}), encoding="utf-8")
+
+            report = SourcePreflight(cache, primary_cache=root / "primary", lineup_root=root / "lineups").run(start=date(2026, 7, 9), end=date(2026, 7, 9), session_path=session, approved_exclusions_path=exclusions)
+
+        by_id = {row["game_id"]: row for row in report["games"]}
+        self.assertTrue(by_id[first.game_id]["sources"]["market"])
+        self.assertFalse(by_id[second.game_id]["sources"]["market"])
+        self.assertIn("market:candidate_not_present", by_id[second.game_id]["data_quality_flags"])
+
+    def test_preflight_merges_candidate_evidence_by_priority_and_exposes_disagreement(self):
+        game = normalize_schedule(fixture("naver_schedule.json"))[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = self._cache_games(root / "sources", (game,))
+            lineup_payload = fixture("naver_lineup.json")
+            cache.store(source="naver", game_date=game.game_date, game_id=game.game_id, kind="lineup", endpoint="https://example.test/lineup", params={}, payload=lineup_payload, http_metadata={"status": 200}, normalized=normalize_lineup(lineup_payload, game))
+            session = root / "session.jsonl"
+            exclusions = root / "exclusions.json"
+            self._write_session(session, (game,))
+            self._write_empty_exclusions(exclusions)
+            local_lineup = root / "lineups" / "state" / "2026-07-09.json"
+            local_lineup.parent.mkdir(parents=True)
+            local_lineup.write_text(json.dumps({"date": "2026-07-09", "generated_at": "2026-07-09T17:10:00", "teams": {
+                "LG": {"entries": ["중견수 Local Batter"] * 9, "pitcher": "Local Starter", "source_url": f"https://m.sports.naver.com/game/{game.source_game_id}/lineup"},
+                "한화": {"entries": ["중견수 Other Batter"] * 9, "pitcher": "Other Starter", "source_url": f"https://m.sports.naver.com/game/{game.source_game_id}/lineup"}
+            }}), encoding="utf-8")
+
+            row = SourcePreflight(cache, primary_cache=root / "primary", lineup_root=root / "lineups").run(start=date(2026, 7, 9), end=date(2026, 7, 9), session_path=session, approved_exclusions_path=exclusions)["games"][0]
+
+        merged = row["source_evidence"]["lineup"]
+        self.assertEqual(len(merged["evidence"]), 2)
+        self.assertEqual([item["priority"] for item in merged["evidence"]], [80, 70])
+        self.assertEqual(merged["selected"]["priority"], 80)
+        self.assertIn("source_disagreement", merged["flags"])
+        self.assertIn("lineup:source_disagreement", row["data_quality_flags"])
+
+    def test_official_postgame_requires_final_schedule_and_complete_exact_evidence(self):
+        final_game = normalize_schedule(fixture("naver_schedule.json"))[0]
+        invalid_cases = ("empty_record", "wrong_game_record", "pregame_relay")
+        for case in invalid_cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cache = self._cache_games(root / "sources", (final_game,), records=False)
+                if case == "empty_record":
+                    cache.store(source="naver", game_date=final_game.game_date, game_id=final_game.game_id, kind="record", endpoint="https://example.test/record", params={}, payload={"result": {}}, http_metadata={}, normalized=())
+                elif case == "wrong_game_record":
+                    cache.store(source="naver", game_date=final_game.game_date, game_id=final_game.game_id, kind="record", endpoint="https://example.test/record", params={}, payload={"result": {}}, http_metadata={}, normalized=({"game_id": "20260709-NC-KT", "team_batting": [], "pitcher_appearances": []},))
+                else:
+                    relay = fixture("naver_relay.json")
+                    cache.store(source="naver", game_date=final_game.game_date, game_id=final_game.game_id, kind="relay", endpoint="https://example.test/relay", params={}, payload=relay, http_metadata={}, normalized=normalize_relay(relay, final_game))
+                session = root / "session.jsonl"
+                exclusions = root / "exclusions.json"
+                self._write_session(session, (final_game,))
+                self._write_empty_exclusions(exclusions)
+                row = SourcePreflight(cache, primary_cache=root / "primary", lineup_root=root / "lineups").run(start=date(2026, 7, 9), end=date(2026, 7, 9), session_path=session, approved_exclusions_path=exclusions)["games"][0]
+                self.assertIn("official_postgame", row["missing_required"])
+
+        for status in ("scheduled", "cancelled", "postponed"):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                game = replace(final_game, official_status=status)
+                root = Path(tmp)
+                cache = self._cache_games(root / "sources", (game,))
+                session = root / "session.jsonl"
+                exclusions = root / "exclusions.json"
+                self._write_session(session, (game,))
+                self._write_empty_exclusions(exclusions)
+                row = SourcePreflight(cache, primary_cache=root / "primary", lineup_root=root / "lineups").run(start=date(2026, 7, 9), end=date(2026, 7, 9), session_path=session, approved_exclusions_path=exclusions)["games"][0]
+                self.assertFalse(row["audit_candidate"])
+                self.assertEqual(row["candidate_classification"], f"non_final:{status}")
+                self.assertFalse(row["sources"]["box_score"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = self._cache_games(root / "sources", (final_game,))
+            session = root / "session.jsonl"
+            exclusions = root / "exclusions.json"
+            self._write_session(session, (final_game,))
+            self._write_empty_exclusions(exclusions)
+            valid = SourcePreflight(cache, primary_cache=root / "primary", lineup_root=root / "lineups").run(start=date(2026, 7, 9), end=date(2026, 7, 9), session_path=session, approved_exclusions_path=exclusions)["games"][0]
+            self.assertTrue(valid["audit_candidate"])
+            self.assertTrue(valid["sources"]["box_score"])
+            self.assertNotIn("official_postgame", valid["missing_required"])
 
     def test_exact_reviewed_exclusion_can_cover_only_its_known_game(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,11 +1,27 @@
 {
   "result": {
-    "events": [
-      {"eventId": "p1", "gameId": "historical-a", "timestamp": "2025-05-01T18:40:00+09:00", "inning": 1, "half": "TOP", "outs": 0, "batterPCode": "fixture-batter-01", "pitcherPCode": "fixture-pitcher-01", "pitchType": "forkball", "velocity": 132.4, "velocityBand": "130-139", "result": "single"},
-      {"eventId": "p2", "gameId": "historical-b", "timestamp": "2025-05-02T18:42:00+09:00", "inning": 2, "half": "TOP", "outs": 1, "batterPCode": "fixture-batter-01", "pitcherPCode": "fixture-pitcher-02", "pitchType": "forkball", "velocity": 137.0, "velocityBand": "130-139", "result": "out"},
-      {"eventId": "p3", "gameId": "historical-c", "timestamp": "2025-05-03T18:43:00+09:00", "inning": 3, "half": "TOP", "outs": 2, "batterPCode": "fixture-batter-01", "pitcherPCode": "fixture-pitcher-03", "pitchType": "sweeper", "velocity": 143.1, "velocityBand": "140-149", "result": "double"},
-      {"eventId": "p4", "gameId": "target-game", "timestamp": "2025-05-04T18:30:00+09:00", "inning": 1, "half": "TOP", "outs": 0, "batterPCode": "fixture-batter-01", "pitcherPCode": "fixture-pitcher-04", "pitchType": "sweeper", "velocity": 144.0, "velocityBand": "140-149", "result": "home_run"},
-      {"eventId": "p5", "gameId": "future-game", "timestamp": "2025-05-05T18:30:00+09:00", "inning": 1, "half": "TOP", "outs": 0, "batterPCode": "fixture-batter-01", "pitcherPCode": "fixture-pitcher-05", "pitchType": "unknown-spin", "velocity": 151.0, "velocityBand": "150-159", "result": "single"}
-    ]
+    "textRelayData": {
+      "gameId": "fixture-game-20250503-lg-hh",
+      "textRelays": [
+        {
+          "inn": 1,
+          "homeOrAway": "1",
+          "textOptions": [
+            {"seqno":1,"type":1,"text":"1구 볼","pitchResult":"B","ptsPitchId":"250501_184000","speed":"132","stuff":"포크","currentGameState":{"out":"0","base1":"0","base2":"0","base3":"0","pitcher":"fixture-pitcher-01","batter":"fixture-batter-01"}},
+            {"seqno":2,"type":1,"text":"2구 타격","pitchResult":"H","ptsPitchId":"250501_184005","speed":"133","stuff":"포크","currentGameState":{"out":"0","base1":"0","base2":"0","base3":"0","pitcher":"fixture-pitcher-01","batter":"fixture-batter-01"}},
+            {"seqno":3,"type":13,"text":"Fixture Batter : 우익수 앞 1루타","stuff":"","currentGameState":{"out":"0","base1":"1","base2":"0","base3":"0","pitcher":"fixture-pitcher-01","batter":"fixture-batter-01"}},
+            {"seqno":4,"type":1,"text":"1구 타격","pitchResult":"H","ptsPitchId":"250502_184200","speed":"137","stuff":"포크","currentGameState":{"out":"0","base1":"0","base2":"0","base3":"0","pitcher":"fixture-pitcher-02","batter":"fixture-batter-01"}},
+            {"seqno":5,"type":23,"text":"Fixture Batter : 2루수 땅볼 아웃","stuff":"","currentGameState":{"out":"1","base1":"0","base2":"0","base3":"0","pitcher":"fixture-pitcher-02","batter":"fixture-batter-01"}},
+            {"seqno":6,"type":1,"text":"1구 헛스윙","pitchResult":"S","ptsPitchId":"250503_184300","speed":"143","stuff":"스위퍼","currentGameState":{"out":"1","base1":"0","base2":"0","base3":"0","pitcher":"fixture-pitcher-03","batter":"fixture-batter-01"}},
+            {"seqno":7,"type":1,"text":"2구 헛스윙","pitchResult":"S","ptsPitchId":"250503_184305","speed":"144","stuff":"스위퍼","currentGameState":{"out":"1","base1":"0","base2":"0","base3":"0","pitcher":"fixture-pitcher-03","batter":"fixture-batter-01"}},
+            {"seqno":8,"type":13,"text":"Fixture Batter : 삼진 아웃","stuff":"","currentGameState":{"out":"2","base1":"0","base2":"0","base3":"0","pitcher":"fixture-pitcher-03","batter":"fixture-batter-01"}},
+            {"seqno":9,"type":1,"text":"1구 볼","pitchResult":"B","ptsPitchId":"250503_185000","speed":"145","stuff":"직구","currentGameState":{"out":"2","base1":"0","base2":"0","base3":"0","pitcher":"fixture-pitcher-04","batter":"fixture-batter-01"}},
+            {"seqno":10,"type":23,"text":"Fixture Batter : 볼넷","stuff":"","currentGameState":{"out":"2","base1":"1","base2":"0","base3":"0","pitcher":"fixture-pitcher-04","batter":"fixture-batter-01"}},
+            {"seqno":11,"type":1,"text":"1구 타격","pitchResult":"H","ptsPitchId":"250504_183000","speed":"146","stuff":"직구","currentGameState":{"out":"0","base1":"0","base2":"0","base3":"0","pitcher":"fixture-pitcher-05","batter":"fixture-batter-01"}},
+            {"seqno":12,"type":13,"text":"Fixture Batter : 좌익수 뒤 2루타","stuff":"","currentGameState":{"out":"0","base1":"0","base2":"2","base3":"0","pitcher":"fixture-pitcher-05","batter":"fixture-batter-01"}}
+          ]
+        }
+      ]
+    }
   }
 }

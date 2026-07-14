@@ -1,4 +1,5 @@
 import json
+import math
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -44,6 +45,25 @@ class VisualBaseballCacheTest(unittest.TestCase):
         for raw in invalid_rows:
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 VisualBaseballCache.normalize_payload({"batters": [raw]}, metadata)
+
+    def test_legacy_scalars_and_samples_are_strict_actual_opportunity_values(self):
+        metadata = {"game_date": "2026-07-09", "phase": "confirmed", "game_key": "LG @ HH", "fetched_at": "2026-07-09T17:20:00+09:00", "source_url": "https://visualbaseball.com/fixture"}
+        invalid_scalars = [True, "0.300", -0.01, 1.01, math.nan, math.inf, -math.inf]
+        invalid_samples = [True, "12", -1, 1.5]
+        for field in ("pitch_type_avg", "velocity_avg"):
+            for value in invalid_scalars:
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    VisualBaseballCache.normalize_payload({"batters": [{"hitter": "Fixture", field: value}]}, metadata)
+        for field in ("pitch_sample", "velocity_sample"):
+            for value in invalid_samples:
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    VisualBaseballCache.normalize_payload({"batters": [{"hitter": "Fixture", field: value}]}, metadata)
+
+        row = VisualBaseballCache.normalize_payload({"batters": [{"hitter": "Fixture", "pitch_type_avg": None, "velocity_avg": None, "pitch_sample": None, "velocity_sample": None, "pitch_pa": 999, "velocity_pa": 888}]}, metadata)[0]
+        self.assertIsNone(row["pitch_type_avg"])
+        self.assertIsNone(row["velocity_avg"])
+        self.assertIsNone(row["pitch_sample"])
+        self.assertIsNone(row["velocity_sample"])
 
     def test_save_snapshot_writes_raw_normalized_and_manifest(self):
         payload = {

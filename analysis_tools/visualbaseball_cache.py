@@ -157,14 +157,17 @@ class VisualBaseballCache:
                 "velocityAvg",
                 "구속타율",
             )
-            pitch_sample = cls._first(raw, "pitch_sample", "pitch_pa", "pitch_ab", "pitchSample")
+            pitch_scalar = cls._validate_legacy_avg(pitch_scalar, "pitch_type_avg")
+            velocity_scalar = cls._validate_legacy_avg(velocity_scalar, "velocity_avg")
+            pitch_sample = cls._first(raw, "pitch_sample", "pitch_ab", "pitchSample")
             velocity_sample = cls._first(
                 raw,
                 "velocity_sample",
-                "velocity_pa",
                 "velocity_ab",
                 "velocitySample",
             )
+            pitch_sample = cls._validate_legacy_sample(pitch_sample, "pitch_sample")
+            velocity_sample = cls._validate_legacy_sample(velocity_sample, "velocity_sample")
             if pitch_responses:
                 pitch_scalar = pitch_scalar if pitch_scalar is not None else cls._weighted_avg(pitch_responses)
                 pitch_sample = pitch_sample if pitch_sample is not None else sum(item["opportunities"] for item in pitch_responses)
@@ -267,6 +270,22 @@ class VisualBaseballCache:
         if opportunities == 0:
             return None
         return sum(item["avg"] * item["opportunities"] for item in responses) / opportunities
+
+    @staticmethod
+    def _validate_legacy_avg(value: Any, label: str) -> float | None:
+        if value is None:
+            return None
+        if type(value) not in (int, float) or type(value) is bool or not math.isfinite(float(value)) or not 0 <= float(value) <= 1:
+            raise ValueError(f"{label} must be a finite number between 0 and 1")
+        return float(value)
+
+    @staticmethod
+    def _validate_legacy_sample(value: Any, label: str) -> int | None:
+        if value is None:
+            return None
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{label} must be an actual nonnegative integer opportunity count")
+        return value
 
 
 def _load_payload(path: Path) -> dict[str, Any] | list[dict[str, Any]]:
