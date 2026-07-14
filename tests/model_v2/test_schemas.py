@@ -349,8 +349,14 @@ class PregameArtifactTest(unittest.TestCase):
         forbidden_paths = (
             ("nested odds", {"nested": [{"DecimalOdds": 1.55}]}),
             ("payout", {"model": {"PAYOUT_RATE": 0.9}}),
-            ("price", {"inputs": [{"decimal_price": 1.55}]}),
-            ("movement", {"line_movement": {"open": 1.5}}),
+            ("decimal price", {"inputs": [{"decimal_price": 1.55}]}),
+            ("market price", {"marketPrice": 1.55}),
+            ("moneyline price", {"moneyline_price": 1.55}),
+            ("movement", {"lineMovement": {"open": 1.5}}),
+            (
+                "threshold container",
+                {"nested": [{"market_thresholds": {"full_game": 1.5}}]},
+            ),
         )
 
         for name, features in forbidden_paths:
@@ -359,6 +365,20 @@ class PregameArtifactTest(unittest.TestCase):
                 payload["features"] = features
                 with self.assertRaisesRegex(ValidationError, "market"):
                     PregameArtifact.model_validate(payload)
+
+    def test_baseball_price_and_movement_features_are_allowed(self):
+        payload = minimal_pregame_payload()
+        payload["features"]["starter"]["home"].update(
+            pitch_movement={"horizontal": 11.2, "vertical": 15.7},
+            replacement_price_index=0.42,
+        )
+
+        artifact = PregameArtifact.model_validate(payload)
+
+        self.assertEqual(
+            artifact.features["starter"]["home"]["pitch_movement"]["horizontal"],
+            11.2,
+        )
 
     def test_final_requires_a_hashed_source_snapshot(self):
         for snapshots in ([], [{"source_name": "kbo", "sha256": None}]):
@@ -544,26 +564,87 @@ class PostgameArtifactTest(unittest.TestCase):
             PostgameArtifact.model_validate(with_evidence)
 
     def test_score_innings_and_team_runs_must_cohere(self):
-        mutations = (
-            ("final innings", ("inning_scores", 0, "away"), 2),
-            ("first five innings", ("first_five_score", "home"), 3),
-            ("team runs", ("team_lines", 0, "runs"), 5),
-        )
+        payload = minimal_postgame_payload()
+        payload["inning_scores"][-1].update(home=1, away=2)
+        payload["final_score"] = {"home": 5, "away": 4}
+        payload["team_lines"][0]["runs"] = 5
+        payload["team_lines"][1]["runs"] = 4
+        payload["inning_scores"][5]["away"] = 1
+        with self.assertRaisesRegex(
+            ValidationError, "inning scores must equal the final score"
+        ):
+            PostgameArtifact.model_validate(payload)
 
-        for name, path, value in mutations:
-            with self.subTest(name=name):
-                payload = minimal_postgame_payload()
-                target = payload
-                for key in path[:-1]:
-                    target = target[key]
-                target[path[-1]] = value
-                with self.assertRaisesRegex(ValidationError, "score|runs"):
-                    PostgameArtifact.model_validate(payload)
+        payload = minimal_postgame_payload()
+        payload["first_five_score"]["home"] = 3
+        with self.assertRaisesRegex(
+            ValidationError, "inning scores must equal the first-five score"
+        ):
+            PostgameArtifact.model_validate(payload)
+
+        payload = minimal_postgame_payload()
+        payload["team_lines"][0]["runs"] = 5
+        with self.assertRaisesRegex(
+            ValidationError, "team-line runs must equal the final score"
+        ):
+            PostgameArtifact.model_validate(payload)
 
         payload = minimal_postgame_payload()
         del payload["inning_scores"][6]
         with self.assertRaisesRegex(ValidationError, "contiguous"):
             PostgameArtifact.model_validate(payload)
+
+    def test_final_rejects_missing_home_runs_outside_unplayed_last_half(self):
+        cases = (
+            ("first inning", 0, "complete inning runs"),
+            ("middle inning", 6, "missing home runs"),
+        )
+
+        for name, inning_index, error in cases:
+            with self.subTest(name=name):
+                payload = minimal_postgame_payload()
+                payload["inning_scores"][inning_index]["home"] = None
+                with self.assertRaisesRegex(ValidationError, error):
+                    PostgameArtifact.model_validate(payload)
+
+        payload = minimal_postgame_payload()
+        del payload["inning_scores"][-1]
+        payload["inning_scores"][-1]["home"] = None
+        payload["final_score"] = {"home": 3, "away": 2}
+        payload["team_lines"][0]["runs"] = 3
+        payload["team_lines"][1]["runs"] = 2
+        with self.assertRaisesRegex(ValidationError, "unplayed home half"):
+            PostgameArtifact.model_validate(payload)
+
+        payload = minimal_postgame_payload()
+        payload["inning_scores"][7]["home"] = 0
+        payload["final_score"] = {"home": 3, "away": 3}
+        payload["team_lines"][0]["runs"] = 3
+        with self.assertRaisesRegex(ValidationError, "unplayed home half"):
+            PostgameArtifact.model_validate(payload)
+
+    def test_final_requires_away_runs_in_every_inning(self):
+        payload = minimal_postgame_payload()
+        payload["inning_scores"][6]["away"] = None
+
+        with self.assertRaisesRegex(ValidationError, "inning_scores.6.away"):
+            PostgameArtifact.model_validate(payload)
+
+    def test_final_accepts_valid_unplayed_home_half_and_walk_off(self):
+        unplayed_home_half = PostgameArtifact.model_validate(
+            minimal_postgame_payload()
+        )
+        self.assertIsNone(unplayed_home_half.inning_scores[-1].home)
+
+        payload = minimal_postgame_payload()
+        payload["inning_scores"][-1].update(home=1, away=2)
+        payload["final_score"] = {"home": 5, "away": 4}
+        payload["team_lines"][0]["runs"] = 5
+        payload["team_lines"][1]["runs"] = 4
+
+        walk_off = PostgameArtifact.model_validate(payload)
+
+        self.assertEqual(walk_off.inning_scores[-1].home, 1)
 
     def test_line_counts_innings_and_team_identity_are_validated(self):
         mutations = (
@@ -582,6 +663,35 @@ class PostgameArtifactTest(unittest.TestCase):
                 target[path[-1]] = value
                 with self.assertRaises(ValidationError):
                     PostgameArtifact.model_validate(payload)
+
+    def test_pitcher_identity_cannot_appear_for_both_teams(self):
+        payload = minimal_postgame_payload()
+        payload["reliever_lines"][1]["player_id"] = payload["reliever_lines"][0][
+            "player_id"
+        ]
+        with self.assertRaisesRegex(ValidationError, "both teams"):
+            PostgameArtifact.model_validate(payload)
+
+        payload = minimal_postgame_payload()
+        payload["reliever_lines"][0]["player_id"] = payload["starter_lines"][1][
+            "player_id"
+        ]
+        with self.assertRaisesRegex(ValidationError, "both teams"):
+            PostgameArtifact.model_validate(payload)
+
+    def test_duplicate_reliever_identity_is_rejected(self):
+        payload = minimal_postgame_payload()
+        payload["reliever_lines"].append(deepcopy(payload["reliever_lines"][0]))
+        with self.assertRaisesRegex(ValidationError, "duplicate reliever"):
+            PostgameArtifact.model_validate(payload)
+
+    def test_starter_identity_cannot_be_reused_as_reliever(self):
+        payload = minimal_postgame_payload()
+        payload["reliever_lines"][0]["player_id"] = payload["starter_lines"][0][
+            "player_id"
+        ]
+        with self.assertRaisesRegex(ValidationError, "starter and reliever"):
+            PostgameArtifact.model_validate(payload)
 
     def test_postgame_requires_reference_revision_and_kst_completion(self):
         payload = minimal_postgame_payload()
@@ -669,12 +779,33 @@ class FittedArtifactTest(unittest.TestCase):
             artifact.parameters["starter"]["coefficients"][0] = 0.0
 
     def test_fitted_parameters_reject_market_prices_at_any_depth(self):
-        for key in ("odds", "PAYOUT", "decimal_price", "line_movement"):
+        for key in (
+            "odds",
+            "PAYOUT",
+            "decimal_price",
+            "marketPrice",
+            "moneyline_price",
+            "lineMovement",
+            "marketThresholds",
+        ):
             with self.subTest(key=key):
                 payload = minimal_fitted_payload()
                 payload["parameters"]["starter"][key] = 1.55
                 with self.assertRaisesRegex(ValidationError, "market"):
                     FittedArtifact.model_validate(payload)
+
+    def test_fitted_baseball_price_and_movement_parameters_are_allowed(self):
+        payload = minimal_fitted_payload()
+        payload["parameters"]["starter"].update(
+            pitch_movement={"horizontal": 11.2},
+            replacement_price_index=0.42,
+        )
+
+        artifact = FittedArtifact.model_validate(payload)
+
+        self.assertEqual(
+            artifact.parameters["starter"]["pitch_movement"]["horizontal"], 11.2
+        )
 
     def test_fitted_times_require_kst_and_ordered_training_bounds(self):
         payload = minimal_fitted_payload()

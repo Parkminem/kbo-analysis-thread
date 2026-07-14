@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta
 from enum import Enum
 from math import isfinite
+import re
 from types import MappingProxyType
 from typing import Annotated, Any, Literal
 
@@ -127,11 +128,67 @@ def flatten_keys(value: Any, prefix: str = "") -> frozenset[str]:
     return frozenset(keys)
 
 
-def _extended_market_keys(value: Any) -> frozenset[str]:
-    terms = ("odds", "payout", "price", "moneyline", "movement")
+_CAMEL_BOUNDARY = re.compile(
+    r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])"
+)
+_NON_ALNUM = re.compile(r"[^A-Za-z0-9]+")
+
+
+def _normalized_key_tokens(key: str) -> frozenset[str]:
+    separated = _CAMEL_BOUNDARY.sub("_", key)
+    singular = {
+        "movements": "movement",
+        "prices": "price",
+        "thresholds": "threshold",
+    }
     return frozenset(
-        key for key in flatten_keys(value) if any(term in key for term in terms)
+        singular.get(token, token)
+        for token in (part.casefold() for part in _NON_ALNUM.split(separated))
+        if token
     )
+
+
+def _is_forbidden_market_key(key: str) -> bool:
+    compact = "".join(part.casefold() for part in _NON_ALNUM.split(key) if part)
+    if "odds" in compact or "payout" in compact:
+        return True
+
+    tokens = _normalized_key_tokens(key)
+    if "moneyline" in tokens:
+        return True
+    if "price" in tokens and tokens & {"decimal", "market", "moneyline"}:
+        return True
+    if "movement" in tokens and tokens & {"market", "line", "odds"}:
+        return True
+    if "threshold" in tokens and "market" in tokens:
+        return True
+
+    compact_patterns = (
+        "decimalprice",
+        "marketprice",
+        "moneylineprice",
+        "marketmovement",
+        "linemovement",
+        "oddsmovement",
+        "marketthreshold",
+    )
+    return any(pattern in compact for pattern in compact_patterns)
+
+
+def _extended_market_keys(value: Any, prefix: str = "") -> frozenset[str]:
+    forbidden = set()
+    if isinstance(value, Mapping):
+        for raw_key, item in value.items():
+            key = str(raw_key)
+            path = f"{prefix}.{key}" if prefix else key
+            if _is_forbidden_market_key(key):
+                forbidden.add(path)
+            forbidden.update(_extended_market_keys(item, path))
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            path = f"{prefix}[{index}]"
+            forbidden.update(_extended_market_keys(item, path))
+    return frozenset(forbidden)
 
 
 class Phase(str, Enum):
@@ -310,11 +367,7 @@ class PregameArtifact(StrictArtifactModel):
             snapshot.sha256 is not None for snapshot in self.source_snapshots
         ):
             raise ValueError("FINAL pregame requires a hashed source snapshot")
-        extended_forbidden = {
-            key
-            for key in _extended_market_keys(self.features)
-            if "odds" not in key and "payout" not in key
-        }
+        extended_forbidden = _extended_market_keys(self.features)
         if extended_forbidden:
             raise ValueError(
                 "market prices or movement found in baseball features: "
@@ -431,9 +484,7 @@ class PostgameArtifact(StrictArtifactModel):
         all_lines = (*self.starter_lines, *self.reliever_lines, *self.team_lines)
         if any(line.team_id not in team_ids for line in all_lines):
             raise ValueError("postgame line contains a team ID outside this game")
-        starter_ids = [line.player_id for line in self.starter_lines]
-        if len(starter_ids) != len(set(starter_ids)):
-            raise ValueError("starter player IDs must differ")
+        self._validate_pitcher_identities()
         team_line_ids = [line.team_id for line in self.team_lines]
         if len(team_line_ids) != len(set(team_line_ids)):
             raise ValueError("team-line team IDs must be unique")
@@ -452,8 +503,12 @@ class PostgameArtifact(StrictArtifactModel):
                     "first-five score requires innings one through five"
                 )
             first_five = [line for line in self.inning_scores if line.inning <= 5]
+            if any(line.home is None for line in first_five):
+                raise ValueError(
+                    "first-five score requires complete inning runs"
+                )
             first_five_runs = (
-                sum(line.home or 0 for line in first_five),
+                sum(line.home for line in first_five if line.home is not None),
                 sum(line.away for line in first_five),
             )
             if first_five_runs != (
@@ -461,6 +516,24 @@ class PostgameArtifact(StrictArtifactModel):
                 self.first_five_score.away,
             ):
                 raise ValueError("inning scores must equal the first-five score")
+
+    def _validate_pitcher_identities(self) -> None:
+        starter_ids = [line.player_id for line in self.starter_lines]
+        if len(starter_ids) != len(set(starter_ids)):
+            raise ValueError("starter player IDs must differ")
+
+        pitcher_teams: dict[str, str] = {}
+        for line in (*self.starter_lines, *self.reliever_lines):
+            existing_team = pitcher_teams.get(line.player_id)
+            if existing_team is not None and existing_team != line.team_id:
+                raise ValueError("pitcher identity cannot appear for both teams")
+            pitcher_teams[line.player_id] = line.team_id
+
+        reliever_ids = [line.player_id for line in self.reliever_lines]
+        if len(reliever_ids) != len(set(reliever_ids)):
+            raise ValueError("duplicate reliever player IDs are not allowed")
+        if set(starter_ids) & set(reliever_ids):
+            raise ValueError("pitcher cannot appear as both starter and reliever")
 
     def _validate_final_evidence(self, team_ids: set[str]) -> None:
         if self.exclusion_reasons:
@@ -474,7 +547,34 @@ class PostgameArtifact(StrictArtifactModel):
             line.team_id for line in self.team_lines
         } != team_ids:
             raise ValueError("FINAL postgame requires one team line per team")
+        self._validate_final_inning_completeness()
         self._validate_score_coherence()
+
+    def _validate_final_inning_completeness(self) -> None:
+        assert self.final_score is not None
+        missing_home = [line for line in self.inning_scores if line.home is None]
+        if not missing_home:
+            return
+        if len(missing_home) != 1:
+            raise ValueError("FINAL inning evidence contains missing home runs")
+
+        last_inning = max(line.inning for line in self.inning_scores)
+        missing_line = missing_home[0]
+        known_home_runs = sum(
+            line.home for line in self.inning_scores if line.home is not None
+        )
+        away_runs = sum(line.away for line in self.inning_scores)
+        legitimate_unplayed_half = (
+            missing_line.inning == last_inning
+            and last_inning >= 9
+            and self.final_score.home > self.final_score.away
+            and known_home_runs == self.final_score.home
+            and away_runs == self.final_score.away
+        )
+        if not legitimate_unplayed_half:
+            raise ValueError(
+                "FINAL missing home runs are allowed only for an unplayed home half"
+            )
 
     def _validate_nonfinal_evidence(self) -> None:
         if not self.exclusion_reasons:
@@ -501,7 +601,9 @@ class PostgameArtifact(StrictArtifactModel):
         assert self.final_score is not None
         assert self.first_five_score is not None
         away_runs = sum(line.away for line in self.inning_scores)
-        home_runs = sum(line.home or 0 for line in self.inning_scores)
+        home_runs = sum(
+            line.home for line in self.inning_scores if line.home is not None
+        )
         if (home_runs, away_runs) != (self.final_score.home, self.final_score.away):
             raise ValueError("inning scores must equal the final score")
 
