@@ -171,6 +171,38 @@ def explicit_market_payloads():
     return tuple(payloads)
 
 
+def ambiguous_market_compound_payloads():
+    keys = (
+        "betoddsratio",
+        "betline",
+        "betprice",
+        "betpayout",
+        "betspread",
+        "bettotal",
+        "bethandicap",
+        "vigrate",
+        "vigpercent",
+        "vigpercentage",
+        "juicerate",
+        "juicepercent",
+        "juicepercentage",
+    )
+    return tuple((key, {"nested": {key: 1.5}}) for key in keys)
+
+
+def ambiguous_market_prefix_baseball_payloads():
+    keys = (
+        "beta",
+        "beta_coefficient",
+        "beta_log_odds",
+        "between_team_variance",
+        "better_pitching_score",
+        "betweenness_centrality",
+        "juiced_ball_index",
+    )
+    return tuple((key, {"statistics": {key: 0.5}}) for key in keys)
+
+
 def legitimate_baseball_json():
     return {
         "physics": {
@@ -886,6 +918,20 @@ class PregameArtifactTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValidationError, "market"):
                     PregameArtifact.model_validate(payload)
 
+    def test_ambiguous_market_prefix_boundaries_in_features(self):
+        for name, features in ambiguous_market_prefix_baseball_payloads():
+            with self.subTest(kind="baseball", name=name):
+                payload = minimal_pregame_payload()
+                payload["features"] = features
+                PregameArtifact.model_validate(payload)
+
+        for name, features in ambiguous_market_compound_payloads():
+            with self.subTest(kind="market", name=name):
+                payload = minimal_pregame_payload()
+                payload["features"] = features
+                with self.assertRaisesRegex(ValidationError, "market"):
+                    PregameArtifact.model_validate(payload)
+
     def test_split_market_paths_are_rejected_from_features(self):
         for name, features in split_market_payloads():
             with self.subTest(name=name):
@@ -1566,6 +1612,23 @@ class FittedArtifactTest(unittest.TestCase):
             )
             for name, market_json in market_cases:
                 with self.subTest(field=field, name=name):
+                    payload = minimal_fitted_payload()
+                    payload[field] = market_json
+                    with self.assertRaisesRegex(ValidationError, "market"):
+                        FittedArtifact.model_validate(payload)
+
+    def test_ambiguous_market_prefix_boundaries_in_fitted_json(self):
+        for field in ("parameters", "metrics"):
+            for name, baseball_json in (
+                ambiguous_market_prefix_baseball_payloads()
+            ):
+                with self.subTest(field=field, kind="baseball", name=name):
+                    payload = minimal_fitted_payload()
+                    payload[field] = baseball_json
+                    FittedArtifact.model_validate(payload)
+
+            for name, market_json in ambiguous_market_compound_payloads():
+                with self.subTest(field=field, kind="market", name=name):
                     payload = minimal_fitted_payload()
                     payload[field] = market_json
                     with self.assertRaisesRegex(ValidationError, "market"):

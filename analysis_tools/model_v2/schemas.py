@@ -342,18 +342,23 @@ _MARKET_CONTEXT_TOKENS = frozenset(
         "juice",
     }
 )
-_MARKET_CONTEXT_PREFIXES = (
+_UNAMBIGUOUS_MARKET_CONTEXT_PREFIXES = (
     "betting",
     "betman",
-    "bet",
     "wager",
     "bookmaker",
     "sportsbook",
     "market",
     "moneyline",
     "oddsportal",
-    "vig",
-    "juice",
+)
+_AMBIGUOUS_MARKET_COMPOUNDS = (
+    (
+        "bet",
+        ("odds", "line", "price", "payout", "spread", "total", "handicap"),
+    ),
+    ("vig", ("rate", "percent", "percentage")),
+    ("juice", ("rate", "percent", "percentage")),
 )
 _PROTECTED_MARKET_COMPACTS = (
     "moneyline",
@@ -423,8 +428,14 @@ def _is_allowed_statistical_odds(compact: str) -> bool:
 def _has_market_context(key: str) -> bool:
     token_set = frozenset(_normalized_key_tokens(key))
     compact = _compact_key(key)
-    return bool(token_set & _MARKET_CONTEXT_TOKENS) or compact.startswith(
-        _MARKET_CONTEXT_PREFIXES
+    if token_set & _MARKET_CONTEXT_TOKENS:
+        return True
+    if compact.startswith(_UNAMBIGUOUS_MARKET_CONTEXT_PREFIXES):
+        return True
+    return any(
+        compact.startswith(prefix + suffix)
+        for prefix, suffixes in _AMBIGUOUS_MARKET_COMPOUNDS
+        for suffix in suffixes
     )
 
 
