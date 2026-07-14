@@ -132,6 +132,16 @@ _CAMEL_BOUNDARY = re.compile(
     r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])"
 )
 _NON_ALNUM = re.compile(r"[^A-Za-z0-9]+")
+_MARKET_PRODUCT_TOKEN_SETS = frozenset(
+    {
+        frozenset({"full", "game", "total"}),
+        frozenset({"first", "five", "total"}),
+        frozenset({"full", "game", "handicap"}),
+        frozenset({"first", "five", "handicap"}),
+        frozenset({"run", "line"}),
+        frozenset({"total", "line"}),
+    }
+)
 
 
 def _normalized_key_tokens(key: str) -> frozenset[str]:
@@ -139,6 +149,8 @@ def _normalized_key_tokens(key: str) -> frozenset[str]:
     compact = "".join(part.casefold() for part in _NON_ALNUM.split(key) if part)
     singular = {
         "movements": "movement",
+        "markets": "market",
+        "lines": "line",
         "prices": "price",
         "thresholds": "threshold",
     }
@@ -160,7 +172,10 @@ def _is_forbidden_market_path(
     if "odds" in compact or "payout" in compact:
         return True
 
-    if "moneyline" in _normalized_key_tokens(key):
+    key_tokens = _normalized_key_tokens(key)
+    if key_tokens in _MARKET_PRODUCT_TOKEN_SETS:
+        return True
+    if "moneyline" in key_tokens:
         return True
     if "price" in path_tokens and path_tokens & {
         "decimal",

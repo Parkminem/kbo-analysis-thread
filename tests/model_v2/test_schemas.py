@@ -52,6 +52,34 @@ def split_market_payloads():
     )
 
 
+def market_product_payloads():
+    product_keys = (
+        "full_game_total",
+        "firstFiveTotal",
+        "full-game-handicap",
+        "first_five_handicap",
+        "runLine",
+        "total-line",
+    )
+    payloads = []
+    for key in product_keys:
+        payloads.append((f"direct {key}", {"model": {key: 1.5}}))
+        for container in ("threshold", "thresholds"):
+            payloads.append(
+                (
+                    f"{container} container {key}",
+                    {container: {key: 1.5}},
+                )
+            )
+    payloads.extend(
+        (
+            ("plural markets movement", {"markets": {"movement": 0.2}}),
+            ("plural lines movement", {"lines": {"movement": 0.2}}),
+        )
+    )
+    return tuple(payloads)
+
+
 def minimal_pregame_payload():
     return {
         "schema_version": "2.0",
@@ -419,6 +447,8 @@ class PregameArtifactTest(unittest.TestCase):
             "pitcher": {"movement_profile": {"arm_side": 8.1}},
             "fatigue": {"warning_threshold": 0.75},
             "geometry": {"foul_line": {"detection_threshold": 0.8}},
+            "batting": {"total_bases": 12},
+            "thresholds": {"total_bases": 10, "minimum_sample_size": 30},
             "replacement_price_index": 0.42,
         }
 
@@ -431,6 +461,14 @@ class PregameArtifactTest(unittest.TestCase):
 
     def test_split_market_paths_are_rejected_from_features(self):
         for name, features in split_market_payloads():
+            with self.subTest(name=name):
+                payload = minimal_pregame_payload()
+                payload["features"] = features
+                with self.assertRaisesRegex(ValidationError, "market"):
+                    PregameArtifact.model_validate(payload)
+
+    def test_market_product_thresholds_are_rejected_from_features(self):
+        for name, features in market_product_payloads():
             with self.subTest(name=name):
                 payload = minimal_pregame_payload()
                 payload["features"] = features
@@ -849,6 +887,8 @@ class FittedArtifactTest(unittest.TestCase):
             "pitcher": {"movement_profile": {"arm_side": 8.1}},
             "fatigue": {"warning_threshold": 0.75},
             "geometry": {"foul_line": {"detection_threshold": 0.8}},
+            "batting": {"total_bases": 12},
+            "thresholds": {"total_bases": 10, "minimum_sample_size": 30},
             "replacement_price_index": 0.42,
         }
 
@@ -860,6 +900,14 @@ class FittedArtifactTest(unittest.TestCase):
 
     def test_split_market_paths_are_rejected_from_fitted_parameters(self):
         for name, parameters in split_market_payloads():
+            with self.subTest(name=name):
+                payload = minimal_fitted_payload()
+                payload["parameters"] = parameters
+                with self.assertRaisesRegex(ValidationError, "market"):
+                    FittedArtifact.model_validate(payload)
+
+    def test_market_product_thresholds_are_rejected_from_fitted_parameters(self):
+        for name, parameters in market_product_payloads():
             with self.subTest(name=name):
                 payload = minimal_fitted_payload()
                 payload["parameters"] = parameters
