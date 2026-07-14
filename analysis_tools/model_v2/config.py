@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 from yaml.constructor import ConstructorError
 from yaml.resolver import BaseResolver
 
@@ -44,10 +44,9 @@ class AuditWeights(StrictModel):
         return self
 
     def __getitem__(self, name: str) -> int:
-        try:
-            return getattr(self, name)
-        except AttributeError as error:
-            raise KeyError(name) from error
+        if name not in type(self).model_fields:
+            raise KeyError(name)
+        return getattr(self, name)
 
     def values(self):
         return self.model_dump().values()
@@ -81,7 +80,13 @@ class SimulationConfig(StrictModel):
 
 class MarketConfig(StrictModel):
     full_game_handicap: Literal[1.5]
-    allow_odds_as_features: Literal[False]
+    allow_odds_as_features: StrictBool
+
+    @model_validator(mode="after")
+    def preserves_odds_feature_isolation(self):
+        if self.allow_odds_as_features is not False:
+            raise ValueError("market allow_odds_as_features must be false")
+        return self
 
 
 class TrainingConfig(StrictModel):
@@ -151,7 +156,16 @@ def construct_mapping_without_duplicates(loader, node, deep=False):
     mapping = {}
     for key_node, value_node in node.value:
         key = loader.construct_object(key_node, deep=deep)
-        if key in mapping:
+        try:
+            duplicate = key in mapping
+        except TypeError as error:
+            raise ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                f"found unhashable key {key!r}",
+                key_node.start_mark,
+            ) from error
+        if duplicate:
             raise ConstructorError(
                 "while constructing a mapping",
                 node.start_mark,

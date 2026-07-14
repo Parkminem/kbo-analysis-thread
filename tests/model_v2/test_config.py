@@ -98,6 +98,14 @@ class ModelConfigTest(unittest.TestCase):
         self.assertEqual(weights["starter_survival"], 25)
         self.assertEqual(sum(weights.values()), 100)
 
+    def test_component_weight_lookup_rejects_non_weight_names(self):
+        weights = load_config(Path("config/model_v2.yaml")).audit.component_weights
+
+        for name in ("values", "items", "model_dump", "unknown_weight"):
+            with self.subTest(name=name):
+                with self.assertRaises(KeyError):
+                    weights[name]
+
     def test_rejects_missing_yaml_owned_fields(self):
         missing_paths = (
             ("schema version", ("schema_version",)),
@@ -224,6 +232,14 @@ class ModelConfigTest(unittest.TestCase):
                 with self.assertRaises(ValidationError):
                     ModelConfig.model_validate(config_data)
 
+    def test_rejects_non_boolean_odds_feature_values(self):
+        for value in (0, 0.0, 1, True):
+            with self.subTest(value=value):
+                config_data = self.repository_config_data()
+                config_data["market"]["allow_odds_as_features"] = value
+                with self.assertRaises(ValidationError):
+                    ModelConfig.model_validate(config_data)
+
     def test_rejects_safety_invariant_violations(self):
         invalid_cases = (
             ("interval below zero", self.set_interval_low_below_zero),
@@ -277,6 +293,13 @@ class ModelConfigTest(unittest.TestCase):
 
         with self.temporary_config(content) as path:
             with self.assertRaisesRegex(ValueError, "duplicate key"):
+                load_config(path)
+
+    def test_rejects_unhashable_yaml_mapping_keys(self):
+        content = "? [unhashable, key]\n: value\n"
+
+        with self.temporary_config(content) as path:
+            with self.assertRaisesRegex(ValueError, "invalid configuration YAML in"):
                 load_config(path)
 
     @staticmethod
