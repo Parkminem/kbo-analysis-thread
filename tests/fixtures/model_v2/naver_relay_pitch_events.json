@@ -1,0 +1,11 @@
+{
+  "result": {
+    "events": [
+      {"eventId": "p1", "gameId": "historical-a", "timestamp": "2025-05-01T18:40:00+09:00", "inning": 1, "half": "TOP", "outs": 0, "batterPCode": "fixture-batter-01", "pitcherPCode": "fixture-pitcher-01", "pitchType": "forkball", "velocity": 132.4, "velocityBand": "130-139", "result": "single"},
+      {"eventId": "p2", "gameId": "historical-b", "timestamp": "2025-05-02T18:42:00+09:00", "inning": 2, "half": "TOP", "outs": 1, "batterPCode": "fixture-batter-01", "pitcherPCode": "fixture-pitcher-02", "pitchType": "forkball", "velocity": 137.0, "velocityBand": "130-139", "result": "out"},
+      {"eventId": "p3", "gameId": "historical-c", "timestamp": "2025-05-03T18:43:00+09:00", "inning": 3, "half": "TOP", "outs": 2, "batterPCode": "fixture-batter-01", "pitcherPCode": "fixture-pitcher-03", "pitchType": "sweeper", "velocity": 143.1, "velocityBand": "140-149", "result": "double"},
+      {"eventId": "p4", "gameId": "target-game", "timestamp": "2025-05-04T18:30:00+09:00", "inning": 1, "half": "TOP", "outs": 0, "batterPCode": "fixture-batter-01", "pitcherPCode": "fixture-pitcher-04", "pitchType": "sweeper", "velocity": 144.0, "velocityBand": "140-149", "result": "home_run"},
+      {"eventId": "p5", "gameId": "future-game", "timestamp": "2025-05-05T18:30:00+09:00", "inning": 1, "half": "TOP", "outs": 0, "batterPCode": "fixture-batter-01", "pitcherPCode": "fixture-pitcher-05", "pitchType": "unknown-spin", "velocity": 151.0, "velocityBand": "150-159", "result": "single"}
+    ]
+  }
+}

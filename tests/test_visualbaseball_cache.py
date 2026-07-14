@@ -9,6 +9,42 @@ from analysis_tools.visualbaseball_cache import VisualBaseballCache, main
 
 
 class VisualBaseballCacheTest(unittest.TestCase):
+    def test_full_response_arrays_preserve_measured_labels_and_actual_opportunities(self):
+        fixture_path = Path(__file__).parent / "fixtures" / "model_v2" / "visual_full_responses.json"
+        payload = json.loads(fixture_path.read_text(encoding="utf-8"))
+        metadata = {
+            "game_date": "2026-07-09",
+            "phase": "confirmed",
+            "game_key": "LG @ HH",
+            "fetched_at": "2026-07-09T17:20:00+09:00",
+            "source_url": "https://visualbaseball.com/fixture",
+            "lineup_version": "fixture-v1",
+        }
+
+        row = VisualBaseballCache.normalize_payload(payload, metadata)[0]
+
+        self.assertEqual([item["label"] for item in row["pitch_responses"]], ["forkball", "sweeper", "unknown-spin"])
+        self.assertEqual([item["opportunities"] for item in row["pitch_responses"]], [12, 8, 3])
+        self.assertEqual([item["label"] for item in row["velocity_responses"]], ["130-139", "140-149", "150+"])
+        self.assertEqual([item["opportunities"] for item in row["velocity_responses"]], [10, 14, 5])
+        self.assertTrue(all(item["profile_url"].endswith("fixture-batter-01") for item in row["pitch_responses"]))
+        self.assertTrue(all(item["fetched_at"] == metadata["fetched_at"] for item in row["velocity_responses"]))
+        self.assertEqual(row["pitch_sample"], 23)
+        self.assertEqual(row["velocity_sample"], 29)
+        self.assertAlmostEqual(row["pitch_type_avg"], (12 * .333 + 8 * .250 + 3 * .667) / 23)
+
+    def test_full_response_arrays_reject_fake_opportunities_or_insane_avg(self):
+        metadata = {"game_date": "2026-07-09", "phase": "confirmed", "game_key": "LG @ HH", "fetched_at": "2026-07-09T17:20:00+09:00", "source_url": "https://visualbaseball.com/fixture"}
+        invalid_rows = [
+            {"hitter": "Fixture", "stuffStats": [{"stuff": "forkball", "total": 12.5, "avg": .300}]},
+            {"hitter": "Fixture", "stuffStats": [{"stuff": "forkball", "total": -1, "avg": .300}]},
+            {"hitter": "Fixture", "stuffStats": [{"stuff": "forkball", "total": 10, "avg": 1.2}]},
+            {"hitter": "Fixture", "velocityAvg": [{"label": "140-149", "abs": "season PA", "avg": .300}]},
+        ]
+        for raw in invalid_rows:
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                VisualBaseballCache.normalize_payload({"batters": [raw]}, metadata)
+
     def test_save_snapshot_writes_raw_normalized_and_manifest(self):
         payload = {
             "batters": [

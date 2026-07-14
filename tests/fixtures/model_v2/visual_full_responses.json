@@ -1,0 +1,19 @@
+{
+  "batters": [
+    {
+      "team": "LG",
+      "hitter": "Fixture Batter",
+      "profileUrl": "https://visualbaseball.com/players/fixture-batter-01",
+      "stuffStats": [
+        {"stuff": "forkball", "total": 12, "avg": 0.333},
+        {"stuff": "sweeper", "total": 8, "avg": 0.250},
+        {"stuff": "unknown-spin", "total": 3, "avg": 0.667}
+      ],
+      "velocityAvg": [
+        {"label": "130-139", "abs": 10, "hits": 3, "avg": 0.300},
+        {"label": "140-149", "abs": 14, "hits": 4, "avg": 0.286},
+        {"label": "150+", "abs": 5, "hits": 1, "avg": 0.200}
+      ]
+    }
+  ]
+}

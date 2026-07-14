@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -121,6 +122,55 @@ class VisualBaseballCache:
         for raw in source_rows:
             if not isinstance(raw, dict):
                 continue
+            pitch_responses = cls._normalize_responses(
+                raw.get("pitch_responses", raw.get("stuffStats", [])),
+                raw=raw,
+                metadata=metadata,
+                label_keys=("label", "stuff", "pitch_type"),
+                opportunity_keys=("opportunities", "total"),
+                response_name="pitch",
+            )
+            velocity_source = raw.get("velocity_responses")
+            if velocity_source is None and isinstance(raw.get("velocityAvg"), list):
+                velocity_source = raw["velocityAvg"]
+            velocity_responses = cls._normalize_responses(
+                velocity_source or [],
+                raw=raw,
+                metadata=metadata,
+                label_keys=("label", "band", "velocity_band"),
+                opportunity_keys=("opportunities", "abs"),
+                response_name="velocity",
+            )
+            pitch_scalar = cls._first(
+                raw,
+                "pitch_type_avg",
+                "pitch_avg",
+                "pitch_response_avg",
+                "pitchTypeAvg",
+                "구종타율",
+            )
+            velocity_scalar = cls._first_scalar(
+                raw,
+                "velocity_avg",
+                "velocity_response_avg",
+                "speed_avg",
+                "velocityAvg",
+                "구속타율",
+            )
+            pitch_sample = cls._first(raw, "pitch_sample", "pitch_pa", "pitch_ab", "pitchSample")
+            velocity_sample = cls._first(
+                raw,
+                "velocity_sample",
+                "velocity_pa",
+                "velocity_ab",
+                "velocitySample",
+            )
+            if pitch_responses:
+                pitch_scalar = pitch_scalar if pitch_scalar is not None else cls._weighted_avg(pitch_responses)
+                pitch_sample = pitch_sample if pitch_sample is not None else sum(item["opportunities"] for item in pitch_responses)
+            if velocity_responses:
+                velocity_scalar = velocity_scalar if velocity_scalar is not None else cls._weighted_avg(velocity_responses)
+                velocity_sample = velocity_sample if velocity_sample is not None else sum(item["opportunities"] for item in velocity_responses)
             row = {
                 "snapshot_date": metadata["game_date"],
                 "snapshot_phase": metadata["phase"],
@@ -132,30 +182,12 @@ class VisualBaseballCache:
                 "lineup_slot": cls._first(raw, "lineup_slot", "batting_order", "order", "slot"),
                 "hitter": cls._first(raw, "hitter", "batter", "player", "player_name", "name"),
                 "pitcher": cls._first(raw, "pitcher", "opposing_pitcher", "starter"),
-                "pitch_type_avg": cls._first(
-                    raw,
-                    "pitch_type_avg",
-                    "pitch_avg",
-                    "pitch_response_avg",
-                    "pitchTypeAvg",
-                    "구종타율",
-                ),
-                "velocity_avg": cls._first(
-                    raw,
-                    "velocity_avg",
-                    "velocity_response_avg",
-                    "speed_avg",
-                    "velocityAvg",
-                    "구속타율",
-                ),
-                "pitch_sample": cls._first(raw, "pitch_sample", "pitch_pa", "pitch_ab", "pitchSample"),
-                "velocity_sample": cls._first(
-                    raw,
-                    "velocity_sample",
-                    "velocity_pa",
-                    "velocity_ab",
-                    "velocitySample",
-                ),
+                "pitch_type_avg": pitch_scalar,
+                "velocity_avg": velocity_scalar,
+                "pitch_sample": pitch_sample,
+                "velocity_sample": velocity_sample,
+                "pitch_responses": pitch_responses,
+                "velocity_responses": velocity_responses,
             }
             rows.append(row)
         return rows
@@ -176,6 +208,65 @@ class VisualBaseballCache:
             if key in row:
                 return row[key]
         return None
+
+    @staticmethod
+    def _first_scalar(row: dict[str, Any], *keys: str) -> Any:
+        for key in keys:
+            if key in row and not isinstance(row[key], (dict, list, tuple)):
+                return row[key]
+        return None
+
+    @classmethod
+    def _normalize_responses(
+        cls,
+        value: Any,
+        *,
+        raw: dict[str, Any],
+        metadata: dict[str, Any],
+        label_keys: tuple[str, ...],
+        opportunity_keys: tuple[str, ...],
+        response_name: str,
+    ) -> list[dict[str, Any]]:
+        if not isinstance(value, list):
+            raise ValueError(f"{response_name} responses must be an array")
+        if len(value) > 256:
+            raise ValueError(f"{response_name} response count exceeds maximum")
+        result: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        profile_url = cls._first(raw, "profile_url", "profileUrl", "url")
+        for item in value:
+            if not isinstance(item, dict):
+                raise ValueError(f"{response_name} response must be an object")
+            label = cls._first(item, *label_keys)
+            if not isinstance(label, str) or not label.strip() or len(label) > 128:
+                raise ValueError(f"{response_name} response label is invalid")
+            label = label.strip()
+            if label in seen:
+                raise ValueError(f"duplicate {response_name} response label")
+            opportunities = cls._first(item, *opportunity_keys)
+            if type(opportunities) is not int or opportunities < 0:
+                raise ValueError(f"{response_name} opportunities must be a nonnegative integer")
+            avg = cls._first(item, "avg", "average", "AVG")
+            if type(avg) not in (int, float) or type(avg) is bool or not math.isfinite(float(avg)) or not 0 <= float(avg) <= 1:
+                raise ValueError(f"{response_name} AVG must be between 0 and 1")
+            result.append(
+                {
+                    "label": label,
+                    "avg": float(avg),
+                    "opportunities": opportunities,
+                    "profile_url": cls._first(item, "profile_url", "profileUrl") or profile_url,
+                    "fetched_at": metadata["fetched_at"],
+                }
+            )
+            seen.add(label)
+        return result
+
+    @staticmethod
+    def _weighted_avg(responses: list[dict[str, Any]]) -> float | None:
+        opportunities = sum(item["opportunities"] for item in responses)
+        if opportunities == 0:
+            return None
+        return sum(item["avg"] * item["opportunities"] for item in responses) / opportunities
 
 
 def _load_payload(path: Path) -> dict[str, Any] | list[dict[str, Any]]:

@@ -1,0 +1,23 @@
+{
+  "result": {
+    "lineups": [
+      {
+        "teamCode": "LG",
+        "battingOrder": 1,
+        "position": "CF",
+        "battingHand": "L",
+        "pCode": "fixture-lg-batter-01",
+        "playerName": "Fixture Batter",
+        "starter": true
+      },
+      {
+        "teamCode": "HH",
+        "position": "P",
+        "throwingHand": "R",
+        "pCode": "fixture-hh-pitcher-01",
+        "playerName": "Fixture Starter",
+        "starter": true
+      }
+    ]
+  }
+}
