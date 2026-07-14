@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -130,6 +131,42 @@ class FreezeV1Test(unittest.TestCase):
                 freeze_v1(source, source, metadata, "abc123")
             with self.assertRaises(ValueError):
                 freeze_v1(source, snapshot, snapshot, "abc123")
+
+    def test_rejects_hard_linked_source_and_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, snapshot, metadata = self.paths(root)
+            source.write_bytes(b"v1 rules\n")
+            freeze_v1(source, snapshot, metadata, "abc123")
+            snapshot.unlink()
+            os.link(source, snapshot)
+
+            with self.assertRaises(ValueError):
+                freeze_v1(source, snapshot, metadata, "abc123")
+
+    def test_rejects_hard_linked_source_and_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, snapshot, metadata = self.paths(root)
+            source.write_bytes(b"v1 rules\n")
+            freeze_v1(source, snapshot, metadata, "abc123")
+            metadata.unlink()
+            os.link(source, metadata)
+
+            with self.assertRaises(ValueError):
+                freeze_v1(source, snapshot, metadata, "abc123")
+
+    def test_rejects_hard_linked_snapshot_and_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, snapshot, metadata = self.paths(root)
+            source.write_bytes(b"v1 rules\n")
+            freeze_v1(source, snapshot, metadata, "abc123")
+            metadata.unlink()
+            os.link(snapshot, metadata)
+
+            with self.assertRaises(ValueError):
+                freeze_v1(source, snapshot, metadata, "abc123")
 
     def test_cli_creates_snapshot_and_reports_metadata(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -107,6 +107,21 @@ def _validate_inputs(
     if len(set(resolved_paths)) != len(resolved_paths):
         raise ValueError("source, snapshot, and metadata must be distinct paths")
 
+    _reject_existing_path_aliases(source, snapshot, metadata)
+
+
+def _reject_existing_path_aliases(*paths: Path) -> None:
+    for index, first in enumerate(paths):
+        for second in paths[index + 1 :]:
+            if not first.exists() or not second.exists():
+                continue
+            try:
+                aliases = first.samefile(second)
+            except OSError as error:
+                raise ValueError("could not verify distinct freeze paths") from error
+            if aliases:
+                raise ValueError("source, snapshot, and metadata must be distinct paths")
+
 
 def _path_exists(path: Path) -> bool:
     return path.exists() or path.is_symlink()
