@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fcntl
+import hashlib
 import json
 import math
+import os
 import re
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -36,12 +41,6 @@ class VisualBaseballCache:
         overwrite: bool = False,
     ) -> SnapshotPaths:
         paths = self._paths(game_date=game_date, phase=phase, game_key=game_key)
-        if paths.raw_path.exists() and not overwrite:
-            raise FileExistsError(
-                f"snapshot already exists: {paths.raw_path}. "
-                "Pass overwrite=True only when intentionally replacing it."
-            )
-
         fetched_at = fetched_at or datetime.now().astimezone().isoformat(timespec="seconds")
         metadata = {
             "game_date": game_date,
@@ -53,30 +52,67 @@ class VisualBaseballCache:
             "lineup_version": lineup_version,
         }
         envelope = {"metadata": metadata, "payload": payload}
-
-        paths.raw_path.parent.mkdir(parents=True, exist_ok=True)
-        paths.normalized_path.parent.mkdir(parents=True, exist_ok=True)
-        paths.manifest_path.parent.mkdir(parents=True, exist_ok=True)
-
-        paths.raw_path.write_text(
-            json.dumps(envelope, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-
         rows = self.normalize_payload(payload, metadata)
-        paths.normalized_path.write_text(
-            "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows),
-            encoding="utf-8",
-        )
-
+        raw_bytes = (json.dumps(envelope, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        normalized_bytes = "".join(
+            json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows
+        ).encode("utf-8")
         manifest_record = {
             **metadata,
             "raw_path": str(paths.raw_path),
             "normalized_path": str(paths.normalized_path),
             "row_count": len(rows),
+            "raw_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+            "normalized_sha256": hashlib.sha256(normalized_bytes).hexdigest(),
         }
-        with paths.manifest_path.open("a", encoding="utf-8") as manifest:
-            manifest.write(json.dumps(manifest_record, ensure_ascii=False, sort_keys=True) + "\n")
+        manifest_line = (json.dumps(manifest_record, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+
+        paths.manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        with _manifest_lock(paths.manifest_path):
+            manifest_bytes = paths.manifest_path.read_bytes() if paths.manifest_path.exists() else b""
+            records = _manifest_records_from_bytes(manifest_bytes)
+            committed = _manifest_commits_paths(records, paths)
+            if committed and (not paths.raw_path.is_file() or not paths.normalized_path.is_file()):
+                raise RuntimeError("Visual Baseball manifest claims missing snapshot files")
+            if committed and not overwrite:
+                raise FileExistsError(
+                    f"snapshot already exists: {paths.raw_path}. "
+                    "Pass overwrite=True only when intentionally replacing it."
+                )
+            previous_raw = paths.raw_path.read_bytes() if committed else None
+            previous_normalized = paths.normalized_path.read_bytes() if committed else None
+            if not committed:
+                _remove_if_file(paths.raw_path)
+                _remove_if_file(paths.normalized_path)
+
+            raw_temp: Path | None = None
+            normalized_temp: Path | None = None
+            manifest_temp: Path | None = None
+            publication_started = False
+            try:
+                raw_temp = _write_temp(paths.raw_path, raw_bytes)
+                normalized_temp = _write_temp(paths.normalized_path, normalized_bytes)
+                os.replace(raw_temp, paths.raw_path)
+                raw_temp = None
+                publication_started = True
+                os.replace(normalized_temp, paths.normalized_path)
+                normalized_temp = None
+                manifest_temp = _write_temp(paths.manifest_path, manifest_bytes + manifest_line)
+                os.replace(manifest_temp, paths.manifest_path)
+                manifest_temp = None
+            except Exception:
+                if publication_started:
+                    if committed:
+                        _replace_with_bytes(paths.raw_path, previous_raw)
+                        _replace_with_bytes(paths.normalized_path, previous_normalized)
+                    else:
+                        _remove_if_file(paths.raw_path)
+                        _remove_if_file(paths.normalized_path)
+                raise
+            finally:
+                for temp_path in (raw_temp, normalized_temp, manifest_temp):
+                    if temp_path is not None:
+                        _remove_if_file(temp_path)
 
         return paths
 
@@ -122,19 +158,18 @@ class VisualBaseballCache:
         for raw in source_rows:
             if not isinstance(raw, dict):
                 continue
+            pitch_source = cls._response_source(raw, "pitch_responses", "stuffStats")
             pitch_responses = cls._normalize_responses(
-                raw.get("pitch_responses", raw.get("stuffStats", [])),
+                pitch_source,
                 raw=raw,
                 metadata=metadata,
                 label_keys=("label", "stuff", "pitch_type"),
                 opportunity_keys=("opportunities", "total"),
                 response_name="pitch",
             )
-            velocity_source = raw.get("velocity_responses")
-            if velocity_source is None and isinstance(raw.get("velocityAvg"), list):
-                velocity_source = raw["velocityAvg"]
+            velocity_source = cls._response_source(raw, "velocity_responses", "velocityAvg")
             velocity_responses = cls._normalize_responses(
-                velocity_source or [],
+                velocity_source,
                 raw=raw,
                 metadata=metadata,
                 label_keys=("label", "band", "velocity_band"),
@@ -219,6 +254,14 @@ class VisualBaseballCache:
                 return row[key]
         return None
 
+    @staticmethod
+    def _response_source(row: dict[str, Any], primary: str, legacy: str) -> Any:
+        if primary in row and row[primary] is not None:
+            return row[primary]
+        if legacy in row and row[legacy] is not None:
+            return row[legacy]
+        return []
+
     @classmethod
     def _normalize_responses(
         cls,
@@ -286,6 +329,69 @@ class VisualBaseballCache:
         if type(value) is not int or value < 0:
             raise ValueError(f"{label} must be an actual nonnegative integer opportunity count")
         return value
+
+
+@contextmanager
+def _manifest_lock(manifest_path: Path):
+    lock_path = manifest_path.with_name(f".{manifest_path.name}.lock")
+    with lock_path.open("a+b") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _manifest_records_from_bytes(raw: bytes) -> list[dict[str, Any]]:
+    records = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        record = json.loads(line.decode("utf-8"))
+        if not isinstance(record, dict):
+            raise ValueError("Visual Baseball manifest rows must be objects")
+        records.append(record)
+    return records
+
+
+def _manifest_commits_paths(records: list[dict[str, Any]], paths: SnapshotPaths) -> bool:
+    return any(
+        record.get("raw_path") == str(paths.raw_path)
+        and record.get("normalized_path") == str(paths.normalized_path)
+        for record in records
+    )
+
+
+def _write_temp(destination: Path, data: bytes) -> Path:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, name = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as target:
+            target.write(data)
+            target.flush()
+            os.fsync(target.fileno())
+    except Exception:
+        _remove_if_file(Path(name))
+        raise
+    return Path(name)
+
+
+def _replace_with_bytes(destination: Path, data: bytes | None) -> None:
+    if data is None:
+        _remove_if_file(destination)
+        return
+    temp_path = _write_temp(destination, data)
+    try:
+        os.replace(temp_path, destination)
+    finally:
+        _remove_if_file(temp_path)
+
+
+def _remove_if_file(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def _load_payload(path: Path) -> dict[str, Any] | list[dict[str, Any]]:

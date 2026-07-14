@@ -26,7 +26,9 @@ NAVER_BASE_URL = "https://api-gw.sports.naver.com/schedule/games"
 USER_AGENT = "KBO-Model-Audit/2.0 (cache-fill; contact: local-operator)"
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
-MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
+MAX_PAYLOAD_BYTES = 4 * 1024 * 1024
+MAX_ENVELOPE_BYTES = 8 * 1024 * 1024
+MAX_SNAPSHOT_BYTES = MAX_ENVELOPE_BYTES
 MAX_LOCAL_FILE_BYTES = 16 * 1024 * 1024
 MAX_SESSION_LINE_BYTES = 4 * 1024 * 1024
 MAX_SESSION_MESSAGES = 100_000
@@ -35,7 +37,10 @@ MAX_DATE_RANGE_DAYS = 366
 MAX_TEXT = 2048
 
 _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._:-]{0,126}[A-Za-z0-9])?$")
-_GAME_ID = re.compile(r"^\d{8}-[A-Z0-9]+-[A-Z0-9]+$")
+_GAME_ID = re.compile(r"^\d{8}-[A-Z0-9]+-[A-Z0-9]+(?:-G[12])?$")
+_NAVER_GAME_ID = re.compile(
+    r"^(?P<date>\d{8})(?P<away>[A-Z0-9]{2})(?P<home>[A-Z0-9]{2})(?P<slot>\d)(?P<year>\d{4})$"
+)
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 _HIT_RESULTS = frozenset({"single", "double", "triple", "home_run"})
 _OUT_RESULTS = frozenset({"out", "field_out", "strikeout", "error", "fielders_choice"})
@@ -352,7 +357,7 @@ class SourceSnapshotCache:
         if not isinstance(params, Mapping) or len(params) > 32:
             raise SourceValidationError("request params must be a bounded mapping")
         payload_bytes = _canonical_bytes(payload)
-        if len(payload_bytes) > MAX_SNAPSHOT_BYTES:
+        if len(payload_bytes) > MAX_PAYLOAD_BYTES:
             raise SourceValidationError("payload exceeds snapshot size limit")
         rows = tuple(normalized)
         if len(rows) > MAX_ROWS:
@@ -372,22 +377,40 @@ class SourceSnapshotCache:
             "payload": _jsonable(payload),
             "normalized": normalized_rows,
         }
+        envelope_bytes = _canonical_bytes(envelope) + b"\n"
+        if len(envelope_bytes) > MAX_ENVELOPE_BYTES:
+            raise SourceValidationError("complete source envelope exceeds size limit")
         path = self.path_for(source, game_date, game_id, kind)
         if path.exists():
-            existing = self.read(source, game_date, game_id, kind)
-            if existing.payload_hash != payload_hash:
-                raise FileExistsError(f"snapshot path contains a different payload: {path}")
-            if existing.normalized_hash is None:
-                raise FileExistsError(f"snapshot path has unverified legacy normalization: {path}")
-            if existing.normalized_hash != normalized_hash:
-                raise FileExistsError(f"snapshot path contains different normalized evidence: {path}")
-            return CachedSnapshot(path, payload_hash, normalized_hash, False)
-        _publish_create_once(path, _canonical_bytes(envelope) + b"\n")
+            return self._existing_snapshot_result(source, game_date, game_id, kind, path, payload_hash, normalized_hash)
+        try:
+            _publish_create_once(path, envelope_bytes)
+        except FileExistsError:
+            return self._existing_snapshot_result(source, game_date, game_id, kind, path, payload_hash, normalized_hash)
         return CachedSnapshot(path, payload_hash, normalized_hash, True)
+
+    def _existing_snapshot_result(
+        self,
+        source: str,
+        game_date: date,
+        game_id: str,
+        kind: str,
+        path: Path,
+        payload_hash: str,
+        normalized_hash: str,
+    ) -> CachedSnapshot:
+        existing = self.read(source, game_date, game_id, kind)
+        if existing.payload_hash != payload_hash:
+            raise FileExistsError(f"snapshot path contains a different payload: {path}")
+        if existing.normalized_hash is None:
+            raise FileExistsError(f"snapshot path has unverified legacy normalization: {path}")
+        if existing.normalized_hash != normalized_hash:
+            raise FileExistsError(f"snapshot path contains different normalized evidence: {path}")
+        return CachedSnapshot(path, payload_hash, normalized_hash, False)
 
     def read(self, source: str, game_date: date, game_id: str, kind: str) -> RawEnvelope:
         path = self.path_for(source, game_date, game_id, kind)
-        raw = _read_bounded_json(path, MAX_SNAPSHOT_BYTES)
+        raw = _read_bounded_json(path, MAX_ENVELOPE_BYTES)
         legacy_fields = {"endpoint", "request_params", "fetched_at", "http_metadata", "payload_hash", "payload", "normalized"}
         verified_fields = legacy_fields | {"normalized_hash"}
         if type(raw) is not dict or set(raw) not in (legacy_fields, verified_fields):
@@ -607,7 +630,8 @@ def normalize_schedule(payload: Any) -> tuple[ScheduleRecord, ...]:
         home = _team(row.get("homeTeamCode"), row.get("homeTeamName"))
         if away == home:
             raise SourceValidationError("schedule teams are ambiguous")
-        game_id = f"{first_pitch:%Y%m%d}-{away}-{home}"
+        slot = _naver_game_slot(source_id, row, first_pitch)
+        game_id = f"{first_pitch:%Y%m%d}-{away}-{home}" + (f"-G{slot}" if slot else "")
         if game_id in seen_stable:
             raise SourceValidationError("duplicate stable game ID")
         status_value = row.get("gameStatusCode", row.get("statusCode"))
@@ -1043,9 +1067,14 @@ def _candidate_local_payload(payload: Any, source_kind: str, game: ScheduleRecor
     if source_kind == "market":
         games = payload.get("games")
         if type(games) is dict:
+            same_pair_unscoped = False
             for raw in games.values():
                 if type(raw) is dict and _mapping_matches_game(raw, game):
                     return {"away_team_id": game.away_team_id, "home_team_id": game.home_team_id, "game": raw}, None
+                if type(raw) is dict and _mapping_team_pair(raw) == (game.away_team_id, game.home_team_id):
+                    same_pair_unscoped = True
+            if same_pair_unscoped and _doubleheader_number(game.game_id) is not None:
+                return {"game_id": game.game_id}, "candidate_scope_unproven"
             return {"game_id": game.game_id}, "candidate_not_present"
 
     matched_game = _matched_game_mapping(payload, game)
@@ -1110,22 +1139,52 @@ def _matched_game_mapping(payload: Mapping[str, Any], game: ScheduleRecord) -> M
 
 
 def _mapping_matches_game(value: Mapping[str, Any], game: ScheduleRecord, *, allow_game_key: bool = False) -> bool:
+    identifiers = []
     for key in ("game_id", "gameId", "source_game_id", "sourceGameId"):
-        if value.get(key) in {game.game_id, game.source_game_id}:
-            return True
-    away = _optional_team(value.get("away", value.get("awayTeam", value.get("awayTeamCode"))))
-    home = _optional_team(value.get("home", value.get("homeTeam", value.get("homeTeamCode"))))
-    if (away, home) == (game.away_team_id, game.home_team_id):
-        return True
+        if value.get(key) is not None:
+            identifiers.append(value.get(key))
+    if identifiers:
+        return any(identifier in {game.game_id, game.source_game_id} for identifier in identifiers)
+    pair_matches = _mapping_team_pair(value) == (game.away_team_id, game.home_team_id)
+    game_number = _doubleheader_number(game.game_id)
+    if pair_matches:
+        return game_number is None or _declared_doubleheader_number(value) == game_number
     if allow_game_key and type(value.get("game_key")) is str:
         parts = [part.strip() for part in re.split(r"\s*(?:@|:|\bvs\.?\b)\s*", value["game_key"], flags=re.IGNORECASE) if part.strip()]
         if len(parts) == 2:
             first, second = _optional_team(parts[0]), _optional_team(parts[1])
-            return (first, second) in {
+            pair_matches = (first, second) in {
                 (game.away_team_id, game.home_team_id),
                 (game.home_team_id, game.away_team_id),
             }
+            return pair_matches and (game_number is None or _declared_doubleheader_number(value) == game_number)
     return False
+
+
+def _mapping_team_pair(value: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    away = _optional_team(value.get("away", value.get("awayTeam", value.get("awayTeamCode"))))
+    home = _optional_team(value.get("home", value.get("homeTeam", value.get("homeTeamCode"))))
+    return away, home
+
+
+def _doubleheader_number(game_id: str) -> int | None:
+    match = re.search(r"-G([12])$", game_id)
+    return int(match.group(1)) if match else None
+
+
+def _declared_doubleheader_number(value: Mapping[str, Any]) -> int | None:
+    for key in ("doubleheader", "doubleheader_game", "game_number", "gameNumber", "slot"):
+        marker = value.get(key)
+        if marker in (1, "1", "G1", "1차전"):
+            return 1
+        if marker in (2, "2", "G2", "2차전"):
+            return 2
+    game_key = value.get("game_key")
+    if type(game_key) is str:
+        markers = re.findall(r"(?:^|\s)(G[12]|[12]차전)(?:\s|$)", game_key.upper())
+        if len(markers) == 1:
+            return 1 if markers[0] in {"G1", "1차전"} else 2
+    return None
 
 
 def _optional_team(value: Any) -> str | None:
@@ -1165,12 +1224,17 @@ def inventory_session(
         game_id: _candidate_term_groups(terms)
         for game_id, terms in candidate_terms.items()
     }
-    locations: dict[str, dict[tuple[str, str], list[SessionMessageLocation]]] = {game_id: {} for game_id in normalized_terms}
+    clusters: dict[str, dict[int, SessionMessageLocation]] = {game_id: {} for game_id in normalized_terms}
+    mirror_index: dict[str, dict[tuple[str, str, str, int], list[tuple[int, SessionMessageLocation]]]] = {
+        game_id: {} for game_id in normalized_terms
+    }
     first: datetime | None = None
     last: datetime | None = None
     skipped = 0
     malformed = 0
     location_count = 0
+    indexed_count = 0
+    next_cluster_id = 0
     offset = 0
     line_number = 0
     with Path(path).open("rb") as session:
@@ -1201,7 +1265,10 @@ def inventory_session(
                 continue
             timestamp_raw = record.get("timestamp")
             try:
-                timestamp = _parse_timestamp(timestamp_raw, require_kst=False).astimezone(KST)
+                parsed_timestamp = _parse_timestamp(timestamp_raw, require_kst=False)
+                if parsed_timestamp.tzinfo is None or parsed_timestamp.utcoffset() is None:
+                    raise SourceValidationError("session timestamps must include an explicit UTC offset")
+                timestamp = parsed_timestamp.astimezone(KST)
             except SourceValidationError:
                 continue
             message = _session_message(record)
@@ -1215,31 +1282,51 @@ def inventory_session(
             for game_id, term_groups in normalized_terms.items():
                 if not any(all(term in text for term in group) for group in term_groups):
                     continue
-                key = (role, hashlib.sha256(text.encode("utf-8")).hexdigest())
+                text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
                 location = SessionMessageLocation(timestamp, role, record_type, line_number, start_offset)
-                clusters = locations[game_id].setdefault(key, [])
-                mirror_indexes = [
-                    index for index, previous in enumerate(clusters)
-                    if _is_session_mirror(previous, location)
+                bucket = int(timestamp.timestamp())
+                candidate_entries: list[tuple[int, SessionMessageLocation]] = []
+                for opposite_type in ("response_item", "message", "event_msg"):
+                    if opposite_type == record_type:
+                        continue
+                    for candidate_bucket in (bucket - 1, bucket, bucket + 1):
+                        candidate_entries.extend(
+                            mirror_index[game_id].get((role, text_hash, opposite_type, candidate_bucket), ())
+                        )
+                mirror_entries = [
+                    entry for entry in candidate_entries if _is_session_mirror(entry[1], location)
                 ]
-                if mirror_indexes:
-                    index = min(mirror_indexes, key=lambda item: _mirror_match_key(clusters[item], location))
-                    clusters[index] = _canonical_session_location(clusters[index], location)
+                if mirror_entries:
+                    cluster_id, previous = min(
+                        mirror_entries,
+                        key=lambda entry: _mirror_match_key(entry[1], location),
+                    )
+                    clusters[game_id][cluster_id] = _canonical_session_location(
+                        clusters[game_id][cluster_id], location
+                    )
                 else:
-                    clusters.append(location)
+                    cluster_id = next_cluster_id
+                    next_cluster_id += 1
+                    clusters[game_id][cluster_id] = location
                     location_count += 1
+                mirror_index[game_id].setdefault(
+                    (role, text_hash, record_type, bucket), []
+                ).append((cluster_id, location))
+                indexed_count += 1
                 if location_count > MAX_SESSION_MESSAGES:
                     raise SourceValidationError("session candidate message count exceeds maximum")
+                if indexed_count > MAX_SESSION_MESSAGES:
+                    raise SourceValidationError("session indexed message count exceeds maximum")
     if first is None or last is None:
         raise SourceValidationError("session contains no accepted user/assistant message timestamps")
     window_start = datetime.combine(start, time.min, tzinfo=KST)
     window_end = datetime.combine(end + timedelta(days=1), time.min, tzinfo=KST)
     frozen_locations = MappingProxyType({
         game_id: tuple(sorted(
-            (location for clusters in messages.values() for location in clusters),
+            messages.values(),
             key=lambda item: (item.timestamp, item.line_number),
         ))
-        for game_id, messages in sorted(locations.items())
+        for game_id, messages in sorted(clusters.items())
     })
     return SessionInventory(first, last, first <= window_start and last >= window_end, frozen_locations, skipped, malformed)
 
@@ -1537,7 +1624,13 @@ def _record_snapshot_complete(envelope: RawEnvelope, game: ScheduleRecord) -> bo
 
 
 def _relay_snapshot_complete(envelope: RawEnvelope, game: ScheduleRecord) -> bool:
-    """Accept an exact-game relay only after a terminal ninth-or-later half-inning."""
+    """Accept Naver's exact type-99 separator block for an officially final game.
+
+    The block ``no`` is a relay ordinal (observed as 95, 97, and 99), not the
+    terminal type. ``titleStyle`` and the matching option ``type`` carry 99.
+    """
+    if game.official_status != "final":
+        return False
     relay_rows = [row for row in envelope.normalized if isinstance(row, Mapping) and "game_id" in row]
     if not relay_rows or any(row.get("game_id") != game.game_id for row in relay_rows):
         return False
@@ -1548,18 +1641,38 @@ def _relay_snapshot_complete(envelope: RawEnvelope, game: ScheduleRecord) -> boo
     relay = result.get("textRelayData") if isinstance(result, Mapping) else None
     if not isinstance(relay, Mapping) or relay.get("gameId") != game.source_game_id:
         return False
-    try:
-        inning = _integer_text(relay.get("inn"), "terminal relay inning", minimum=9, maximum=30)
-        state = relay.get("currentGameState")
-        metric = relay.get("lastValidMetricOption")
-        if not isinstance(state, Mapping) or _integer_text(state.get("out"), "terminal relay outs", minimum=0, maximum=3) != 3:
-            return False
-        if not isinstance(metric, Mapping):
-            return False
-        rates = (metric.get("awayTeamWinRate"), metric.get("homeTeamWinRate"))
-        return inning >= 9 and set(rates) == {0, 100}
-    except SourceValidationError:
+    blocks = relay.get("textRelays")
+    if not isinstance(blocks, Sequence) or isinstance(blocks, (str, bytes)):
         return False
+    separator = "====================================="
+    for block in blocks:
+        if not isinstance(block, Mapping):
+            continue
+        if (
+            type(block.get("no")) is not int
+            or block["no"] < 0
+            or block.get("statusCode") != 0
+            or block.get("title") != separator
+            or block.get("titleStyle") != "99"
+        ):
+            continue
+        options = block.get("textOptions")
+        if not isinstance(options, Sequence) or isinstance(options, (str, bytes)):
+            continue
+        for option in options:
+            if not isinstance(option, Mapping) or option.get("type") != 99 or option.get("text") != separator:
+                continue
+            state = option.get("currentGameState")
+            if not isinstance(state, Mapping):
+                continue
+            try:
+                _integer_text(state.get("out"), "terminal relay outs", minimum=0, maximum=3)
+                _integer_text(state.get("awayScore"), "terminal away score", minimum=0, maximum=100)
+                _integer_text(state.get("homeScore"), "terminal home score", minimum=0, maximum=100)
+            except SourceValidationError:
+                continue
+            return True
+    return False
 
 
 def write_inventory(path: str | os.PathLike[str], report: Mapping[str, Any]) -> None:
@@ -1874,7 +1987,7 @@ def _publish_create_once(path: Path, data: bytes) -> None:
         try:
             os.link(temp_name, path)
         except FileExistsError:
-            raise SourceCacheError(f"snapshot appeared concurrently: {path}") from None
+            raise
         _fsync_dir(path.parent)
     finally:
         try:
@@ -1984,6 +2097,29 @@ def _team(*values: Any) -> str:
 def _require_game_team(team: str, game: ScheduleRecord) -> None:
     if team not in {game.away_team_id, game.home_team_id}:
         raise SourceValidationError("team is not scheduled in this game")
+
+
+def _naver_game_slot(source_id: str, row: Mapping[str, Any], first_pitch: datetime) -> int:
+    match = _NAVER_GAME_ID.fullmatch(source_id)
+    if match is None:
+        if re.match(r"^\d{8}", source_id):
+            raise SourceValidationError("Naver source game ID has an invalid contract")
+        return 0
+    away_code = _text(row.get("awayTeamCode"), "raw away team code").upper()
+    home_code = _text(row.get("homeTeamCode"), "raw home team code").upper()
+    expected_date = first_pitch.strftime("%Y%m%d")
+    expected_year = first_pitch.strftime("%Y")
+    if (match["date"], match["away"], match["home"], match["year"]) != (
+        expected_date,
+        away_code,
+        home_code,
+        expected_year,
+    ):
+        raise SourceValidationError("Naver source game ID disagrees with schedule date, teams, or year")
+    slot = int(match["slot"])
+    if slot not in {0, 1, 2}:
+        raise SourceValidationError("Naver source game ID slot must be 0, 1, or 2")
+    return slot
 
 
 def _parse_timestamp(value: Any, *, require_kst: bool) -> datetime:
@@ -2119,11 +2255,14 @@ def _game_message_terms(game: ScheduleRecord) -> tuple[str | tuple[str, ...], ..
     )
     away_aliases = TEAM_MESSAGE_ALIASES[game.away_team_id]
     home_aliases = TEAM_MESSAGE_ALIASES[game.home_team_id]
+    game_number = _doubleheader_number(game.game_id)
+    markers = (f"G{game_number}", f"{game_number}차전") if game_number is not None else (None,)
     grouped = tuple(
-        (date_term, away_alias, home_alias)
+        tuple(term for term in (date_term, away_alias, home_alias, marker) if term is not None)
         for date_term in date_terms
         for away_alias in away_aliases
         for home_alias in home_aliases
+        for marker in markers
     )
     return (game.game_id, game.source_game_id, *grouped)
 

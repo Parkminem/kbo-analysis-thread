@@ -260,7 +260,8 @@ _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _GAME_ID_RE = re.compile(
     r"^(?P<date>\d{8})-"
     r"(?P<away>[A-Za-z0-9][A-Za-z0-9._:]*)-"
-    r"(?P<home>[A-Za-z0-9][A-Za-z0-9._:]*)$"
+    r"(?P<home>[A-Za-z0-9][A-Za-z0-9._:]*?)"
+    r"(?:-(?P<doubleheader>G[12]))?$"
 )
 
 
@@ -737,7 +738,7 @@ def _raw_text(value: Any, label: str, maximum: int) -> str:
 def _game_id_components(game_id: str) -> tuple[date, str, str]:
     match = _GAME_ID_RE.fullmatch(game_id)
     if match is None:
-        raise ValueError("game ID must use YYYYMMDD-AWAY-HOME format")
+        raise ValueError("game ID must use YYYYMMDD-AWAY-HOME or YYYYMMDD-AWAY-HOME-G1/G2 format")
     try:
         game_date = datetime.strptime(match["date"], "%Y%m%d").date()
     except ValueError as error:

@@ -1,10 +1,13 @@
 import copy
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from io import StringIO
 import json
 import os
 import subprocess
 import tempfile
+import threading
+import time as system_time
 import unittest
 from unittest.mock import patch
 from dataclasses import FrozenInstanceError, replace
@@ -12,6 +15,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import analysis_tools.model_v2.sources as sources
 from analysis_tools.model_v2.cli import main as cli_main
 from analysis_tools.model_v2.sources import (
     ApprovedExclusionsError,
@@ -91,6 +95,32 @@ class NaverNormalizerTest(unittest.TestCase):
         self.assertEqual(game.official_status, "final")
         with self.assertRaises(FrozenInstanceError):
             game.venue = "changed"
+
+    def test_real_naver_doubleheader_slots_produce_distinct_stable_ids(self):
+        payload = {"result": {"games": [
+            {"gameId": "20250517KTLG12025", "gameDateTime": "2025-05-17T14:00:00+09:00", "gameStatusCode": "END", "awayTeamCode": "KT", "homeTeamCode": "LG"},
+            {"gameId": "20250517KTLG22025", "gameDateTime": "2025-05-17T18:40:00+09:00", "gameStatusCode": "END", "awayTeamCode": "KT", "homeTeamCode": "LG"},
+        ]}}
+
+        games = normalize_schedule(payload)
+
+        self.assertEqual([game.game_id for game in games], ["20250517-KT-LG-G1", "20250517-KT-LG-G2"])
+        regular = copy.deepcopy(payload)
+        regular["result"]["games"] = [copy.deepcopy(payload["result"]["games"][0])]
+        regular["result"]["games"][0]["gameId"] = "20250517KTLG02025"
+        self.assertEqual(normalize_schedule(regular)[0].game_id, "20250517-KT-LG")
+
+    def test_naver_slot_requires_matching_date_raw_teams_year_and_known_slot(self):
+        base = {"gameId": "20250517KTLG12025", "gameDateTime": "2025-05-17T14:00:00+09:00", "gameStatusCode": "END", "awayTeamCode": "KT", "homeTeamCode": "LG"}
+        invalid = (
+            {**base, "gameId": "20250518KTLG12025"},
+            {**base, "gameId": "20250517LGKT12025"},
+            {**base, "gameId": "20250517KTLG12024"},
+            {**base, "gameId": "20250517KTLG32025"},
+        )
+        for row in invalid:
+            with self.subTest(source_game_id=row["gameId"]), self.assertRaises(SourceValidationError):
+                normalize_schedule({"result": {"games": [row]}})
 
     def test_current_schedule_contract_localizes_declared_korea_time_and_preserves_missing_venue(self):
         payload = fixture("naver_schedule.json")
@@ -356,6 +386,48 @@ class SourceSnapshotCacheTest(unittest.TestCase):
             with self.assertRaises(TypeError):
                 envelope.params["categoryId"] = "other"
 
+    def test_store_enforces_separate_payload_and_complete_envelope_boundaries(self):
+        payload = {"blob": "x" * 64}
+        payload_size = len(sources._canonical_bytes(payload))
+        common = dict(
+            source="naver",
+            game_date=date(2026, 7, 9),
+            game_id="_daily",
+            kind="schedule",
+            endpoint="https://example.test/schedule",
+            params={},
+            payload=payload,
+            http_metadata={"status": 200},
+            normalized=({"value": "y" * 64},),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(sources, "MAX_PAYLOAD_BYTES", payload_size), patch.object(sources, "MAX_ENVELOPE_BYTES", 1_000_000):
+                baseline = SourceSnapshotCache(Path(tmp) / "baseline", clock=lambda: datetime(2026, 7, 9, 17, tzinfo=KST)).store(**common)
+            envelope_size = len(baseline.path.read_bytes())
+
+            with patch.object(sources, "MAX_PAYLOAD_BYTES", payload_size), patch.object(sources, "MAX_ENVELOPE_BYTES", envelope_size):
+                exact = SourceSnapshotCache(Path(tmp) / "exact", clock=lambda: datetime(2026, 7, 9, 17, tzinfo=KST)).store(**common)
+                self.assertEqual(len(exact.path.read_bytes()), envelope_size)
+                SourceSnapshotCache(Path(tmp) / "exact").read("naver", date(2026, 7, 9), "_daily", "schedule")
+
+            too_large_cache = SourceSnapshotCache(Path(tmp) / "too-large", clock=lambda: datetime(2026, 7, 9, 17, tzinfo=KST))
+            with patch.object(sources, "MAX_PAYLOAD_BYTES", payload_size), patch.object(sources, "MAX_ENVELOPE_BYTES", envelope_size - 1):
+                with self.assertRaisesRegex(SourceValidationError, "envelope"):
+                    too_large_cache.store(**common)
+            self.assertFalse(too_large_cache.path_for("naver", date(2026, 7, 9), "_daily", "schedule").exists())
+
+            payload_cache = SourceSnapshotCache(Path(tmp) / "payload")
+            with patch.object(sources, "MAX_PAYLOAD_BYTES", payload_size - 1), patch.object(sources, "MAX_ENVELOPE_BYTES", 1_000_000):
+                with self.assertRaisesRegex(SourceValidationError, "payload"):
+                    payload_cache.store(**common)
+
+            normalized_cache = SourceSnapshotCache(Path(tmp) / "normalized")
+            oversized = {**common, "normalized": ({"value": "z" * envelope_size},)}
+            with patch.object(sources, "MAX_PAYLOAD_BYTES", payload_size), patch.object(sources, "MAX_ENVELOPE_BYTES", envelope_size):
+                with self.assertRaisesRegex(SourceValidationError, "envelope"):
+                    normalized_cache.store(**oversized)
+            self.assertFalse(normalized_cache.path_for("naver", date(2026, 7, 9), "_daily", "schedule").exists())
+
     def test_components_cannot_traverse_and_conflicting_same_path_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = SourceSnapshotCache(tmp)
@@ -398,6 +470,44 @@ class SourceSnapshotCacheTest(unittest.TestCase):
         self.assertEqual(merged.selected.source_kind, "box_score")
         self.assertEqual(tuple(item.raw_hash for item in merged.evidence), (first.raw_hash, second.raw_hash))
         self.assertIn("source_disagreement", merged.flags)
+
+    def test_concurrent_source_publication_reuses_identical_winner_and_rejects_conflict(self):
+        original_publish = sources._publish_create_once
+        common = dict(source="naver", game_date=date(2026, 7, 9), game_id="_daily", kind="schedule", endpoint="https://example.test/schedule", params={}, http_metadata={"status": 200})
+
+        for normalized_rows, expected_errors in (
+            ((({"value": 1},), ({"value": 1},)), 0),
+            ((({"value": 1},), ({"value": 2},)), 1),
+        ):
+            with self.subTest(normalized_rows=normalized_rows), tempfile.TemporaryDirectory() as tmp:
+                cache = SourceSnapshotCache(tmp, clock=lambda: datetime(2026, 7, 9, 17, tzinfo=KST))
+                barrier = threading.Barrier(2)
+
+                def synchronized_publish(path, data):
+                    barrier.wait(timeout=5)
+                    return original_publish(path, data)
+
+                def publish(rows):
+                    try:
+                        return cache.store(payload={"stable": True}, normalized=rows, **common)
+                    except Exception as error:
+                        return error
+
+                with patch.object(sources, "_publish_create_once", side_effect=synchronized_publish):
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        results = list(pool.map(publish, normalized_rows))
+
+                errors = [result for result in results if isinstance(result, Exception)]
+                snapshots = [result for result in results if not isinstance(result, Exception)]
+                self.assertEqual(len(errors), expected_errors)
+                self.assertEqual(sum(snapshot.written for snapshot in snapshots), 1)
+                if expected_errors:
+                    self.assertIsInstance(errors[0], FileExistsError)
+                else:
+                    self.assertEqual(sorted(snapshot.written for snapshot in snapshots), [False, True])
+                envelope = cache.read("naver", date(2026, 7, 9), "_daily", "schedule")
+                self.assertIn(envelope.normalized_hash, {canonical_json_hash(rows) for rows in normalized_rows})
+                self.assertFalse(any(path.name.startswith(".") for path in Path(tmp).rglob("*")))
 
 
 class NaverHttpClientTest(unittest.TestCase):
@@ -568,8 +678,47 @@ class LocalCacheAdapterTest(unittest.TestCase):
         self.assertIn("candidate_not_present", absent.flags)
         self.assertEqual(matching.normalized_hash, canonical_json_hash({"away_team_id": "LG", "home_team_id": "HH", "game": payload["games"]["HH:LG"]}))
 
+    def test_unnumbered_local_market_is_scope_unproven_for_doubleheader(self):
+        games = normalize_schedule({"result": {"games": [
+            {"gameId": "20250517KTLG12025", "gameDateTime": "2025-05-17T14:00:00+09:00", "gameStatusCode": "END", "awayTeamCode": "KT", "homeTeamCode": "LG"},
+            {"gameId": "20250517KTLG22025", "gameDateTime": "2025-05-17T18:40:00+09:00", "gameStatusCode": "END", "awayTeamCode": "KT", "homeTeamCode": "LG"},
+        ]}})
+        payload = {"metadata": {"fetched_at": "2025-05-17T12:00:00+09:00"}, "games": {"KT-LG": {"away": "KT", "home": "LG", "moneyline": {"away": 2.0, "home": 1.8}}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "market.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            evidence = LocalCacheAdapter().inspect_file(path, target_first_pitch=games[0].first_pitch, source_kind="market", priority=40, game=games[0])
+
+        self.assertFalse(evidence.available)
+        self.assertIn("candidate_scope_unproven", evidence.flags)
+
 
 class SessionInventoryTest(unittest.TestCase):
+    def test_doubleheader_candidate_messages_require_slot_specific_evidence(self):
+        games = normalize_schedule({"result": {"games": [
+            {"gameId": "20250517KTLG12025", "gameDateTime": "2025-05-17T14:00:00+09:00", "gameStatusCode": "END", "awayTeamCode": "KT", "homeTeamCode": "LG"},
+            {"gameId": "20250517KTLG22025", "gameDateTime": "2025-05-17T18:40:00+09:00", "gameStatusCode": "END", "awayTeamCode": "KT", "homeTeamCode": "LG"},
+        ]}})
+        rows = [
+            {"timestamp": "2025-05-16T23:59:00+09:00", "type": "message", "role": "assistant", "content": "start"},
+            {"timestamp": "2025-05-17T10:00:00+09:00", "type": "message", "role": "user", "content": "2025-05-17 KT LG pregame"},
+            {"timestamp": "2025-05-17T11:00:00+09:00", "type": "message", "role": "user", "content": "2025-05-17 KT LG 1차전 pregame"},
+            {"timestamp": "2025-05-17T12:00:00+09:00", "type": "message", "role": "user", "content": "20250517KTLG22025 pregame"},
+            {"timestamp": "2025-05-18T00:01:00+09:00", "type": "message", "role": "assistant", "content": "end"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            result = inventory_session(
+                path,
+                start=date(2025, 5, 17),
+                end=date(2025, 5, 17),
+                candidate_terms={game.game_id: sources._game_message_terms(game) for game in games},
+            )
+
+        self.assertEqual([location.line_number for location in result.candidate_messages[games[0].game_id]], [3])
+        self.assertEqual([location.line_number for location in result.candidate_messages[games[1].game_id]], [4])
+
     def test_streaming_inventory_covers_window_finds_pregame_candidate_and_deduplicates_echo(self):
         result = inventory_session(
             FIXTURES / "session_inventory.jsonl",
@@ -623,6 +772,44 @@ class SessionInventoryTest(unittest.TestCase):
 
         self.assertEqual([location.timestamp for location in locations], [datetime(2026, 7, 9, 17, tzinfo=KST), datetime(2026, 7, 9, 19, tzinfo=KST)])
 
+    def test_repeated_text_dedupe_uses_bounded_timestamp_bucket_candidates(self):
+        repeated = 400
+        rows = [
+            {"timestamp": "2026-07-08T23:59:00+09:00", "type": "message", "role": "assistant", "content": "start"},
+            *(
+                {
+                    "timestamp": (datetime(2026, 7, 9, 10, tzinfo=KST) + timedelta(seconds=index * 2)).isoformat(),
+                    "type": "message",
+                    "role": "user",
+                    "content": "Repeated 20260709-LG-HH candidate",
+                }
+                for index in range(repeated)
+            ),
+            {"timestamp": "2026-07-10T00:01:00+09:00", "type": "message", "role": "assistant", "content": "end"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            with patch.object(sources, "_is_session_mirror", wraps=sources._is_session_mirror) as mirror_check:
+                result = inventory_session(path, start=date(2026, 7, 9), end=date(2026, 7, 9), candidate_terms={"20260709-LG-HH": ("20260709-LG-HH",)})
+
+        self.assertEqual(len(result.candidate_messages["20260709-LG-HH"]), repeated)
+        self.assertLess(mirror_check.call_count, repeated * 5)
+
+    def test_session_index_bound_counts_each_candidate_record_once(self):
+        rows = [
+            {"timestamp": "2026-07-08T23:59:00+09:00", "type": "message", "role": "assistant", "content": "start"},
+            {"timestamp": "2026-07-09T17:00:00+09:00", "type": "message", "role": "user", "content": "20260709-LG-HH candidate"},
+            {"timestamp": "2026-07-10T00:01:00+09:00", "type": "message", "role": "assistant", "content": "end"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            with patch.object(sources, "MAX_SESSION_MESSAGES", 1):
+                result = inventory_session(path, start=date(2026, 7, 9), end=date(2026, 7, 9), candidate_terms={"20260709-LG-HH": ("20260709-LG-HH",)})
+
+        self.assertEqual(len(result.candidate_messages["20260709-LG-HH"]), 1)
+
     def test_large_irrelevant_records_are_skipped_with_per_line_bound(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "session.jsonl"
@@ -671,6 +858,33 @@ class SessionInventoryTest(unittest.TestCase):
             ])
             path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
             self.assertTrue(inventory_session(path, start=date(2026, 6, 19), end=date(2026, 7, 9), candidate_terms={}).audit_window_covered)
+
+    def test_naive_outer_session_timestamps_are_rejected_independent_of_host_timezone(self):
+        rows = [
+            {"timestamp": "2026-07-08T23:59:00+09:00", "type": "message", "role": "assistant", "content": "start"},
+            {"timestamp": "2026-07-09T17:00:00", "type": "message", "role": "user", "content": "Naive 20260709-LG-HH candidate"},
+            {"timestamp": "2026-07-10T00:01:00+09:00", "type": "message", "role": "assistant", "content": "end"},
+        ]
+        original_timezone = os.environ.get("TZ")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "session.jsonl"
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+                outcomes = []
+                for timezone_name in ("UTC", "Asia/Seoul"):
+                    os.environ["TZ"] = timezone_name
+                    system_time.tzset()
+                    inventory = inventory_session(path, start=date(2026, 7, 9), end=date(2026, 7, 9), candidate_terms={"20260709-LG-HH": ("20260709-LG-HH",)})
+                    outcomes.append((inventory.first_timestamp, inventory.last_timestamp, inventory.candidate_messages["20260709-LG-HH"]))
+        finally:
+            if original_timezone is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = original_timezone
+            system_time.tzset()
+
+        self.assertEqual(outcomes[0], outcomes[1])
+        self.assertEqual(outcomes[0][2], ())
 
 
 class ApprovedExclusionsAndPreflightTest(unittest.TestCase):
@@ -914,6 +1128,57 @@ class ApprovedExclusionsAndPreflightTest(unittest.TestCase):
             self.assertTrue(valid["audit_candidate"])
             self.assertTrue(valid["sources"]["box_score"])
             self.assertNotIn("official_postgame", valid["missing_required"])
+
+    def test_relay_completion_uses_exact_naver_terminal_marker_for_all_final_shapes(self):
+        game = normalize_schedule(fixture("naver_schedule.json"))[0]
+        separator = "====================================="
+
+        def payload(*, inning, outs, away_score, home_score, marker=True, rates=(100, 0), relay_no=99):
+            state = {"out": str(outs), "awayScore": str(away_score), "homeScore": str(home_score)}
+            terminal = {
+                "inn": inning,
+                "homeOrAway": "0",
+                "no": relay_no,
+                "statusCode": 0,
+                "title": separator,
+                "titleStyle": "99",
+                "textOptions": [{"type": 99, "text": separator, "seqno": 999, "currentGameState": state}],
+            }
+            return {"result": {"textRelayData": {
+                "gameId": game.source_game_id,
+                "inn": inning,
+                "homeOrAway": "0",
+                "currentGameState": state,
+                "lastValidMetricOption": {"awayTeamWinRate": rates[0], "homeTeamWinRate": rates[1]},
+                "textRelays": [terminal] if marker else [],
+            }}}
+
+        cases = (
+            ("regulation", game, payload(inning=9, outs=3, away_score=5, home_score=4), True),
+            ("observed_ordinal", game, payload(inning=9, outs=3, away_score=5, home_score=2, relay_no=95), True),
+            ("walkoff", game, payload(inning=9, outs=1, away_score=4, home_score=5), True),
+            ("extra_inning", game, payload(inning=12, outs=3, away_score=7, home_score=6), True),
+            ("tie", game, payload(inning=9, outs=3, away_score=4, home_score=4, rates=(50, 50)), True),
+            ("no_terminal_marker", game, payload(inning=9, outs=3, away_score=5, home_score=4, marker=False), False),
+            ("suspended", replace(game, official_status="postponed"), payload(inning=9, outs=3, away_score=5, home_score=4), False),
+            ("cancelled", replace(game, official_status="cancelled"), payload(inning=9, outs=3, away_score=5, home_score=4), False),
+        )
+        for name, scheduled_game, relay_payload, expected in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                cache = SourceSnapshotCache(tmp, clock=lambda: datetime(2026, 7, 9, 22, tzinfo=KST))
+                cache.store(
+                    source="naver",
+                    game_date=game.game_date,
+                    game_id=game.game_id,
+                    kind="relay",
+                    endpoint="https://example.test/relay",
+                    params={},
+                    payload=relay_payload,
+                    http_metadata={},
+                    normalized=({"game_id": game.game_id},),
+                )
+                envelope = cache.read("naver", game.game_date, game.game_id, "relay")
+                self.assertEqual(sources._relay_snapshot_complete(envelope, scheduled_game), expected)
 
     def test_exact_reviewed_exclusion_can_cover_only_its_known_game(self):
         with tempfile.TemporaryDirectory() as tmp:

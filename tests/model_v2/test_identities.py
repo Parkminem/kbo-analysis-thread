@@ -480,6 +480,44 @@ class IdentityRegistryTest(unittest.TestCase):
                         malformed_game_id, date(2026, 7, 14), "KT", "LG"
                     )
 
+    def test_doubleheader_game_ids_are_valid_distinct_runtime_locks(self):
+        registry = IdentityRegistry.from_data({
+            "schema_version": 1,
+            "teams": [
+                {"team_id": "KT", "name": "KT Wiz"},
+                {"team_id": "LG", "name": "LG Twins"},
+            ],
+            "players": [{
+                "stable_id": "fixture-kt-player",
+                "name": "KT Player",
+                "team_id": "KT",
+                "role": "pitcher",
+                "aliases": [],
+                "external_ids": {"fixture": "fixture-kt-player"},
+            }],
+            "games": [],
+        })
+        first = registry.validate_game(
+            "20250517-KT-LG-G1", date(2025, 5, 17), "LG", "KT"
+        )
+        second = registry.validate_game(
+            "20250517-KT-LG-G2", date(2025, 5, 17), "LG", "KT"
+        )
+
+        self.assertNotEqual(first, second)
+        self.assertEqual(
+            set(registry.locked_games) & {first.game_id, second.game_id},
+            {first.game_id, second.game_id},
+        )
+        for malformed in (
+            "20250517-KT-LG-G0",
+            "20250517-KT-LG-G3",
+            "20250517-KT-LG-G01",
+            "20250517-KT-LG-g1",
+        ):
+            with self.subTest(game_id=malformed), self.assertRaisesRegex(ValueError, "format"):
+                registry.validate_game(malformed, date(2025, 5, 17), "LG", "KT")
+
     def test_preloaded_game_exact_repeat_is_idempotent(self):
         first = self.registry.validate_game(GAME_ID, date(2026, 7, 14), "HH", "LG")
         second = self.registry.lock_game(

@@ -1,11 +1,16 @@
 import json
 import math
+import os
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
+import analysis_tools.visualbaseball_cache as visualbaseball_cache
 from analysis_tools.visualbaseball_cache import VisualBaseballCache, main
 
 
@@ -45,6 +50,17 @@ class VisualBaseballCacheTest(unittest.TestCase):
         for raw in invalid_rows:
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 VisualBaseballCache.normalize_payload({"batters": [raw]}, metadata)
+
+    def test_falsey_explicit_response_arrays_are_malformed_but_none_is_empty(self):
+        metadata = {"game_date": "2026-07-09", "phase": "confirmed", "game_key": "LG @ HH", "fetched_at": "2026-07-09T17:20:00+09:00", "source_url": "https://visualbaseball.com/fixture"}
+        for field in ("pitch_responses", "stuffStats", "velocity_responses", "velocityAvg"):
+            for value in ({}, "", 0, False):
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "array"):
+                    VisualBaseballCache.normalize_payload({"batters": [{"hitter": "Fixture", field: value}]}, metadata)
+
+        row = VisualBaseballCache.normalize_payload({"batters": [{"hitter": "Fixture", "pitch_responses": None, "stuffStats": None, "velocity_responses": None, "velocityAvg": None}]}, metadata)[0]
+        self.assertEqual(row["pitch_responses"], [])
+        self.assertEqual(row["velocity_responses"], [])
 
     def test_legacy_scalars_and_samples_are_strict_actual_opportunity_values(self):
         metadata = {"game_date": "2026-07-09", "phase": "confirmed", "game_key": "LG @ HH", "fetched_at": "2026-07-09T17:20:00+09:00", "source_url": "https://visualbaseball.com/fixture"}
@@ -128,6 +144,108 @@ class VisualBaseballCacheTest(unittest.TestCase):
             ]
             self.assertEqual(len(manifest_rows), 1)
             self.assertEqual(manifest_rows[0]["raw_path"], str(paths.raw_path))
+
+    def test_validation_failure_leaves_no_partial_snapshot_and_retry_succeeds(self):
+        invalid = {"batters": [{"hitter": "Fixture", "stuffStats": [{"stuff": "forkball", "total": -1, "avg": 0.3}]}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = VisualBaseballCache(tmp)
+            with self.assertRaises(ValueError):
+                cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH", payload=invalid, fetched_at="2026-06-25T17:00:00+09:00")
+            self.assertEqual([path for path in Path(tmp).rglob("*") if path.is_file()], [])
+
+            paths = cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH", payload={"batters": [{"hitter": "Fixture"}]}, fetched_at="2026-06-25T17:00:00+09:00")
+
+            self.assertTrue(paths.raw_path.exists())
+            self.assertTrue(paths.normalized_path.exists())
+            self.assertEqual(len(cache.manifest_records(game_date="2026-06-25")), 1)
+
+    def test_publication_failure_cleans_uncommitted_files_and_retry_succeeds(self):
+        payload = {"batters": [{"hitter": "Fixture"}]}
+        real_replace = os.replace
+        replace_count = 0
+
+        def fail_second_replace(source, destination):
+            nonlocal replace_count
+            replace_count += 1
+            if replace_count == 2:
+                raise OSError("injected normalized publication failure")
+            return real_replace(source, destination)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = VisualBaseballCache(tmp)
+            with patch("analysis_tools.visualbaseball_cache.os.replace", side_effect=fail_second_replace):
+                with self.assertRaisesRegex(OSError, "injected"):
+                    cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH", payload=payload, fetched_at="2026-06-25T17:00:00+09:00")
+            paths = cache._paths(game_date="2026-06-25", phase="final", game_key="LG @ HH")
+            self.assertFalse(paths.raw_path.exists())
+            self.assertFalse(paths.normalized_path.exists())
+            self.assertEqual(cache.manifest_records(game_date="2026-06-25"), [])
+
+            cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH", payload=payload, fetched_at="2026-06-25T17:00:00+09:00")
+            self.assertEqual(len(cache.manifest_records(game_date="2026-06-25")), 1)
+
+    def test_temp_staging_failure_removes_earlier_temp_file(self):
+        payload = {"batters": [{"hitter": "Fixture"}]}
+        real_write_temp = visualbaseball_cache._write_temp
+        call_count = 0
+
+        def fail_second_temp(destination, data):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                raise OSError("injected temp staging failure")
+            return real_write_temp(destination, data)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = VisualBaseballCache(tmp)
+            with patch("analysis_tools.visualbaseball_cache._write_temp", side_effect=fail_second_temp):
+                with self.assertRaisesRegex(OSError, "staging"):
+                    cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH", payload=payload, fetched_at="2026-06-25T17:00:00+09:00")
+
+            artifacts = [path for path in Path(tmp).rglob("*") if path.is_file() and not path.name.endswith(".lock")]
+            self.assertEqual(artifacts, [])
+
+    def test_uncommitted_orphan_is_recovered_but_committed_snapshot_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = VisualBaseballCache(tmp)
+            paths = cache._paths(game_date="2026-06-25", phase="final", game_key="LG @ HH")
+            paths.raw_path.parent.mkdir(parents=True)
+            paths.raw_path.write_text("orphan", encoding="utf-8")
+
+            cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH", payload={"batters": [{"hitter": "Recovered"}]}, fetched_at="2026-06-25T17:00:00+09:00")
+            committed = paths.raw_path.read_bytes()
+            with self.assertRaises(FileExistsError):
+                cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH", payload={"batters": [{"hitter": "Other"}]}, fetched_at="2026-06-25T17:01:00+09:00")
+            self.assertEqual(paths.raw_path.read_bytes(), committed)
+            self.assertEqual(len(cache.manifest_records(game_date="2026-06-25")), 1)
+
+    def test_concurrent_visual_writers_publish_one_complete_commit(self):
+        original_normalize = VisualBaseballCache.normalize_payload
+        barrier = threading.Barrier(2)
+
+        def synchronized_normalize(payload, metadata):
+            rows = original_normalize(payload, metadata)
+            barrier.wait(timeout=5)
+            return rows
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = VisualBaseballCache(tmp)
+
+            def save():
+                try:
+                    return cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH", payload={"batters": [{"hitter": "Fixture"}]}, fetched_at="2026-06-25T17:00:00+09:00")
+                except Exception as error:
+                    return error
+
+            with patch.object(VisualBaseballCache, "normalize_payload", side_effect=synchronized_normalize):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    results = list(pool.map(lambda _: save(), range(2)))
+
+            self.assertEqual(sum(not isinstance(result, Exception) for result in results), 1)
+            self.assertEqual(sum(isinstance(result, FileExistsError) for result in results), 1)
+            self.assertEqual(len(cache.manifest_records(game_date="2026-06-25")), 1)
+            snapshot = cache.load_snapshot(game_date="2026-06-25", phase="final", game_key="LG @ HH")
+            self.assertEqual(snapshot["payload"]["batters"][0]["hitter"], "Fixture")
 
     def test_final_snapshot_is_immutable_unless_overwrite_is_explicit(self):
         with tempfile.TemporaryDirectory() as tmp:
