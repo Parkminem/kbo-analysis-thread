@@ -19,12 +19,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source-commit", required=True)
     args = parser.parse_args(argv)
 
-    record = freeze_v1(
-        source=args.source,
-        snapshot=args.snapshot,
-        metadata=args.metadata,
-        source_commit=args.source_commit,
-    )
+    try:
+        record = freeze_v1(
+            source=args.source,
+            snapshot=args.snapshot,
+            metadata=args.metadata,
+            source_commit=args.source_commit,
+        )
+    except (FileNotFoundError, FileExistsError, ValueError, OSError) as error:
+        print(f"{parser.prog}: error: {error}", file=sys.stderr)
+        return 2
     print(json.dumps(record.to_dict(), ensure_ascii=True, sort_keys=True))
     return 0
 

@@ -3,9 +3,11 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
 from dataclasses import FrozenInstanceError
 from pathlib import Path
+from unittest import mock
 
 from analysis_tools.model_v2.freeze import FreezeRecord, freeze_v1
 
@@ -117,6 +119,24 @@ class FreezeV1Test(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 freeze_v1(source, snapshot, metadata, "abc123")
 
+    def test_metadata_with_duplicate_keys_is_rejected_without_rewriting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, snapshot, metadata = self.paths(root)
+            source.write_bytes(b"v1 rules\n")
+            freeze_v1(source, snapshot, metadata, "abc123")
+            record = json.loads(metadata.read_text(encoding="utf-8"))
+            sha256 = record["sha256"]
+            metadata.write_text(
+                '{"byte_length":9,"byte_length":9,'
+                f'"schema_version":"1.0","sha256":"{sha256}",'
+                '"source_commit":"abc123"}\n',
+                encoding="utf-8",
+            )
+
+            with self.assertRaises(FileExistsError):
+                freeze_v1(source, snapshot, metadata, "abc123")
+
     def test_rejects_blank_commit_missing_source_and_path_aliases(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -168,6 +188,167 @@ class FreezeV1Test(unittest.TestCase):
             with self.assertRaises(ValueError):
                 freeze_v1(source, snapshot, metadata, "abc123")
 
+    def test_raced_snapshot_is_not_overwritten_after_initial_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, snapshot, metadata = self.paths(root)
+            source.write_bytes(b"v1 rules\n")
+            original_open = os.open
+            injected = False
+
+            def inject_conflict(path, flags, mode=0o777):
+                nonlocal injected
+                if Path(path) == snapshot and not injected:
+                    injected = True
+                    snapshot.parent.mkdir(parents=True, exist_ok=True)
+                    fd = original_open(
+                        snapshot, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644
+                    )
+                    try:
+                        os.write(fd, b"raced\n")
+                    finally:
+                        os.close(fd)
+                return original_open(path, flags, mode)
+
+            with mock.patch(
+                "analysis_tools.model_v2.freeze.os.open", side_effect=inject_conflict
+            ):
+                with self.assertRaises(FileExistsError):
+                    freeze_v1(source, snapshot, metadata, "abc123")
+
+            self.assertEqual(snapshot.read_bytes(), b"raced\n")
+            self.assertFalse(metadata.exists())
+
+    def test_raced_metadata_cleans_only_the_owned_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, snapshot, metadata = self.paths(root)
+            source.write_bytes(b"v1 rules\n")
+            original_open = os.open
+            injected = False
+
+            def inject_conflict(path, flags, mode=0o777):
+                nonlocal injected
+                if Path(path) == metadata and not injected:
+                    injected = True
+                    fd = original_open(
+                        metadata, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644
+                    )
+                    try:
+                        os.write(fd, b"raced metadata\n")
+                    finally:
+                        os.close(fd)
+                return original_open(path, flags, mode)
+
+            with mock.patch(
+                "analysis_tools.model_v2.freeze.os.open", side_effect=inject_conflict
+            ):
+                with self.assertRaises(FileExistsError):
+                    freeze_v1(source, snapshot, metadata, "abc123")
+
+            self.assertFalse(snapshot.exists())
+            self.assertEqual(metadata.read_bytes(), b"raced metadata\n")
+
+    def test_second_output_write_failure_cleans_owned_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, snapshot, metadata = self.paths(root)
+            source.write_bytes(b"v1 rules\n")
+            original_write = os.write
+            write_calls = 0
+
+            def fail_second_write(fd, data):
+                nonlocal write_calls
+                write_calls += 1
+                if write_calls == 2:
+                    raise OSError("injected metadata write failure")
+                return original_write(fd, data)
+
+            with mock.patch(
+                "analysis_tools.model_v2.freeze.os.write", side_effect=fail_second_write
+            ):
+                with self.assertRaises(OSError):
+                    freeze_v1(source, snapshot, metadata, "abc123")
+
+            self.assertFalse(snapshot.exists())
+            self.assertFalse(metadata.exists())
+
+    def test_cleanup_does_not_delete_a_replaced_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, snapshot, metadata = self.paths(root)
+            source.write_bytes(b"v1 rules\n")
+            original_write = os.write
+            write_calls = 0
+
+            def replace_snapshot_then_fail(fd, data):
+                nonlocal write_calls
+                write_calls += 1
+                if write_calls == 2:
+                    snapshot.unlink()
+                    snapshot.write_bytes(b"raced replacement\n")
+                    raise OSError("injected metadata write failure")
+                return original_write(fd, data)
+
+            with mock.patch(
+                "analysis_tools.model_v2.freeze.os.write",
+                side_effect=replace_snapshot_then_fail,
+            ):
+                with self.assertRaises(OSError):
+                    freeze_v1(source, snapshot, metadata, "abc123")
+
+            self.assertEqual(snapshot.read_bytes(), b"raced replacement\n")
+            self.assertFalse(metadata.exists())
+
+    def test_case_folded_output_names_fail_without_partial_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            probe = root / "case-probe"
+            probe.write_bytes(b"probe")
+            if not (root / "CASE-PROBE").exists():
+                self.skipTest("filesystem is case-sensitive")
+
+            source = root / "main.md"
+            snapshot = root / "V1-FROZEN"
+            metadata = root / "v1-frozen"
+            source.write_bytes(b"v1 rules\n")
+
+            with self.assertRaises(FileExistsError):
+                freeze_v1(source, snapshot, metadata, "abc123")
+
+            self.assertFalse(snapshot.exists())
+            self.assertFalse(metadata.exists())
+
+    def test_concurrent_freezes_leave_a_valid_complete_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, snapshot, metadata = self.paths(root)
+            source.write_bytes(b"v1 rules\n")
+            barrier = threading.Barrier(2)
+            results = []
+
+            def freeze():
+                barrier.wait()
+                try:
+                    results.append(("record", freeze_v1(source, snapshot, metadata, "abc123")))
+                except (FileExistsError, OSError) as error:
+                    results.append(("error", error))
+
+            threads = [threading.Thread(target=freeze) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+            self.assertEqual(len(results), 2)
+            self.assertTrue(snapshot.is_file())
+            self.assertTrue(metadata.is_file())
+            self.assertEqual(snapshot.read_bytes(), source.read_bytes())
+            self.assertEqual(
+                FreezeRecord.from_dict(json.loads(metadata.read_text(encoding="utf-8"))),
+                freeze_v1(source, snapshot, metadata, "abc123"),
+            )
+
     def test_cli_creates_snapshot_and_reports_metadata(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -194,6 +375,61 @@ class FreezeV1Test(unittest.TestCase):
 
             self.assertIn("abc123", result.stdout)
             self.assertEqual(snapshot.read_bytes(), source.read_bytes())
+
+    def test_cli_reports_expected_failures_without_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, snapshot, metadata = self.paths(root)
+
+            result = subprocess.run(
+                [
+                    ".venv/bin/python",
+                    "tools/freeze_v1.py",
+                    "--source",
+                    str(root / "missing.md"),
+                    "--snapshot",
+                    str(snapshot),
+                    "--metadata",
+                    str(metadata),
+                    "--source-commit",
+                    "abc123",
+                ],
+                capture_output=True,
+                text=True,
+            )
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("error:", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_cli_reports_conflicts_without_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, snapshot, metadata = self.paths(root)
+            source.write_bytes(b"v1 rules\n")
+            freeze_v1(source, snapshot, metadata, "abc123")
+            source.write_bytes(b"changed rules\n")
+
+            result = subprocess.run(
+                [
+                    ".venv/bin/python",
+                    "tools/freeze_v1.py",
+                    "--source",
+                    str(source),
+                    "--snapshot",
+                    str(snapshot),
+                    "--metadata",
+                    str(metadata),
+                    "--source-commit",
+                    "abc123",
+                ],
+                capture_output=True,
+                text=True,
+            )
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("error:", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
 
     @staticmethod
     def paths(root: Path) -> tuple[Path, Path, Path]:
