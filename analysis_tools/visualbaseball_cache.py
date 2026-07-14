@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import io
 import json
 import math
 import os
@@ -12,7 +13,27 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
+
+
+MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+MAX_MANIFEST_LINE_BYTES = 64 * 1024
+MAX_MANIFEST_ROWS = 10_000
+MAX_MANIFEST_TEXT = 4096
+_MANIFEST_FIELDS = frozenset({
+    "game_date",
+    "phase",
+    "game_key",
+    "safe_game_key",
+    "fetched_at",
+    "source_url",
+    "lineup_version",
+    "raw_path",
+    "normalized_path",
+    "row_count",
+    "raw_sha256",
+    "normalized_sha256",
+})
 
 
 @dataclass(frozen=True)
@@ -24,6 +45,10 @@ class SnapshotPaths:
 
 class VisualBaseballCacheIntegrityError(RuntimeError):
     """The Visual Baseball files do not match one unique manifest commit."""
+
+
+class VisualBaseballCacheDurabilityError(VisualBaseballCacheIntegrityError):
+    """A required filesystem durability operation failed or is unsupported."""
 
 
 class VisualBaseballCache:
@@ -71,8 +96,7 @@ class VisualBaseballCache:
         }
         paths.manifest_path.parent.mkdir(parents=True, exist_ok=True)
         with _manifest_lock(paths.manifest_path, exclusive=True):
-            manifest_bytes = paths.manifest_path.read_bytes() if paths.manifest_path.exists() else b""
-            records = _manifest_records_from_bytes(manifest_bytes)
+            records = _read_manifest(paths.manifest_path) if paths.manifest_path.exists() else []
             matching_records = _manifest_records_for_paths(records, paths)
             committed = bool(matching_records)
             if len(matching_records) > 1 and not overwrite:
@@ -90,9 +114,14 @@ class VisualBaseballCache:
                 )
             previous_raw = paths.raw_path.read_bytes() if committed else None
             previous_normalized = paths.normalized_path.read_bytes() if committed else None
+            previous_manifest = (
+                _serialize_manifest_records(records, expected_date=paths.manifest_path.parent.name)
+                if records
+                else None
+            )
             if not committed:
-                _remove_if_file(paths.raw_path)
-                _remove_if_file(paths.normalized_path)
+                _remove_published_file(paths.raw_path)
+                _remove_published_file(paths.normalized_path)
             next_manifest_bytes = _manifest_bytes_with_replacement(
                 records, paths, manifest_record
             )
@@ -101,6 +130,7 @@ class VisualBaseballCache:
             normalized_temp: Path | None = None
             manifest_temp: Path | None = None
             publication_started = False
+            manifest_published = False
             try:
                 raw_temp = _write_temp(paths.raw_path, raw_bytes)
                 normalized_temp = _write_temp(paths.normalized_path, normalized_bytes)
@@ -109,17 +139,31 @@ class VisualBaseballCache:
                 publication_started = True
                 os.replace(normalized_temp, paths.normalized_path)
                 normalized_temp = None
+                _fsync_directory(paths.raw_path.parent)
+                _fsync_directory(paths.normalized_path.parent)
                 manifest_temp = _write_temp(paths.manifest_path, next_manifest_bytes)
                 os.replace(manifest_temp, paths.manifest_path)
                 manifest_temp = None
+                manifest_published = True
+                _fsync_directory(paths.manifest_path.parent)
             except Exception:
-                if publication_started:
-                    if committed:
-                        _replace_with_bytes(paths.raw_path, previous_raw)
-                        _replace_with_bytes(paths.normalized_path, previous_normalized)
-                    else:
-                        _remove_if_file(paths.raw_path)
-                        _remove_if_file(paths.normalized_path)
+                try:
+                    if publication_started:
+                        if committed:
+                            _replace_with_bytes(paths.raw_path, previous_raw)
+                            _replace_with_bytes(paths.normalized_path, previous_normalized)
+                        else:
+                            _remove_published_file(paths.raw_path)
+                            _remove_published_file(paths.normalized_path)
+                    if manifest_published:
+                        if previous_manifest is None:
+                            _remove_published_file(paths.manifest_path)
+                        else:
+                            _replace_with_bytes(paths.manifest_path, previous_manifest)
+                except Exception as rollback_error:
+                    raise VisualBaseballCacheDurabilityError(
+                        "Visual Baseball snapshot rollback could not be made durable"
+                    ) from rollback_error
                 raise
             finally:
                 for temp_path in (raw_temp, normalized_temp, manifest_temp):
@@ -139,7 +183,7 @@ class VisualBaseballCache:
                         "Visual Baseball snapshot files exist without a manifest commit"
                     )
                 raise FileNotFoundError(f"snapshot not found: {paths.raw_path}")
-            records = _manifest_records_from_bytes(paths.manifest_path.read_bytes())
+            records = _read_manifest(paths.manifest_path)
             matching = _manifest_records_for_paths(records, paths)
             if len(matching) != 1:
                 raise VisualBaseballCacheIntegrityError(
@@ -165,7 +209,7 @@ class VisualBaseballCache:
         with _manifest_lock(manifest_path, exclusive=False):
             if not manifest_path.exists():
                 return []
-            return _manifest_records_from_bytes(manifest_path.read_bytes())
+            return _read_manifest(manifest_path)
 
     def _paths(self, *, game_date: str, phase: str, game_key: str) -> SnapshotPaths:
         safe_key = self.safe_game_key(game_key)
@@ -379,23 +423,162 @@ def _manifest_lock(manifest_path: Path, *, exclusive: bool):
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
-def _manifest_records_from_bytes(raw: bytes) -> list[dict[str, Any]]:
-    records = []
-    for line in raw.splitlines():
+def _read_manifest(path: Path) -> list[dict[str, Any]]:
+    try:
+        with path.open("rb") as source:
+            return _parse_manifest_stream(source, expected_date=path.parent.name)
+    except OSError as error:
+        raise VisualBaseballCacheIntegrityError(
+            f"Visual Baseball manifest could not be read: {path}"
+        ) from error
+
+
+def _parse_manifest_stream(
+    source: BinaryIO,
+    *,
+    expected_date: str,
+) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    logical_keys: set[tuple[str, str, str]] = set()
+    raw_paths: set[str] = set()
+    normalized_paths: set[str] = set()
+    total_bytes = 0
+    while True:
+        line = source.readline(MAX_MANIFEST_LINE_BYTES + 1)
+        if not line:
+            break
+        total_bytes += len(line)
+        if total_bytes > MAX_MANIFEST_BYTES:
+            raise VisualBaseballCacheIntegrityError(
+                "Visual Baseball manifest exceeds total byte limit"
+            )
+        if len(line) > MAX_MANIFEST_LINE_BYTES:
+            raise VisualBaseballCacheIntegrityError(
+                "Visual Baseball manifest line exceeds byte limit"
+            )
         if not line.strip():
-            continue
+            raise VisualBaseballCacheIntegrityError(
+                "Visual Baseball manifest contains a blank row"
+            )
+        if len(records) >= MAX_MANIFEST_ROWS:
+            raise VisualBaseballCacheIntegrityError(
+                "Visual Baseball manifest exceeds maximum rows"
+            )
         try:
-            record = json.loads(line.decode("utf-8"))
+            record = json.loads(
+                line.decode("utf-8"), object_pairs_hook=_unique_manifest_object
+            )
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
             raise VisualBaseballCacheIntegrityError(
-                "Visual Baseball manifest is not valid JSONL"
+                "Visual Baseball manifest is not valid UTF-8 JSONL"
             ) from error
-        if not isinstance(record, dict):
+        record = _validate_manifest_record(record, expected_date=expected_date)
+        logical_key = (
+            record["game_date"],
+            record["phase"],
+            record["safe_game_key"],
+        )
+        if (
+            logical_key in logical_keys
+            or record["raw_path"] in raw_paths
+            or record["normalized_path"] in normalized_paths
+        ):
             raise VisualBaseballCacheIntegrityError(
-                "Visual Baseball manifest rows must be objects"
+                "Visual Baseball manifest contains a duplicate logical snapshot/path row"
             )
+        logical_keys.add(logical_key)
+        raw_paths.add(record["raw_path"])
+        normalized_paths.add(record["normalized_path"])
         records.append(record)
+    if not records:
+        raise VisualBaseballCacheIntegrityError(
+            "Visual Baseball manifest must contain at least one row"
+        )
     return records
+
+
+def _unique_manifest_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise VisualBaseballCacheIntegrityError(
+                f"Visual Baseball manifest contains duplicate JSON key: {key}"
+            )
+        result[key] = value
+    return result
+
+
+def _validate_manifest_record(record: Any, *, expected_date: str) -> dict[str, Any]:
+    if not isinstance(record, dict) or set(record) != _MANIFEST_FIELDS:
+        raise VisualBaseballCacheIntegrityError(
+            "Visual Baseball manifest row has invalid fields"
+        )
+    for field in (
+        "game_date",
+        "phase",
+        "game_key",
+        "safe_game_key",
+        "fetched_at",
+        "source_url",
+        "raw_path",
+        "normalized_path",
+    ):
+        value = record[field]
+        if not isinstance(value, str) or not value or len(value) > MAX_MANIFEST_TEXT:
+            raise VisualBaseballCacheIntegrityError(
+                f"Visual Baseball manifest {field} is invalid"
+            )
+    if record["game_date"] != expected_date:
+        raise VisualBaseballCacheIntegrityError(
+            "Visual Baseball manifest game date disagrees with its directory"
+        )
+    try:
+        datetime.strptime(record["game_date"], "%Y-%m-%d")
+        fetched_at = datetime.fromisoformat(record["fetched_at"])
+    except ValueError as error:
+        raise VisualBaseballCacheIntegrityError(
+            "Visual Baseball manifest date/timestamp is invalid"
+        ) from error
+    if fetched_at.tzinfo is None or fetched_at.utcoffset() is None:
+        raise VisualBaseballCacheIntegrityError(
+            "Visual Baseball manifest fetched_at must include an offset"
+        )
+    if record["safe_game_key"] != VisualBaseballCache.safe_game_key(record["game_key"]):
+        raise VisualBaseballCacheIntegrityError(
+            "Visual Baseball manifest safe game key is inconsistent"
+        )
+    lineup_version = record["lineup_version"]
+    if lineup_version is not None and (
+        not isinstance(lineup_version, str)
+        or not lineup_version
+        or len(lineup_version) > MAX_MANIFEST_TEXT
+    ):
+        raise VisualBaseballCacheIntegrityError(
+            "Visual Baseball manifest lineup_version is invalid"
+        )
+    if type(record["row_count"]) is not int or record["row_count"] < 0:
+        raise VisualBaseballCacheIntegrityError(
+            "Visual Baseball manifest row_count is invalid"
+        )
+    for field in ("raw_sha256", "normalized_sha256"):
+        if not isinstance(record[field], str) or not re.fullmatch(r"[0-9a-f]{64}", record[field]):
+            raise VisualBaseballCacheIntegrityError(
+                f"Visual Baseball manifest {field} is invalid"
+            )
+    raw_path = Path(record["raw_path"])
+    normalized_path = Path(record["normalized_path"])
+    if (
+        raw_path.name != f'{record["safe_game_key"]}.json'
+        or raw_path.parent.name != "raw"
+        or raw_path.parent.parent.name != record["phase"]
+        or normalized_path.name != f'{record["safe_game_key"]}.jsonl'
+        or normalized_path.parent.name != "normalized"
+        or normalized_path.parent.parent.name != record["phase"]
+    ):
+        raise VisualBaseballCacheIntegrityError(
+            "Visual Baseball manifest snapshot paths are inconsistent"
+        )
+    return record
 
 
 def _manifest_records_for_paths(
@@ -429,10 +612,22 @@ def _manifest_bytes_with_replacement(
         result.append(record)
     if not replaced:
         result.append(replacement)
-    return "".join(
+    return _serialize_manifest_records(
+        result, expected_date=paths.manifest_path.parent.name
+    )
+
+
+def _serialize_manifest_records(
+    records: list[dict[str, Any]],
+    *,
+    expected_date: str,
+) -> bytes:
+    data = "".join(
         json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
-        for record in result
+        for record in records
     ).encode("utf-8")
+    _parse_manifest_stream(io.BytesIO(data), expected_date=expected_date)
+    return data
 
 
 def _verified_snapshot_bytes(paths: SnapshotPaths, record: dict[str, Any]) -> bytes:
@@ -483,13 +678,43 @@ def _write_temp(destination: Path, data: bytes) -> Path:
 
 def _replace_with_bytes(destination: Path, data: bytes | None) -> None:
     if data is None:
-        _remove_if_file(destination)
+        _remove_published_file(destination)
         return
     temp_path = _write_temp(destination, data)
     try:
         os.replace(temp_path, destination)
+        _fsync_directory(destination.parent)
     finally:
         _remove_if_file(temp_path)
+
+
+def _remove_published_file(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return
+    _fsync_directory(path.parent)
+
+
+def _fsync_directory(path: Path) -> None:
+    if not hasattr(os, "O_DIRECTORY"):
+        raise VisualBaseballCacheDurabilityError(
+            "directory fsync is unsupported on this platform"
+        )
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as error:
+        raise VisualBaseballCacheDurabilityError(
+            f"could not open directory for fsync: {path}"
+        ) from error
+    try:
+        os.fsync(descriptor)
+    except OSError as error:
+        raise VisualBaseballCacheDurabilityError(
+            f"directory fsync failed: {path}"
+        ) from error
+    finally:
+        os.close(descriptor)
 
 
 def _remove_if_file(path: Path) -> None:

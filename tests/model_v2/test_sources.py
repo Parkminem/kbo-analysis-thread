@@ -2,6 +2,7 @@ import copy
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from io import StringIO
+from itertools import permutations
 import json
 import os
 import subprocess
@@ -907,6 +908,34 @@ class SessionInventoryTest(unittest.TestCase):
 
             self.assertEqual(len(result.candidate_messages["20260709-LG-HH"]), pairs)
             self.assertLessEqual(mirror_check.call_count, pairs * 6)
+
+    def test_session_mirror_pairing_is_timestamp_deterministic_across_line_permutations(self):
+        text = "Permutation candidate 20260709-LG-HH"
+        event_01 = {"timestamp": "2026-07-09T17:00:00.100000+09:00", "type": "event_msg", "payload": {"type": "user_message", "message": text}}
+        event_08 = {"timestamp": "2026-07-09T17:00:00.800000+09:00", "type": "event_msg", "payload": {"type": "user_message", "message": text}}
+        response_05 = {"timestamp": "2026-07-09T17:00:00.500000+09:00", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}}
+        fingerprints = []
+        for candidate_rows in permutations((event_01, event_08, response_05)):
+            with self.subTest(order=tuple(row["timestamp"] for row in candidate_rows)), tempfile.TemporaryDirectory() as tmp:
+                rows = [
+                    {"timestamp": "2026-07-08T23:59:00+09:00", "type": "message", "role": "assistant", "content": "start"},
+                    *candidate_rows,
+                    {"timestamp": "2026-07-10T00:01:00+09:00", "type": "message", "role": "assistant", "content": "end"},
+                ]
+                path = Path(tmp) / "session.jsonl"
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+                result = inventory_session(path, start=date(2026, 7, 9), end=date(2026, 7, 9), candidate_terms={"20260709-LG-HH": ("20260709-LG-HH",)})
+
+            fingerprints.append(tuple(
+                (location.timestamp, location.record_type)
+                for location in result.candidate_messages["20260709-LG-HH"]
+            ))
+
+        expected = (
+            (datetime(2026, 7, 9, 17, 0, 0, 100000, tzinfo=KST), "event_msg"),
+            (datetime(2026, 7, 9, 17, 0, 0, 800000, tzinfo=KST), "event_msg"),
+        )
+        self.assertTrue(all(fingerprint == expected for fingerprint in fingerprints))
 
     def test_session_index_bound_counts_each_candidate_record_once(self):
         rows = [

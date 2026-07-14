@@ -1295,17 +1295,11 @@ def inventory_session(
         game_id: _candidate_term_groups(terms)
         for game_id, terms in candidate_terms.items()
     }
-    clusters: dict[str, dict[int, SessionMessageLocation]] = {game_id: {} for game_id in normalized_terms}
-    mirror_index: dict[str, dict[tuple[str, str, str, int], deque[tuple[int, SessionMessageLocation]]]] = {
-        game_id: {} for game_id in normalized_terms
-    }
+    candidate_records: list[tuple[str, str, str, SessionMessageLocation]] = []
     first: datetime | None = None
     last: datetime | None = None
     skipped = 0
     malformed = 0
-    location_count = 0
-    indexed_count = 0
-    next_cluster_id = 0
     offset = 0
     line_number = 0
     with Path(path).open("rb") as session:
@@ -1355,30 +1349,42 @@ def inventory_session(
                     continue
                 text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
                 location = SessionMessageLocation(timestamp, role, record_type, line_number, start_offset)
-                bucket = int(timestamp.timestamp())
-                mirror_entry = _take_session_mirror(
-                    mirror_index[game_id], role, text_hash, record_type, bucket, location
-                )
-                if mirror_entry is not None:
-                    cluster_id, previous = mirror_entry
-                    clusters[game_id][cluster_id] = _canonical_session_location(
-                        clusters[game_id][cluster_id], location
-                    )
-                else:
-                    cluster_id = next_cluster_id
-                    next_cluster_id += 1
-                    clusters[game_id][cluster_id] = location
-                    location_count += 1
-                    mirror_index[game_id].setdefault(
-                        (role, text_hash, record_type, bucket), deque()
-                    ).append((cluster_id, location))
-                indexed_count += 1
-                if location_count > MAX_SESSION_MESSAGES:
-                    raise SourceValidationError("session candidate message count exceeds maximum")
-                if indexed_count > MAX_SESSION_MESSAGES:
+                candidate_records.append((game_id, role, text_hash, location))
+                if len(candidate_records) > MAX_SESSION_MESSAGES:
                     raise SourceValidationError("session indexed message count exceeds maximum")
     if first is None or last is None:
         raise SourceValidationError("session contains no accepted user/assistant message timestamps")
+    candidate_records.sort(key=lambda item: (
+        item[3].timestamp,
+        _message_preference(item[3].record_type),
+        item[3].line_number,
+        item[3].byte_offset,
+        item[0],
+    ))
+    clusters: dict[str, dict[int, SessionMessageLocation]] = {
+        game_id: {} for game_id in normalized_terms
+    }
+    mirror_index: dict[str, dict[tuple[str, str, str, int], deque[tuple[int, SessionMessageLocation]]]] = {
+        game_id: {} for game_id in normalized_terms
+    }
+    next_cluster_id = 0
+    for game_id, role, text_hash, location in candidate_records:
+        bucket = int(location.timestamp.timestamp())
+        mirror_entry = _take_session_mirror(
+            mirror_index[game_id], role, text_hash, location.record_type, bucket, location
+        )
+        if mirror_entry is not None:
+            cluster_id, _ = mirror_entry
+            clusters[game_id][cluster_id] = _canonical_session_location(
+                clusters[game_id][cluster_id], location
+            )
+            continue
+        cluster_id = next_cluster_id
+        next_cluster_id += 1
+        clusters[game_id][cluster_id] = location
+        mirror_index[game_id].setdefault(
+            (role, text_hash, location.record_type, bucket), deque()
+        ).append((cluster_id, location))
     window_start = datetime.combine(start, time.min, tzinfo=KST)
     window_end = datetime.combine(end + timedelta(days=1), time.min, tzinfo=KST)
     frozen_locations = MappingProxyType({
