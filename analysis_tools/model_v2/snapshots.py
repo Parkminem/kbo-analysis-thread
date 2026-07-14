@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 import errno
 import fcntl
@@ -47,6 +47,34 @@ _MANIFEST_FIELDS = frozenset(
     }
 )
 _SHA_PREFIX = "sha256:"
+
+# These limits cover decades of KBO games and corrections while bounding every
+# allocation made while scanning an untrusted manifest.
+_MAX_MANIFEST_BYTES = 64 * 1024 * 1024
+_MAX_MANIFEST_ROWS = 100_000
+_MAX_MANIFEST_LINE_BYTES = 64 * 1024
+_MAX_SOURCE_HASHES = 512
+_MANIFEST_READ_CHUNK = 64 * 1024
+
+
+class ArtifactStoreError(Exception):
+    """Base class for artifact-store failures."""
+
+
+class ArtifactConflictError(FileExistsError, ArtifactStoreError):
+    """An immutable artifact or manifest identity conflicts with a write."""
+
+
+class ArtifactCorruptionError(ValueError, ArtifactStoreError):
+    """Persisted artifact-store state is malformed or internally inconsistent."""
+
+
+class UnsafeArtifactPathError(ValueError, ArtifactStoreError):
+    """A requested or persisted path cannot be traversed safely."""
+
+
+class ManualRecoveryRequiredError(ArtifactConflictError):
+    """A final artifact exists with bytes that cannot be repaired automatically."""
 
 
 @dataclass(frozen=True)
@@ -108,6 +136,127 @@ class _ArtifactBinding:
                 os.close(self.writer_fd)
 
 
+@dataclass(frozen=True)
+class _IndexedRecord:
+    path: str
+    revision: str
+    identity_digest: bytes
+    stored_at: datetime
+
+
+@dataclass(frozen=True)
+class _CanonicalRecord:
+    kind: str
+    game_id: str
+    game_date: date
+    path: str
+    revision: str
+    stored_at: datetime
+
+
+@dataclass
+class _ManifestIndex:
+    kind: str
+    byte_size: int = 0
+    row_count: int = 0
+    by_path: dict[str, _IndexedRecord] = field(default_factory=dict)
+    by_revision: dict[str, _IndexedRecord] = field(default_factory=dict)
+    canonical_by_game: dict[tuple[str, str], _CanonicalRecord] = field(
+        default_factory=dict
+    )
+
+    def canonical(self, kind: str, game_id: str) -> _CanonicalRecord | None:
+        return self.canonical_by_game.get((kind, game_id))
+
+    def matching_stored_at(self, desired: dict[str, object]) -> datetime | None:
+        path = desired["path"]
+        revision = desired["revision"]
+        assert isinstance(path, str)
+        assert isinstance(revision, str)
+        by_path = self.by_path.get(path)
+        by_revision = self.by_revision.get(revision)
+        if by_path is None and by_revision is None:
+            return None
+        if (
+            by_path is None
+            or by_revision is None
+            or by_path is not by_revision
+            or by_path.identity_digest != _manifest_identity_digest(desired)
+        ):
+            raise ArtifactConflictError("manifest contains a conflicting record")
+        return by_path.stored_at
+
+    def require_capacity(self, encoded_rows: tuple[bytes, ...]) -> None:
+        if self.row_count + len(encoded_rows) > _MAX_MANIFEST_ROWS:
+            raise ArtifactCorruptionError("manifest row limit would be exceeded")
+        if any(len(encoded) > _MAX_MANIFEST_LINE_BYTES for encoded in encoded_rows):
+            raise ArtifactCorruptionError("manifest row exceeds line byte limit")
+        if self.byte_size + sum(map(len, encoded_rows)) > _MAX_MANIFEST_BYTES:
+            raise ArtifactCorruptionError("manifest byte limit would be exceeded")
+
+    def check_new(self, row: dict[str, object]) -> _IndexedRecord:
+        _validate_manifest_row(row, self.kind)
+        path = row["path"]
+        revision = row["revision"]
+        stored_at = row["stored_at"]
+        game_id = row["game_id"]
+        game_date = row["game_date"]
+        correction = row["correction"]
+        assert isinstance(path, str)
+        assert isinstance(revision, str)
+        assert isinstance(stored_at, str)
+        assert isinstance(game_id, str)
+        assert isinstance(game_date, str)
+        assert isinstance(correction, bool)
+        if path in self.by_path or revision in self.by_revision:
+            raise ArtifactConflictError(
+                "manifest contains duplicate conflicting records"
+            )
+
+        game_key = (self.kind, game_id)
+        canonical = self.canonical_by_game.get(game_key)
+        if correction:
+            if (
+                canonical is None
+                or canonical.revision != row["original_revision"]
+                or canonical.game_date.isoformat() != game_date
+            ):
+                raise ArtifactCorruptionError(
+                    "correction manifest original revision does not reference "
+                    "the canonical game identity"
+                )
+        elif canonical is not None:
+            raise ArtifactCorruptionError(
+                "manifest contains multiple canonical rows for one game identity"
+            )
+        return _IndexedRecord(
+            path=path,
+            revision=revision,
+            identity_digest=_manifest_identity_digest(row),
+            stored_at=datetime.fromisoformat(stored_at),
+        )
+
+    def add(self, row: dict[str, object], *, encoded_size: int) -> None:
+        record = self.check_new(row)
+        self.by_path[record.path] = record
+        self.by_revision[record.revision] = record
+        if not row["correction"]:
+            game_id = row["game_id"]
+            game_date = row["game_date"]
+            assert isinstance(game_id, str)
+            assert isinstance(game_date, str)
+            self.canonical_by_game[(self.kind, game_id)] = _CanonicalRecord(
+                kind=self.kind,
+                game_id=game_id,
+                game_date=date.fromisoformat(game_date),
+                path=record.path,
+                revision=record.revision,
+                stored_at=record.stored_at,
+            )
+        self.row_count += 1
+        self.byte_size += encoded_size
+
+
 @dataclass
 class _ManifestBinding:
     root: _DirectoryBinding
@@ -126,29 +275,35 @@ class _ManifestBinding:
             self.identity,
         )
 
-    def read_rows(self, kind: str) -> list[dict[str, object]]:
+    def read_index(self, kind: str) -> _ManifestIndex:
         self.validate()
         before = os.fstat(self.fd)
-        data = _read_all_at(self.fd)
+        if before.st_size > _MAX_MANIFEST_BYTES:
+            raise ArtifactCorruptionError("manifest exceeds byte limit")
+        index = _read_manifest_index(self.fd, kind, before.st_size)
         after = os.fstat(self.fd)
         self.validate()
         if _stat_signature(before) != _stat_signature(after):
-            raise FileExistsError("manifest changed while it was read")
-        return _parse_manifest(data, kind)
+            raise ArtifactConflictError("manifest changed while it was read")
+        return index
 
     def append_row(
         self,
         kind: str,
         row: dict[str, object],
+        index: _ManifestIndex,
         *,
         before_append: Callable[[], None],
-    ) -> list[dict[str, object]]:
+    ) -> None:
         _validate_manifest_row(row, kind)
         encoded = _manifest_bytes(row)
+        index.check_new(row)
+        index.require_capacity((encoded,))
         self.validate()
         before_append()
         before = os.fstat(self.fd)
-        os.lseek(self.fd, 0, os.SEEK_END)
+        if before.st_size != index.byte_size:
+            raise ArtifactConflictError("manifest size changed before append")
         _write_all(self.fd, encoded)
         os.fsync(self.fd)
         after = os.fstat(self.fd)
@@ -156,13 +311,15 @@ class _ManifestBinding:
             _identity(after) != self.identity
             or after.st_size != before.st_size + len(encoded)
         ):
-            raise FileExistsError("manifest append did not retain descriptor identity")
+            raise ArtifactConflictError(
+                "manifest append did not retain descriptor identity"
+            )
+        appended = _pread_bytes(self.fd, len(encoded), before.st_size)
+        if appended != encoded:
+            raise ArtifactCorruptionError("manifest appended bytes differ from row")
         _fsync_directory(self.directory.fd)
         self.validate()
-        rows = self.read_rows(kind)
-        if not rows or rows[-1] != row:
-            raise FileExistsError("manifest append could not be verified")
-        return rows
+        index.add(row, encoded_size=len(encoded))
 
 
 class ArtifactStore:
@@ -170,6 +327,9 @@ class ArtifactStore:
 
     Artifact files live below ``<kind>/YYYY-MM-DD``. One append-only,
     canonical JSONL manifest per kind lives at ``manifests/<kind>.jsonl``.
+    Manifest scans are capped at 64 MiB, 100,000 rows, 64 KiB per row, and
+    512 source hashes per row. Corrections remain in their canonical game's
+    manifest-recorded date directory even when a Pregame schedule is changed.
     An interrupted direct write leaves its exclusive final path in place;
     automatic repair is allowed only when those bytes are already canonical.
     """
@@ -198,12 +358,12 @@ class ArtifactStore:
             raise TypeError("correction must be a bool")
 
         _validate_segment(artifact.game_id, "game_id")
-        game_date = _artifact_date(kind, artifact)
+        requested_game_date = _artifact_date(kind, artifact)
         artifact_bytes = _canonical_bytes(artifact)
         revision = _revision(artifact_bytes)
         source_hashes = _source_hashes(artifact)
         stored_at = self._now()
-        date_name = game_date.isoformat()
+        requested_date_name = requested_game_date.isoformat()
 
         with ExitStack() as stack:
             root = _open_root(self.root)
@@ -211,7 +371,56 @@ class ArtifactStore:
             retained_artifacts: list[_ArtifactBinding] = []
 
             with _locked_manifest(root, kind) as manifest:
-                rows = manifest.read_rows(kind)
+                index = manifest.read_index(kind)
+                manifest_canonical = index.canonical(kind, artifact.game_id)
+                canonical_name = f"{artifact.game_id}.json"
+                requested_canonical_path = (
+                    self.root
+                    / kind
+                    / requested_date_name
+                    / canonical_name
+                )
+
+                if correction and manifest_canonical is not None:
+                    game_date = manifest_canonical.game_date
+                    date_name = game_date.isoformat()
+                    canonical_path = self.root / manifest_canonical.path
+                    expected_canonical_path = (
+                        self.root / kind / date_name / canonical_name
+                    )
+                    if canonical_path != expected_canonical_path:
+                        raise ArtifactCorruptionError(
+                            "manifest canonical path does not match game identity"
+                        )
+                else:
+                    game_date = requested_game_date
+                    date_name = requested_date_name
+                    canonical_path = requested_canonical_path
+
+                canonical_row = _manifest_row(
+                    root=self.root,
+                    kind=kind,
+                    game_id=artifact.game_id,
+                    game_date=game_date,
+                    path=canonical_path,
+                    revision=revision,
+                    correction=False,
+                    original_revision=None,
+                    source_hashes=source_hashes,
+                    stored_at=stored_at,
+                )
+                if not correction:
+                    if manifest_canonical is not None and (
+                        manifest_canonical.game_date != requested_game_date
+                        or manifest_canonical.path
+                        != requested_canonical_path.relative_to(self.root).as_posix()
+                        or manifest_canonical.revision != revision
+                    ):
+                        raise ArtifactConflictError(
+                            "canonical game identity already exists in manifest"
+                        )
+                    _preflight_manifest_record(index, canonical_row)
+
                 kind_directory = _open_child_directory(root, kind)
                 stack.callback(os.close, kind_directory.fd)
                 date_directory = _open_child_directory(kind_directory, date_name)
@@ -225,18 +434,6 @@ class ArtifactStore:
                 )
                 _validate_directory_chain(chain)
 
-                canonical_name = f"{artifact.game_id}.json"
-                canonical_path = self.root / kind / date_name / canonical_name
-                manifest_canonical = _preflight_canonical_record(
-                    rows,
-                    kind=kind,
-                    game_id=artifact.game_id,
-                    game_date=game_date,
-                    canonical_path=canonical_path.relative_to(self.root).as_posix(),
-                    requested_revision=revision,
-                    correction=correction,
-                )
-
                 if not correction:
                     canonical = _open_or_create_artifact(
                         chain,
@@ -248,19 +445,8 @@ class ArtifactStore:
                     stack.callback(canonical.close)
                     recorded_at = _ensure_manifest_record(
                         manifest,
-                        rows,
-                        _manifest_row(
-                            root=self.root,
-                            kind=kind,
-                            game_id=artifact.game_id,
-                            game_date=game_date,
-                            path=canonical_path,
-                            revision=revision,
-                            correction=False,
-                            original_revision=None,
-                            source_hashes=source_hashes,
-                            stored_at=stored_at,
-                        ),
+                        index,
+                        canonical_row,
                         before_append=lambda: _verify_transaction(
                             chain, manifest, canonical
                         ),
@@ -296,27 +482,29 @@ class ArtifactStore:
                     original_revision = _revision(original_bytes)
                     if (
                         manifest_canonical is not None
-                        and manifest_canonical["revision"] != original_revision
+                        and manifest_canonical.revision != original_revision
                     ):
-                        raise FileExistsError(
+                        raise ArtifactConflictError(
                             "canonical artifact revision conflicts with manifest"
                         )
                     original_hashes = _source_hashes(original)
+                    original_row = _manifest_row(
+                        root=self.root,
+                        kind=kind,
+                        game_id=artifact.game_id,
+                        game_date=game_date,
+                        path=canonical_path,
+                        revision=original_revision,
+                        correction=False,
+                        original_revision=None,
+                        source_hashes=original_hashes,
+                        stored_at=stored_at,
+                    )
+                    _preflight_manifest_record(index, original_row)
                     original_stored_at = _ensure_manifest_record(
                         manifest,
-                        rows,
-                        _manifest_row(
-                            root=self.root,
-                            kind=kind,
-                            game_id=artifact.game_id,
-                            game_date=game_date,
-                            path=canonical_path,
-                            revision=original_revision,
-                            correction=False,
-                            original_revision=None,
-                            source_hashes=original_hashes,
-                            stored_at=stored_at,
-                        ),
+                        index,
+                        original_row,
                         before_append=lambda: _verify_transaction(
                             chain, manifest, original_binding
                         ),
@@ -341,6 +529,19 @@ class ArtifactStore:
                             f"{revision[len(_SHA_PREFIX):][:12]}.json"
                         )
                         correction_path = canonical_path.with_name(correction_name)
+                        correction_row = _manifest_row(
+                            root=self.root,
+                            kind=kind,
+                            game_id=artifact.game_id,
+                            game_date=game_date,
+                            path=correction_path,
+                            revision=revision,
+                            correction=True,
+                            original_revision=original_revision,
+                            source_hashes=source_hashes,
+                            stored_at=stored_at,
+                        )
+                        _preflight_manifest_record(index, correction_row)
                         correction_binding = _open_or_create_artifact(
                             chain,
                             manifest,
@@ -351,19 +552,8 @@ class ArtifactStore:
                         stack.callback(correction_binding.close)
                         correction_stored_at = _ensure_manifest_record(
                             manifest,
-                            rows,
-                            _manifest_row(
-                                root=self.root,
-                                kind=kind,
-                                game_id=artifact.game_id,
-                                game_date=game_date,
-                                path=correction_path,
-                                revision=revision,
-                                correction=True,
-                                original_revision=original_revision,
-                                source_hashes=source_hashes,
-                                stored_at=stored_at,
-                            ),
+                            index,
+                            correction_row,
                             before_append=lambda: _verify_transaction(
                                 chain,
                                 manifest,
@@ -407,9 +597,9 @@ class ArtifactStore:
 
 
 def _artifact_type(kind: str) -> ArtifactType:
-    if type(kind) is not str or kind not in _KIND_TYPES:
-        raise ValueError(f"unsupported artifact kind: {kind!r}")
     _validate_segment(kind, "kind")
+    if kind not in _KIND_TYPES:
+        raise ValueError(f"unsupported artifact kind: {kind!r}")
     return _KIND_TYPES[kind]
 
 
@@ -440,7 +630,7 @@ def _validate_segment(value: str, name: str) -> None:
         or "\\" in value
         or Path(value).name != value
     ):
-        raise ValueError(f"unsafe {name} path segment")
+        raise UnsafeArtifactPathError(f"unsafe {name} path segment")
 
 
 def _canonical_bytes(artifact: GameArtifact) -> bytes:
@@ -509,21 +699,27 @@ def _open_root(root: Path) -> _DirectoryBinding:
     try:
         path_stat = root.lstat()
     except OSError as error:
-        raise ValueError("artifact store root is unavailable") from error
+        raise UnsafeArtifactPathError(
+            "artifact store root is unavailable"
+        ) from error
     if not stat.S_ISDIR(path_stat.st_mode) or stat.S_ISLNK(path_stat.st_mode):
-        raise ValueError("artifact store root must be a real directory")
+        raise UnsafeArtifactPathError(
+            "artifact store root must be a real directory"
+        )
 
     try:
         fd = os.open(root, _directory_flags())
     except OSError as error:
-        raise ValueError("artifact store root cannot be opened safely") from error
+        raise UnsafeArtifactPathError(
+            "artifact store root cannot be opened safely"
+        ) from error
     try:
         opened = os.fstat(fd)
         if (
             not stat.S_ISDIR(opened.st_mode)
             or _identity(opened) != _identity(path_stat)
         ):
-            raise ValueError("artifact store root changed while opening")
+            raise ArtifactConflictError("artifact store root changed while opening")
         return _DirectoryBinding(fd=fd, path=root, identity=_identity(opened))
     except BaseException:
         os.close(fd)
@@ -544,7 +740,9 @@ def _open_child_directory(
     try:
         fd = os.open(name, _directory_flags(), dir_fd=parent.fd)
     except OSError as error:
-        raise ValueError(f"store directory {name!r} cannot be opened safely") from error
+        raise UnsafeArtifactPathError(
+            f"store directory {name!r} cannot be opened safely"
+        ) from error
     try:
         opened = os.fstat(fd)
         path_stat = os.stat(name, dir_fd=parent.fd, follow_symlinks=False)
@@ -553,7 +751,7 @@ def _open_child_directory(
             or stat.S_ISLNK(path_stat.st_mode)
             or _identity(opened) != _identity(path_stat)
         ):
-            raise ValueError(f"store directory {name!r} is unsafe")
+            raise UnsafeArtifactPathError(f"store directory {name!r} is unsafe")
         if created:
             _fsync_directory(parent.fd)
         return _DirectoryBinding(
@@ -613,15 +811,13 @@ def _locked_manifest(
     root: _DirectoryBinding,
     kind: str,
 ) -> Iterator[_ManifestBinding]:
-    manifests = _open_child_directory(root, "manifests")
-    manifest_fd: int | None = None
-    locked = False
-    binding: _ManifestBinding | None = None
-    try:
+    with ExitStack() as stack:
+        manifests = _open_child_directory(root, "manifests")
+        stack.callback(os.close, manifests.fd)
         name = f"{kind}.jsonl"
         manifest_fd = _open_manifest(manifests.fd, name)
+        stack.callback(os.close, manifest_fd)
         fcntl.flock(manifest_fd, fcntl.LOCK_EX)
-        locked = True
         file_stat = os.fstat(manifest_fd)
         binding = _ManifestBinding(
             root=root,
@@ -631,23 +827,44 @@ def _locked_manifest(
             identity=_identity(file_stat),
         )
         binding.validate()
-        yield binding
-    finally:
-        if manifest_fd is not None:
+        operation_error: BaseException | None = None
+        operation_traceback = None
+        try:
+            yield binding
+        except BaseException as error:
+            operation_error = error
+            operation_traceback = error.__traceback__
+
+        cleanup_errors: list[tuple[str, BaseException]] = []
+        for stage, operation in (
+            ("manifest validation before unlock", binding.validate),
+            (
+                "manifest unlock",
+                lambda: fcntl.flock(manifest_fd, fcntl.LOCK_UN),
+            ),
+            ("manifest validation after unlock", binding.validate),
+        ):
             try:
-                if locked:
-                    try:
-                        assert binding is not None
-                        binding.validate()
-                    finally:
-                        try:
-                            fcntl.flock(manifest_fd, fcntl.LOCK_UN)
-                        finally:
-                            assert binding is not None
-                            binding.validate()
-            finally:
-                os.close(manifest_fd)
-        os.close(manifests.fd)
+                operation()
+            except BaseException as error:
+                cleanup_errors.append((stage, error))
+
+        if operation_error is not None:
+            for stage, cleanup_error in cleanup_errors:
+                operation_error.add_note(
+                    f"{stage} failed: {type(cleanup_error).__name__}: "
+                    f"{cleanup_error}"
+                )
+            raise operation_error.with_traceback(operation_traceback)
+        if cleanup_errors:
+            stage, cleanup_error = cleanup_errors[0]
+            for extra_stage, extra_error in cleanup_errors[1:]:
+                cleanup_error.add_note(
+                    f"{extra_stage} also failed: {type(extra_error).__name__}: "
+                    f"{extra_error}"
+                )
+            cleanup_error.add_note(f"cleanup stage: {stage}")
+            raise cleanup_error
 
 
 def _open_manifest(directory_fd: int, name: str) -> int:
@@ -675,8 +892,10 @@ def _open_manifest(directory_fd: int, name: str) -> int:
             except FileExistsError:
                 continue
         except OSError as error:
-            raise ValueError("manifest cannot be opened safely") from error
-    raise FileExistsError("manifest path changed while opening")
+            raise UnsafeArtifactPathError(
+                "manifest cannot be opened safely"
+            ) from error
+    raise ArtifactConflictError("manifest path changed while opening")
 
 
 def _validate_manifest_file(
@@ -776,7 +995,10 @@ def _open_existing_artifact(
             raise FileExistsError("artifact target must be a single-link regular file")
         data = _read_stable_fd(reader_fd)
         if expected is not None and data != expected:
-            raise FileExistsError("existing immutable artifact has different bytes")
+            raise ManualRecoveryRequiredError(
+                "existing immutable artifact has different bytes; manual recovery "
+                "is required"
+            )
         binding = _make_artifact_binding(
             chain,
             name,
@@ -956,7 +1178,7 @@ def _manifest_row(
 
 def _ensure_manifest_record(
     manifest: _ManifestBinding,
-    rows: list[dict[str, object]],
+    index: _ManifestIndex,
     desired: dict[str, object],
     *,
     before_append: Callable[[], None],
@@ -964,126 +1186,101 @@ def _ensure_manifest_record(
     kind = desired["kind"]
     assert isinstance(kind, str)
     _validate_manifest_row(desired, kind)
-    desired_identity = _without_stored_at(desired)
-    for row in rows:
-        same_path = row["path"] == desired["path"]
-        same_revision = row["revision"] == desired["revision"]
-        if same_path or same_revision:
-            if (
-                same_path
-                and same_revision
-                and _without_stored_at(row) == desired_identity
-            ):
-                stored_at = row["stored_at"]
-                assert isinstance(stored_at, str)
-                return datetime.fromisoformat(stored_at)
-            raise FileExistsError("manifest contains a conflicting record")
-
-    if desired["correction"]:
-        game_key = (
-            desired["kind"],
-            desired["game_id"],
-            desired["game_date"],
-        )
-        matching_original = any(
-            not row["correction"]
-            and (row["kind"], row["game_id"], row["game_date"]) == game_key
-            and row["revision"] == desired["original_revision"]
-            for row in rows
-        )
-        if not matching_original:
-            raise ValueError(
-                "correction manifest original revision must reference the "
-                "same-game canonical row"
-            )
-    rows[:] = manifest.append_row(
+    existing_stored_at = index.matching_stored_at(desired)
+    if existing_stored_at is not None:
+        return existing_stored_at
+    manifest.append_row(
         kind,
         desired,
+        index,
         before_append=before_append,
     )
     return datetime.fromisoformat(str(desired["stored_at"]))
 
 
-def _preflight_canonical_record(
-    rows: list[dict[str, object]],
-    *,
-    kind: str,
-    game_id: str,
-    game_date: date,
-    canonical_path: str,
-    requested_revision: str,
-    correction: bool,
-) -> dict[str, object] | None:
-    game_date_text = game_date.isoformat()
-    matches = [
-        row
-        for row in rows
-        if not row["correction"]
-        and row["kind"] == kind
-        and row["game_id"] == game_id
-        and row["game_date"] == game_date_text
-    ]
-    if not matches:
-        return None
-    if len(matches) != 1 or matches[0]["path"] != canonical_path:
-        raise FileExistsError("manifest canonical record is conflicting")
-
-    canonical = matches[0]
-    if not correction and canonical["revision"] != requested_revision:
-        raise FileExistsError(
-            "requested canonical revision conflicts with manifest"
-        )
-    return canonical
+def _preflight_manifest_record(
+    index: _ManifestIndex,
+    desired: dict[str, object],
+) -> datetime | None:
+    kind = desired["kind"]
+    assert isinstance(kind, str)
+    _validate_manifest_row(desired, kind)
+    existing_stored_at = index.matching_stored_at(desired)
+    if existing_stored_at is None:
+        index.check_new(desired)
+        index.require_capacity((_manifest_bytes(desired),))
+    return existing_stored_at
 
 
-def _parse_manifest(data: bytes, expected_kind: str) -> list[dict[str, object]]:
-    if not data:
-        return []
-    if not data.endswith(b"\n"):
-        raise ValueError("manifest must end with a complete JSONL record")
-
-    rows: list[dict[str, object]] = []
-    paths: set[str] = set()
-    revisions: set[str] = set()
-    canonical_revisions: dict[tuple[str, str, str], str] = {}
-    for raw_line in data.splitlines(keepends=True):
+def _read_manifest_index(
+    fd: int,
+    expected_kind: str,
+    manifest_size: int,
+) -> _ManifestIndex:
+    if manifest_size > _MAX_MANIFEST_BYTES:
+        raise ArtifactCorruptionError("manifest exceeds byte limit")
+    index = _ManifestIndex(expected_kind)
+    for raw_line in _iter_manifest_lines(fd, manifest_size):
+        if index.row_count >= _MAX_MANIFEST_ROWS:
+            raise ArtifactCorruptionError("manifest exceeds row limit")
         try:
             row = json.loads(
                 raw_line.decode("utf-8"),
                 object_pairs_hook=_without_duplicates,
             )
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
-            raise ValueError("manifest contains malformed JSON") from error
-        _validate_manifest_row(row, expected_kind)
+            raise ArtifactCorruptionError(
+                "manifest contains malformed JSON"
+            ) from error
+        try:
+            _validate_manifest_row(row, expected_kind)
+        except ValueError as error:
+            raise ArtifactCorruptionError(
+                "manifest record failed structural validation"
+            ) from error
         if _manifest_bytes(row) != raw_line:
-            raise ValueError("manifest record is not canonical JSON")
-        path = row["path"]
-        revision = row["revision"]
-        assert isinstance(path, str)
-        assert isinstance(revision, str)
-        if path in paths or revision in revisions:
-            raise FileExistsError("manifest contains duplicate conflicting records")
-        kind = row["kind"]
-        game_id = row["game_id"]
-        game_date = row["game_date"]
-        correction = row["correction"]
-        assert isinstance(kind, str)
-        assert isinstance(game_id, str)
-        assert isinstance(game_date, str)
-        assert isinstance(correction, bool)
-        game_key = (kind, game_id, game_date)
-        if correction:
-            if canonical_revisions.get(game_key) != row["original_revision"]:
-                raise ValueError(
-                    "correction manifest original revision does not reference "
-                    "the same-game canonical row"
-                )
-        else:
-            canonical_revisions[game_key] = revision
-        paths.add(path)
-        revisions.add(revision)
-        rows.append(row)
-    return rows
+            raise ArtifactCorruptionError(
+                "manifest record is not canonical JSON"
+            )
+        index.add(row, encoded_size=len(raw_line))
+    if index.byte_size != manifest_size:
+        raise ArtifactCorruptionError("manifest scan did not consume exact bytes")
+    return index
+
+
+def _iter_manifest_lines(fd: int, manifest_size: int) -> Iterator[bytes]:
+    offset = 0
+    buffer = bytearray()
+    while offset < manifest_size:
+        read_size = min(
+            _MANIFEST_READ_CHUNK,
+            _MAX_MANIFEST_LINE_BYTES + 1,
+            manifest_size - offset,
+        )
+        chunk = _pread_bytes(fd, read_size, offset)
+        if len(chunk) != read_size:
+            raise ArtifactCorruptionError("manifest ended during streaming read")
+        offset += len(chunk)
+        buffer.extend(chunk)
+
+        while True:
+            newline = buffer.find(b"\n")
+            if newline < 0:
+                if len(buffer) > _MAX_MANIFEST_LINE_BYTES:
+                    raise ArtifactCorruptionError(
+                        "manifest line exceeds byte limit"
+                    )
+                break
+            line_size = newline + 1
+            if line_size > _MAX_MANIFEST_LINE_BYTES:
+                raise ArtifactCorruptionError("manifest line exceeds byte limit")
+            yield bytes(buffer[:line_size])
+            del buffer[:line_size]
+
+    if buffer:
+        raise ArtifactCorruptionError(
+            "manifest must end with a complete JSONL record"
+        )
 
 
 def _validate_manifest_row(row: object, expected_kind: str) -> None:
@@ -1134,6 +1331,7 @@ def _validate_manifest_row(row: object, expected_kind: str) -> None:
         raise ValueError("manifest path is invalid")
     if (
         type(source_hashes) is not list
+        or len(source_hashes) > _MAX_SOURCE_HASHES
         or any(not _is_revision(value) for value in source_hashes)
         or source_hashes != sorted(set(source_hashes))
     ):
@@ -1175,6 +1373,10 @@ def _without_stored_at(row: dict[str, object]) -> dict[str, object]:
     return {key: value for key, value in row.items() if key != "stored_at"}
 
 
+def _manifest_identity_digest(row: dict[str, object]) -> bytes:
+    return hashlib.sha256(_manifest_bytes(_without_stored_at(row))).digest()
+
+
 def _manifest_bytes(row: dict[object, object]) -> bytes:
     return (
         json.dumps(
@@ -1204,6 +1406,34 @@ def _read_all_at(fd: int) -> bytes:
         if not chunk:
             return b"".join(chunks)
         chunks.append(chunk)
+
+
+def _pread_bytes(fd: int, size: int, offset: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = size
+    current_offset = offset
+    if hasattr(os, "pread"):
+        while remaining:
+            chunk = os.pread(fd, remaining, current_offset)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+            current_offset += len(chunk)
+        return b"".join(chunks)
+
+    original_offset = os.lseek(fd, 0, os.SEEK_CUR)
+    try:
+        os.lseek(fd, offset, os.SEEK_SET)
+        while remaining:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+    finally:
+        os.lseek(fd, original_offset, os.SEEK_SET)
 
 
 def _identity(file_stat: os.stat_result) -> _FileIdentity:
@@ -1241,4 +1471,12 @@ def _fsync_directory(fd: int) -> None:
             raise
 
 
-__all__ = ["ArtifactStore", "StoredArtifact"]
+__all__ = [
+    "ArtifactConflictError",
+    "ArtifactCorruptionError",
+    "ArtifactStore",
+    "ArtifactStoreError",
+    "ManualRecoveryRequiredError",
+    "StoredArtifact",
+    "UnsafeArtifactPathError",
+]

@@ -1,10 +1,13 @@
+import gc
 import hashlib
 import json
+import multiprocessing
 import os
 import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import FrozenInstanceError
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -77,6 +80,41 @@ def canonical_bytes_for_row(row):
         )
         + "\n"
     ).encode("utf-8")
+
+
+def synthetic_manifest_row(index, *, game_date="2026-07-14"):
+    game_id = f"synthetic-{index:06d}"
+    return {
+        "kind": "pregame",
+        "game_id": game_id,
+        "game_date": game_date,
+        "path": f"pregame/{game_date}/{game_id}.json",
+        "revision": f"sha256:{index + 1:064x}",
+        "correction": False,
+        "original_revision": None,
+        "source_hashes": [],
+        "stored_at": FIXED_NOW.isoformat(),
+    }
+
+
+def process_fd_count():
+    for directory in ("/proc/self/fd", "/dev/fd"):
+        try:
+            return len(os.listdir(directory))
+        except OSError:
+            continue
+    return None
+
+
+def process_write_worker(root, payload, barrier, results):
+    artifact = PregameArtifact.model_validate(payload)
+    store = ArtifactStore(Path(root), clock=lambda: FIXED_NOW)
+    try:
+        barrier.wait(timeout=10)
+        stored = store.write("pregame", artifact)
+        results.put(("ok", stored.revision, str(stored.path)))
+    except BaseException as error:
+        results.put(("error", type(error).__name__, str(error)))
 
 
 class ArtifactStoreTest(unittest.TestCase):
@@ -340,6 +378,96 @@ class ArtifactStoreTest(unittest.TestCase):
             self.assertEqual(post.game_date.isoformat(), "2026-07-14")
             self.assertEqual(audited.game_date.isoformat(), "2026-07-14")
 
+    def test_postponed_pregame_cannot_create_second_canonical(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        postponed = artifact.model_copy(
+            update={
+                "scheduled_first_pitch": datetime(
+                    2026, 7, 15, 18, 30, tzinfo=KST
+                ),
+                "generated_at": datetime(2026, 7, 15, 12, 0, tzinfo=KST),
+                "model_version": "kbo-v2.0.1",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = self.make_store(root)
+            original = store.write("pregame", artifact)
+            manifest_before = (root / "manifests" / "pregame.jsonl").read_bytes()
+            postponed_path = (
+                root
+                / "pregame"
+                / "2026-07-15"
+                / f"{artifact.game_id}.json"
+            )
+
+            with self.assertRaises(FileExistsError):
+                store.write("pregame", postponed)
+
+            self.assertFalse(postponed_path.exists())
+            self.assertEqual(original.path.read_bytes(), canonical_bytes(artifact))
+            self.assertEqual(
+                (root / "manifests" / "pregame.jsonl").read_bytes(),
+                manifest_before,
+            )
+            self.assertEqual(
+                sum(not row["correction"] for row in manifest_rows(root, "pregame")),
+                1,
+            )
+
+    def test_cross_date_correction_is_anchored_to_manifest_canonical(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        postponed = artifact.model_copy(
+            update={
+                "scheduled_first_pitch": datetime(
+                    2026, 7, 15, 18, 30, tzinfo=KST
+                ),
+                "generated_at": datetime(2026, 7, 15, 12, 0, tzinfo=KST),
+                "model_version": "kbo-v2.0.1",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = self.make_store(root)
+            original = store.write("pregame", artifact)
+
+            correction = store.write("pregame", postponed, correction=True)
+
+            self.assertEqual(correction.game_date.isoformat(), "2026-07-14")
+            self.assertEqual(correction.path.parent, original.path.parent)
+            self.assertEqual(correction.original_revision, original.revision)
+            rows = manifest_rows(root, "pregame")
+            self.assertEqual(sum(not row["correction"] for row in rows), 1)
+            self.assertEqual(rows[1]["game_date"], "2026-07-14")
+            self.assertEqual(rows[1]["original_revision"], original.revision)
+            self.assertFalse((root / "pregame" / "2026-07-15").exists())
+
+    def test_cross_date_correction_requires_manifest_canonical_file(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        postponed = artifact.model_copy(
+            update={
+                "scheduled_first_pitch": datetime(
+                    2026, 7, 15, 18, 30, tzinfo=KST
+                ),
+                "generated_at": datetime(2026, 7, 15, 12, 0, tzinfo=KST),
+                "model_version": "kbo-v2.0.1",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = self.make_store(root)
+            original = store.write("pregame", artifact)
+            manifest = root / "manifests" / "pregame.jsonl"
+            manifest_before = manifest.read_bytes()
+            original.path.unlink()
+
+            with self.assertRaises(FileNotFoundError):
+                store.write("pregame", postponed, correction=True)
+
+            self.assertEqual(manifest.read_bytes(), manifest_before)
+            self.assertEqual(list(root.rglob("*.rev-*.json")), [])
+            self.assertFalse((root / "pregame" / "2026-07-15").exists())
+
     def test_naive_clock_is_rejected_before_manifest_append(self):
         artifact = PregameArtifact.model_validate(minimal_pregame_payload())
         with tempfile.TemporaryDirectory() as tmp:
@@ -458,6 +586,69 @@ class ArtifactStoreTest(unittest.TestCase):
             )
             self.assertEqual(len(manifest_rows(root, "pregame")), 1)
 
+    @unittest.skipUnless(
+        "fork" in multiprocessing.get_all_start_methods(),
+        "requires POSIX fork multiprocessing context",
+    )
+    def test_process_writers_are_serialized_for_identical_and_conflicting_bytes(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        changed = artifact.model_copy(update={"model_version": "kbo-v2.0.1"})
+        cases = (
+            ("identical", (artifact, artifact), 2, 0),
+            ("conflicting", (artifact, changed), 1, 1),
+        )
+        for name, candidates, expected_ok, expected_error in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                context = multiprocessing.get_context("fork")
+                barrier = context.Barrier(2)
+                results = context.Queue()
+                processes = [
+                    context.Process(
+                        target=process_write_worker,
+                        args=(
+                            str(root),
+                            candidate.model_dump(mode="python"),
+                            barrier,
+                            results,
+                        ),
+                    )
+                    for candidate in candidates
+                ]
+                try:
+                    for process in processes:
+                        process.start()
+                    outcomes = [results.get(timeout=15) for _ in processes]
+                    for process in processes:
+                        process.join(timeout=15)
+                        self.assertEqual(process.exitcode, 0)
+                finally:
+                    for process in processes:
+                        if process.is_alive():
+                            process.terminate()
+                            process.join(timeout=5)
+                    results.close()
+                    results.join_thread()
+
+                self.assertEqual(
+                    sum(outcome[0] == "ok" for outcome in outcomes), expected_ok
+                )
+                self.assertEqual(
+                    sum(outcome[0] == "error" for outcome in outcomes),
+                    expected_error,
+                )
+                self.assertEqual(len(manifest_rows(root, "pregame")), 1)
+                canonical = (
+                    root
+                    / "pregame"
+                    / "2026-07-14"
+                    / f"{artifact.game_id}.json"
+                )
+                self.assertIn(
+                    canonical.read_bytes(),
+                    (canonical_bytes(artifact), canonical_bytes(changed)),
+                )
+
     def test_interrupted_direct_write_leaves_fail_closed_partial(self):
         artifact = PregameArtifact.model_validate(minimal_pregame_payload())
         with tempfile.TemporaryDirectory() as tmp:
@@ -482,8 +673,11 @@ class ArtifactStoreTest(unittest.TestCase):
             self.assertEqual(final.read_bytes(), canonical_bytes(artifact)[:17])
             self.assertEqual(manifest_rows(root, "pregame"), [])
 
-            with self.assertRaises(FileExistsError):
+            with self.assertRaises(
+                snapshots.ManualRecoveryRequiredError
+            ) as retry_error:
                 store.write("pregame", artifact)
+            self.assertIsInstance(retry_error.exception, FileExistsError)
 
     def test_exact_unmanifested_final_is_repaired_on_retry(self):
         artifact = PregameArtifact.model_validate(minimal_pregame_payload())
@@ -540,6 +734,115 @@ class ArtifactStoreTest(unittest.TestCase):
             self.assertFalse((root / "pregame").exists())
             self.assertEqual(list(root.rglob(f"{artifact.game_id}.json")), [])
             self.assertEqual(manifest.read_bytes(), b"{broken\n")
+
+    def test_manifest_byte_line_and_source_hash_limits_fail_before_publish(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        cases = ("bytes", "line", "source-hashes")
+        for limit_case in cases:
+            with self.subTest(limit=limit_case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                manifest = root / "manifests" / "pregame.jsonl"
+                manifest.parent.mkdir()
+                patches = []
+                if limit_case == "bytes":
+                    patches.append(
+                        mock.patch.object(snapshots, "_MAX_MANIFEST_BYTES", 128)
+                    )
+                    manifest.write_bytes(b"x" * 129)
+                elif limit_case == "line":
+                    patches.append(
+                        mock.patch.object(
+                            snapshots, "_MAX_MANIFEST_LINE_BYTES", 128
+                        )
+                    )
+                    manifest.write_bytes(b"{" + b"x" * 128 + b"\n")
+                else:
+                    row = synthetic_manifest_row(1)
+                    row["source_hashes"] = [
+                        f"sha256:{index:064x}"
+                        for index in range(snapshots._MAX_SOURCE_HASHES + 1)
+                    ]
+                    manifest.write_bytes(canonical_bytes_for_row(row))
+
+                with ExitStack() as stack:
+                    for patcher in patches:
+                        stack.enter_context(patcher)
+                    with self.assertRaises(ValueError):
+                        self.make_store(root).write("pregame", artifact)
+
+                self.assertFalse((root / "pregame").exists())
+
+    def test_manifest_stream_limits_accept_exact_boundaries(self):
+        row = synthetic_manifest_row(1)
+        row["source_hashes"] = [
+            f"sha256:{index:064x}" for index in range(snapshots._MAX_SOURCE_HASHES)
+        ]
+        encoded = canonical_bytes_for_row(row)
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "pregame.jsonl"
+            manifest.write_bytes(encoded)
+            fd = os.open(manifest, os.O_RDONLY)
+            try:
+                with (
+                    mock.patch.object(
+                        snapshots, "_MAX_MANIFEST_BYTES", len(encoded)
+                    ),
+                    mock.patch.object(
+                        snapshots, "_MAX_MANIFEST_LINE_BYTES", len(encoded)
+                    ),
+                    mock.patch.object(snapshots, "_MAX_MANIFEST_ROWS", 1),
+                ):
+                    index = snapshots._read_manifest_index(
+                        fd, "pregame", len(encoded)
+                    )
+            finally:
+                os.close(fd)
+
+        self.assertEqual(index.byte_size, len(encoded))
+        self.assertEqual(index.row_count, 1)
+        self.assertIsNotNone(index.canonical("pregame", row["game_id"]))
+
+    def test_manifest_row_limit_accepts_boundary_and_rejects_next_append(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        another = artifact.model_copy(update={"game_id": "another-game-id"})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "manifests" / "pregame.jsonl"
+            manifest.parent.mkdir()
+            manifest.write_bytes(
+                canonical_bytes_for_row(synthetic_manifest_row(1))
+                + canonical_bytes_for_row(synthetic_manifest_row(2))
+            )
+            store = self.make_store(root)
+
+            with mock.patch.object(snapshots, "_MAX_MANIFEST_ROWS", 3):
+                stored = store.write("pregame", artifact)
+                with self.assertRaises(ValueError):
+                    store.write("pregame", another)
+
+            self.assertTrue(stored.path.exists())
+            self.assertFalse(stored.path.with_name(f"{another.game_id}.json").exists())
+            self.assertEqual(len(manifest_rows(root, "pregame")), 3)
+
+    def test_manifest_streams_thousands_of_rows_and_scans_once(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "manifests" / "pregame.jsonl"
+            manifest.parent.mkdir()
+            with manifest.open("wb") as output:
+                for index in range(3_000):
+                    output.write(canonical_bytes_for_row(synthetic_manifest_row(index)))
+
+            with mock.patch(
+                "analysis_tools.model_v2.snapshots._read_manifest_index",
+                wraps=snapshots._read_manifest_index,
+            ) as read_index:
+                stored = self.make_store(root).write("pregame", artifact)
+
+            self.assertTrue(stored.path.exists())
+            self.assertEqual(read_index.call_count, 1)
+            self.assertEqual(len(manifest_rows(root, "pregame")), 3_001)
 
     def test_existing_artifact_without_manifest_row_is_repaired_once(self):
         artifact = PregameArtifact.model_validate(minimal_pregame_payload())
@@ -660,6 +963,122 @@ class ArtifactStoreTest(unittest.TestCase):
             repaired = self.make_store(root).write("pregame", artifact)
             self.assertEqual(repaired.path, final)
             self.assertEqual(len(manifest_rows(root, "pregame")), 1)
+
+    def test_manifest_validation_failures_do_not_leak_file_descriptors(self):
+        descriptor_count = process_fd_count()
+        if descriptor_count is None:
+            self.skipTest("process fd directory is unavailable")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = snapshots._open_root(Path(tmp))
+            try:
+                baseline = process_fd_count()
+                original_validate = snapshots._ManifestBinding.validate
+                for failure_call in (2, 3):
+                    for _ in range(40):
+                        calls = 0
+
+                        def fail_at_cleanup(binding):
+                            nonlocal calls
+                            calls += 1
+                            if calls == failure_call:
+                                raise RuntimeError("injected manifest validation failure")
+                            return original_validate(binding)
+
+                        with mock.patch.object(
+                            snapshots._ManifestBinding,
+                            "validate",
+                            new=fail_at_cleanup,
+                        ):
+                            with self.assertRaisesRegex(
+                                RuntimeError, "injected manifest validation failure"
+                            ):
+                                with snapshots._locked_manifest(root, "pregame"):
+                                    pass
+
+                gc.collect()
+                self.assertEqual(process_fd_count(), baseline)
+            finally:
+                os.close(root.fd)
+
+    def test_directory_chain_validation_failures_do_not_leak_file_descriptors(self):
+        baseline = process_fd_count()
+        if baseline is None:
+            self.skipTest("process fd directory is unavailable")
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.make_store(Path(tmp))
+            for _ in range(40):
+                with mock.patch(
+                    "analysis_tools.model_v2.snapshots._validate_directory_chain",
+                    side_effect=RuntimeError("injected directory validation failure"),
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "injected directory validation failure"
+                    ):
+                        store.write("pregame", artifact)
+
+            gc.collect()
+            self.assertEqual(process_fd_count(), baseline)
+
+    def test_operational_error_is_preserved_when_cleanup_validation_also_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = snapshots._open_root(Path(tmp))
+            original_validate = snapshots._ManifestBinding.validate
+            calls = 0
+
+            def fail_before_unlock(binding):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise RuntimeError("cleanup integrity failure")
+                return original_validate(binding)
+
+            try:
+                with mock.patch.object(
+                    snapshots._ManifestBinding,
+                    "validate",
+                    new=fail_before_unlock,
+                ):
+                    with self.assertRaisesRegex(
+                        OSError, "primary operation failure"
+                    ) as raised:
+                        with snapshots._locked_manifest(root, "pregame"):
+                            raise OSError("primary operation failure")
+                self.assertTrue(
+                    any(
+                        "cleanup integrity failure" in note
+                        for note in getattr(raised.exception, "__notes__", ())
+                    )
+                )
+            finally:
+                os.close(root.fd)
+
+    def test_typed_store_errors_preserve_builtin_compatibility(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(snapshots.UnsafeArtifactPathError) as unsafe:
+                self.make_store(root).write("../pregame", artifact)
+            self.assertIsInstance(unsafe.exception, ValueError)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "manifests" / "pregame.jsonl"
+            manifest.parent.mkdir()
+            manifest.write_bytes(b"{broken\n")
+            with self.assertRaises(snapshots.ArtifactCorruptionError) as corrupt:
+                self.make_store(root).write("pregame", artifact)
+            self.assertIsInstance(corrupt.exception, ValueError)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = self.make_store(root)
+            store.write("pregame", artifact)
+            changed = artifact.model_copy(update={"model_version": "kbo-v2.0.1"})
+            with self.assertRaises(snapshots.ArtifactConflictError) as conflict:
+                store.write("pregame", changed)
+            self.assertIsInstance(conflict.exception, FileExistsError)
 
     def test_former_temp_path_cannot_feed_bytes_into_final(self):
         artifact = PregameArtifact.model_validate(minimal_pregame_payload())
@@ -782,6 +1201,33 @@ class ArtifactStoreTest(unittest.TestCase):
                     self.make_store(target_root).write(kind, artifact)
 
                 self.assertFalse(final.exists())
+
+    def test_manifest_rejects_duplicate_canonical_identity_across_dates(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = self.make_store(root)
+            stored = store.write("pregame", artifact)
+            manifest = root / "manifests" / "pregame.jsonl"
+            first = manifest_rows(root, "pregame")[0]
+            duplicate = dict(
+                first,
+                game_date="2026-07-15",
+                path=f"pregame/2026-07-15/{artifact.game_id}.json",
+                revision="sha256:" + "e" * 64,
+            )
+            manifest.write_bytes(
+                canonical_bytes_for_row(first)
+                + canonical_bytes_for_row(duplicate)
+            )
+
+            with self.assertRaises(ValueError):
+                store.write("pregame", artifact)
+
+            self.assertEqual(stored.path.read_bytes(), canonical_bytes(artifact))
+            self.assertFalse(
+                (root / "pregame" / "2026-07-15" / stored.path.name).exists()
+            )
 
     def test_correction_manifest_must_reference_same_game_canonical_row(self):
         artifact = PregameArtifact.model_validate(minimal_pregame_payload())
