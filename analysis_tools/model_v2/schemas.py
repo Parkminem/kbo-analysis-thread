@@ -5,12 +5,12 @@ from datetime import datetime, timedelta
 from enum import Enum
 from math import isfinite
 import re
-from types import MappingProxyType
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import (
     AfterValidator,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     PlainSerializer,
@@ -29,6 +29,19 @@ class StrictArtifactModel(BaseModel):
         allow_inf_nan=False,
         validate_default=True,
     )
+
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> Self:
+        """Return a fully revalidated copy, including any requested updates."""
+
+        data = self.model_dump(mode="python", round_trip=True)
+        if update is not None:
+            data.update(update)
+        return type(self).model_validate(data)
 
 
 StableId = Annotated[
@@ -69,23 +82,112 @@ def _validate_kst_datetime(value: datetime) -> datetime:
     return value
 
 
-KstDateTime = Annotated[datetime, AfterValidator(_validate_kst_datetime)]
+KstDateTime = Annotated[
+    datetime,
+    Field(strict=False),
+    AfterValidator(_validate_kst_datetime),
+]
 
 
-def _freeze_json(value: Any, path: str = "$") -> Any:
+JSON_MAX_DEPTH = 64
+JSON_MAX_NODES = 10_000
+JSON_MAX_KEY_LENGTH = 512
+JSON_MAX_STRING_LENGTH = 1_000_000
+
+
+class FrozenJsonMapping(Mapping[str, Any]):
+    """Tuple-backed immutable JSON mapping with safe deep-copy semantics."""
+
+    __slots__ = ("_items",)
+
+    def __init__(self, items: tuple[tuple[str, Any], ...]) -> None:
+        object.__setattr__(self, "_items", items)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("FrozenJsonMapping is immutable")
+
+    def __getitem__(self, key: str) -> Any:
+        for item_key, value in self._items:
+            if item_key == key:
+                return value
+        raise KeyError(key)
+
+    def __iter__(self):
+        return (key for key, _ in self._items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Self:
+        memo[id(self)] = self
+        return self
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Mapping):
+            return NotImplemented
+        return len(self) == len(other) and all(
+            key in other and other[key] == value for key, value in self._items
+        )
+
+    def __repr__(self) -> str:
+        return f"FrozenJsonMapping({dict(self._items)!r})"
+
+
+def _freeze_json(
+    value: Any,
+    path: str = "$",
+    *,
+    depth: int = 0,
+    node_count: list[int] | None = None,
+) -> Any:
+    if depth > JSON_MAX_DEPTH:
+        raise ValueError(f"JSON depth exceeds maximum of {JSON_MAX_DEPTH}")
+    if node_count is None:
+        node_count = [0]
+    node_count[0] += 1
+    if node_count[0] > JSON_MAX_NODES:
+        raise ValueError(f"JSON node count exceeds maximum of {JSON_MAX_NODES}")
+
     if isinstance(value, Mapping):
-        frozen = {}
+        frozen = []
         for key, item in value.items():
             if type(key) is not str:
                 raise ValueError(f"JSON object key at {path} must be a string")
-            frozen[key] = _freeze_json(item, f"{path}.{key}")
-        return MappingProxyType(frozen)
+            if len(key) > JSON_MAX_KEY_LENGTH:
+                raise ValueError(
+                    f"JSON key length at {path} exceeds maximum of "
+                    f"{JSON_MAX_KEY_LENGTH}"
+                )
+            frozen.append(
+                (
+                    key,
+                    _freeze_json(
+                        item,
+                        f"{path}.{key}",
+                        depth=depth + 1,
+                        node_count=node_count,
+                    ),
+                )
+            )
+        return FrozenJsonMapping(tuple(frozen))
     if isinstance(value, (list, tuple)):
         return tuple(
-            _freeze_json(item, f"{path}[{index}]")
+            _freeze_json(
+                item,
+                f"{path}[{index}]",
+                depth=depth + 1,
+                node_count=node_count,
+            )
             for index, item in enumerate(value)
         )
-    if value is None or type(value) in (bool, int, str):
+    if type(value) is str:
+        if len(value) > JSON_MAX_STRING_LENGTH:
+            raise ValueError(
+                f"JSON string length at {path} exceeds maximum of "
+                f"{JSON_MAX_STRING_LENGTH}"
+            )
+        return value
+    if value is None or type(value) in (bool, int):
         return value
     if type(value) is float and isfinite(value):
         return value
@@ -93,7 +195,12 @@ def _freeze_json(value: Any, path: str = "$") -> Any:
 
 
 def _freeze_json_object(value: dict[str, Any]) -> Mapping[str, Any]:
-    return _freeze_json(value)
+    try:
+        return _freeze_json(value)
+    except RecursionError:
+        raise ValueError(
+            f"JSON depth exceeds maximum of {JSON_MAX_DEPTH}"
+        ) from None
 
 
 def _thaw_json(value: Any) -> Any:
@@ -132,96 +239,104 @@ _CAMEL_BOUNDARY = re.compile(
     r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])"
 )
 _NON_ALNUM = re.compile(r"[^A-Za-z0-9]+")
-_MARKET_PRODUCT_TOKEN_SETS = frozenset(
+_MARKET_PRODUCT_KEYS = frozenset(
     {
-        frozenset({"full", "game", "total"}),
-        frozenset({"first", "five", "total"}),
-        frozenset({"full", "game", "handicap"}),
-        frozenset({"first", "five", "handicap"}),
-        frozenset({"run", "line"}),
-        frozenset({"total", "line"}),
+        ("full", "game", "total"),
+        ("first", "five", "total"),
+        ("full", "game", "handicap"),
+        ("first", "five", "handicap"),
+        ("run", "line"),
+        ("total", "line"),
     }
 )
+_MARKET_CONTEXT_TOKENS = frozenset({"market", "sportsbook"})
 
 
-def _normalized_key_tokens(key: str) -> frozenset[str]:
+def _normalized_key_tokens(key: str) -> tuple[str, ...]:
     separated = _CAMEL_BOUNDARY.sub("_", key)
-    compact = "".join(part.casefold() for part in _NON_ALNUM.split(key) if part)
     singular = {
         "movements": "movement",
         "markets": "market",
         "lines": "line",
+        "sportsbooks": "sportsbook",
         "prices": "price",
         "thresholds": "threshold",
     }
-    tokens = {
+    return tuple(
         singular.get(token, token)
         for token in (part.casefold() for part in _NON_ALNUM.split(separated))
         if token
-    }
-    for compound in ("betman", "moneyline", "oddsportal"):
-        if compound in compact:
-            tokens.add(compound)
-    return frozenset(tokens)
+    )
+
+
+def _is_odds_ratio(tokens: tuple[str, ...]) -> bool:
+    odds_positions = [index for index, token in enumerate(tokens) if token == "odds"]
+    return bool(odds_positions) and all(
+        index + 1 < len(tokens) and tokens[index + 1] == "ratio"
+        for index in odds_positions
+    )
 
 
 def _is_forbidden_market_path(
-    key: str, path_tokens: frozenset[str]
+    key: str,
+    ancestor_tokens: tuple[tuple[str, ...], ...],
 ) -> bool:
     compact = "".join(part.casefold() for part in _NON_ALNUM.split(key) if part)
-    if "odds" in compact or "payout" in compact:
-        return True
-
     key_tokens = _normalized_key_tokens(key)
-    if key_tokens in _MARKET_PRODUCT_TOKEN_SETS:
+    token_set = frozenset(key_tokens)
+
+    if token_set & _MARKET_CONTEXT_TOKENS:
         return True
-    if "moneyline" in key_tokens:
+    if "betman" in compact or "oddsportal" in compact:
         return True
-    if "price" in path_tokens and path_tokens & {
-        "decimal",
-        "market",
-        "moneyline",
-    }:
+    if "odds" in key_tokens and not _is_odds_ratio(key_tokens):
         return True
-    if "movement" in path_tokens and path_tokens & {"market", "line", "odds"}:
+    if "payout" in key_tokens:
         return True
-    if "threshold" in path_tokens and path_tokens & {
-        "market",
-        "betman",
-        "oddsportal",
-    }:
+    if key_tokens in _MARKET_PRODUCT_KEYS:
+        return True
+    if key_tokens in {("closing", "line"), ("line", "movement")}:
+        return True
+    if "price" in key_tokens and token_set & {"decimal", "market", "moneyline"}:
         return True
 
-    compact_patterns = (
-        "decimalprice",
-        "marketprice",
-        "moneylineprice",
-        "marketmovement",
-        "linemovement",
-        "oddsmovement",
-        "marketthreshold",
-    )
-    return any(pattern in compact for pattern in compact_patterns)
+    ancestor_sets = tuple(frozenset(tokens) for tokens in ancestor_tokens)
+    if key_tokens == ("price",) and any(
+        tokens in ({"decimal"}, {"market"}, {"moneyline"})
+        for tokens in ancestor_sets
+    ):
+        return True
+    if key_tokens == ("movement",) and any(
+        tokens in ({"line"}, {"odds"}, {"market"})
+        for tokens in ancestor_sets
+    ):
+        return True
+    return False
 
 
 def _extended_market_keys(
     value: Any,
     prefix: str = "",
-    path_tokens: frozenset[str] = frozenset(),
+    ancestor_tokens: tuple[tuple[str, ...], ...] = (),
 ) -> frozenset[str]:
     forbidden = set()
     if isinstance(value, Mapping):
         for raw_key, item in value.items():
             key = str(raw_key)
             path = f"{prefix}.{key}" if prefix else key
-            current_tokens = path_tokens | _normalized_key_tokens(key)
-            if _is_forbidden_market_path(key, current_tokens):
+            if _is_forbidden_market_path(key, ancestor_tokens):
                 forbidden.add(path)
-            forbidden.update(_extended_market_keys(item, path, current_tokens))
+            forbidden.update(
+                _extended_market_keys(
+                    item,
+                    path,
+                    (*ancestor_tokens, _normalized_key_tokens(key)),
+                )
+            )
     elif isinstance(value, (list, tuple)):
         for index, item in enumerate(value):
             path = f"{prefix}[{index}]"
-            forbidden.update(_extended_market_keys(item, path, path_tokens))
+            forbidden.update(_extended_market_keys(item, path, ancestor_tokens))
     return frozenset(forbidden)
 
 
@@ -275,13 +390,39 @@ class PrimaryCause(str, Enum):
     MIXED = "MIXED"
 
 
-PhaseValue = Annotated[Phase, Field(strict=False)]
-SegmentValue = Annotated[Segment, Field(strict=False)]
-SeverityValue = Annotated[DataQualitySeverity, Field(strict=False)]
-OfficialStatusValue = Annotated[OfficialStatus, Field(strict=False)]
-ScriptGradeValue = Annotated[ScriptGrade, Field(strict=False)]
-ComponentNameValue = Annotated[ComponentName, Field(strict=False)]
-PrimaryCauseValue = Annotated[PrimaryCause, Field(strict=False)]
+def _require_enum_string(value: Any) -> Any:
+    if isinstance(value, Enum) or type(value) is str:
+        return value
+    raise ValueError("enum values must be JSON strings")
+
+
+def _require_ordered_collection(value: Any) -> Any:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("tuple fields require an ordered collection")
+    return value
+
+
+PhaseValue = Annotated[
+    Phase, Field(strict=False), BeforeValidator(_require_enum_string)
+]
+SegmentValue = Annotated[
+    Segment, Field(strict=False), BeforeValidator(_require_enum_string)
+]
+SeverityValue = Annotated[
+    DataQualitySeverity, Field(strict=False), BeforeValidator(_require_enum_string)
+]
+OfficialStatusValue = Annotated[
+    OfficialStatus, Field(strict=False), BeforeValidator(_require_enum_string)
+]
+ScriptGradeValue = Annotated[
+    ScriptGrade, Field(strict=False), BeforeValidator(_require_enum_string)
+]
+ComponentNameValue = Annotated[
+    ComponentName, Field(strict=False), BeforeValidator(_require_enum_string)
+]
+PrimaryCauseValue = Annotated[
+    PrimaryCause, Field(strict=False), BeforeValidator(_require_enum_string)
+]
 
 
 class TeamIdentity(StrictArtifactModel):
@@ -364,15 +505,21 @@ class PregameArtifact(StrictArtifactModel):
     park_weather: FrozenJsonObject
     market_thresholds: MarketThresholds | None = None
     source_snapshots: Annotated[
-        tuple[SourceSnapshot, ...], Field(strict=False)
+        tuple[SourceSnapshot, ...],
+        BeforeValidator(_require_ordered_collection),
+        Field(strict=False),
     ]
     features: FrozenJsonObject
     prediction_intervals: PredictionIntervals
     segment_predictions: Annotated[
-        tuple[SegmentPrediction, ...], Field(strict=False, min_length=1)
+        tuple[SegmentPrediction, ...],
+        BeforeValidator(_require_ordered_collection),
+        Field(strict=False, min_length=1),
     ]
     data_quality_flags: Annotated[
-        tuple[DataQualityFlag, ...], Field(strict=False)
+        tuple[DataQualityFlag, ...],
+        BeforeValidator(_require_ordered_collection),
+        Field(strict=False),
     ]
     baseball_input_hash: Sha256
 
@@ -382,9 +529,6 @@ class PregameArtifact(StrictArtifactModel):
             raise ValueError("timestamps must be timezone-aware")
         if self.phase == Phase.FINAL and self.generated_at >= self.scheduled_first_pitch:
             raise ValueError("final pregame artifact must precede first pitch")
-        forbidden = {key for key in flatten_keys(self.features) if "odds" in key or "payout" in key}
-        if forbidden:
-            raise ValueError(f"market prices found in baseball features: {sorted(forbidden)}")
         return self
 
     @model_validator(mode="after")
@@ -397,16 +541,41 @@ class PregameArtifact(StrictArtifactModel):
             raise ValueError("home starter team ID must match home team")
         if self.away_starter.team_id != self.away_team.team_id:
             raise ValueError("away starter team ID must match away team")
-        if self.phase == Phase.FINAL and not any(
-            snapshot.sha256 is not None for snapshot in self.source_snapshots
-        ):
-            raise ValueError("FINAL pregame requires a hashed source snapshot")
         extended_forbidden = _extended_market_keys(self.features)
         if extended_forbidden:
             raise ValueError(
-                "market prices or movement found in baseball features: "
+                "market prices found in baseball features: "
                 f"{sorted(extended_forbidden)}"
             )
+        segments = [prediction.segment for prediction in self.segment_predictions]
+        if len(segments) != 2 or set(segments) != {
+            Segment.FIRST_FIVE,
+            Segment.FULL_GAME,
+        }:
+            raise ValueError(
+                "segment predictions require exactly one FIRST_FIVE and one FULL_GAME"
+            )
+        snapshot_revisions = [
+            snapshot.sha256
+            for snapshot in self.source_snapshots
+            if snapshot.sha256 is not None
+        ]
+        if len(snapshot_revisions) != len(set(snapshot_revisions)):
+            raise ValueError("source snapshot revisions must be unique")
+        if self.phase == Phase.FINAL:
+            if not any(
+                snapshot.sha256 is not None for snapshot in self.source_snapshots
+            ):
+                raise ValueError("FINAL pregame requires a hashed source snapshot")
+            if any(
+                snapshot.captured_at is None
+                or snapshot.captured_at > self.generated_at
+                for snapshot in self.source_snapshots
+            ):
+                raise ValueError(
+                    "FINAL pregame source captured_at must be present and at or "
+                    "before generated_at"
+                )
         return self
 
 
@@ -436,6 +605,20 @@ class StarterLine(StrictArtifactModel):
     strikeouts: int = Field(ge=0)
     runs: int = Field(ge=0)
 
+    @model_validator(mode="after")
+    def validate_pitching_counts(self):
+        if self.batters_faced < self.hits + self.walks + self.hit_by_pitch:
+            raise ValueError(
+                "starter batters faced must cover hits, walks, and hit by pitch"
+            )
+        if self.strikeouts > self.batters_faced:
+            raise ValueError("starter strikeouts cannot exceed batters faced")
+        if self.home_runs > self.hits:
+            raise ValueError("starter home runs cannot exceed hits")
+        if self.doubles + self.triples + self.home_runs > self.hits:
+            raise ValueError("starter extra-base hits cannot exceed hits")
+        return self
+
 
 class RelieverLine(StrictArtifactModel):
     player_id: StableId
@@ -461,6 +644,14 @@ class TeamLine(StrictArtifactModel):
     errors: int = Field(ge=0)
     runs: int = Field(ge=0)
 
+    @model_validator(mode="after")
+    def validate_batting_counts(self):
+        if self.home_runs > self.extra_base_hits:
+            raise ValueError("team home runs cannot exceed extra-base hits")
+        if self.extra_base_hits > self.hits:
+            raise ValueError("team extra-base hits cannot exceed hits")
+        return self
+
 
 class TeamMetric(StrictArtifactModel):
     team_id: StableId
@@ -477,15 +668,45 @@ class PostgameArtifact(StrictArtifactModel):
     completed_at: KstDateTime | None = None
     final_score: ScoreLine | None = None
     first_five_score: ScoreLine | None = None
-    inning_scores: Annotated[tuple[InningScore, ...], Field(strict=False)] = ()
-    starter_lines: Annotated[tuple[StarterLine, ...], Field(strict=False)] = ()
-    reliever_lines: Annotated[tuple[RelieverLine, ...], Field(strict=False)] = ()
-    team_lines: Annotated[tuple[TeamLine, ...], Field(strict=False)] = ()
-    base_runs: Annotated[tuple[TeamMetric, ...], Field(strict=False)] = ()
-    re24: Annotated[tuple[TeamMetric, ...], Field(strict=False)] = ()
-    exclusion_reasons: Annotated[tuple[StableId, ...], Field(strict=False)]
+    inning_scores: Annotated[
+        tuple[InningScore, ...],
+        BeforeValidator(_require_ordered_collection),
+        Field(strict=False),
+    ] = ()
+    starter_lines: Annotated[
+        tuple[StarterLine, ...],
+        BeforeValidator(_require_ordered_collection),
+        Field(strict=False),
+    ] = ()
+    reliever_lines: Annotated[
+        tuple[RelieverLine, ...],
+        BeforeValidator(_require_ordered_collection),
+        Field(strict=False),
+    ] = ()
+    team_lines: Annotated[
+        tuple[TeamLine, ...],
+        BeforeValidator(_require_ordered_collection),
+        Field(strict=False),
+    ] = ()
+    base_runs: Annotated[
+        tuple[TeamMetric, ...],
+        BeforeValidator(_require_ordered_collection),
+        Field(strict=False),
+    ] = ()
+    re24: Annotated[
+        tuple[TeamMetric, ...],
+        BeforeValidator(_require_ordered_collection),
+        Field(strict=False),
+    ] = ()
+    exclusion_reasons: Annotated[
+        tuple[StableId, ...],
+        BeforeValidator(_require_ordered_collection),
+        Field(strict=False),
+    ]
     source_snapshots: Annotated[
-        tuple[SourceSnapshot, ...], Field(strict=False)
+        tuple[SourceSnapshot, ...],
+        BeforeValidator(_require_ordered_collection),
+        Field(strict=False),
     ]
     reference_stats_revision: Sha256
 
@@ -493,6 +714,15 @@ class PostgameArtifact(StrictArtifactModel):
     def validate_postgame_evidence(self):
         if self.home_team.team_id == self.away_team.team_id:
             raise ValueError("home and away team IDs must differ")
+        if len(self.exclusion_reasons) != len(set(self.exclusion_reasons)):
+            raise ValueError("duplicate exclusion reasons are not allowed")
+        snapshot_revisions = [
+            snapshot.sha256
+            for snapshot in self.source_snapshots
+            if snapshot.sha256 is not None
+        ]
+        if len(snapshot_revisions) != len(set(snapshot_revisions)):
+            raise ValueError("source snapshot revisions must be unique")
         team_ids = {self.home_team.team_id, self.away_team.team_id}
         if self.official_status == OfficialStatus.FINAL:
             self._validate_final_presence()
@@ -512,6 +742,10 @@ class PostgameArtifact(StrictArtifactModel):
             or not self.team_lines
         ):
             raise ValueError("FINAL postgame requires complete scores and core lines")
+        if not self.source_snapshots or any(
+            snapshot.sha256 is None for snapshot in self.source_snapshots
+        ):
+            raise ValueError("FINAL postgame requires hashed source snapshots")
 
     def _validate_represented_evidence(self, team_ids: set[str]) -> None:
         all_lines = (*self.starter_lines, *self.reliever_lines, *self.team_lines)
@@ -669,6 +903,16 @@ class MarketResult(StrictArtifactModel):
     evidence: FrozenJsonObject
 
 
+_PRIMARY_CAUSE_COMPONENT = {
+    PrimaryCause.STARTER_SURVIVAL: ComponentName.STARTER_SURVIVAL,
+    PrimaryCause.SCORING_ENVIRONMENT: ComponentName.SCORING_ENVIRONMENT,
+    PrimaryCause.SIDE_MARGIN: ComponentName.SIDE_MARGIN,
+    PrimaryCause.TRAFFIC_CREATION: ComponentName.TRAFFIC_CREATION,
+    PrimaryCause.RUN_CONVERSION: ComponentName.RUN_CONVERSION,
+    PrimaryCause.BULLPEN_TIMING_EFFECT: ComponentName.BULLPEN_TIMING_EFFECT,
+}
+
+
 class AuditArtifact(StrictArtifactModel):
     schema_version: Literal["2.0"]
     game_id: StableId
@@ -676,26 +920,66 @@ class AuditArtifact(StrictArtifactModel):
     postgame_revision: Sha256
     reference_stats_revision: Sha256
     component_scores: Annotated[
-        tuple[ComponentScore, ...], Field(strict=False)
+        tuple[ComponentScore, ...],
+        BeforeValidator(_require_ordered_collection),
+        Field(strict=False),
     ]
     script_score: float = Field(ge=0, le=100)
     script_grade: ScriptGradeValue
     primary_cause: PrimaryCauseValue | None
-    secondary_tags: Annotated[tuple[StableId, ...], Field(strict=False)]
-    market_results: Annotated[tuple[MarketResult, ...], Field(strict=False)]
-    exclusion_reasons: Annotated[tuple[StableId, ...], Field(strict=False)]
+    secondary_tags: Annotated[
+        tuple[StableId, ...],
+        BeforeValidator(_require_ordered_collection),
+        Field(strict=False),
+    ]
+    market_results: Annotated[
+        tuple[MarketResult, ...],
+        BeforeValidator(_require_ordered_collection),
+        Field(strict=False),
+    ]
+    exclusion_reasons: Annotated[
+        tuple[StableId, ...],
+        BeforeValidator(_require_ordered_collection),
+        Field(strict=False),
+    ]
 
     @model_validator(mode="after")
     def validate_audit_contract(self):
         component_names = [component.name for component in self.component_scores]
         if len(component_names) != len(set(component_names)):
             raise ValueError("duplicate component names are not allowed")
+        market_ids = [result.market_id for result in self.market_results]
+        if len(market_ids) != len(set(market_ids)):
+            raise ValueError("duplicate market IDs are not allowed")
+        if len(self.secondary_tags) != len(set(self.secondary_tags)):
+            raise ValueError("duplicate secondary tags are not allowed")
+        if len(self.exclusion_reasons) != len(set(self.exclusion_reasons)):
+            raise ValueError("duplicate exclusion reasons are not allowed")
         if self.script_grade == ScriptGrade.EXCLUDED:
             if not self.exclusion_reasons:
                 raise ValueError("EXCLUDED audit requires exclusion reasons")
-        elif self.primary_cause is None or self.exclusion_reasons:
+            if self.primary_cause is not None or self.script_score != 0:
+                raise ValueError(
+                    "EXCLUDED audit requires no primary cause and script score "
+                    "exactly 0"
+                )
+            return self
+
+        if self.primary_cause is None or self.exclusion_reasons:
             raise ValueError(
                 "non-excluded audit requires a primary cause and no exclusion reasons"
+            )
+        if not self.component_scores:
+            raise ValueError("non-excluded audit requires component scores")
+        if self.primary_cause == PrimaryCause.MIXED:
+            if len(component_names) < 2:
+                raise ValueError(
+                    "component families for MIXED primary cause require multiple "
+                    "entries"
+                )
+        elif _PRIMARY_CAUSE_COMPONENT[self.primary_cause] not in component_names:
+            raise ValueError(
+                "component family corresponding to primary cause is required"
             )
         return self
 
@@ -711,7 +995,9 @@ class FittedArtifact(StrictArtifactModel):
     parameter_hash: Sha256
     training_data_hash: Sha256
     source_hashes: Annotated[
-        tuple[Sha256, ...], Field(strict=False, min_length=1)
+        tuple[Sha256, ...],
+        BeforeValidator(_require_ordered_collection),
+        Field(strict=False, min_length=1),
     ]
     reference_stats_revision: Sha256
     parameters: FrozenJsonObject
@@ -721,11 +1007,26 @@ class FittedArtifact(StrictArtifactModel):
     def validate_fitted_contract(self):
         if self.training_started_at > self.training_ended_at:
             raise ValueError("training bounds must be chronologically ordered")
-        forbidden = _extended_market_keys(self.parameters)
-        if forbidden:
+        if self.training_ended_at >= self.fitted_at:
+            raise ValueError("training must precede fit time")
+        if self.fitted_at > self.generated_at:
+            raise ValueError("fit must not follow generation time")
+        if len(self.source_hashes) != len(set(self.source_hashes)):
+            raise ValueError("duplicate source hashes are not allowed")
+        if self.training_data_hash in self.source_hashes:
+            raise ValueError("training/source hashes must be distinct")
+
+        parameter_forbidden = _extended_market_keys(self.parameters)
+        if parameter_forbidden:
             raise ValueError(
                 "market prices found in fitted baseball parameters: "
-                f"{sorted(forbidden)}"
+                f"{sorted(parameter_forbidden)}"
+            )
+        metric_forbidden = _extended_market_keys(self.metrics)
+        if metric_forbidden:
+            raise ValueError(
+                "market prices found in fitted baseball metrics: "
+                f"{sorted(metric_forbidden)}"
             )
         return self
 

@@ -80,6 +80,41 @@ def market_product_payloads():
     return tuple(payloads)
 
 
+def explicit_market_payloads():
+    return (
+        ("market context", {"inputs": {"markets": {"value": 1.5}}}),
+        ("sportsbook context", {"sportsbook": {"feed": "consensus"}}),
+        ("betman context", {"sources": {"betMan": {"value": 1.5}}}),
+        ("oddsportal context", {"oddsPortal": {"snapshot": "closing"}}),
+        ("raw odds", {"model": {"homeOdds": 1.55}}),
+        ("raw payout", {"model": {"payout_rate": 0.9}}),
+        ("decimal price", {"model": {"decimalPrice": 1.55}}),
+        ("moneyline price", {"model": {"moneyline-price": -120}}),
+        ("closing line", {"model": {"closingLine": 1.5}}),
+        ("line movement", {"line": {"movement": 0.25}}),
+    )
+
+
+def legitimate_baseball_json():
+    return {
+        "physics": {
+            "pitch_movement": {
+                "release_line": 5.9,
+                "horizontal": 11.2,
+            }
+        },
+        "pitcher": {"movement_profile": {"arm_side": 8.1}},
+        "fatigue": {"warning_threshold": 0.75},
+        "geometry": {"foul_line": {"detection_threshold": 0.8}},
+        "statistics": {
+            "odds_ratio": 1.08,
+            "total_bases": 12,
+            "thresholds": {"minimum_sample_size": 30},
+        },
+        "replacement_price_index": 0.42,
+    }
+
+
 def minimal_pregame_payload():
     return {
         "schema_version": "2.0",
@@ -370,7 +405,7 @@ def minimal_fitted_payload():
         "feature_schema_hash": HASH_A,
         "parameter_hash": HASH_B,
         "training_data_hash": HASH_C,
-        "source_hashes": [HASH_A, HASH_C],
+        "source_hashes": [HASH_A, HASH_B],
         "reference_stats_revision": HASH_D,
         "parameters": {
             "starter": {"intercept": 0.12, "coefficients": [0.4, -0.2]},
@@ -378,6 +413,122 @@ def minimal_fitted_payload():
         },
         "metrics": {"mae": 1.31, "folds": [1.29, 1.33]},
     }
+
+
+class ArtifactImmutabilityContractTest(unittest.TestCase):
+    def test_all_artifacts_support_deepcopy_and_deep_model_copy(self):
+        cases = (
+            (PregameArtifact, minimal_pregame_payload()),
+            (PostgameArtifact, minimal_postgame_payload()),
+            (AuditArtifact, minimal_audit_payload()),
+            (FittedArtifact, minimal_fitted_payload()),
+        )
+
+        for model, payload in cases:
+            with self.subTest(model=model.__name__):
+                artifact = model.model_validate(payload)
+                self.assertEqual(deepcopy(artifact), artifact)
+                self.assertEqual(artifact.model_copy(deep=True), artifact)
+
+    def test_model_copy_updates_are_revalidated_and_refrozen(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+
+        with self.assertRaisesRegex(ValidationError, "market"):
+            artifact.model_copy(
+                update={"features": {"sportsbook": {"odds": 1.55}}}
+            )
+        with self.assertRaisesRegex(ValidationError, "game_id"):
+            artifact.model_copy(update={"game_id": "unstable/id"})
+
+        copied = artifact.model_copy(update={"features": legitimate_baseball_json()})
+        with self.assertRaises(TypeError):
+            copied.features["statistics"]["total_bases"] = 13
+
+    def test_extensible_json_rejects_excessive_depth_and_nodes(self):
+        too_deep = {"value": 1}
+        for _ in range(65):
+            too_deep = {"level": too_deep}
+        payload = minimal_pregame_payload()
+        payload["features"] = too_deep
+        with self.assertRaisesRegex(ValidationError, "depth"):
+            PregameArtifact.model_validate(payload)
+
+        payload = minimal_pregame_payload()
+        payload["features"] = {"values": list(range(10_001))}
+        with self.assertRaisesRegex(ValidationError, "node"):
+            PregameArtifact.model_validate(payload)
+
+    def test_extensible_json_bounds_key_and_string_lengths(self):
+        payload = minimal_pregame_payload()
+        payload["features"] = {"k" * 513: 1}
+        with self.assertRaisesRegex(ValidationError, "key length"):
+            PregameArtifact.model_validate(payload)
+
+        payload = minimal_pregame_payload()
+        payload["features"] = {"note": "x" * 1_000_001}
+        with self.assertRaisesRegex(ValidationError, "string length"):
+            PregameArtifact.model_validate(payload)
+
+    def test_enum_bytes_and_unordered_tuple_inputs_are_rejected(self):
+        enum_cases = (
+            (PregameArtifact, minimal_pregame_payload(), ("phase",), b"FINAL"),
+            (
+                PregameArtifact,
+                minimal_pregame_payload(),
+                ("segment_predictions", 0, "segment"),
+                b"FULL_GAME",
+            ),
+            (
+                PregameArtifact,
+                minimal_pregame_payload(),
+                ("data_quality_flags", 0, "severity"),
+                b"INFO",
+            ),
+            (
+                PostgameArtifact,
+                minimal_postgame_payload(),
+                ("official_status",),
+                b"FINAL",
+            ),
+            (
+                AuditArtifact,
+                minimal_audit_payload(),
+                ("script_grade",),
+                b"A",
+            ),
+            (
+                AuditArtifact,
+                minimal_audit_payload(),
+                ("component_scores", 0, "name"),
+                b"STARTER_SURVIVAL",
+            ),
+            (
+                AuditArtifact,
+                minimal_audit_payload(),
+                ("primary_cause",),
+                b"STARTER_SURVIVAL",
+            ),
+        )
+        for model, payload, path, value in enum_cases:
+            with self.subTest(model=model.__name__, path=path):
+                target = payload
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+                with self.assertRaises(ValidationError):
+                    model.model_validate(payload)
+
+        unordered_cases = (
+            (PregameArtifact, minimal_pregame_payload(), "source_snapshots", set()),
+            (PostgameArtifact, minimal_postgame_payload(), "exclusion_reasons", set()),
+            (AuditArtifact, minimal_audit_payload(), "secondary_tags", {"TAG"}),
+            (FittedArtifact, minimal_fitted_payload(), "source_hashes", {HASH_A}),
+        )
+        for model, payload, field, value in unordered_cases:
+            with self.subTest(model=model.__name__, field=field):
+                payload[field] = value
+                with self.assertRaisesRegex(ValidationError, "ordered collection"):
+                    model.model_validate(payload)
 
 
 class PregameArtifactTest(unittest.TestCase):
@@ -440,17 +591,7 @@ class PregameArtifactTest(unittest.TestCase):
 
     def test_baseball_price_and_movement_features_are_allowed(self):
         payload = minimal_pregame_payload()
-        payload["features"] = {
-            "physics": {
-                "pitch_movement": {"horizontal": 11.2, "vertical": 15.7}
-            },
-            "pitcher": {"movement_profile": {"arm_side": 8.1}},
-            "fatigue": {"warning_threshold": 0.75},
-            "geometry": {"foul_line": {"detection_threshold": 0.8}},
-            "batting": {"total_bases": 12},
-            "thresholds": {"total_bases": 10, "minimum_sample_size": 30},
-            "replacement_price_index": 0.42,
-        }
+        payload["features"] = legitimate_baseball_json()
 
         artifact = PregameArtifact.model_validate(payload)
 
@@ -458,6 +599,15 @@ class PregameArtifactTest(unittest.TestCase):
             artifact.features["physics"]["pitch_movement"]["horizontal"],
             11.2,
         )
+        self.assertEqual(artifact.features["statistics"]["odds_ratio"], 1.08)
+
+    def test_explicit_market_contexts_and_fields_are_rejected_from_features(self):
+        for name, features in explicit_market_payloads():
+            with self.subTest(name=name):
+                payload = minimal_pregame_payload()
+                payload["features"] = features
+                with self.assertRaisesRegex(ValidationError, "market"):
+                    PregameArtifact.model_validate(payload)
 
     def test_split_market_paths_are_rejected_from_features(self):
         for name, features in split_market_payloads():
@@ -484,6 +634,58 @@ class PregameArtifactTest(unittest.TestCase):
                     ValidationError, "FINAL pregame requires a hashed source snapshot"
                 ):
                     PregameArtifact.model_validate(payload)
+
+    def test_final_source_snapshots_require_causal_capture_times(self):
+        cases = (
+            ("missing", None),
+            ("post generation", kst_datetime(17, 1)),
+            ("post first pitch", kst_datetime(19)),
+        )
+        for name, captured_at in cases:
+            with self.subTest(name=name):
+                payload = minimal_pregame_payload()
+                if captured_at is None:
+                    del payload["source_snapshots"][0]["captured_at"]
+                else:
+                    payload["source_snapshots"][0]["captured_at"] = captured_at
+                with self.assertRaisesRegex(
+                    ValidationError, "captured_at.*generated_at"
+                ):
+                    PregameArtifact.model_validate(payload)
+
+    def test_segment_predictions_require_exact_membership(self):
+        cases = (
+            (
+                "missing first five",
+                [minimal_pregame_payload()["segment_predictions"][0]],
+            ),
+            (
+                "duplicate full game",
+                [minimal_pregame_payload()["segment_predictions"][0]] * 2,
+            ),
+        )
+        for name, predictions in cases:
+            with self.subTest(name=name):
+                payload = minimal_pregame_payload()
+                payload["segment_predictions"] = deepcopy(predictions)
+                with self.assertRaisesRegex(
+                    ValidationError, "exactly one FIRST_FIVE and one FULL_GAME"
+                ):
+                    PregameArtifact.model_validate(payload)
+
+        payload = minimal_pregame_payload()
+        payload["segment_predictions"][0]["segment"] = "UNKNOWN"
+        with self.assertRaisesRegex(ValidationError, "segment"):
+            PregameArtifact.model_validate(payload)
+
+    def test_duplicate_pregame_source_snapshot_revisions_are_rejected(self):
+        payload = minimal_pregame_payload()
+        duplicate = deepcopy(payload["source_snapshots"][0])
+        duplicate["source_name"] = "second-source"
+        payload["source_snapshots"].append(duplicate)
+
+        with self.assertRaisesRegex(ValidationError, "source snapshot revisions"):
+            PregameArtifact.model_validate(payload)
 
     def test_prelineup_preserves_phase_without_requiring_snapshot(self):
         payload = minimal_pregame_payload()
@@ -604,6 +806,70 @@ class PostgameArtifactTest(unittest.TestCase):
                 payload[field] = value
                 with self.assertRaisesRegex(ValidationError, "FINAL postgame"):
                     PostgameArtifact.model_validate(payload)
+
+    def test_final_requires_nonempty_hashed_source_snapshots(self):
+        cases = (
+            ("empty", []),
+            (
+                "unhashed",
+                [{"source_name": "kbo-official", "captured_at": kst_datetime(22, 20)}],
+            ),
+        )
+        for name, snapshots in cases:
+            with self.subTest(name=name):
+                payload = minimal_postgame_payload()
+                payload["source_snapshots"] = snapshots
+                with self.assertRaisesRegex(
+                    ValidationError, "FINAL postgame requires hashed source snapshots"
+                ):
+                    PostgameArtifact.model_validate(payload)
+
+    def test_final_pitcher_stat_lines_are_structurally_coherent(self):
+        cases = (
+            ("extra-base hits", {"hits": 2, "doubles": 1, "triples": 1, "home_runs": 1}),
+            ("home runs", {"hits": 0, "doubles": 0, "triples": 0, "home_runs": 1}),
+            ("batters faced", {"batters_faced": 7, "hits": 5, "walks": 2, "hit_by_pitch": 1}),
+            (
+                "strikeouts",
+                {
+                    "batters_faced": 6,
+                    "strikeouts": 7,
+                    "walks": 0,
+                    "hit_by_pitch": 0,
+                },
+            ),
+        )
+        for error, updates in cases:
+            with self.subTest(error=error):
+                payload = minimal_postgame_payload()
+                payload["starter_lines"][0].update(updates)
+                with self.assertRaisesRegex(ValidationError, error):
+                    PostgameArtifact.model_validate(payload)
+
+    def test_final_team_stat_lines_are_structurally_coherent(self):
+        cases = (
+            ("home runs", {"home_runs": 4, "extra_base_hits": 3}),
+            ("extra-base hits", {"extra_base_hits": 10, "hits": 9}),
+        )
+        for error, updates in cases:
+            with self.subTest(error=error):
+                payload = minimal_postgame_payload()
+                payload["team_lines"][0].update(updates)
+                with self.assertRaisesRegex(ValidationError, error):
+                    PostgameArtifact.model_validate(payload)
+
+    def test_duplicate_postgame_snapshot_revisions_and_reasons_are_rejected(self):
+        payload = minimal_postgame_payload()
+        duplicate = deepcopy(payload["source_snapshots"][0])
+        duplicate["source_name"] = "mirror"
+        payload["source_snapshots"].append(duplicate)
+        with self.assertRaisesRegex(ValidationError, "source snapshot revisions"):
+            PostgameArtifact.model_validate(payload)
+
+        payload = minimal_nonfinal_postgame_payload()
+        payload["exclusion_reasons"] = ["RAINOUT", "RAINOUT"]
+        with self.assertRaisesRegex(ValidationError, "duplicate exclusion reasons"):
+            PostgameArtifact.model_validate(payload)
 
     def test_nonfinal_requires_reasons_and_rejects_complete_evidence(self):
         payload = minimal_nonfinal_postgame_payload()
@@ -816,6 +1082,25 @@ class AuditArtifactTest(unittest.TestCase):
         ):
             AuditArtifact.model_validate(payload)
 
+    def test_excluded_audit_requires_zero_score_and_no_primary_cause(self):
+        for field, value in (
+            ("script_score", 1),
+            ("primary_cause", "STARTER_SURVIVAL"),
+        ):
+            with self.subTest(field=field):
+                payload = minimal_audit_payload()
+                payload.update(
+                    script_score=0,
+                    script_grade="EXCLUDED",
+                    primary_cause=None,
+                    exclusion_reasons=["INCOMPLETE_DATA"],
+                )
+                payload[field] = value
+                with self.assertRaisesRegex(
+                    ValidationError, "EXCLUDED audit requires.*primary cause.*score"
+                ):
+                    AuditArtifact.model_validate(payload)
+
     def test_nonexcluded_audit_requires_cause_and_forbids_exclusions(self):
         for primary_cause, exclusion_reasons in (
             (None, []),
@@ -835,6 +1120,51 @@ class AuditArtifactTest(unittest.TestCase):
         payload["component_scores"].append(deepcopy(payload["component_scores"][0]))
 
         with self.assertRaisesRegex(ValidationError, "duplicate component names"):
+            AuditArtifact.model_validate(payload)
+
+    def test_nonexcluded_audit_requires_components_for_primary_cause(self):
+        cases = (
+            ("empty", "STARTER_SURVIVAL", []),
+            (
+                "missing direct family",
+                "SIDE_MARGIN",
+                minimal_audit_payload()["component_scores"],
+            ),
+            (
+                "mixed needs multiple families",
+                "MIXED",
+                [minimal_audit_payload()["component_scores"][0]],
+            ),
+        )
+        for name, cause, components in cases:
+            with self.subTest(name=name):
+                payload = minimal_audit_payload()
+                payload["primary_cause"] = cause
+                payload["component_scores"] = deepcopy(components)
+                with self.assertRaisesRegex(
+                    ValidationError, "component.*primary cause|component scores"
+                ):
+                    AuditArtifact.model_validate(payload)
+
+    def test_duplicate_audit_ids_tags_and_reasons_are_rejected(self):
+        payload = minimal_audit_payload()
+        payload["market_results"].append(deepcopy(payload["market_results"][0]))
+        with self.assertRaisesRegex(ValidationError, "duplicate market IDs"):
+            AuditArtifact.model_validate(payload)
+
+        payload = minimal_audit_payload()
+        payload["secondary_tags"] = ["LOW_TRAFFIC", "LOW_TRAFFIC"]
+        with self.assertRaisesRegex(ValidationError, "duplicate secondary tags"):
+            AuditArtifact.model_validate(payload)
+
+        payload = minimal_audit_payload()
+        payload.update(
+            script_score=0,
+            script_grade="EXCLUDED",
+            primary_cause=None,
+            exclusion_reasons=["INCOMPLETE_DATA", "INCOMPLETE_DATA"],
+        )
+        with self.assertRaisesRegex(ValidationError, "duplicate exclusion reasons"):
             AuditArtifact.model_validate(payload)
 
     def test_audit_revisions_are_required_hashes(self):
@@ -882,21 +1212,29 @@ class FittedArtifactTest(unittest.TestCase):
 
     def test_fitted_baseball_price_and_movement_parameters_are_allowed(self):
         payload = minimal_fitted_payload()
-        payload["parameters"] = {
-            "physics": {"pitch_movement": {"horizontal": 11.2}},
-            "pitcher": {"movement_profile": {"arm_side": 8.1}},
-            "fatigue": {"warning_threshold": 0.75},
-            "geometry": {"foul_line": {"detection_threshold": 0.8}},
-            "batting": {"total_bases": 12},
-            "thresholds": {"total_bases": 10, "minimum_sample_size": 30},
-            "replacement_price_index": 0.42,
-        }
+        payload["parameters"] = legitimate_baseball_json()
+        payload["metrics"] = legitimate_baseball_json()
 
         artifact = FittedArtifact.model_validate(payload)
 
         self.assertEqual(
             artifact.parameters["physics"]["pitch_movement"]["horizontal"], 11.2
         )
+        self.assertEqual(artifact.metrics["statistics"]["odds_ratio"], 1.08)
+
+    def test_explicit_market_contexts_are_rejected_from_parameters_and_metrics(self):
+        for field in ("parameters", "metrics"):
+            market_cases = (
+                *explicit_market_payloads(),
+                *split_market_payloads(),
+                *market_product_payloads(),
+            )
+            for name, market_json in market_cases:
+                with self.subTest(field=field, name=name):
+                    payload = minimal_fitted_payload()
+                    payload[field] = market_json
+                    with self.assertRaisesRegex(ValidationError, "market"):
+                        FittedArtifact.model_validate(payload)
 
     def test_split_market_paths_are_rejected_from_fitted_parameters(self):
         for name, parameters in split_market_payloads():
@@ -925,6 +1263,42 @@ class FittedArtifactTest(unittest.TestCase):
             seconds=1
         )
         with self.assertRaisesRegex(ValidationError, "training bounds"):
+            FittedArtifact.model_validate(payload)
+
+    def test_fitted_provenance_requires_complete_chronological_order(self):
+        cases = (
+            (
+                "training must precede fit",
+                "training_ended_at",
+                minimal_fitted_payload()["fitted_at"],
+            ),
+            (
+                "fit must not follow generation",
+                "fitted_at",
+                minimal_fitted_payload()["generated_at"] + timedelta(seconds=1),
+            ),
+        )
+        for error, field, value in cases:
+            with self.subTest(field=field):
+                payload = minimal_fitted_payload()
+                payload[field] = value
+                with self.assertRaisesRegex(ValidationError, error):
+                    FittedArtifact.model_validate(payload)
+
+        payload = minimal_fitted_payload()
+        payload["fitted_at"] = payload["generated_at"]
+        artifact = FittedArtifact.model_validate(payload)
+        self.assertEqual(artifact.fitted_at, artifact.generated_at)
+
+    def test_fitted_training_and_source_hashes_must_be_unique(self):
+        payload = minimal_fitted_payload()
+        payload["source_hashes"] = [HASH_A, HASH_A]
+        with self.assertRaisesRegex(ValidationError, "duplicate source hashes"):
+            FittedArtifact.model_validate(payload)
+
+        payload = minimal_fitted_payload()
+        payload["source_hashes"] = [HASH_A, payload["training_data_hash"]]
+        with self.assertRaisesRegex(ValidationError, "training/source hashes"):
             FittedArtifact.model_validate(payload)
 
 
