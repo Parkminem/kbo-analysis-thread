@@ -6,7 +6,7 @@ beautifulsoup4
 lxml
 html5lib
 playwright
-pydantic
+pydantic>=2,<3
 scikit-learn
 statsmodels
 matplotlib

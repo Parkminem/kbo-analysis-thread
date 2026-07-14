@@ -1,5 +1,8 @@
+import math
+import tempfile
 import unittest
 from copy import deepcopy
+from datetime import date
 from pathlib import Path
 
 import yaml
@@ -32,6 +35,7 @@ class ModelConfigTest(unittest.TestCase):
         self.assertEqual(config.simulation.interval_low, 0.15)
         self.assertEqual(config.simulation.interval_high, 0.85)
         self.assertEqual(config.market.full_game_handicap, 1.5)
+        self.assertFalse(config.market.allow_odds_as_features)
         self.assertEqual(config.training.audit_window.start.isoformat(), "2026-06-19")
         self.assertEqual(config.training.audit_window.end.isoformat(), "2026-07-09")
         self.assertEqual(
@@ -47,7 +51,6 @@ class ModelConfigTest(unittest.TestCase):
             config.training.initial_validation.end.isoformat(), "2026-06-18"
         )
         self.assertEqual(config.training.ewma_half_life_days, 14)
-        self.assertFalse(config.market.allow_odds_as_features)
         self.assertEqual(config.sample_prior.initial_response_strength, 40.0)
         self.assertEqual(config.promotion.shadow_block_size, 30)
         self.assertEqual(config.promotion.minimum_shadow_games, 100)
@@ -65,6 +68,12 @@ class ModelConfigTest(unittest.TestCase):
             config.promotion.sensitivity.c_rate_margin_percentage_points, 1.0
         )
 
+    def test_component_weights_are_immutable_after_validation(self):
+        config = ModelConfig.model_validate(self.repository_config_data())
+
+        with self.assertRaises(TypeError):
+            config.audit.component_weights["starter_survival"] = 24
+
     def test_rejects_unknown_nested_key(self):
         config_data = self.repository_config_data()
         config_data["promotion"]["unexpected"] = True
@@ -72,27 +81,210 @@ class ModelConfigTest(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "Extra inputs are not permitted"):
             ModelConfig.model_validate(config_data)
 
-    def test_rejects_component_weights_with_wrong_total(self):
-        config_data = self.repository_config_data()
-        config_data["audit"]["component_weights"]["starter_survival"] = 24
+    def test_rejects_invalid_component_weight_contracts(self):
+        invalid_cases = (
+            ("wrong total", self.change_component_weight_total),
+            ("wrong key", self.replace_component_weight_key),
+            ("non-integer", self.set_non_integer_component_weight),
+        )
 
-        with self.assertRaisesRegex(
-            ValidationError, "audit component weights must total 100"
-        ):
-            ModelConfig.model_validate(config_data)
+        for name, change in invalid_cases:
+            with self.subTest(name=name):
+                config_data = self.repository_config_data()
+                change(config_data)
+                with self.assertRaises(ValidationError):
+                    ModelConfig.model_validate(config_data)
 
-    def test_rejects_component_weights_with_wrong_key_at_valid_total(self):
-        config_data = self.repository_config_data()
-        weights = config_data["audit"]["component_weights"]
-        weights["unapproved_component"] = weights.pop("starter_survival")
+    def test_rejects_string_values_instead_of_coercing_them(self):
+        invalid_cases = (
+            ("draws", "10000"),
+            ("seed", "20260714"),
+            ("allow_odds_as_features", "false"),
+            ("component_weight", "25"),
+        )
 
-        with self.assertRaisesRegex(ValidationError, "audit component weight keys"):
-            ModelConfig.model_validate(config_data)
+        for field, value in invalid_cases:
+            with self.subTest(field=field):
+                config_data = self.repository_config_data()
+                if field == "component_weight":
+                    config_data["audit"]["component_weights"]["starter_survival"] = value
+                elif field == "allow_odds_as_features":
+                    config_data["market"][field] = value
+                else:
+                    config_data["simulation"][field] = value
+                with self.assertRaises(ValidationError):
+                    ModelConfig.model_validate(config_data)
+
+    def test_rejects_safety_invariant_violations(self):
+        invalid_cases = (
+            ("interval below zero", self.set_interval_low_below_zero),
+            ("interval above one", self.set_interval_high_above_one),
+            ("interval reversed", self.reverse_interval),
+            ("handicap changed", self.change_handicap),
+            ("odds enabled", self.enable_odds),
+            ("date window reversed", self.reverse_audit_window),
+            ("training and validation overlap", self.overlap_training_and_validation),
+            ("window chronology", self.overlap_validation_and_audit),
+            ("non-positive half life", self.zero_half_life),
+            ("non-positive prior", self.zero_prior_strength),
+            ("non-positive promotion block", self.zero_shadow_block_size),
+            ("non-positive promotion games", self.zero_shadow_games),
+            ("non-positive completed blocks", self.zero_completed_blocks),
+            ("non-positive required improvements", self.zero_required_improvements),
+            ("improved blocks exceed completed", self.exceed_completed_blocks),
+            ("non-positive sensitivity group", self.zero_represented_games),
+            ("non-positive sensitivity remainder", self.zero_remaining_games),
+            ("percentage above range", self.exceed_aggregate_percentage),
+            ("percentage not finite", self.set_non_finite_regression),
+            ("margin below range", self.set_negative_sensitivity_margin),
+            ("invalid schema version", self.clear_schema_version),
+            ("invalid schema format", self.set_invalid_schema_format),
+        )
+
+        for name, change in invalid_cases:
+            with self.subTest(name=name):
+                config_data = self.repository_config_data()
+                change(config_data)
+                with self.assertRaises(ValidationError):
+                    ModelConfig.model_validate(config_data)
+
+    def test_rejects_empty_or_malformed_yaml(self):
+        for content in ("", "audit: ["):
+            with self.subTest(content=content):
+                with self.temporary_config(content) as path:
+                    with self.assertRaisesRegex(ValueError, "configuration YAML"):
+                        load_config(path)
+
+    def test_rejects_duplicate_yaml_keys(self):
+        content = 'schema_version: "2.0"\nschema_version: "2.1"\n'
+
+        with self.temporary_config(content) as path:
+            with self.assertRaisesRegex(ValueError, "duplicate key"):
+                load_config(path)
 
     @staticmethod
     def repository_config_data():
         config_path = Path("config/model_v2.yaml")
         return deepcopy(yaml.safe_load(config_path.read_text(encoding="utf-8")))
+
+    @staticmethod
+    def change_component_weight_total(config_data):
+        config_data["audit"]["component_weights"]["starter_survival"] = 24
+
+    @staticmethod
+    def replace_component_weight_key(config_data):
+        weights = config_data["audit"]["component_weights"]
+        weights["unapproved_component"] = weights.pop("starter_survival")
+
+    @staticmethod
+    def set_non_integer_component_weight(config_data):
+        config_data["audit"]["component_weights"]["starter_survival"] = 25.0
+
+    @staticmethod
+    def set_interval_low_below_zero(config_data):
+        config_data["simulation"]["interval_low"] = -0.1
+
+    @staticmethod
+    def set_interval_high_above_one(config_data):
+        config_data["simulation"]["interval_high"] = 1.1
+
+    @staticmethod
+    def reverse_interval(config_data):
+        config_data["simulation"]["interval_low"] = 0.85
+
+    @staticmethod
+    def change_handicap(config_data):
+        config_data["market"]["full_game_handicap"] = 1.0
+
+    @staticmethod
+    def enable_odds(config_data):
+        config_data["market"]["allow_odds_as_features"] = True
+
+    @staticmethod
+    def reverse_audit_window(config_data):
+        config_data["training"]["audit_window"] = {
+            "start": date(2026, 7, 9),
+            "end": date(2026, 6, 19),
+        }
+
+    @staticmethod
+    def overlap_validation_and_audit(config_data):
+        config_data["training"]["audit_window"]["start"] = date(2026, 6, 18)
+
+    @staticmethod
+    def overlap_training_and_validation(config_data):
+        config_data["training"]["initial_validation"]["start"] = date(2025, 12, 31)
+
+    @staticmethod
+    def zero_half_life(config_data):
+        config_data["training"]["ewma_half_life_days"] = 0
+
+    @staticmethod
+    def zero_prior_strength(config_data):
+        config_data["sample_prior"]["initial_response_strength"] = 0.0
+
+    @staticmethod
+    def zero_shadow_block_size(config_data):
+        config_data["promotion"]["shadow_block_size"] = 0
+
+    @staticmethod
+    def zero_shadow_games(config_data):
+        config_data["promotion"]["minimum_shadow_games"] = 0
+
+    @staticmethod
+    def zero_completed_blocks(config_data):
+        config_data["promotion"]["minimum_completed_blocks"] = 0
+
+    @staticmethod
+    def zero_required_improvements(config_data):
+        config_data["promotion"]["minimum_improved_first_three_blocks"] = 0
+
+    @staticmethod
+    def exceed_completed_blocks(config_data):
+        config_data["promotion"]["minimum_improved_first_three_blocks"] = 4
+
+    @staticmethod
+    def zero_represented_games(config_data):
+        config_data["promotion"]["sensitivity"]["minimum_represented_games"] = 0
+
+    @staticmethod
+    def zero_remaining_games(config_data):
+        config_data["promotion"]["sensitivity"]["minimum_remaining_games"] = 0
+
+    @staticmethod
+    def exceed_aggregate_percentage(config_data):
+        config_data["promotion"]["aggregate_c_rate_improvement_percentage_points"] = 101.0
+
+    @staticmethod
+    def set_non_finite_regression(config_data):
+        config_data["promotion"]["maximum_block_regression_percentage_points"] = math.nan
+
+    @staticmethod
+    def set_negative_sensitivity_margin(config_data):
+        config_data["promotion"]["sensitivity"]["c_rate_margin_percentage_points"] = -0.1
+
+    @staticmethod
+    def clear_schema_version(config_data):
+        config_data["schema_version"] = ""
+
+    @staticmethod
+    def set_invalid_schema_format(config_data):
+        config_data["schema_version"] = "v2"
+
+    @staticmethod
+    def temporary_config(content):
+        temporary_directory = tempfile.TemporaryDirectory()
+        path = Path(temporary_directory.name) / "model_v2.yaml"
+        path.write_text(content, encoding="utf-8")
+
+        class TemporaryConfigPath:
+            def __enter__(self):
+                return path
+
+            def __exit__(self, *args):
+                temporary_directory.cleanup()
+
+        return TemporaryConfigPath()
 
 
 if __name__ == "__main__":
