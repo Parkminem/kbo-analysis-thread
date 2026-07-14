@@ -317,10 +317,10 @@ class ArtifactStoreTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store.write("pregame", artifact)
 
-    def test_symlink_directory_and_hard_link_targets_are_rejected(self):
+    def test_symlink_nonregular_and_hard_link_targets_are_rejected(self):
         artifact = PregameArtifact.model_validate(minimal_pregame_payload())
         expected = canonical_bytes(artifact)
-        target_cases = ("symlink", "directory", "hard-link")
+        target_cases = ("symlink", "directory", "fifo", "hard-link")
         for target_case in target_cases:
             with self.subTest(target=target_case), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -337,6 +337,8 @@ class ArtifactStoreTest(unittest.TestCase):
                     target.symlink_to(external)
                 elif target_case == "directory":
                     target.mkdir()
+                elif target_case == "fifo":
+                    os.mkfifo(target)
                 else:
                     os.link(external, target)
 
@@ -424,49 +426,55 @@ class ArtifactStoreTest(unittest.TestCase):
             )
             self.assertEqual(len(manifest_rows(root, "pregame")), 1)
 
-    def test_interrupted_temp_publication_leaves_no_partial_and_retry_works(self):
+    def test_interrupted_direct_write_leaves_fail_closed_partial(self):
         artifact = PregameArtifact.model_validate(minimal_pregame_payload())
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             store = self.make_store(root)
+            original_write = os.write
 
-            with mock.patch(
-                "analysis_tools.model_v2.snapshots.os.link",
-                side_effect=OSError("injected publication interruption"),
-            ):
-                with self.assertRaises(OSError):
-                    store.write("pregame", artifact)
-
-            date_dir = root / "pregame" / "2026-07-14"
-            final = date_dir / f"{artifact.game_id}.json"
-            self.assertFalse(final.exists())
-            self.assertEqual(list(date_dir.glob(".artifact-tmp-*")), [])
-
-            stored = store.write("pregame", artifact)
-            self.assertEqual(stored.path, final)
-            self.assertEqual(final.read_bytes(), canonical_bytes(artifact))
-
-    def test_interrupted_temp_write_is_cleaned_before_retry(self):
-        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            store = self.make_store(root)
+            def write_prefix_then_interrupt(fd, data):
+                original_write(fd, data[:17])
+                raise OSError("injected direct write interruption")
 
             with mock.patch(
                 "analysis_tools.model_v2.snapshots.os.write",
-                side_effect=OSError("injected temp write interruption"),
+                side_effect=write_prefix_then_interrupt,
             ):
                 with self.assertRaises(OSError):
                     store.write("pregame", artifact)
 
             date_dir = root / "pregame" / "2026-07-14"
             final = date_dir / f"{artifact.game_id}.json"
-            self.assertFalse(final.exists())
-            self.assertEqual(list(date_dir.glob(".artifact-tmp-*")), [])
+            self.assertTrue(final.exists())
+            self.assertEqual(final.read_bytes(), canonical_bytes(artifact)[:17])
+            self.assertEqual(manifest_rows(root, "pregame"), [])
+
+            with self.assertRaises(FileExistsError):
+                store.write("pregame", artifact)
+
+    def test_exact_unmanifested_final_is_repaired_on_retry(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = self.make_store(root)
+
+            with mock.patch(
+                "analysis_tools.model_v2.snapshots._ensure_manifest_record",
+                side_effect=OSError("injected manifest interruption"),
+            ):
+                with self.assertRaises(OSError):
+                    store.write("pregame", artifact)
+
+            date_dir = root / "pregame" / "2026-07-14"
+            final = date_dir / f"{artifact.game_id}.json"
+            self.assertEqual(final.read_bytes(), canonical_bytes(artifact))
+            self.assertEqual(manifest_rows(root, "pregame"), [])
 
             stored = store.write("pregame", artifact)
             self.assertEqual(stored.path, final)
             self.assertEqual(final.read_bytes(), canonical_bytes(artifact))
+            self.assertEqual(len(manifest_rows(root, "pregame")), 1)
 
     def test_malformed_manifest_is_rejected_without_duplicate_append(self):
         artifact = PregameArtifact.model_validate(minimal_pregame_payload())
@@ -590,44 +598,118 @@ class ArtifactStoreTest(unittest.TestCase):
             self.assertEqual(stored.path, final)
             self.assertEqual(len(manifest_rows(root, "pregame")), 1)
 
-    def test_swapped_temp_path_is_not_published_as_success_or_deleted(self):
+    def test_manifest_path_replacement_during_unlock_fails_closed(self):
         artifact = PregameArtifact.model_validate(minimal_pregame_payload())
-        raced_bytes = b"raced temp replacement\n"
-        original_link = os.link
-
-        def swap_before_link(source, destination, **kwargs):
-            source_fd = kwargs["src_dir_fd"]
-            os.unlink(source, dir_fd=source_fd)
-            replacement_fd = os.open(
-                source,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                0o644,
-                dir_fd=source_fd,
-            )
-            try:
-                os.write(replacement_fd, raced_bytes)
-                os.fsync(replacement_fd)
-            finally:
-                os.close(replacement_fd)
-            return original_link(source, destination, **kwargs)
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            manifest = root / "manifests" / "pregame.jsonl"
             final = root / "pregame" / "2026-07-14" / f"{artifact.game_id}.json"
+            original_flock = snapshots.fcntl.flock
+            replaced = False
 
-            with mock.patch(
-                "analysis_tools.model_v2.snapshots.os.link",
-                side_effect=swap_before_link,
+            def replace_during_unlock(fd, operation):
+                nonlocal replaced
+                if operation == snapshots.fcntl.LOCK_UN and not replaced:
+                    manifest.unlink()
+                    manifest.write_bytes(b"")
+                    replaced = True
+                return original_flock(fd, operation)
+
+            with mock.patch.object(
+                snapshots.fcntl, "flock", side_effect=replace_during_unlock
             ):
                 with self.assertRaises(FileExistsError):
                     self.make_store(root).write("pregame", artifact)
 
-            replacements = list(root.rglob(".artifact-tmp-*"))
-            self.assertEqual(len(replacements), 1)
-            self.assertTrue(final.exists())
-            self.assertEqual(replacements[0].read_bytes(), raced_bytes)
-            self.assertEqual(final.read_bytes(), raced_bytes)
-            self.assertTrue(replacements[0].samefile(final))
+            self.assertTrue(replaced)
+            self.assertEqual(final.read_bytes(), canonical_bytes(artifact))
+            self.assertEqual(manifest.read_bytes(), b"")
+
+            repaired = self.make_store(root).write("pregame", artifact)
+            self.assertEqual(repaired.path, final)
+            self.assertEqual(len(manifest_rows(root, "pregame")), 1)
+
+    def test_former_temp_path_cannot_feed_bytes_into_final(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        attacker_bytes = b"attacker-controlled temp bytes\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            date_dir = root / "pregame" / "2026-07-14"
+            date_dir.mkdir(parents=True)
+            attacker = date_dir / ".artifact-tmp-attacker"
+            attacker.write_bytes(attacker_bytes)
+            final = date_dir / f"{artifact.game_id}.json"
+
+            with mock.patch(
+                "analysis_tools.model_v2.snapshots.os.link",
+                side_effect=AssertionError("publication must not use os.link"),
+            ):
+                stored = self.make_store(root).write("pregame", artifact)
+
+            self.assertEqual(stored.path, final)
+            self.assertEqual(final.read_bytes(), canonical_bytes(artifact))
+            self.assertEqual(attacker.read_bytes(), attacker_bytes)
+
+    def test_date_directory_replacement_before_publication_fails_closed(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            date_dir = root / "pregame" / "2026-07-14"
+            detached = root / "detached-date"
+            final = date_dir / f"{artifact.game_id}.json"
+            original_validate = snapshots._validate_directory_chain
+            replaced = False
+
+            def replace_before_create(chain):
+                nonlocal replaced
+                if not replaced and date_dir.exists() and not final.exists():
+                    date_dir.rename(detached)
+                    date_dir.mkdir()
+                    replaced = True
+                return original_validate(chain)
+
+            with mock.patch(
+                "analysis_tools.model_v2.snapshots._validate_directory_chain",
+                side_effect=replace_before_create,
+            ):
+                with self.assertRaises(FileExistsError):
+                    self.make_store(root).write("pregame", artifact)
+
+            self.assertTrue(replaced)
+            self.assertFalse(final.exists())
+            self.assertEqual(list(detached.iterdir()), [])
+            self.assertEqual(manifest_rows(root, "pregame"), [])
+
+    def test_date_directory_replacement_after_write_fails_before_manifest(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            date_dir = root / "pregame" / "2026-07-14"
+            detached = root / "detached-date"
+            final = date_dir / f"{artifact.game_id}.json"
+            detached_final = detached / final.name
+            original_validate = snapshots._validate_directory_chain
+            replaced = False
+
+            def replace_after_write(chain):
+                nonlocal replaced
+                if not replaced and final.exists():
+                    date_dir.rename(detached)
+                    date_dir.mkdir()
+                    replaced = True
+                return original_validate(chain)
+
+            with mock.patch(
+                "analysis_tools.model_v2.snapshots._validate_directory_chain",
+                side_effect=replace_after_write,
+            ):
+                with self.assertRaises(FileExistsError):
+                    self.make_store(root).write("pregame", artifact)
+
+            self.assertTrue(replaced)
+            self.assertFalse(final.exists())
+            self.assertEqual(detached_final.read_bytes(), canonical_bytes(artifact))
+            self.assertEqual(manifest_rows(root, "pregame"), [])
 
     def test_postgame_and_audit_manifest_dates_must_match_game_ids(self):
         cases = (

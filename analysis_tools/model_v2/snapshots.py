@@ -10,9 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import secrets
 import stat
-import time
 from typing import TypeAlias
 
 from pydantic import ValidationError
@@ -70,19 +68,60 @@ class StoredArtifact:
 class _FileIdentity:
     device: int
     inode: int
+    mode: int
+
+
+@dataclass(frozen=True)
+class _DirectoryBinding:
+    fd: int
+    path: Path
+    identity: _FileIdentity
+
+
+@dataclass(frozen=True)
+class _DirectoryChain:
+    root: _DirectoryBinding
+    kind: _DirectoryBinding
+    kind_name: str
+    date: _DirectoryBinding
+    date_name: str
+
+
+@dataclass
+class _ArtifactBinding:
+    directory_fd: int
+    name: str
+    reader_fd: int
+    writer_fd: int | None
+    identity: _FileIdentity
+    signature: tuple[int, int, int, int, int, int, int]
+    data: bytes
+
+    def validate(self, chain: _DirectoryChain) -> None:
+        _verify_artifact_binding(chain, self)
+
+    def close(self) -> None:
+        try:
+            os.close(self.reader_fd)
+        finally:
+            if self.writer_fd is not None:
+                os.close(self.writer_fd)
 
 
 @dataclass
 class _ManifestBinding:
-    directory_fd: int
+    root: _DirectoryBinding
+    directory: _DirectoryBinding
     fd: int
     name: str
     identity: _FileIdentity
 
     def validate(self) -> None:
+        _validate_root_directory(self.root)
+        _validate_child_directory(self.root, "manifests", self.directory)
         _validate_manifest_file(
             self.fd,
-            self.directory_fd,
+            self.directory.fd,
             self.name,
             self.identity,
         )
@@ -101,10 +140,13 @@ class _ManifestBinding:
         self,
         kind: str,
         row: dict[str, object],
+        *,
+        before_append: Callable[[], None],
     ) -> list[dict[str, object]]:
         _validate_manifest_row(row, kind)
         encoded = _manifest_bytes(row)
         self.validate()
+        before_append()
         before = os.fstat(self.fd)
         os.lseek(self.fd, 0, os.SEEK_END)
         _write_all(self.fd, encoded)
@@ -115,7 +157,7 @@ class _ManifestBinding:
             or after.st_size != before.st_size + len(encoded)
         ):
             raise FileExistsError("manifest append did not retain descriptor identity")
-        _fsync_directory(self.directory_fd)
+        _fsync_directory(self.directory.fd)
         self.validate()
         rows = self.read_rows(kind)
         if not rows or rows[-1] != row:
@@ -128,6 +170,8 @@ class ArtifactStore:
 
     Artifact files live below ``<kind>/YYYY-MM-DD``. One append-only,
     canonical JSONL manifest per kind lives at ``manifests/<kind>.jsonl``.
+    An interrupted direct write leaves its exclusive final path in place;
+    automatic repair is allowed only when those bytes are already canonical.
     """
 
     def __init__(
@@ -162,31 +206,58 @@ class ArtifactStore:
         date_name = game_date.isoformat()
 
         with ExitStack() as stack:
-            root_fd = stack.enter_context(_closing_fd(_open_root(self.root)))
-            manifest = stack.enter_context(_locked_manifest(root_fd, kind))
-            rows = manifest.read_rows(kind)
+            root = _open_root(self.root)
+            stack.callback(os.close, root.fd)
+            retained_artifacts: list[_ArtifactBinding] = []
 
-            kind_fd = stack.enter_context(
-                _closing_fd(_open_child_directory(root_fd, kind))
-            )
-            date_fd = stack.enter_context(
-                _closing_fd(_open_child_directory(kind_fd, date_name))
-            )
-            canonical_name = f"{artifact.game_id}.json"
-            canonical_path = self.root / kind / date_name / canonical_name
-
-            if not correction:
-                _publish_or_compare(
-                    date_fd,
-                    canonical_name,
-                    artifact_bytes,
-                    before_publication=manifest.validate,
+            with _locked_manifest(root, kind) as manifest:
+                rows = manifest.read_rows(kind)
+                kind_directory = _open_child_directory(root, kind)
+                stack.callback(os.close, kind_directory.fd)
+                date_directory = _open_child_directory(kind_directory, date_name)
+                stack.callback(os.close, date_directory.fd)
+                chain = _DirectoryChain(
+                    root=root,
+                    kind=kind_directory,
+                    kind_name=kind,
+                    date=date_directory,
+                    date_name=date_name,
                 )
-                recorded_at = _ensure_manifest_record(
-                    manifest,
-                    rows,
-                    _manifest_row(
-                        root=self.root,
+                _validate_directory_chain(chain)
+
+                canonical_name = f"{artifact.game_id}.json"
+                canonical_path = self.root / kind / date_name / canonical_name
+
+                if not correction:
+                    canonical = _open_or_create_artifact(
+                        chain,
+                        manifest,
+                        canonical_name,
+                        artifact_bytes,
+                    )
+                    retained_artifacts.append(canonical)
+                    stack.callback(canonical.close)
+                    recorded_at = _ensure_manifest_record(
+                        manifest,
+                        rows,
+                        _manifest_row(
+                            root=self.root,
+                            kind=kind,
+                            game_id=artifact.game_id,
+                            game_date=game_date,
+                            path=canonical_path,
+                            revision=revision,
+                            correction=False,
+                            original_revision=None,
+                            source_hashes=source_hashes,
+                            stored_at=stored_at,
+                        ),
+                        before_append=lambda: _verify_transaction(
+                            chain, manifest, canonical
+                        ),
+                    )
+                    _verify_transaction(chain, manifest, canonical)
+                    result = StoredArtifact(
                         kind=kind,
                         game_id=artifact.game_id,
                         game_date=game_date,
@@ -195,106 +266,117 @@ class ArtifactStore:
                         correction=False,
                         original_revision=None,
                         source_hashes=source_hashes,
-                        stored_at=stored_at,
-                    ),
-                )
-                _verify_final_bytes(date_fd, canonical_name, artifact_bytes)
-                manifest.validate()
-                return StoredArtifact(
-                    kind=kind,
-                    game_id=artifact.game_id,
-                    game_date=game_date,
-                    path=canonical_path,
-                    revision=revision,
-                    correction=False,
-                    original_revision=None,
-                    source_hashes=source_hashes,
-                    stored_at=recorded_at,
-                )
+                        stored_at=recorded_at,
+                    )
+                else:
+                    _validate_directory_chain(chain)
+                    manifest.validate()
+                    original_binding = _open_existing_artifact(
+                        chain, canonical_name
+                    )
+                    retained_artifacts.append(original_binding)
+                    stack.callback(original_binding.close)
+                    original_bytes = original_binding.data
+                    original = _validate_canonical_artifact(
+                        original_bytes,
+                        artifact_type,
+                        artifact.game_id,
+                        game_date,
+                        kind,
+                    )
+                    original_revision = _revision(original_bytes)
+                    original_hashes = _source_hashes(original)
+                    original_stored_at = _ensure_manifest_record(
+                        manifest,
+                        rows,
+                        _manifest_row(
+                            root=self.root,
+                            kind=kind,
+                            game_id=artifact.game_id,
+                            game_date=game_date,
+                            path=canonical_path,
+                            revision=original_revision,
+                            correction=False,
+                            original_revision=None,
+                            source_hashes=original_hashes,
+                            stored_at=stored_at,
+                        ),
+                        before_append=lambda: _verify_transaction(
+                            chain, manifest, original_binding
+                        ),
+                    )
+                    _verify_transaction(chain, manifest, original_binding)
 
-            manifest.validate()
-            original_bytes = _read_regular_at(date_fd, canonical_name)
-            original = _validate_canonical_artifact(
-                original_bytes,
-                artifact_type,
-                artifact.game_id,
-                game_date,
-                kind,
-            )
-            original_revision = _revision(original_bytes)
-            original_hashes = _source_hashes(original)
-            original_stored_at = _ensure_manifest_record(
-                manifest,
-                rows,
-                _manifest_row(
-                    root=self.root,
-                    kind=kind,
-                    game_id=artifact.game_id,
-                    game_date=game_date,
-                    path=canonical_path,
-                    revision=original_revision,
-                    correction=False,
-                    original_revision=None,
-                    source_hashes=original_hashes,
-                    stored_at=stored_at,
-                ),
-            )
-            _verify_final_bytes(date_fd, canonical_name, original_bytes)
-            manifest.validate()
+                    if artifact_bytes == original_bytes:
+                        result = StoredArtifact(
+                            kind=kind,
+                            game_id=artifact.game_id,
+                            game_date=game_date,
+                            path=canonical_path,
+                            revision=original_revision,
+                            correction=False,
+                            original_revision=None,
+                            source_hashes=original_hashes,
+                            stored_at=original_stored_at,
+                        )
+                    else:
+                        correction_name = (
+                            f"{artifact.game_id}.rev-"
+                            f"{revision[len(_SHA_PREFIX):][:12]}.json"
+                        )
+                        correction_path = canonical_path.with_name(correction_name)
+                        correction_binding = _open_or_create_artifact(
+                            chain,
+                            manifest,
+                            correction_name,
+                            artifact_bytes,
+                        )
+                        retained_artifacts.append(correction_binding)
+                        stack.callback(correction_binding.close)
+                        correction_stored_at = _ensure_manifest_record(
+                            manifest,
+                            rows,
+                            _manifest_row(
+                                root=self.root,
+                                kind=kind,
+                                game_id=artifact.game_id,
+                                game_date=game_date,
+                                path=correction_path,
+                                revision=revision,
+                                correction=True,
+                                original_revision=original_revision,
+                                source_hashes=source_hashes,
+                                stored_at=stored_at,
+                            ),
+                            before_append=lambda: _verify_transaction(
+                                chain,
+                                manifest,
+                                original_binding,
+                                correction_binding,
+                            ),
+                        )
+                        _verify_transaction(
+                            chain,
+                            manifest,
+                            original_binding,
+                            correction_binding,
+                        )
+                        result = StoredArtifact(
+                            kind=kind,
+                            game_id=artifact.game_id,
+                            game_date=game_date,
+                            path=correction_path,
+                            revision=revision,
+                            correction=True,
+                            original_revision=original_revision,
+                            source_hashes=source_hashes,
+                            stored_at=correction_stored_at,
+                        )
 
-            if artifact_bytes == original_bytes:
-                return StoredArtifact(
-                    kind=kind,
-                    game_id=artifact.game_id,
-                    game_date=game_date,
-                    path=canonical_path,
-                    revision=original_revision,
-                    correction=False,
-                    original_revision=None,
-                    source_hashes=original_hashes,
-                    stored_at=original_stored_at,
-                )
-
-            correction_name = (
-                f"{artifact.game_id}.rev-{revision[len(_SHA_PREFIX):][:12]}.json"
-            )
-            correction_path = canonical_path.with_name(correction_name)
-            _publish_or_compare(
-                date_fd,
-                correction_name,
-                artifact_bytes,
-                before_publication=manifest.validate,
-            )
-            correction_stored_at = _ensure_manifest_record(
-                manifest,
-                rows,
-                _manifest_row(
-                    root=self.root,
-                    kind=kind,
-                    game_id=artifact.game_id,
-                    game_date=game_date,
-                    path=correction_path,
-                    revision=revision,
-                    correction=True,
-                    original_revision=original_revision,
-                    source_hashes=source_hashes,
-                    stored_at=stored_at,
-                ),
-            )
-            _verify_final_bytes(date_fd, canonical_name, original_bytes)
-            _verify_final_bytes(date_fd, correction_name, artifact_bytes)
-            manifest.validate()
-            return StoredArtifact(
-                kind=kind,
-                game_id=artifact.game_id,
-                game_date=game_date,
-                path=correction_path,
-                revision=revision,
-                correction=True,
-                original_revision=original_revision,
-                source_hashes=source_hashes,
-                stored_at=correction_stored_at,
-            )
+            _validate_directory_chain(chain)
+            for retained in retained_artifacts:
+                retained.validate(chain)
+            return result
 
     def _now(self) -> datetime:
         value = self._clock()
@@ -306,17 +388,6 @@ class ArtifactStore:
         ):
             raise ValueError("clock must return a timezone-aware KST datetime")
         return value
-
-
-class _closing_fd:
-    def __init__(self, fd: int) -> None:
-        self.fd = fd
-
-    def __enter__(self) -> int:
-        return self.fd
-
-    def __exit__(self, *_args: object) -> None:
-        os.close(self.fd)
 
 
 def _artifact_type(kind: str) -> ArtifactType:
@@ -414,7 +485,7 @@ def _directory_flags() -> int:
     return flags
 
 
-def _open_root(root: Path) -> int:
+def _open_root(root: Path) -> _DirectoryBinding:
     try:
         root.mkdir(parents=True, exist_ok=False)
     except FileExistsError:
@@ -437,27 +508,30 @@ def _open_root(root: Path) -> int:
             or _identity(opened) != _identity(path_stat)
         ):
             raise ValueError("artifact store root changed while opening")
-        return fd
+        return _DirectoryBinding(fd=fd, path=root, identity=_identity(opened))
     except BaseException:
         os.close(fd)
         raise
 
 
-def _open_child_directory(parent_fd: int, name: str) -> int:
+def _open_child_directory(
+    parent: _DirectoryBinding,
+    name: str,
+) -> _DirectoryBinding:
     _validate_segment(name, "directory")
     created = False
     try:
-        os.mkdir(name, 0o755, dir_fd=parent_fd)
+        os.mkdir(name, 0o755, dir_fd=parent.fd)
         created = True
     except FileExistsError:
         pass
     try:
-        fd = os.open(name, _directory_flags(), dir_fd=parent_fd)
+        fd = os.open(name, _directory_flags(), dir_fd=parent.fd)
     except OSError as error:
         raise ValueError(f"store directory {name!r} cannot be opened safely") from error
     try:
         opened = os.fstat(fd)
-        path_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        path_stat = os.stat(name, dir_fd=parent.fd, follow_symlinks=False)
         if (
             not stat.S_ISDIR(opened.st_mode)
             or stat.S_ISLNK(path_stat.st_mode)
@@ -465,26 +539,77 @@ def _open_child_directory(parent_fd: int, name: str) -> int:
         ):
             raise ValueError(f"store directory {name!r} is unsafe")
         if created:
-            _fsync_directory(parent_fd)
-        return fd
+            _fsync_directory(parent.fd)
+        return _DirectoryBinding(
+            fd=fd,
+            path=parent.path / name,
+            identity=_identity(opened),
+        )
     except BaseException:
         os.close(fd)
         raise
 
 
+def _validate_root_directory(binding: _DirectoryBinding) -> None:
+    try:
+        descriptor_stat = os.fstat(binding.fd)
+        path_stat = binding.path.lstat()
+    except OSError as error:
+        raise FileExistsError("artifact store root pathname changed") from error
+    if (
+        not stat.S_ISDIR(descriptor_stat.st_mode)
+        or not stat.S_ISDIR(path_stat.st_mode)
+        or stat.S_ISLNK(path_stat.st_mode)
+        or _identity(descriptor_stat) != binding.identity
+        or _identity(path_stat) != binding.identity
+    ):
+        raise FileExistsError("artifact store root pathname changed")
+
+
+def _validate_child_directory(
+    parent: _DirectoryBinding,
+    name: str,
+    child: _DirectoryBinding,
+) -> None:
+    try:
+        descriptor_stat = os.fstat(child.fd)
+        path_stat = os.stat(name, dir_fd=parent.fd, follow_symlinks=False)
+    except OSError as error:
+        raise FileExistsError(f"store directory {name!r} pathname changed") from error
+    if (
+        not stat.S_ISDIR(descriptor_stat.st_mode)
+        or not stat.S_ISDIR(path_stat.st_mode)
+        or stat.S_ISLNK(path_stat.st_mode)
+        or _identity(descriptor_stat) != child.identity
+        or _identity(path_stat) != child.identity
+    ):
+        raise FileExistsError(f"store directory {name!r} pathname changed")
+
+
+def _validate_directory_chain(chain: _DirectoryChain) -> None:
+    _validate_root_directory(chain.root)
+    _validate_child_directory(chain.root, chain.kind_name, chain.kind)
+    _validate_child_directory(chain.kind, chain.date_name, chain.date)
+
+
 @contextmanager
-def _locked_manifest(root_fd: int, kind: str) -> Iterator[_ManifestBinding]:
-    manifests_fd = _open_child_directory(root_fd, "manifests")
+def _locked_manifest(
+    root: _DirectoryBinding,
+    kind: str,
+) -> Iterator[_ManifestBinding]:
+    manifests = _open_child_directory(root, "manifests")
     manifest_fd: int | None = None
     locked = False
+    binding: _ManifestBinding | None = None
     try:
         name = f"{kind}.jsonl"
-        manifest_fd = _open_manifest(manifests_fd, name)
+        manifest_fd = _open_manifest(manifests.fd, name)
         fcntl.flock(manifest_fd, fcntl.LOCK_EX)
         locked = True
         file_stat = os.fstat(manifest_fd)
         binding = _ManifestBinding(
-            directory_fd=manifests_fd,
+            root=root,
+            directory=manifests,
             fd=manifest_fd,
             name=name,
             identity=_identity(file_stat),
@@ -495,10 +620,18 @@ def _locked_manifest(root_fd: int, kind: str) -> Iterator[_ManifestBinding]:
         if manifest_fd is not None:
             try:
                 if locked:
-                    fcntl.flock(manifest_fd, fcntl.LOCK_UN)
+                    try:
+                        assert binding is not None
+                        binding.validate()
+                    finally:
+                        try:
+                            fcntl.flock(manifest_fd, fcntl.LOCK_UN)
+                        finally:
+                            assert binding is not None
+                            binding.validate()
             finally:
                 os.close(manifest_fd)
-        os.close(manifests_fd)
+        os.close(manifests.fd)
 
 
 def _open_manifest(directory_fd: int, name: str) -> int:
@@ -552,193 +685,188 @@ def _validate_manifest_file(
         raise FileExistsError("manifest pathname no longer names the locked file")
 
 
-def _publish_or_compare(
-    directory_fd: int,
+def _open_or_create_artifact(
+    chain: _DirectoryChain,
+    manifest: _ManifestBinding,
     final_name: str,
     data: bytes,
-    *,
-    before_publication: Callable[[], None],
-) -> bool:
+) -> _ArtifactBinding:
     _validate_segment(final_name, "artifact filename")
-    before_publication()
-    try:
-        existing = _read_regular_at(directory_fd, final_name)
-    except FileNotFoundError:
-        pass
-    else:
-        if existing != data:
-            raise FileExistsError("existing immutable artifact has different bytes")
-        return False
+    _validate_directory_chain(chain)
+    manifest.validate()
 
-    temp_name = f".artifact-tmp-{os.getpid()}-{secrets.token_hex(16)}"
-    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    temp_fd = os.open(temp_name, flags, 0o644, dir_fd=directory_fd)
-    cleanup_owned = False
-    published = False
     try:
-        temp_stat = os.fstat(temp_fd)
-        if not stat.S_ISREG(temp_stat.st_mode) or temp_stat.st_nlink != 1:
-            raise FileExistsError("private artifact temp path is unsafe")
-        _write_all(temp_fd, data)
-        os.fsync(temp_fd)
-        expected = _content_signature(os.fstat(temp_fd))
-        _verify_temp_before_link(
-            temp_fd,
-            directory_fd,
-            temp_name,
-            expected,
+        writer_fd = os.open(
+            final_name,
+            flags,
+            0o644,
+            dir_fd=chain.date.fd,
+        )
+    except FileExistsError:
+        return _open_existing_artifact(chain, final_name, expected=data)
+    except OSError as error:
+        raise FileExistsError("artifact final cannot be created safely") from error
+
+    reader_fd: int | None = None
+    try:
+        initial = os.fstat(writer_fd)
+        if not stat.S_ISREG(initial.st_mode) or initial.st_nlink != 1:
+            raise FileExistsError("new artifact final is not a private regular file")
+        _write_all(writer_fd, data)
+        os.fsync(writer_fd)
+        written = os.fstat(writer_fd)
+        if (
+            not stat.S_ISREG(written.st_mode)
+            or written.st_nlink != 1
+            or written.st_size != len(data)
+        ):
+            raise FileExistsError("new artifact final changed while writing")
+
+        _validate_directory_chain(chain)
+        manifest.validate()
+        _fsync_directory(chain.date.fd)
+        reader_fd = _open_readonly_nofollow(chain.date.fd, final_name)
+        binding = _make_artifact_binding(
+            chain,
+            final_name,
+            reader_fd,
+            writer_fd,
             data,
         )
-        before_publication()
-        try:
-            os.link(
-                temp_name,
-                final_name,
-                src_dir_fd=directory_fd,
-                dst_dir_fd=directory_fd,
-                follow_symlinks=False,
-            )
-        except FileExistsError:
-            pass
-        else:
-            published = True
-            _verify_linked_temp(
-                temp_fd,
-                directory_fd,
-                temp_name,
-                final_name,
-                expected,
-                data,
-            )
-    finally:
-        try:
-            cleanup_owned = _unlink_owned_temp(
-                temp_fd,
-                directory_fd,
-                temp_name,
-            )
-        finally:
-            os.close(temp_fd)
-
-    if not cleanup_owned:
-        raise FileExistsError("private artifact temp pathname was replaced")
-    if published:
-        _fsync_directory(directory_fd)
-    existing = _read_regular_at(directory_fd, final_name)
-    if existing != data:
-        raise FileExistsError("existing immutable artifact has different bytes")
-    return published
+        binding.validate(chain)
+        return binding
+    except BaseException:
+        if reader_fd is not None:
+            os.close(reader_fd)
+        os.close(writer_fd)
+        raise
 
 
-def _verify_temp_before_link(
-    fd: int,
-    directory_fd: int,
+def _open_existing_artifact(
+    chain: _DirectoryChain,
     name: str,
-    expected: tuple[int, int, int, int, int],
+    *,
+    expected: bytes | None = None,
+) -> _ArtifactBinding:
+    _validate_segment(name, "artifact filename")
+    _validate_directory_chain(chain)
+    reader_fd = _open_readonly_nofollow(chain.date.fd, name)
+    try:
+        opened = os.fstat(reader_fd)
+        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+            raise FileExistsError("artifact target must be a single-link regular file")
+        data = _read_stable_fd(reader_fd)
+        if expected is not None and data != expected:
+            raise FileExistsError("existing immutable artifact has different bytes")
+        binding = _make_artifact_binding(
+            chain,
+            name,
+            reader_fd,
+            None,
+            data,
+        )
+        os.fsync(reader_fd)
+        _fsync_directory(chain.date.fd)
+        binding.validate(chain)
+        return binding
+    except BaseException:
+        os.close(reader_fd)
+        raise
+
+
+def _make_artifact_binding(
+    chain: _DirectoryChain,
+    name: str,
+    reader_fd: int,
+    writer_fd: int | None,
     data: bytes,
+) -> _ArtifactBinding:
+    reader_stat = os.fstat(reader_fd)
+    try:
+        path_stat = os.stat(
+            name,
+            dir_fd=chain.date.fd,
+            follow_symlinks=False,
+        )
+    except OSError as error:
+        raise FileExistsError("artifact final pathname changed") from error
+    stats = [reader_stat, path_stat]
+    if writer_fd is not None:
+        stats.append(os.fstat(writer_fd))
+    signature = _stat_signature(reader_stat)
+    if (
+        any(
+            not stat.S_ISREG(file_stat.st_mode)
+            or file_stat.st_nlink != 1
+            or _stat_signature(file_stat) != signature
+            for file_stat in stats
+        )
+        or _read_stable_fd(reader_fd) != data
+    ):
+        raise FileExistsError("artifact final is not bound to retained descriptors")
+    return _ArtifactBinding(
+        directory_fd=chain.date.fd,
+        name=name,
+        reader_fd=reader_fd,
+        writer_fd=writer_fd,
+        identity=_identity(reader_stat),
+        signature=signature,
+        data=data,
+    )
+
+
+def _verify_artifact_binding(
+    chain: _DirectoryChain,
+    binding: _ArtifactBinding,
 ) -> None:
-    descriptor_stat = os.fstat(fd)
+    _validate_directory_chain(chain)
+    if binding.directory_fd != chain.date.fd:
+        raise FileExistsError("artifact final directory descriptor changed")
     try:
-        path_stat = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        path_stat = os.stat(
+            binding.name,
+            dir_fd=chain.date.fd,
+            follow_symlinks=False,
+        )
+        stats = [os.fstat(binding.reader_fd), path_stat]
+        if binding.writer_fd is not None:
+            stats.append(os.fstat(binding.writer_fd))
     except OSError as error:
-        raise FileExistsError("private artifact temp pathname changed") from error
+        raise FileExistsError("artifact final pathname changed") from error
     if (
-        not stat.S_ISREG(descriptor_stat.st_mode)
-        or not stat.S_ISREG(path_stat.st_mode)
-        or descriptor_stat.st_nlink != 1
-        or path_stat.st_nlink != 1
-        or _content_signature(descriptor_stat) != expected
-        or _content_signature(path_stat) != expected
-        or _read_stable_fd(fd) != data
+        any(
+            not stat.S_ISREG(file_stat.st_mode)
+            or file_stat.st_nlink != 1
+            or _identity(file_stat) != binding.identity
+            or _stat_signature(file_stat) != binding.signature
+            for file_stat in stats
+        )
+        or _read_stable_fd(binding.reader_fd) != binding.data
+        or _stat_signature(os.fstat(binding.reader_fd)) != binding.signature
     ):
-        raise FileExistsError("private artifact temp binding changed before link")
+        raise FileExistsError("artifact final changed during transaction")
+    _validate_directory_chain(chain)
 
 
-def _verify_linked_temp(
-    fd: int,
-    directory_fd: int,
-    temp_name: str,
-    final_name: str,
-    expected: tuple[int, int, int, int, int],
-    data: bytes,
+def _verify_transaction(
+    chain: _DirectoryChain,
+    manifest: _ManifestBinding,
+    *artifacts: _ArtifactBinding,
 ) -> None:
-    descriptor_stat = os.fstat(fd)
-    try:
-        temp_stat = os.stat(
-            temp_name,
-            dir_fd=directory_fd,
-            follow_symlinks=False,
-        )
-        final_stat = os.stat(
-            final_name,
-            dir_fd=directory_fd,
-            follow_symlinks=False,
-        )
-    except OSError as error:
-        raise FileExistsError("published artifact link changed") from error
-    if (
-        not all(
-            stat.S_ISREG(file_stat.st_mode)
-            and file_stat.st_nlink == 2
-            and _content_signature(file_stat) == expected
-            for file_stat in (descriptor_stat, temp_stat, final_stat)
-        )
-        or _read_stable_fd(fd) != data
-    ):
-        raise FileExistsError("published artifact is not bound to the retained temp")
-
-    final_fd = _open_readonly_nofollow(directory_fd, final_name)
-    try:
-        opened = os.fstat(final_fd)
-        if (
-            _content_signature(opened) != expected
-            or opened.st_nlink != 2
-            or _read_stable_fd(final_fd) != data
-        ):
-            raise FileExistsError("published artifact bytes changed after link")
-        final_path_stat = os.stat(
-            final_name,
-            dir_fd=directory_fd,
-            follow_symlinks=False,
-        )
-        temp_path_stat = os.stat(
-            temp_name,
-            dir_fd=directory_fd,
-            follow_symlinks=False,
-        )
-        if (
-            _content_signature(final_path_stat) != expected
-            or _content_signature(temp_path_stat) != expected
-            or final_path_stat.st_nlink != 2
-            or temp_path_stat.st_nlink != 2
-        ):
-            raise FileExistsError("published artifact paths changed after link")
-    finally:
-        os.close(final_fd)
-
-
-def _unlink_owned_temp(fd: int, directory_fd: int, name: str) -> bool:
-    descriptor_stat = os.fstat(fd)
-    try:
-        path_stat = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return False
-    except OSError as error:
-        raise FileExistsError("private artifact temp cannot be inspected") from error
-    if (
-        not stat.S_ISREG(descriptor_stat.st_mode)
-        or not stat.S_ISREG(path_stat.st_mode)
-        or _identity(descriptor_stat) != _identity(path_stat)
-    ):
-        return False
-    os.unlink(name, dir_fd=directory_fd)
-    return True
+    _validate_directory_chain(chain)
+    for artifact in artifacts:
+        artifact.validate(chain)
+    manifest.validate()
+    _validate_directory_chain(chain)
 
 
 def _open_readonly_nofollow(directory_fd: int, name: str) -> int:
     flags = os.O_RDONLY
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     try:
@@ -749,29 +877,6 @@ def _open_readonly_nofollow(directory_fd: int, name: str) -> int:
         raise FileExistsError("artifact target cannot be opened safely") from error
 
 
-def _read_regular_at(directory_fd: int, name: str) -> bytes:
-    fd = _open_readonly_nofollow(directory_fd, name)
-    try:
-        before = _wait_for_single_link(fd)
-        if not stat.S_ISREG(before.st_mode):
-            raise FileExistsError("artifact target must be a regular file")
-        data = _read_stable_fd(fd)
-        after = os.fstat(fd)
-        try:
-            path_stat = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-        except OSError as error:
-            raise FileExistsError("artifact target changed while reading") from error
-        if (
-            _stat_signature(before) != _stat_signature(after)
-            or _stat_signature(after) != _stat_signature(path_stat)
-            or after.st_nlink != 1
-        ):
-            raise FileExistsError("artifact target changed while reading")
-        return data
-    finally:
-        os.close(fd)
-
-
 def _read_stable_fd(fd: int) -> bytes:
     before = os.fstat(fd)
     data = _read_all_at(fd)
@@ -779,20 +884,6 @@ def _read_stable_fd(fd: int) -> bytes:
     if _stat_signature(before) != _stat_signature(after):
         raise FileExistsError("file changed while its bytes were read")
     return data
-
-
-def _wait_for_single_link(fd: int) -> os.stat_result:
-    for _ in range(100):
-        file_stat = os.fstat(fd)
-        if file_stat.st_nlink == 1:
-            return file_stat
-        time.sleep(0.001)
-    raise FileExistsError("artifact target has a hard-link alias")
-
-
-def _verify_final_bytes(directory_fd: int, name: str, expected: bytes) -> None:
-    if _read_regular_at(directory_fd, name) != expected:
-        raise FileExistsError("stored artifact changed before transaction completion")
 
 
 def _validate_canonical_artifact(
@@ -851,6 +942,8 @@ def _ensure_manifest_record(
     manifest: _ManifestBinding,
     rows: list[dict[str, object]],
     desired: dict[str, object],
+    *,
+    before_append: Callable[[], None],
 ) -> datetime:
     kind = desired["kind"]
     assert isinstance(kind, str)
@@ -887,7 +980,11 @@ def _ensure_manifest_record(
                 "correction manifest original revision must reference the "
                 "same-game canonical row"
             )
-    rows[:] = manifest.append_row(kind, desired)
+    rows[:] = manifest.append_row(
+        kind,
+        desired,
+        before_append=before_append,
+    )
     return datetime.fromisoformat(str(desired["stored_at"]))
 
 
@@ -1062,18 +1159,10 @@ def _read_all_at(fd: int) -> bytes:
 
 
 def _identity(file_stat: os.stat_result) -> _FileIdentity:
-    return _FileIdentity(file_stat.st_dev, file_stat.st_ino)
-
-
-def _content_signature(
-    file_stat: os.stat_result,
-) -> tuple[int, int, int, int, int]:
-    return (
+    return _FileIdentity(
         file_stat.st_dev,
         file_stat.st_ino,
         file_stat.st_mode,
-        file_stat.st_size,
-        file_stat.st_mtime_ns,
     )
 
 
