@@ -15,3 +15,4 @@ pyarrow
 openpyxl
 tabulate
 python-dotenv
+pyyaml
