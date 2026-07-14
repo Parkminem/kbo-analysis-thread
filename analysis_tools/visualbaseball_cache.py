@@ -2,19 +2,24 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-import fcntl
 import hashlib
 import io
+import inspect
 import json
 import math
 import os
 import re
+import secrets
 import stat
-import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, BinaryIO
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - exercised only on unsupported platforms.
+    fcntl = None  # type: ignore[assignment]
 
 
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
@@ -35,6 +40,17 @@ _MANIFEST_FIELDS = frozenset({
     "raw_sha256",
     "normalized_sha256",
 })
+_HAS_REQUIRED_DIR_FD = all(
+    function in os.supports_dir_fd
+    for function in (os.open, os.mkdir, os.rmdir, os.unlink, os.stat)
+)
+try:
+    _REPLACE_PARAMETERS = inspect.signature(os.replace).parameters
+    _HAS_DESCRIPTOR_REPLACE = (
+        "src_dir_fd" in _REPLACE_PARAMETERS and "dst_dir_fd" in _REPLACE_PARAMETERS
+    )
+except (TypeError, ValueError):
+    _HAS_DESCRIPTOR_REPLACE = False
 
 
 @dataclass(frozen=True)
@@ -52,10 +68,75 @@ class VisualBaseballCacheDurabilityError(VisualBaseballCacheIntegrityError):
     """A required filesystem durability operation failed or is unsupported."""
 
 
+class VisualBaseballCacheConfigurationError(VisualBaseballCacheIntegrityError):
+    """The platform cannot provide the required descriptor-relative safety."""
+
+
+@dataclass
+class _CacheDirectoryHandles:
+    fds: list[int]
+    root_fd: int
+    date_fd: int
+    phase_fd: int | None = None
+    raw_fd: int | None = None
+    normalized_fd: int | None = None
+
+    def retain(self, descriptor: int) -> int:
+        self.fds.append(descriptor)
+        return descriptor
+
+    def open_phase(self, phase: str, *, create: bool) -> None:
+        self.phase_fd = self.retain(
+            _open_directory_at(self.date_fd, phase, create=create)
+        )
+        self.raw_fd = self.retain(
+            _open_directory_at(self.phase_fd, "raw", create=create)
+        )
+        self.normalized_fd = self.retain(
+            _open_directory_at(self.phase_fd, "normalized", create=create)
+        )
+
+    def open_phase_for_read(self, phase: str) -> None:
+        self.phase_fd = self.retain(
+            _open_directory_at(self.date_fd, phase, create=False)
+        )
+        try:
+            self.raw_fd = self.retain(
+                _open_directory_at(self.phase_fd, "raw", create=False)
+            )
+        except FileNotFoundError:
+            self.raw_fd = None
+        try:
+            self.normalized_fd = self.retain(
+                _open_directory_at(self.phase_fd, "normalized", create=False)
+            )
+        except FileNotFoundError:
+            self.normalized_fd = None
+
+    def close(self) -> None:
+        _close_fds(self.fds)
+
+
+def _close_fds(descriptors: list[int]) -> None:
+    """Close every retained descriptor before reporting the first close error."""
+    first_error: OSError | None = None
+    while descriptors:
+        try:
+            os.close(descriptors.pop())
+        except OSError as error:
+            if first_error is None:
+                first_error = error
+    if first_error is not None:
+        raise VisualBaseballCacheIntegrityError(
+            "Visual Baseball cache directory descriptors could not be closed"
+        ) from first_error
+
+
 class VisualBaseballCache:
     """Persist Visual Baseball snapshots for analysis and postgame review."""
 
     def __init__(self, root: Path | str = Path("cache/visualbaseball")):
+        self._root_spec = os.fspath(root)
         self.root = Path(root)
 
     def save_snapshot(
@@ -95,128 +176,186 @@ class VisualBaseballCache:
             "raw_sha256": hashlib.sha256(raw_bytes).hexdigest(),
             "normalized_sha256": hashlib.sha256(normalized_bytes).hexdigest(),
         }
-        _ensure_durable_directory(self.root)
-        _ensure_durable_directory(paths.manifest_path.parent)
-        with _manifest_lock(paths.manifest_path, exclusive=True):
-            _ensure_durable_directory(paths.raw_path.parent)
-            _ensure_durable_directory(paths.normalized_path.parent)
-            records = _read_manifest(paths.manifest_path) if paths.manifest_path.exists() else []
-            matching_records = _manifest_records_for_paths(records, paths)
-            committed = bool(matching_records)
-            if len(matching_records) > 1 and not overwrite:
-                raise VisualBaseballCacheIntegrityError(
-                    "Visual Baseball snapshot has duplicate manifest commits"
+        raw_leaf = f"{metadata['safe_game_key']}.json"
+        normalized_leaf = f"{metadata['safe_game_key']}.jsonl"
+        with _open_cache_date(self._root_spec, game_date, create=True) as handles:
+            with _manifest_lock(handles.date_fd, exclusive=True):
+                handles.open_phase(phase, create=True)
+                raw_fd = _required_fd(handles.raw_fd)
+                normalized_fd = _required_fd(handles.normalized_fd)
+                records = _read_manifest_at(handles.date_fd, game_date, missing_ok=True) or []
+                matching_records = _manifest_records_for_paths(records, paths)
+                committed = bool(matching_records)
+                if len(matching_records) > 1 and not overwrite:
+                    raise VisualBaseballCacheIntegrityError(
+                        "Visual Baseball snapshot has duplicate manifest commits"
+                    )
+                if committed and not overwrite:
+                    raise FileExistsError(
+                        f"snapshot already exists: {paths.raw_path}. "
+                        "Pass overwrite=True only when intentionally replacing it."
+                    )
+                previous_raw = (
+                    _read_bytes_at(raw_fd, raw_leaf, "raw snapshot") if committed else None
                 )
-            if committed and (not paths.raw_path.is_file() or not paths.normalized_path.is_file()):
-                raise VisualBaseballCacheIntegrityError(
-                    "Visual Baseball manifest claims missing snapshot files"
+                previous_normalized = (
+                    _read_bytes_at(normalized_fd, normalized_leaf, "normalized snapshot")
+                    if committed
+                    else None
                 )
-            if committed and not overwrite:
-                raise FileExistsError(
-                    f"snapshot already exists: {paths.raw_path}. "
-                    "Pass overwrite=True only when intentionally replacing it."
+                previous_manifest = (
+                    _serialize_manifest_records(records, expected_date=game_date)
+                    if records
+                    else None
                 )
-            previous_raw = paths.raw_path.read_bytes() if committed else None
-            previous_normalized = paths.normalized_path.read_bytes() if committed else None
-            previous_manifest = (
-                _serialize_manifest_records(records, expected_date=paths.manifest_path.parent.name)
-                if records
-                else None
-            )
-            if not committed:
-                _remove_published_file(paths.raw_path)
-                _remove_published_file(paths.normalized_path)
-            next_manifest_bytes = _manifest_bytes_with_replacement(
-                records, paths, manifest_record
-            )
+                if not committed:
+                    _remove_published_file(raw_fd, raw_leaf)
+                    _remove_published_file(normalized_fd, normalized_leaf)
+                next_manifest_bytes = _manifest_bytes_with_replacement(
+                    records, paths, manifest_record
+                )
 
-            raw_temp: Path | None = None
-            normalized_temp: Path | None = None
-            manifest_temp: Path | None = None
-            publication_started = False
-            manifest_published = False
-            try:
-                raw_temp = _write_temp(paths.raw_path, raw_bytes)
-                normalized_temp = _write_temp(paths.normalized_path, normalized_bytes)
-                os.replace(raw_temp, paths.raw_path)
-                raw_temp = None
-                publication_started = True
-                os.replace(normalized_temp, paths.normalized_path)
-                normalized_temp = None
-                _fsync_directory(paths.raw_path.parent)
-                _fsync_directory(paths.normalized_path.parent)
-                manifest_temp = _write_temp(paths.manifest_path, next_manifest_bytes)
-                os.replace(manifest_temp, paths.manifest_path)
-                manifest_temp = None
-                manifest_published = True
-                _fsync_directory(paths.manifest_path.parent)
-            except Exception:
+                raw_temp: str | None = None
+                normalized_temp: str | None = None
+                manifest_temp: str | None = None
+                publication_started = False
+                manifest_published = False
                 try:
-                    if publication_started:
-                        if committed:
-                            _replace_with_bytes(paths.raw_path, previous_raw)
-                            _replace_with_bytes(paths.normalized_path, previous_normalized)
-                        else:
-                            _remove_published_file(paths.raw_path)
-                            _remove_published_file(paths.normalized_path)
-                    if manifest_published:
-                        if previous_manifest is None:
-                            _remove_published_file(paths.manifest_path)
-                        else:
-                            _replace_with_bytes(paths.manifest_path, previous_manifest)
-                except Exception as rollback_error:
-                    raise VisualBaseballCacheDurabilityError(
-                        "Visual Baseball snapshot rollback could not be made durable"
-                    ) from rollback_error
-                raise
-            finally:
-                for temp_path in (raw_temp, normalized_temp, manifest_temp):
-                    if temp_path is not None:
-                        _remove_if_file(temp_path)
+                    raw_temp = _write_temp(raw_fd, raw_leaf, raw_bytes)
+                    normalized_temp = _write_temp(
+                        normalized_fd, normalized_leaf, normalized_bytes
+                    )
+                    _replace_at(raw_fd, raw_temp, raw_leaf)
+                    raw_temp = None
+                    publication_started = True
+                    _replace_at(normalized_fd, normalized_temp, normalized_leaf)
+                    normalized_temp = None
+                    _fsync_fd(raw_fd)
+                    _fsync_fd(normalized_fd)
+                    manifest_temp = _write_temp(
+                        handles.date_fd, "manifest.jsonl", next_manifest_bytes
+                    )
+                    _replace_at(handles.date_fd, manifest_temp, "manifest.jsonl")
+                    manifest_temp = None
+                    manifest_published = True
+                    _fsync_fd(handles.date_fd)
+                except Exception:
+                    try:
+                        if publication_started:
+                            if committed:
+                                _replace_with_bytes(raw_fd, raw_leaf, previous_raw)
+                                _replace_with_bytes(
+                                    normalized_fd, normalized_leaf, previous_normalized
+                                )
+                            else:
+                                _remove_published_file(raw_fd, raw_leaf)
+                                _remove_published_file(normalized_fd, normalized_leaf)
+                        if manifest_published:
+                            if previous_manifest is None:
+                                _remove_published_file(
+                                    handles.date_fd, "manifest.jsonl"
+                                )
+                            else:
+                                _replace_with_bytes(
+                                    handles.date_fd,
+                                    "manifest.jsonl",
+                                    previous_manifest,
+                                )
+                    except Exception as rollback_error:
+                        raise VisualBaseballCacheDurabilityError(
+                            "Visual Baseball snapshot rollback could not be made durable"
+                        ) from rollback_error
+                    raise
+                finally:
+                    for descriptor, temp_leaf in (
+                        (raw_fd, raw_temp),
+                        (normalized_fd, normalized_temp),
+                        (handles.date_fd, manifest_temp),
+                    ):
+                        if temp_leaf is not None:
+                            _remove_if_file(descriptor, temp_leaf)
 
         return paths
 
     def load_snapshot(self, *, game_date: str, phase: str, game_key: str) -> dict[str, Any]:
         paths = self._paths(game_date=game_date, phase=phase, game_key=game_key)
-        if not paths.manifest_path.parent.exists():
-            raise FileNotFoundError(f"snapshot not found: {paths.raw_path}")
-        with _manifest_lock(paths.manifest_path, exclusive=False):
-            if not paths.manifest_path.is_file():
-                if paths.raw_path.exists() or paths.normalized_path.exists():
-                    raise VisualBaseballCacheIntegrityError(
-                        "Visual Baseball snapshot files exist without a manifest commit"
+        raw_leaf = f"{self.safe_game_key(game_key)}.json"
+        normalized_leaf = f"{self.safe_game_key(game_key)}.jsonl"
+        try:
+            context = _open_cache_date(self._root_spec, game_date, create=False)
+            with context as handles:
+                with _manifest_lock(handles.date_fd, exclusive=False):
+                    records = _read_manifest_at(
+                        handles.date_fd, game_date, missing_ok=True
                     )
-                raise FileNotFoundError(f"snapshot not found: {paths.raw_path}")
-            records = _read_manifest(paths.manifest_path)
-            matching = _manifest_records_for_paths(records, paths)
-            if len(matching) != 1:
-                raise VisualBaseballCacheIntegrityError(
-                    "Visual Baseball snapshot requires one unique manifest commit"
-                )
-            raw_bytes = _verified_snapshot_bytes(paths, matching[0])
-            try:
-                snapshot = json.loads(raw_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                raise VisualBaseballCacheIntegrityError(
-                    "Visual Baseball raw snapshot is not valid JSON"
-                ) from error
-            if not isinstance(snapshot, dict):
-                raise VisualBaseballCacheIntegrityError(
-                    "Visual Baseball raw snapshot envelope must be an object"
-                )
-            return snapshot
+                    try:
+                        handles.open_phase_for_read(phase)
+                    except FileNotFoundError as error:
+                        if records is None:
+                            raise FileNotFoundError(
+                                f"snapshot not found: {paths.raw_path}"
+                            ) from error
+                        raise VisualBaseballCacheIntegrityError(
+                            "Visual Baseball manifest claims missing snapshot directories"
+                        ) from error
+                    if records is None:
+                        raw_exists = handles.raw_fd is not None and _entry_exists_at(
+                            handles.raw_fd, raw_leaf
+                        )
+                        normalized_exists = (
+                            handles.normalized_fd is not None
+                            and _entry_exists_at(handles.normalized_fd, normalized_leaf)
+                        )
+                        if raw_exists or normalized_exists:
+                            raise VisualBaseballCacheIntegrityError(
+                                "Visual Baseball snapshot files exist without a manifest commit"
+                            )
+                        raise FileNotFoundError(f"snapshot not found: {paths.raw_path}")
+                    raw_fd = _required_fd(handles.raw_fd)
+                    normalized_fd = _required_fd(handles.normalized_fd)
+                    matching = _manifest_records_for_paths(records, paths)
+                    if len(matching) != 1:
+                        raise VisualBaseballCacheIntegrityError(
+                            "Visual Baseball snapshot requires one unique manifest commit"
+                        )
+                    raw_bytes = _verified_snapshot_bytes(
+                        raw_fd,
+                        normalized_fd,
+                        raw_leaf,
+                        normalized_leaf,
+                        matching[0],
+                    )
+        except FileNotFoundError as error:
+            raise FileNotFoundError(f"snapshot not found: {paths.raw_path}") from error
+        try:
+            snapshot = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise VisualBaseballCacheIntegrityError(
+                "Visual Baseball raw snapshot is not valid JSON"
+            ) from error
+        if not isinstance(snapshot, dict):
+            raise VisualBaseballCacheIntegrityError(
+                "Visual Baseball raw snapshot envelope must be an object"
+            )
+        return snapshot
 
     def manifest_records(self, *, game_date: str) -> list[dict[str, Any]]:
-        manifest_path = self.root / game_date / "manifest.jsonl"
-        if not manifest_path.parent.exists():
+        _validate_component(game_date, "game date")
+        try:
+            context = _open_cache_date(self._root_spec, game_date, create=False)
+            with context as handles:
+                with _manifest_lock(handles.date_fd, exclusive=False):
+                    return _read_manifest_at(
+                        handles.date_fd, game_date, missing_ok=True
+                    ) or []
+        except FileNotFoundError:
             return []
-        with _manifest_lock(manifest_path, exclusive=False):
-            if not manifest_path.exists():
-                return []
-            return _read_manifest(manifest_path)
 
     def _paths(self, *, game_date: str, phase: str, game_key: str) -> SnapshotPaths:
+        _validate_component(game_date, "game date")
+        _validate_component(phase, "snapshot phase")
         safe_key = self.safe_game_key(game_key)
+        _validate_component(safe_key, "safe game key")
         base = self.root / game_date / phase
         return SnapshotPaths(
             raw_path=base / "raw" / f"{safe_key}.json",
@@ -415,105 +554,236 @@ class VisualBaseballCache:
 
 
 @contextmanager
-def _manifest_lock(manifest_path: Path, *, exclusive: bool):
+def _manifest_lock(date_fd: int, *, exclusive: bool):
     """Lock one date manifest; callers never acquire more than one date lock."""
-    lock_path = manifest_path.with_name(f".{manifest_path.name}.lock")
-    with lock_path.open("a+b") as lock:
-        operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-        fcntl.flock(lock.fileno(), operation)
+    if fcntl is None:
+        raise VisualBaseballCacheConfigurationError(
+            "advisory file locking is unsupported"
+        )
+    lock_fd = _open_lock_at(date_fd)
+    operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    try:
+        fcntl.flock(lock_fd, operation)
         try:
             yield
         finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
 
 
-def _ensure_durable_directory(path: Path) -> None:
-    """Create a real directory chain and persist each new parent entry."""
-    target = Path(os.path.abspath(os.fspath(path)))
-    missing: list[Path] = []
-    current = target
-    while True:
-        try:
-            _require_real_directory(current)
-            break
-        except FileNotFoundError:
-            if current.parent == current:
-                raise VisualBaseballCacheIntegrityError(
-                    f"Visual Baseball cache path has no existing directory ancestor: {target}"
-                )
-            missing.append(current)
-            current = current.parent
-
-    created: list[Path] = []
-    retained_parent: Path | None = None
+@contextmanager
+def _open_cache_date(root: Path | str, game_date: str, *, create: bool):
+    _require_secure_filesystem_support()
+    _validate_component(game_date, "game date")
+    anchor, parts = _split_root(root)
+    fds: list[int] = []
+    handles: _CacheDirectoryHandles | None = None
     try:
-        for directory in reversed(missing):
-            created_directory = False
-            try:
-                os.mkdir(directory)
-            except FileExistsError:
-                pass
-            except OSError as error:
-                raise VisualBaseballCacheIntegrityError(
-                    f"Visual Baseball cache path could not become a real directory: {directory}"
-                ) from error
-            else:
-                created.append(directory)
-                created_directory = True
-            _require_real_directory(directory)
-            if not created_directory:
-                retained_parent = directory.parent
-            _fsync_directory(directory.parent)
-            retained_parent = None
+        current_fd = os.open(anchor, _directory_open_flags())
+        fds.append(current_fd)
+        for component in parts:
+            current_fd = _open_directory_at(current_fd, component, create=create)
+            fds.append(current_fd)
+        root_fd = current_fd
+        date_fd = _open_directory_at(root_fd, game_date, create=create)
+        fds.append(date_fd)
+        handles = _CacheDirectoryHandles(fds, root_fd, date_fd)
+        yield handles
+    finally:
+        if handles is not None:
+            handles.close()
+        else:
+            _close_fds(fds)
+
+
+def _require_secure_filesystem_support() -> None:
+    required_constants = ("O_DIRECTORY", "O_NOFOLLOW")
+    if os.name != "posix" or any(
+        type(getattr(os, name, None)) is not int for name in required_constants
+    ) or fcntl is None:
+        raise VisualBaseballCacheConfigurationError(
+            "descriptor-relative no-follow cache operations are unsupported"
+        )
+    if not _HAS_REQUIRED_DIR_FD:
+        raise VisualBaseballCacheConfigurationError(
+            "required descriptor-relative filesystem operations are unsupported"
+        )
+    if not _HAS_DESCRIPTOR_REPLACE:
+        raise VisualBaseballCacheConfigurationError(
+            "descriptor-relative replace is unsupported"
+        )
+
+
+def _split_root(root: Path | str) -> tuple[str, tuple[str, ...]]:
+    raw = os.fspath(root)
+    if type(raw) is not str or not raw or "\x00" in raw:
+        raise VisualBaseballCacheIntegrityError("Visual Baseball cache root is invalid")
+    absolute = raw.startswith(os.sep)
+    components = raw.split(os.sep)
+    if absolute:
+        components = components[1:]
+    if not components or any(not component for component in components):
+        raise VisualBaseballCacheIntegrityError(
+            "Visual Baseball cache root contains an empty component"
+        )
+    for component in components:
+        _validate_component(component, "cache root component")
+    return (os.sep if absolute else ".", tuple(components))
+
+
+def _validate_component(component: Any, label: str) -> str:
+    if (
+        type(component) is not str
+        or not component
+        or component in (".", "..")
+        or os.sep in component
+        or (os.altsep is not None and os.altsep in component)
+        or "\x00" in component
+        or len(os.fsencode(component)) > 255
+    ):
+        raise VisualBaseballCacheIntegrityError(f"{label} is not a safe path component")
+    return component
+
+
+def _directory_open_flags() -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    return flags
+
+
+def _open_directory_at(parent_fd: int, component: str, *, create: bool) -> int:
+    _validate_component(component, "cache directory component")
+    try:
+        return _open_existing_directory_at(parent_fd, component)
+    except FileNotFoundError:
+        if not create:
+            raise
+    created = False
+    try:
+        os.mkdir(component, dir_fd=parent_fd)
+        created = True
+    except FileExistsError:
+        pass
+    except OSError as error:
+        raise VisualBaseballCacheIntegrityError(
+            f"Visual Baseball cache directory could not be created: {component}"
+        ) from error
+    try:
+        _fsync_fd(parent_fd)
     except Exception:
-        try:
-            _rollback_created_directories(created)
-            if retained_parent is not None:
-                _fsync_directory(retained_parent)
-        except Exception as rollback_error:
-            raise VisualBaseballCacheDurabilityError(
-                "Visual Baseball directory creation rollback could not be made durable"
-            ) from rollback_error
+        _recover_directory_creation(parent_fd, component, created=created)
         raise
+    return _open_existing_directory_at(parent_fd, component)
 
 
-def _require_real_directory(path: Path) -> None:
+def _open_existing_directory_at(parent_fd: int, component: str) -> int:
     try:
-        mode = os.lstat(path).st_mode
+        descriptor = os.open(
+            component, _directory_open_flags(), dir_fd=parent_fd
+        )
     except FileNotFoundError:
         raise
     except OSError as error:
         raise VisualBaseballCacheIntegrityError(
-            f"Visual Baseball cache path is not a real directory: {path}"
+            f"Visual Baseball cache component is not a real directory: {component}"
         ) from error
-    if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
-        raise VisualBaseballCacheIntegrityError(
-            f"Visual Baseball cache path is not a real directory: {path}"
-        )
-
-
-def _rollback_created_directories(created: list[Path]) -> None:
-    for directory in reversed(created):
-        try:
-            directory.rmdir()
-        except FileNotFoundError:
-            continue
-        except OSError:
-            # A concurrent creator may have begun using the directory. Persist
-            # the retained entry rather than removing another writer's state.
-            _fsync_directory(directory.parent)
-        else:
-            _fsync_directory(directory.parent)
-
-
-def _read_manifest(path: Path) -> list[dict[str, Any]]:
     try:
-        with path.open("rb") as source:
-            return _parse_manifest_stream(source, expected_date=path.parent.name)
-    except OSError as error:
-        raise VisualBaseballCacheIntegrityError(
-            f"Visual Baseball manifest could not be read: {path}"
+        if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise VisualBaseballCacheIntegrityError(
+                f"Visual Baseball cache component is not a directory: {component}"
+            )
+    except Exception:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _recover_directory_creation(parent_fd: int, component: str, *, created: bool) -> None:
+    try:
+        if created:
+            try:
+                os.rmdir(component, dir_fd=parent_fd)
+            except OSError:
+                pass
+        _fsync_fd(parent_fd)
+    except Exception as error:
+        raise VisualBaseballCacheDurabilityError(
+            "Visual Baseball directory creation recovery could not be made durable"
         ) from error
+
+
+def _open_lock_at(date_fd: int) -> int:
+    leaf = ".manifest.jsonl.lock"
+    flags = os.O_RDWR | os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    descriptor: int | None = None
+    for _ in range(32):
+        try:
+            descriptor = os.open(leaf, flags, dir_fd=date_fd)
+            break
+        except FileNotFoundError:
+            try:
+                descriptor = os.open(
+                    leaf,
+                    flags | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                    dir_fd=date_fd,
+                )
+            except FileExistsError:
+                continue
+            except OSError as error:
+                raise VisualBaseballCacheIntegrityError(
+                    "Visual Baseball manifest lock cannot be created safely"
+                ) from error
+            try:
+                _fsync_fd(date_fd)
+            except Exception:
+                os.close(descriptor)
+                _remove_if_file(date_fd, leaf)
+                _fsync_fd(date_fd)
+                raise
+            break
+        except OSError as error:
+            raise VisualBaseballCacheIntegrityError(
+                "Visual Baseball manifest lock is not a safe regular file"
+            ) from error
+    if descriptor is None:
+        raise VisualBaseballCacheIntegrityError(
+            "Visual Baseball manifest lock creation race limit exceeded"
+        )
+    try:
+        if not _is_regular_fd(descriptor):
+            raise VisualBaseballCacheIntegrityError(
+                "Visual Baseball manifest lock is not a regular file"
+            )
+    except Exception:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _read_manifest_at(
+    date_fd: int,
+    expected_date: str,
+    *,
+    missing_ok: bool,
+) -> list[dict[str, Any]] | None:
+    try:
+        descriptor = _open_regular_at(date_fd, "manifest.jsonl", os.O_RDONLY)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise
+    try:
+        with os.fdopen(descriptor, "rb") as source:
+            descriptor = -1
+            return _parse_manifest_stream(source, expected_date=expected_date)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
 
 
 def _parse_manifest_stream(
@@ -713,13 +983,22 @@ def _serialize_manifest_records(
     return data
 
 
-def _verified_snapshot_bytes(paths: SnapshotPaths, record: dict[str, Any]) -> bytes:
-    if not paths.raw_path.is_file() or not paths.normalized_path.is_file():
+def _verified_snapshot_bytes(
+    raw_fd: int,
+    normalized_fd: int,
+    raw_leaf: str,
+    normalized_leaf: str,
+    record: dict[str, Any],
+) -> bytes:
+    try:
+        raw_bytes = _read_bytes_at(raw_fd, raw_leaf, "raw snapshot")
+        normalized_bytes = _read_bytes_at(
+            normalized_fd, normalized_leaf, "normalized snapshot"
+        )
+    except FileNotFoundError as error:
         raise VisualBaseballCacheIntegrityError(
             "Visual Baseball manifest claims missing snapshot files"
-        )
-    raw_bytes = paths.raw_path.read_bytes()
-    normalized_bytes = paths.normalized_path.read_bytes()
+        ) from error
     for field, content in (
         ("raw_sha256", raw_bytes),
         ("normalized_sha256", normalized_bytes),
@@ -745,64 +1024,159 @@ def _verified_snapshot_bytes(paths: SnapshotPaths, record: dict[str, Any]) -> by
     return raw_bytes
 
 
-def _write_temp(destination: Path, data: bytes) -> Path:
-    _require_real_directory(destination.parent)
-    descriptor, name = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
+def _required_fd(descriptor: int | None) -> int:
+    if descriptor is None:
+        raise VisualBaseballCacheIntegrityError("required cache directory is not open")
+    return descriptor
+
+
+def _is_regular_fd(descriptor: int) -> bool:
+    return stat.S_ISREG(os.fstat(descriptor).st_mode)
+
+
+def _open_regular_at(directory_fd: int, leaf: str, flags: int) -> int:
+    _validate_component(leaf, "cache file name")
+    secure_flags = flags | os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        secure_flags |= os.O_CLOEXEC
     try:
-        with os.fdopen(descriptor, "wb") as target:
-            target.write(data)
-            target.flush()
-            os.fsync(target.fileno())
-    except Exception:
-        _remove_if_file(Path(name))
+        descriptor = os.open(leaf, secure_flags, dir_fd=directory_fd)
+    except FileNotFoundError:
         raise
-    return Path(name)
-
-
-def _replace_with_bytes(destination: Path, data: bytes | None) -> None:
-    if data is None:
-        _remove_published_file(destination)
-        return
-    temp_path = _write_temp(destination, data)
+    except OSError as error:
+        raise VisualBaseballCacheIntegrityError(
+            f"Visual Baseball cache leaf is not a safe regular file: {leaf}"
+        ) from error
     try:
-        os.replace(temp_path, destination)
-        _fsync_directory(destination.parent)
+        if not _is_regular_fd(descriptor):
+            raise VisualBaseballCacheIntegrityError(
+                f"Visual Baseball cache leaf is not a regular file: {leaf}"
+            )
+    except Exception:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _read_bytes_at(directory_fd: int, leaf: str, label: str) -> bytes:
+    descriptor = _open_regular_at(directory_fd, leaf, os.O_RDONLY)
+    try:
+        with os.fdopen(descriptor, "rb") as source:
+            descriptor = -1
+            return source.read()
+    except OSError as error:
+        raise VisualBaseballCacheIntegrityError(f"{label} could not be read") from error
     finally:
-        _remove_if_file(temp_path)
+        if descriptor >= 0:
+            os.close(descriptor)
 
 
-def _remove_published_file(path: Path) -> None:
+def _entry_exists_at(directory_fd: int, leaf: str) -> bool:
+    _validate_component(leaf, "cache file name")
     try:
-        path.unlink()
+        os.stat(leaf, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise VisualBaseballCacheIntegrityError(
+            f"Visual Baseball cache leaf cannot be inspected safely: {leaf}"
+        ) from error
+    return True
+
+
+def _write_temp(directory_fd: int, destination_leaf: str, data: bytes) -> str:
+    _validate_component(destination_leaf, "cache destination name")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    for _ in range(32):
+        token = secrets.token_hex(16)
+        if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", token):
+            raise VisualBaseballCacheIntegrityError("temporary file token is unsafe")
+        temp_leaf = f".{destination_leaf}.{token}.tmp"
+        _validate_component(temp_leaf, "temporary cache file name")
+        try:
+            descriptor = os.open(
+                temp_leaf, flags, 0o600, dir_fd=directory_fd
+            )
+        except FileExistsError:
+            continue
+        except OSError as error:
+            raise VisualBaseballCacheIntegrityError(
+                "temporary cache file could not be created safely"
+            ) from error
+        try:
+            with os.fdopen(descriptor, "wb") as target:
+                descriptor = -1
+                target.write(data)
+                target.flush()
+                os.fsync(target.fileno())
+        except Exception:
+            if descriptor >= 0:
+                os.close(descriptor)
+            _remove_if_file(directory_fd, temp_leaf)
+            raise
+        return temp_leaf
+    raise VisualBaseballCacheIntegrityError(
+        "temporary cache file collision limit exceeded"
+    )
+
+
+def _replace_at(directory_fd: int, source_leaf: str, destination_leaf: str) -> None:
+    _validate_component(source_leaf, "temporary cache file name")
+    _validate_component(destination_leaf, "cache destination name")
+    os.replace(
+        source_leaf,
+        destination_leaf,
+        src_dir_fd=directory_fd,
+        dst_dir_fd=directory_fd,
+    )
+
+
+def _replace_with_bytes(
+    directory_fd: int,
+    destination_leaf: str,
+    data: bytes | None,
+) -> None:
+    if data is None:
+        _remove_published_file(directory_fd, destination_leaf)
+        return
+    temp_leaf = _write_temp(directory_fd, destination_leaf, data)
+    try:
+        _replace_at(directory_fd, temp_leaf, destination_leaf)
+        temp_leaf = ""
+        _fsync_fd(directory_fd)
+    finally:
+        if temp_leaf:
+            _remove_if_file(directory_fd, temp_leaf)
+
+
+def _remove_published_file(directory_fd: int, leaf: str) -> None:
+    _validate_component(leaf, "cache file name")
+    try:
+        os.unlink(leaf, dir_fd=directory_fd)
     except FileNotFoundError:
         return
-    _fsync_directory(path.parent)
-
-
-def _fsync_directory(path: Path) -> None:
-    if not hasattr(os, "O_DIRECTORY"):
-        raise VisualBaseballCacheDurabilityError(
-            "directory fsync is unsupported on this platform"
-        )
-    try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     except OSError as error:
-        raise VisualBaseballCacheDurabilityError(
-            f"could not open directory for fsync: {path}"
+        raise VisualBaseballCacheIntegrityError(
+            f"Visual Baseball cache leaf could not be removed safely: {leaf}"
         ) from error
+    _fsync_fd(directory_fd)
+
+
+def _fsync_fd(descriptor: int) -> None:
     try:
         os.fsync(descriptor)
     except OSError as error:
         raise VisualBaseballCacheDurabilityError(
-            f"directory fsync failed: {path}"
+            "descriptor-relative directory fsync failed"
         ) from error
-    finally:
-        os.close(descriptor)
 
 
-def _remove_if_file(path: Path) -> None:
+def _remove_if_file(directory_fd: int, leaf: str) -> None:
+    _validate_component(leaf, "cache file name")
     try:
-        path.unlink()
+        os.unlink(leaf, dir_fd=directory_fd)
     except FileNotFoundError:
         pass
 
