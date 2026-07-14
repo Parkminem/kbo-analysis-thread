@@ -94,15 +94,22 @@ def _cache_sources(args: argparse.Namespace, start: date, end: date) -> int:
         raise SourceValidationError(f"cache root is not a directory: {args.cache_root}")
     cache = SourceSnapshotCache(args.cache_root)
     adapter = NaverSourceAdapter(cache, NaverHttpClient())
-    snapshots = []
+    snapshots_written = 0
+    snapshots_available = 0
+    cache_hits = 0
     current = start
     while current <= end:
-        snapshots.extend(adapter.cache_date(current))
+        result = adapter.cache_date_result(current)
+        snapshots_written += result.snapshots_written
+        snapshots_available += result.snapshots_available
+        cache_hits += result.cache_hits
         current += timedelta(days=1)
     output = {
+        "cache_hits": cache_hits,
         "cache_root": str(args.cache_root),
         "end": end.isoformat(),
-        "snapshots_written": len(snapshots),
+        "snapshots_available": snapshots_available,
+        "snapshots_written": snapshots_written,
         "start": start.isoformat(),
     }
     print(json.dumps(output, ensure_ascii=False, sort_keys=True, separators=(",", ":")))

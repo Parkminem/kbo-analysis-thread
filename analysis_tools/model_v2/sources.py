@@ -223,6 +223,17 @@ class CachedSnapshot:
 
 
 @dataclass(frozen=True)
+class CacheFillResult:
+    snapshots: tuple[CachedSnapshot, ...]
+    snapshots_available: int
+    cache_hits: int
+
+    @property
+    def snapshots_written(self) -> int:
+        return sum(snapshot.written for snapshot in self.snapshots)
+
+
+@dataclass(frozen=True)
 class RawEnvelope:
     endpoint: str
     request_params: Mapping[str, Any]
@@ -494,20 +505,32 @@ class NaverSourceAdapter:
         self.client = client
 
     def cache_date(self, game_date: date) -> tuple[CachedSnapshot, ...]:
+        return self.cache_date_result(game_date).snapshots
+
+    def cache_date_result(self, game_date: date) -> CacheFillResult:
         if type(game_date) is not date:
             raise SourceValidationError("game date must be a date")
         stored: list[CachedSnapshot] = []
+        snapshots_available = 0
+        cache_hits = 0
         if self.cache.exists("naver", game_date, "_daily", "schedule"):
             schedule = _schedule_from_envelope(self.cache.read("naver", game_date, "_daily", "schedule"))
+            snapshots_available += 1
+            cache_hits += 1
         else:
             params = {"categoryId": "kbo", "fromDate": game_date.isoformat(), "toDate": game_date.isoformat()}
             result = self.client.get_json(NAVER_BASE_URL, params)
             schedule = normalize_schedule(result.payload)
-            stored.append(self.cache.store(source="naver", game_date=game_date, game_id="_daily", kind="schedule", endpoint=NAVER_BASE_URL, params=params, payload=result.payload, http_metadata=result.http_metadata, normalized=schedule))
+            snapshot = self.cache.store(source="naver", game_date=game_date, game_id="_daily", kind="schedule", endpoint=NAVER_BASE_URL, params=params, payload=result.payload, http_metadata=result.http_metadata, normalized=schedule)
+            stored.append(snapshot)
+            snapshots_available += 1
+            cache_hits += not snapshot.written
 
         for game in schedule:
             for kind in self.KINDS:
                 if self.cache.exists("naver", game.game_date, game.game_id, kind):
+                    snapshots_available += 1
+                    cache_hits += 1
                     continue
                 endpoint = f"{NAVER_BASE_URL}/{game.source_game_id}/{kind}"
                 result = self.client.get_json(endpoint, {})
@@ -519,8 +542,11 @@ class NaverSourceAdapter:
                     normalized = (normalize_record(result.payload, game),)
                 else:
                     normalized = normalize_relay(result.payload, game) + normalize_relay_pitch_events(result.payload)
-                stored.append(self.cache.store(source="naver", game_date=game.game_date, game_id=game.game_id, kind=kind, endpoint=endpoint, params={}, payload=result.payload, http_metadata=result.http_metadata, normalized=normalized))
-        return tuple(stored)
+                snapshot = self.cache.store(source="naver", game_date=game.game_date, game_id=game.game_id, kind=kind, endpoint=endpoint, params={}, payload=result.payload, http_metadata=result.http_metadata, normalized=normalized)
+                stored.append(snapshot)
+                snapshots_available += 1
+                cache_hits += not snapshot.written
+        return CacheFillResult(tuple(stored), snapshots_available, cache_hits)
 
 
 def normalize_schedule(payload: Any) -> tuple[ScheduleRecord, ...]:
@@ -1651,7 +1677,8 @@ def _dates(start: date, end: date) -> Iterable[date]:
 
 
 __all__ = [
-    "ApprovedExclusionsError", "CachedSnapshot", "HistoricalResponseReconstruction",
+    "ApprovedExclusionsError", "CachedSnapshot", "CacheFillResult",
+    "HistoricalResponseReconstruction",
     "HttpResponseError", "KST", "LocalCacheAdapter", "MergedSourceEvidence",
     "NaverHttpClient", "NaverSourceAdapter", "PitchEvent", "RawEnvelope",
     "ScheduleRecord", "SessionInventory", "SourceCacheError", "SourceError",

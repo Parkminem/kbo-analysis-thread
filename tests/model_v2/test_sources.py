@@ -1,14 +1,18 @@
 import copy
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import os
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 from dataclasses import FrozenInstanceError, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from analysis_tools.model_v2.cli import main as cli_main
 from analysis_tools.model_v2.sources import (
     ApprovedExclusionsError,
     HttpResponseError,
@@ -631,6 +635,51 @@ class ApprovedExclusionsAndPreflightTest(unittest.TestCase):
 
 
 class ToolEntrypointTest(unittest.TestCase):
+    def test_cache_sources_second_run_reports_hits_without_transport_or_phantom_writes(self):
+        responses = [
+            FakeResponse(fixture("naver_schedule.json")),
+            FakeResponse(fixture("naver_lineup.json")),
+            FakeResponse({"result": {"starters": []}}),
+            FakeResponse(fixture("naver_record.json")),
+            FakeResponse(fixture("naver_relay.json")),
+        ]
+        transport = FakeTransport(responses)
+        client = NaverHttpClient(
+            transport=transport,
+            max_attempts=1,
+            rate_limit_seconds=0,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = [
+                "cache-sources",
+                "--start", "2026-07-09",
+                "--end", "2026-07-09",
+                "--cache-root", tmp,
+            ]
+            with patch("analysis_tools.model_v2.cli.NaverHttpClient", return_value=client):
+                first_stdout = StringIO()
+                with redirect_stdout(first_stdout):
+                    self.assertEqual(cli_main(argv), 0)
+                first_call_count = len(transport.calls)
+
+                second_stdout = StringIO()
+                with redirect_stdout(second_stdout):
+                    self.assertEqual(cli_main(argv), 0)
+
+            first = json.loads(first_stdout.getvalue())
+            second = json.loads(second_stdout.getvalue())
+            self.assertEqual(first_call_count, 5)
+            self.assertEqual(len(transport.calls), first_call_count)
+            self.assertEqual(
+                (first["snapshots_written"], first["snapshots_available"], first["cache_hits"]),
+                (5, 5, 0),
+            )
+            self.assertEqual(
+                (second["snapshots_written"], second["snapshots_available"], second["cache_hits"]),
+                (0, 5, 5),
+            )
+
     def test_repo_root_entrypoint_requires_no_pythonpath_and_expected_errors_have_no_traceback(self):
         root = Path(__file__).parents[2]
         result = subprocess.run(
