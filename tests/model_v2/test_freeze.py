@@ -219,7 +219,7 @@ class FreezeV1Test(unittest.TestCase):
             self.assertEqual(snapshot.read_bytes(), b"raced\n")
             self.assertFalse(metadata.exists())
 
-    def test_raced_metadata_cleans_only_the_owned_snapshot(self):
+    def test_raced_metadata_leaves_a_fail_closed_partial_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source, snapshot, metadata = self.paths(root)
@@ -246,10 +246,12 @@ class FreezeV1Test(unittest.TestCase):
                 with self.assertRaises(FileExistsError):
                     freeze_v1(source, snapshot, metadata, "abc123")
 
-            self.assertFalse(snapshot.exists())
+            self.assertEqual(snapshot.read_bytes(), source.read_bytes())
             self.assertEqual(metadata.read_bytes(), b"raced metadata\n")
+            with self.assertRaises(FileExistsError):
+                freeze_v1(source, snapshot, metadata, "abc123")
 
-    def test_second_output_write_failure_cleans_owned_snapshot(self):
+    def test_second_output_write_failure_leaves_a_fail_closed_partial_pair(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source, snapshot, metadata = self.paths(root)
@@ -270,37 +272,91 @@ class FreezeV1Test(unittest.TestCase):
                 with self.assertRaises(OSError):
                     freeze_v1(source, snapshot, metadata, "abc123")
 
-            self.assertFalse(snapshot.exists())
-            self.assertFalse(metadata.exists())
+            self.assertEqual(snapshot.read_bytes(), source.read_bytes())
+            self.assertTrue(metadata.exists())
+            with self.assertRaises(FileExistsError):
+                freeze_v1(source, snapshot, metadata, "abc123")
 
-    def test_cleanup_does_not_delete_a_replaced_snapshot(self):
+    def test_failed_verification_never_removes_a_replaced_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source, snapshot, metadata = self.paths(root)
             source.write_bytes(b"v1 rules\n")
-            original_write = os.write
-            write_calls = 0
+            from analysis_tools.model_v2 import freeze as freeze_module
 
-            def replace_snapshot_then_fail(fd, data):
-                nonlocal write_calls
-                write_calls += 1
-                if write_calls == 2:
+            original_assert_owned = freeze_module._assert_owned
+            replaced = False
+
+            def replace_after_ownership_check(owner):
+                nonlocal replaced
+                result = original_assert_owned(owner)
+                if owner.path == snapshot and not replaced:
+                    replaced = True
                     snapshot.unlink()
                     snapshot.write_bytes(b"raced replacement\n")
-                    raise OSError("injected metadata write failure")
-                return original_write(fd, data)
+                return result
 
             with mock.patch(
-                "analysis_tools.model_v2.freeze.os.write",
-                side_effect=replace_snapshot_then_fail,
+                "analysis_tools.model_v2.freeze._assert_owned",
+                side_effect=replace_after_ownership_check,
             ):
-                with self.assertRaises(OSError):
+                with self.assertRaises(FileExistsError):
                     freeze_v1(source, snapshot, metadata, "abc123")
 
             self.assertEqual(snapshot.read_bytes(), b"raced replacement\n")
-            self.assertFalse(metadata.exists())
+            self.assertTrue(metadata.exists())
 
-    def test_case_folded_output_names_fail_without_partial_output(self):
+    def test_source_hard_link_replacement_during_publication_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, snapshot, metadata = self.paths(root)
+            source.write_bytes(b"v1 rules\n")
+            from analysis_tools.model_v2 import freeze as freeze_module
+
+            original_create = freeze_module._create_exclusive
+
+            def replace_source_after_snapshot(path, data):
+                owner = original_create(path, data)
+                if path == snapshot:
+                    source.unlink()
+                    os.link(snapshot, source)
+                return owner
+
+            with mock.patch(
+                "analysis_tools.model_v2.freeze._create_exclusive",
+                side_effect=replace_source_after_snapshot,
+            ):
+                with self.assertRaises(FileExistsError):
+                    freeze_v1(source, snapshot, metadata, "abc123")
+
+            self.assertTrue(snapshot.exists())
+
+    def test_source_symlink_replacement_during_publication_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, snapshot, metadata = self.paths(root)
+            source.write_bytes(b"v1 rules\n")
+            from analysis_tools.model_v2 import freeze as freeze_module
+
+            original_create = freeze_module._create_exclusive
+
+            def replace_source_after_snapshot(path, data):
+                owner = original_create(path, data)
+                if path == snapshot:
+                    source.unlink()
+                    source.symlink_to(snapshot)
+                return owner
+
+            with mock.patch(
+                "analysis_tools.model_v2.freeze._create_exclusive",
+                side_effect=replace_source_after_snapshot,
+            ):
+                with self.assertRaises(FileExistsError):
+                    freeze_v1(source, snapshot, metadata, "abc123")
+
+            self.assertTrue(snapshot.exists())
+
+    def test_case_folded_output_names_fail_closed_without_overwriting(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             probe = root / "case-probe"
@@ -316,8 +372,8 @@ class FreezeV1Test(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 freeze_v1(source, snapshot, metadata, "abc123")
 
-            self.assertFalse(snapshot.exists())
-            self.assertFalse(metadata.exists())
+            self.assertEqual(snapshot.read_bytes(), source.read_bytes())
+            self.assertTrue(metadata.exists())
 
     def test_concurrent_freezes_leave_a_valid_complete_pair(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,6 +1,7 @@
 """Immutable snapshot support for the approved KBO V1 rulebook."""
 
 from dataclasses import dataclass
+import errno
 import hashlib
 import json
 import os
@@ -75,27 +76,31 @@ def freeze_v1(
     snapshot = Path(snapshot)
     metadata = Path(metadata)
     _validate_inputs(source, snapshot, metadata, source_commit)
+    source_fd, source_owner, source_bytes = _open_source(source)
+    try:
+        _reject_existing_path_aliases(source, snapshot, metadata)
+        expected = FreezeRecord(
+            source_commit=source_commit,
+            sha256=hashlib.sha256(source_bytes).hexdigest(),
+            byte_length=len(source_bytes),
+        )
+        snapshot_exists = _path_exists(snapshot)
+        metadata_exists = _path_exists(metadata)
 
-    source_bytes = source.read_bytes()
-    expected = FreezeRecord(
-        source_commit=source_commit,
-        sha256=hashlib.sha256(source_bytes).hexdigest(),
-        byte_length=len(source_bytes),
-    )
-    snapshot_exists = _path_exists(snapshot)
-    metadata_exists = _path_exists(metadata)
+        if snapshot_exists or metadata_exists:
+            if not (snapshot_exists and metadata_exists):
+                raise FileExistsError(
+                    "partial V1 freeze exists; manual recovery is required"
+                )
+            if _read_existing_record(snapshot, metadata) != expected:
+                raise FileExistsError("existing V1 freeze conflicts with the requested freeze")
+            _verify_existing_identities(source, source_owner, snapshot, metadata)
+            return expected
 
-    if snapshot_exists or metadata_exists:
-        if not (snapshot_exists and metadata_exists):
-            raise FileExistsError("snapshot and metadata must either both exist or neither")
-        if _read_existing_record(snapshot, metadata) != expected:
-            raise FileExistsError("existing V1 freeze conflicts with the requested freeze")
-        if source.read_bytes() != source_bytes:
-            raise FileExistsError("source changed while the V1 freeze was verified")
+        _publish_new_freeze(snapshot, metadata, source, source_owner, source_bytes, expected)
         return expected
-
-    _publish_new_freeze(snapshot, metadata, source, source_bytes, expected)
-    return expected
+    finally:
+        os.close(source_fd)
 
 
 def _validate_inputs(
@@ -103,17 +108,9 @@ def _validate_inputs(
 ) -> None:
     if not isinstance(source_commit, str) or not source_commit.strip():
         raise ValueError("source_commit must not be blank")
-    if not source.exists():
-        raise FileNotFoundError(source)
-    if not source.is_file():
-        raise ValueError("source must be a regular file")
-
     resolved_paths = [path.resolve(strict=False) for path in (source, snapshot, metadata)]
     if len(set(resolved_paths)) != len(resolved_paths):
         raise ValueError("source, snapshot, and metadata must be distinct paths")
-
-    _reject_existing_path_aliases(source, snapshot, metadata)
-
 
 def _reject_existing_path_aliases(*paths: Path) -> None:
     for index, first in enumerate(paths):
@@ -132,44 +129,61 @@ def _path_exists(path: Path) -> bool:
     return path.exists() or path.is_symlink()
 
 
+def _open_source(source: Path) -> tuple[int, _OwnedPath, bytes]:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(source, flags)
+    try:
+        file_stat = os.fstat(fd)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise ValueError("source must be a regular file")
+        owner = _OwnedPath(source, file_stat.st_dev, file_stat.st_ino)
+        return fd, owner, _read_all(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _publish_new_freeze(
     snapshot: Path,
     metadata: Path,
     source: Path,
+    source_owner: _OwnedPath,
     source_bytes: bytes,
     record: FreezeRecord,
 ) -> None:
     snapshot.parent.mkdir(parents=True, exist_ok=True)
     metadata.parent.mkdir(parents=True, exist_ok=True)
-    owned: list[_OwnedPath] = []
     metadata_bytes = _metadata_bytes(record)
-    try:
-        snapshot_owner = _create_exclusive(snapshot, source_bytes, owned)
-        metadata_owner = _create_exclusive(metadata, metadata_bytes, owned)
-        _verify_published_outputs(
-            snapshot,
-            snapshot_owner,
-            source_bytes,
-            metadata,
-            metadata_owner,
-            metadata_bytes,
-        )
-        if source.read_bytes() != source_bytes:
-            raise FileExistsError("source changed while the V1 freeze was published")
-        _verify_published_outputs(
-            snapshot,
-            snapshot_owner,
-            source_bytes,
-            metadata,
-            metadata_owner,
-            metadata_bytes,
-        )
-    except BaseException:
-        _cleanup_owned(owned)
-        raise
+    snapshot_owner = _create_exclusive(snapshot, source_bytes)
+    metadata_owner = _create_exclusive(metadata, metadata_bytes)
+    _verify_published_outputs(
+        snapshot,
+        snapshot_owner,
+        source_bytes,
+        metadata,
+        metadata_owner,
+        metadata_bytes,
+        source_owner,
+    )
+    _verify_source_path(source, source_owner, snapshot_owner, metadata_owner)
+    _fsync_output_parents(snapshot, metadata)
+    _verify_published_outputs(
+        snapshot,
+        snapshot_owner,
+        source_bytes,
+        metadata,
+        metadata_owner,
+        metadata_bytes,
+        source_owner,
+    )
+    _verify_source_path(source, source_owner, snapshot_owner, metadata_owner)
+    # Final paths are intentionally never unlinked after publication starts.
+    # A failed publication can leave a partial pair for manual recovery.
 
 
-def _create_exclusive(path: Path, data: bytes, owned: list[_OwnedPath]) -> _OwnedPath:
+def _create_exclusive(path: Path, data: bytes) -> _OwnedPath:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -177,7 +191,6 @@ def _create_exclusive(path: Path, data: bytes, owned: list[_OwnedPath]) -> _Owne
     try:
         file_stat = os.fstat(fd)
         owner = _OwnedPath(path, file_stat.st_dev, file_stat.st_ino)
-        owned.append(owner)
         _write_all(fd, data)
         os.fsync(fd)
         return owner
@@ -194,6 +207,16 @@ def _write_all(fd: int, data: bytes) -> None:
         remaining = remaining[written:]
 
 
+def _read_all(fd: int) -> bytes:
+    chunks = []
+    while True:
+        chunk = os.read(fd, 65_536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _verify_published_outputs(
     snapshot: Path,
     snapshot_owner: _OwnedPath,
@@ -201,6 +224,7 @@ def _verify_published_outputs(
     metadata: Path,
     metadata_owner: _OwnedPath,
     metadata_bytes: bytes,
+    source_owner: _OwnedPath,
 ) -> None:
     snapshot_stat = _assert_owned(snapshot_owner)
     metadata_stat = _assert_owned(metadata_owner)
@@ -209,6 +233,14 @@ def _verify_published_outputs(
         metadata_stat.st_ino,
     ):
         raise FileExistsError("snapshot and metadata must be distinct files")
+    if (snapshot_stat.st_dev, snapshot_stat.st_ino) == (
+        source_owner.device,
+        source_owner.inode,
+    ) or (metadata_stat.st_dev, metadata_stat.st_ino) == (
+        source_owner.device,
+        source_owner.inode,
+    ):
+        raise FileExistsError("source, snapshot, and metadata must be distinct files")
     if _read_owned(snapshot, snapshot_owner) != source_bytes:
         raise FileExistsError("published snapshot bytes do not match the source")
     if _read_owned(metadata, metadata_owner) != metadata_bytes:
@@ -249,17 +281,80 @@ def _read_owned(path: Path, owner: _OwnedPath) -> bytes:
         os.close(fd)
 
 
-def _cleanup_owned(owned: list[_OwnedPath]) -> None:
-    for owner in reversed(owned):
+def _verify_existing_identities(
+    source: Path, source_owner: _OwnedPath, snapshot: Path, metadata: Path
+) -> None:
+    snapshot_owner = _identity_from_path(snapshot)
+    metadata_owner = _identity_from_path(metadata)
+    if (snapshot_owner.device, snapshot_owner.inode) == (
+        metadata_owner.device,
+        metadata_owner.inode,
+    ):
+        raise FileExistsError("snapshot and metadata must be distinct files")
+    _verify_source_path(source, source_owner, snapshot_owner, metadata_owner)
+
+
+def _identity_from_path(path: Path) -> _OwnedPath:
+    try:
+        file_stat = path.lstat()
+    except OSError as error:
+        raise FileExistsError("published output is no longer available") from error
+    if not stat.S_ISREG(file_stat.st_mode):
+        raise FileExistsError("published output was replaced")
+    return _OwnedPath(path, file_stat.st_dev, file_stat.st_ino)
+
+
+def _verify_source_path(
+    source: Path,
+    source_owner: _OwnedPath,
+    snapshot_owner: _OwnedPath,
+    metadata_owner: _OwnedPath,
+) -> None:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(source, flags)
+    except OSError as error:
+        raise FileExistsError("source path changed while the V1 freeze was published") from error
+    try:
+        file_stat = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if (
+        not stat.S_ISREG(file_stat.st_mode)
+        or (file_stat.st_dev, file_stat.st_ino)
+        != (source_owner.device, source_owner.inode)
+    ):
+        raise FileExistsError("source path changed while the V1 freeze was published")
+    source_identity = (source_owner.device, source_owner.inode)
+    if source_identity in {
+        (snapshot_owner.device, snapshot_owner.inode),
+        (metadata_owner.device, metadata_owner.inode),
+    }:
+        raise FileExistsError("source, snapshot, and metadata must be distinct files")
+
+
+def _fsync_output_parents(*outputs: Path) -> None:
+    unsupported = {errno.EINVAL}
+    for name in ("ENOTSUP", "EOPNOTSUPP"):
+        value = getattr(errno, name, None)
+        if value is not None:
+            unsupported.add(value)
+    parents = {output.parent.resolve() for output in outputs}
+    for parent in parents:
+        flags = os.O_RDONLY
+        if hasattr(os, "O_DIRECTORY"):
+            flags |= os.O_DIRECTORY
+        fd = os.open(parent, flags)
         try:
-            file_stat = owner.path.lstat()
-        except OSError:
-            continue
-        if (file_stat.st_dev, file_stat.st_ino) == (owner.device, owner.inode):
             try:
-                os.unlink(owner.path)
-            except OSError:
-                pass
+                os.fsync(fd)
+            except OSError as error:
+                if error.errno not in unsupported:
+                    raise
+        finally:
+            os.close(fd)
 
 
 def _read_existing_record(snapshot: Path, metadata: Path) -> FreezeRecord:
