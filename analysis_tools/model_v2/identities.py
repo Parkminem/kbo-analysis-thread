@@ -1,0 +1,522 @@
+"""Stable player and schedule identities for the KBO V2 model."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import date, datetime
+import json
+from pathlib import Path
+import re
+from threading import Lock
+from types import MappingProxyType
+from typing import Any
+import unicodedata
+
+
+class IdentityError(ValueError):
+    """Base class for stable identity lookup and locking failures."""
+
+
+class IdentityNotFound(IdentityError):
+    """Raised when supplied identity criteria identify no known record."""
+
+
+class IdentityConflict(IdentityError):
+    """Raised when supplied identity criteria are ambiguous or inconsistent."""
+
+
+@dataclass(frozen=True, slots=True)
+class PlayerIdentity:
+    """An immutable, stable player record."""
+
+    stable_id: str
+    name: str
+    team_id: str
+    role: str
+    aliases: tuple[str, ...]
+    external_ids: Mapping[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleGame:
+    """An immutable KST schedule identity for one game."""
+
+    game_id: str
+    game_date: date
+    home_team_id: str
+    away_team_id: str
+
+
+_REGISTRY_FIELDS = frozenset({"schema_version", "teams", "players", "games"})
+_TEAM_FIELDS = frozenset({"team_id", "name"})
+_PLAYER_FIELDS = frozenset(
+    {"stable_id", "name", "team_id", "role", "aliases", "external_ids"}
+)
+_GAME_FIELDS = frozenset(
+    {"game_id", "game_date", "home_team_id", "away_team_id"}
+)
+
+_MAX_REGISTRY_BYTES = 16 * 1024 * 1024
+_MAX_TEAMS = 64
+_MAX_PLAYERS = 20_000
+_MAX_GAMES = 100_000
+_MAX_ALIASES_PER_PLAYER = 32
+_MAX_EXTERNAL_IDS_PER_PLAYER = 32
+_MAX_NAME_LENGTH = 200
+_MAX_ROLE_LENGTH = 64
+_MAX_EXTERNAL_ID_LENGTH = 256
+_ID_RE = re.compile(r"^(?:[A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._:-]{0,126}[A-Za-z0-9])$")
+_SOURCE_RE = re.compile(r"^(?:[a-z0-9]|[a-z0-9][a-z0-9._:-]{0,62}[a-z0-9])$")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+class IdentityRegistry:
+    """Indexes immutable player records and atomically locks schedule games."""
+
+    __slots__ = (
+        "teams",
+        "players",
+        "_name_index",
+        "_identity_index",
+        "_external_index",
+        "_locked_games",
+        "_lock",
+    )
+
+    def __init__(
+        self,
+        teams: Mapping[str, str],
+        players: Mapping[str, PlayerIdentity],
+        name_index: Mapping[str, frozenset[str]],
+        identity_index: Mapping[tuple[str, str, str], frozenset[str]],
+        external_index: Mapping[tuple[str, str], str],
+        games: tuple[ScheduleGame, ...],
+    ) -> None:
+        self.teams = MappingProxyType(dict(teams))
+        self.players = MappingProxyType(dict(players))
+        self._name_index = MappingProxyType(dict(name_index))
+        self._identity_index = MappingProxyType(dict(identity_index))
+        self._external_index = MappingProxyType(dict(external_index))
+        self._locked_games = {game.game_id: game for game in games}
+        self._lock = Lock()
+
+    @classmethod
+    def from_path(cls, path: Path) -> "IdentityRegistry":
+        """Load a strict JSON registry, rejecting duplicate JSON object keys."""
+
+        raw = Path(path).read_bytes()
+        if len(raw) > _MAX_REGISTRY_BYTES:
+            raise ValueError("identity registry exceeds maximum size")
+        try:
+            data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+        except UnicodeDecodeError as error:
+            raise ValueError("identity registry must be UTF-8 JSON") from error
+        except json.JSONDecodeError as error:
+            raise ValueError("identity registry is not valid JSON") from error
+        return cls.from_data(data)
+
+    @classmethod
+    def from_data(cls, data: Mapping[str, Any]) -> "IdentityRegistry":
+        """Build a registry from validated data without retaining caller objects."""
+
+        registry = _object_with_fields(data, "registry", _REGISTRY_FIELDS)
+        if registry["schema_version"] != 1 or type(registry["schema_version"]) is not int:
+            raise ValueError("identity registry schema_version must be 1")
+
+        teams_data = _required_list(registry["teams"], "teams", _MAX_TEAMS)
+        players_data = _required_list(registry["players"], "players", _MAX_PLAYERS)
+        games_data = _required_list(registry["games"], "games", _MAX_GAMES)
+        if not teams_data or not players_data:
+            raise ValueError("identity registry teams and players must not be empty")
+
+        teams: dict[str, str] = {}
+        for raw_team in teams_data:
+            team = _object_with_fields(raw_team, "team", _TEAM_FIELDS)
+            team_id = _safe_id(team["team_id"], "team ID")
+            if team_id in teams:
+                raise ValueError("duplicate team ID")
+            teams[team_id] = _display_text(team["name"], "team name", _MAX_NAME_LENGTH)
+
+        players: dict[str, PlayerIdentity] = {}
+        name_index: dict[str, set[str]] = {}
+        identity_index: dict[tuple[str, str, str], set[str]] = {}
+        external_index: dict[tuple[str, str], str] = {}
+        for raw_player in players_data:
+            player = _player_from_data(raw_player, teams)
+            if player.stable_id in players:
+                raise ValueError("duplicate stable ID")
+            players[player.stable_id] = player
+
+            for player_name in (player.name, *player.aliases):
+                normalized_name = _normalize_text(player_name, "player name", _MAX_NAME_LENGTH)
+                name_index.setdefault(normalized_name, set()).add(player.stable_id)
+                identity_index.setdefault(
+                    (normalized_name, player.team_id, player.role), set()
+                ).add(player.stable_id)
+
+            for source, external_id in player.external_ids.items():
+                key = (source, external_id)
+                if key in external_index:
+                    raise ValueError("external ID is assigned to multiple players")
+                external_index[key] = player.stable_id
+
+        games: list[ScheduleGame] = []
+        game_ids: set[str] = set()
+        for raw_game in games_data:
+            game = _schedule_game_from_data(raw_game, teams)
+            if game.game_id in game_ids:
+                raise ValueError("duplicate schedule game ID")
+            game_ids.add(game.game_id)
+            games.append(game)
+
+        return cls(
+            teams,
+            players,
+            {key: frozenset(value) for key, value in name_index.items()},
+            {key: frozenset(value) for key, value in identity_index.items()},
+            external_index,
+            tuple(games),
+        )
+
+    @property
+    def locked_games(self) -> Mapping[str, ScheduleGame]:
+        """Return an immutable snapshot of all current schedule locks."""
+
+        with self._lock:
+            return MappingProxyType(dict(self._locked_games))
+
+    def resolve_stable_id(self, stable_id: str) -> PlayerIdentity:
+        """Resolve only an explicitly supplied stable player ID."""
+
+        stable_id = _safe_id(stable_id, "stable ID")
+        player = self.players.get(stable_id)
+        if player is None:
+            raise IdentityNotFound("stable ID is not registered")
+        return player
+
+    def resolve_player(
+        self,
+        name: str,
+        team_id: str | None = None,
+        role: str | None = None,
+        external_ids: Mapping[str, str] | None = None,
+    ) -> str:
+        """Resolve one player by intersecting every supplied identity criterion."""
+
+        normalized_name = _normalize_text(name, "player name", _MAX_NAME_LENGTH)
+        candidates = set(self._name_index.get(normalized_name, ()))
+        if not candidates:
+            raise IdentityNotFound("no player matches name")
+
+        normalized_team = None
+        if team_id is not None:
+            normalized_team = _safe_id(team_id, "team ID")
+        normalized_role = None
+        if role is not None:
+            normalized_role = _normalize_text(role, "role", _MAX_ROLE_LENGTH)
+
+        if external_ids is not None:
+            external_candidates = self._resolve_external_ids(external_ids)
+            if len(external_candidates) != 1:
+                raise IdentityConflict("external IDs identify different players")
+            stable_id = external_candidates.pop()
+            player = self.players[stable_id]
+            if (
+                stable_id not in candidates
+                or (normalized_team is not None and player.team_id != normalized_team)
+                or (normalized_role is not None and player.role != normalized_role)
+            ):
+                raise IdentityConflict(
+                    "external ID conflicts with supplied name, team, or role"
+                )
+            return stable_id
+
+        if normalized_team is not None:
+            candidates.intersection_update(
+                stable_id
+                for stable_id in self._identity_candidates(
+                    normalized_name, normalized_team, normalized_role
+                )
+            )
+        elif normalized_role is not None:
+            candidates.intersection_update(
+                stable_id
+                for stable_id in candidates
+                if self.players[stable_id].role == normalized_role
+            )
+
+        if not candidates:
+            raise IdentityNotFound("no player matches supplied criteria")
+        if len(candidates) != 1:
+            raise IdentityConflict("multiple players match supplied criteria")
+        return candidates.pop()
+
+    def resolve_starter(
+        self,
+        name: str,
+        scheduled_team_id: str,
+        *,
+        team_id: str | None = None,
+        role: str | None = None,
+        external_ids: Mapping[str, str] | None = None,
+    ) -> str:
+        """Resolve a starter and enforce its scheduled team and pitching role."""
+
+        scheduled_team_id = _safe_id(scheduled_team_id, "scheduled starter team ID")
+        if scheduled_team_id not in self.teams:
+            raise IdentityNotFound("scheduled starter team is not registered")
+        stable_id = self.resolve_player(name, team_id, role, external_ids)
+        player = self.players[stable_id]
+        if player.team_id != scheduled_team_id:
+            raise IdentityConflict("player does not match scheduled starter team")
+        if player.role not in {"pitcher", "starter"}:
+            raise IdentityConflict("scheduled starter must have pitcher or starter role")
+        return stable_id
+
+    def lock_game(self, schedule_record: ScheduleGame | Mapping[str, Any]) -> ScheduleGame:
+        """Lock a schedule record once; exact repeats return its original lock."""
+
+        if isinstance(schedule_record, ScheduleGame):
+            game = _schedule_game_from_data(
+                {
+                    "game_id": schedule_record.game_id,
+                    "game_date": schedule_record.game_date,
+                    "home_team_id": schedule_record.home_team_id,
+                    "away_team_id": schedule_record.away_team_id,
+                },
+                self.teams,
+            )
+        else:
+            game = _schedule_game_from_data(schedule_record, self.teams)
+        return self._lock_game(game)
+
+    def validate_game(
+        self,
+        game_id: str,
+        game_date: date,
+        home_team_id: str,
+        away_team_id: str,
+    ) -> ScheduleGame:
+        """Validate and lock a game identity from separately supplied fields."""
+
+        return self.lock_game(
+            {
+                "game_id": game_id,
+                "game_date": game_date,
+                "home_team_id": home_team_id,
+                "away_team_id": away_team_id,
+            }
+        )
+
+    def _resolve_external_ids(self, external_ids: Mapping[str, str]) -> set[str]:
+        if not isinstance(external_ids, Mapping) or not external_ids:
+            raise ValueError("external IDs must be a non-empty mapping")
+        if len(external_ids) > _MAX_EXTERNAL_IDS_PER_PLAYER:
+            raise ValueError("external ID count exceeds maximum")
+
+        candidates: set[str] = set()
+        seen_sources: set[str] = set()
+        for source, external_id in external_ids.items():
+            normalized_source = _normalize_source(source)
+            if normalized_source in seen_sources:
+                raise ValueError("duplicate normalized external source")
+            seen_sources.add(normalized_source)
+            normalized_external_id = _normalize_external_id(external_id)
+            stable_id = self._external_index.get(
+                (normalized_source, normalized_external_id)
+            )
+            if stable_id is None:
+                raise IdentityNotFound("external ID is not registered")
+            candidates.add(stable_id)
+        return candidates
+
+    def _identity_candidates(
+        self,
+        name: str,
+        team_id: str,
+        role: str | None,
+    ) -> frozenset[str]:
+        if role is not None:
+            return self._identity_index.get((name, team_id, role), frozenset())
+        return frozenset(
+            stable_id
+            for stable_id in self._name_index.get(name, ())
+            if self.players[stable_id].team_id == team_id
+        )
+
+    def _lock_game(self, game: ScheduleGame) -> ScheduleGame:
+        with self._lock:
+            existing = self._locked_games.get(game.game_id)
+            if existing is None:
+                self._locked_games[game.game_id] = game
+                return game
+            if existing != game:
+                raise IdentityConflict("game ID is already locked to a different schedule")
+            return existing
+
+
+def _player_from_data(raw_player: Any, teams: Mapping[str, str]) -> PlayerIdentity:
+    player = _object_with_fields(raw_player, "player", _PLAYER_FIELDS)
+    stable_id = _safe_id(player["stable_id"], "stable ID")
+    team_id = _safe_id(player["team_id"], "team ID")
+    if team_id not in teams:
+        raise IdentityNotFound("player team is not registered")
+    name = _display_text(player["name"], "player name", _MAX_NAME_LENGTH)
+    role = _normalize_text(player["role"], "role", _MAX_ROLE_LENGTH)
+
+    raw_aliases = _required_list(
+        player["aliases"], "player aliases", _MAX_ALIASES_PER_PLAYER
+    )
+    aliases: list[str] = []
+    seen_names = {_normalize_text(name, "player name", _MAX_NAME_LENGTH)}
+    for raw_alias in raw_aliases:
+        alias = _display_text(raw_alias, "player alias", _MAX_NAME_LENGTH)
+        normalized_alias = _normalize_text(alias, "player alias", _MAX_NAME_LENGTH)
+        if normalized_alias in seen_names:
+            raise ValueError("duplicate alias on player record")
+        seen_names.add(normalized_alias)
+        aliases.append(alias)
+
+    raw_external_ids = player["external_ids"]
+    if not isinstance(raw_external_ids, Mapping) or not raw_external_ids:
+        raise ValueError("player external_ids must be a non-empty mapping")
+    if len(raw_external_ids) > _MAX_EXTERNAL_IDS_PER_PLAYER:
+        raise ValueError("external ID count exceeds maximum")
+    external_ids: dict[str, str] = {}
+    for raw_source, raw_external_id in raw_external_ids.items():
+        source = _normalize_source(raw_source)
+        if source in external_ids:
+            raise ValueError("duplicate normalized external source")
+        external_ids[source] = _normalize_external_id(raw_external_id)
+
+    return PlayerIdentity(
+        stable_id=stable_id,
+        name=name,
+        team_id=team_id,
+        role=role,
+        aliases=tuple(aliases),
+        external_ids=MappingProxyType(dict(external_ids)),
+    )
+
+
+def _schedule_game_from_data(
+    raw_game: Any, teams: Mapping[str, str]
+) -> ScheduleGame:
+    game = _object_with_fields(raw_game, "schedule game", _GAME_FIELDS)
+    game_id = _safe_id(game["game_id"], "game ID")
+    game_date = _game_date(game["game_date"])
+    if _game_id_date(game_id) != game_date:
+        raise IdentityConflict("game ID game date does not match schedule date")
+    home_team_id = _safe_id(game["home_team_id"], "home team ID")
+    away_team_id = _safe_id(game["away_team_id"], "away team ID")
+    if home_team_id not in teams or away_team_id not in teams:
+        raise IdentityNotFound("schedule game team is not registered")
+    if home_team_id == away_team_id:
+        raise IdentityConflict("home and away team IDs must differ")
+    return ScheduleGame(game_id, game_date, home_team_id, away_team_id)
+
+
+def _object_with_fields(
+    value: Any, label: str, allowed_fields: frozenset[str]
+) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be an object")
+    if set(value) != allowed_fields:
+        if set(value) - allowed_fields:
+            raise ValueError(f"unknown {label} fields")
+        raise ValueError(f"{label} is missing required fields")
+    if not all(type(key) is str for key in value):
+        raise ValueError(f"{label} fields must be strings")
+    return value
+
+
+def _required_list(value: Any, label: str, maximum: int) -> list[Any]:
+    if type(value) is not list:
+        raise ValueError(f"{label} must be an array")
+    if len(value) > maximum:
+        raise ValueError(f"{label} count exceeds maximum")
+    return value
+
+
+def _safe_id(value: Any, label: str) -> str:
+    if type(value) is not str or not _ID_RE.fullmatch(value):
+        raise ValueError(f"{label} must be a safe identifier")
+    return value
+
+
+def _display_text(value: Any, label: str, maximum: int) -> str:
+    normalized = _clean_text(value, label, maximum)
+    return normalized
+
+
+def _normalize_text(value: Any, label: str, maximum: int) -> str:
+    return _clean_text(value, label, maximum).casefold()
+
+
+def _clean_text(value: Any, label: str, maximum: int) -> str:
+    if type(value) is not str:
+        raise ValueError(f"{label} must be text")
+    normalized = unicodedata.normalize("NFKC", value)
+    if any(unicodedata.category(character).startswith("C") for character in normalized):
+        raise ValueError(f"{label} must not contain control characters")
+    normalized = " ".join(normalized.split())
+    if not normalized or len(normalized) > maximum:
+        raise ValueError(f"{label} has invalid length")
+    return normalized
+
+
+def _normalize_source(value: Any) -> str:
+    source = _clean_text(value, "external source", 64).casefold()
+    if not _SOURCE_RE.fullmatch(source):
+        raise ValueError("external source must be a safe identifier")
+    return source
+
+
+def _normalize_external_id(value: Any) -> str:
+    if type(value) is not str:
+        raise ValueError("external ID must be text")
+    normalized = unicodedata.normalize("NFKC", value).strip()
+    if any(unicodedata.category(character).startswith("C") for character in normalized):
+        raise ValueError("external ID must not contain control characters")
+    if not normalized or len(normalized) > _MAX_EXTERNAL_ID_LENGTH:
+        raise ValueError("external ID has invalid length")
+    return normalized
+
+
+def _game_date(value: Any) -> date:
+    if type(value) is date:
+        return value
+    if type(value) is not str or not _ISO_DATE_RE.fullmatch(value):
+        raise ValueError("game date must be YYYY-MM-DD")
+    try:
+        return date.fromisoformat(value)
+    except ValueError as error:
+        raise ValueError("game date is invalid") from error
+
+
+def _game_id_date(game_id: str) -> date:
+    prefix = game_id[:8]
+    if len(prefix) != 8 or not prefix.isdigit():
+        raise ValueError("game ID must start with YYYYMMDD")
+    try:
+        return datetime.strptime(prefix, "%Y%m%d").date()
+    except ValueError as error:
+        raise ValueError("game ID starts with an invalid date") from error
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+__all__ = [
+    "IdentityConflict",
+    "IdentityError",
+    "IdentityNotFound",
+    "IdentityRegistry",
+    "PlayerIdentity",
+    "ScheduleGame",
+]

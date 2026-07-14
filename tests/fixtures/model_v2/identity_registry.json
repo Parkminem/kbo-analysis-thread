@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "teams": [
+    {"team_id": "HH", "name": "Hanwha Eagles"},
+    {"team_id": "LG", "name": "LG Twins"}
+  ],
+  "players": [
+    {
+      "stable_id": "fixture-hanwha-park-jy-01",
+      "name": "박준영",
+      "team_id": "HH",
+      "role": "pitcher",
+      "aliases": ["박 준영"],
+      "external_ids": {
+        "kbo": "fixture-kbo-hh-park-jy-01",
+        "statiz": "fixture-statiz-hh-park-jy-01"
+      }
+    },
+    {
+      "stable_id": "fixture-hanwha-park-jy-02",
+      "name": "박준영",
+      "team_id": "HH",
+      "role": "pitcher",
+      "aliases": ["박준영 투수"],
+      "external_ids": {
+        "kbo": "fixture-kbo-hh-park-jy-02",
+        "statiz": "fixture-statiz-hh-park-jy-02"
+      }
+    },
+    {
+      "stable_id": "fixture-lg-kim-mh-01",
+      "name": "김민호",
+      "team_id": "LG",
+      "role": "starter",
+      "aliases": ["Kim Min Ho"],
+      "external_ids": {
+        "kbo": "fixture-kbo-lg-kim-mh-01"
+      }
+    }
+  ],
+  "games": [
+    {
+      "game_id": "20260714-HH-LG-001",
+      "game_date": "2026-07-14",
+      "home_team_id": "HH",
+      "away_team_id": "LG"
+    }
+  ]
+}
