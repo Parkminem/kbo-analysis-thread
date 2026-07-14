@@ -303,6 +303,10 @@ class IdentityRegistryTest(unittest.TestCase):
         self.assertEqual(player.external_ids["kbo"], "fixture-direct-player")
         with self.assertRaises(TypeError):
             player.external_ids["kbo"] = "changed"
+        with self.assertRaises(FrozenInstanceError):
+            player.team_id = "LG"
+        with self.assertRaises(FrozenInstanceError):
+            del player.team_id
         with self.assertRaises((AttributeError, TypeError)):
             object.__setattr__(player, "stable_id", "changed")
 
@@ -311,6 +315,8 @@ class IdentityRegistryTest(unittest.TestCase):
         )
         with self.assertRaises((AttributeError, TypeError)):
             object.__setattr__(game, "home_team_id", "LG")
+        with self.assertRaises(FrozenInstanceError):
+            del game.home_team_id
         self.assertEqual(self.registry.locked_games[game.game_id].home_team_id, "HH")
 
     def test_game_identity_is_public_immutable_and_used_for_locks(self):
@@ -324,8 +330,17 @@ class IdentityRegistryTest(unittest.TestCase):
             game.home_team_id = "LG"
         with self.assertRaises((AttributeError, TypeError)):
             object.__setattr__(game, "home_team_id", "LG")
+        self.assertIn("GameIdentity(", repr(game))
         locked = self.registry.lock_game(game)
         self.assertIsInstance(locked, identities.GameIdentity)
+
+    def test_registry_revalidates_game_identity_input(self):
+        game = identities.GameIdentity(
+            "20260715-LG-HH", date(2026, 7, 15), "HH", "LG"
+        )
+        object.__setattr__(game, "_home_team_id", "LG")
+        with self.assertRaises(IdentityConflict):
+            self.registry.lock_game(game)
 
     def test_public_record_constructors_validate_and_have_no_namedtuple_bypasses(self):
         external_ids = {"kbo": "fixture-direct-player"}
@@ -343,6 +358,22 @@ class IdentityRegistryTest(unittest.TestCase):
         self.assertFalse(hasattr(identities.PlayerIdentity, "_replace"))
         self.assertFalse(hasattr(identities.GameIdentity, "_make"))
         self.assertFalse(hasattr(identities.GameIdentity, "_replace"))
+        self.assertEqual(
+            player,
+            identities.PlayerIdentity(
+                "fixture-direct-player",
+                "선수",
+                "HH",
+                "pitcher",
+                (),
+                {"kbo": "fixture-direct-player"},
+            ),
+        )
+        self.assertIn("PlayerIdentity(", repr(player))
+        with self.assertRaises(TypeError):
+            tuple.__new__(identities.PlayerIdentity, ())
+        with self.assertRaises(TypeError):
+            tuple.__new__(identities.GameIdentity, ())
         with self.assertRaises(TypeError):
             identities.PlayerIdentity(
                 "fixture-direct-player", "선수", "HH", "pitcher", [], external_ids
@@ -398,6 +429,10 @@ class IdentityRegistryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             identities.GameIdentity(
                 "20260715-HH-LG", date(2026, 7, 15), "HH", "LG"
+            )
+        with self.assertRaisesRegex(ValueError, "must differ"):
+            identities.GameIdentity(
+                "20260715-HH-HH", date(2026, 7, 15), "HH", "HH"
             )
 
     def test_schema_artifact_and_identity_registry_share_game_id_grammar(self):

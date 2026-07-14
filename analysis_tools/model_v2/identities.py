@@ -24,20 +24,32 @@ class IdentityConflict(IdentityError):
     """Raised when supplied identity criteria are ambiguous or inconsistent."""
 
 
-class PlayerIdentity(tuple):
-    """A tuple-backed stable player record with detached immutable mappings."""
+class PlayerIdentity:
+    """A stable player value with detached immutable public fields.
 
-    __slots__ = ()
+    Normal mutation and writes to public fields are rejected. As with other pure
+    Python value objects, hostile writes to private slots via
+    ``object.__setattr__`` are outside this in-process immutability guarantee.
+    """
 
-    def __new__(
-        cls,
+    __slots__ = (
+        "_stable_id",
+        "_name",
+        "_team_id",
+        "_role",
+        "_aliases",
+        "_external_ids",
+    )
+
+    def __init__(
+        self,
         stable_id: str,
         name: str,
         team_id: str,
         role: str,
         aliases: tuple[str, ...],
         external_ids: Mapping[str, str],
-    ) -> "PlayerIdentity":
+    ) -> None:
         stable_id = _safe_id(stable_id, "stable ID")
         name = _display_text(name, "player name", _MAX_NAME_LENGTH)
         team_id = _safe_id(team_id, "team ID")
@@ -70,41 +82,63 @@ class PlayerIdentity(tuple):
             if normalized_source in copied_external_ids:
                 raise ValueError("duplicate normalized external source")
             copied_external_ids[normalized_source] = _normalize_external_id(external_id)
-        return tuple.__new__(
-            cls,
-            (
-                stable_id,
-                name,
-                team_id,
-                role,
-                tuple(normalized_aliases),
-                MappingProxyType(copied_external_ids),
-            ),
-        )
+        object.__setattr__(self, "_stable_id", stable_id)
+        object.__setattr__(self, "_name", name)
+        object.__setattr__(self, "_team_id", team_id)
+        object.__setattr__(self, "_role", role)
+        object.__setattr__(self, "_aliases", tuple(normalized_aliases))
+        object.__setattr__(self, "_external_ids", MappingProxyType(copied_external_ids))
 
     @property
     def stable_id(self) -> str:
-        return self[0]
+        return self._stable_id
 
     @property
     def name(self) -> str:
-        return self[1]
+        return self._name
 
     @property
     def team_id(self) -> str:
-        return self[2]
+        return self._team_id
 
     @property
     def role(self) -> str:
-        return self[3]
+        return self._role
 
     @property
     def aliases(self) -> tuple[str, ...]:
-        return self[4]
+        return self._aliases
 
     @property
     def external_ids(self) -> Mapping[str, str]:
-        return self[5]
+        return self._external_ids
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not PlayerIdentity:
+            return NotImplemented
+        return (
+            self._stable_id,
+            self._name,
+            self._team_id,
+            self._role,
+            self._aliases,
+            self._external_ids,
+        ) == (
+            other._stable_id,
+            other._name,
+            other._team_id,
+            other._role,
+            other._aliases,
+            other._external_ids,
+        )
+
+    def __repr__(self) -> str:
+        return (
+            "PlayerIdentity("
+            f"stable_id={self._stable_id!r}, name={self._name!r}, "
+            f"team_id={self._team_id!r}, role={self._role!r}, "
+            f"aliases={self._aliases!r}, external_ids={self._external_ids!r})"
+        )
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise FrozenInstanceError("PlayerIdentity is immutable")
@@ -113,23 +147,29 @@ class PlayerIdentity(tuple):
         raise FrozenInstanceError("PlayerIdentity is immutable")
 
 
-class GameIdentity(tuple):
-    """A tuple-backed immutable KST schedule identity for one game."""
+class GameIdentity:
+    """An immutable KST schedule value for one game.
 
-    __slots__ = ()
+    Normal mutation and writes to public fields are rejected. Hostile reflective
+    writes to private slots via ``object.__setattr__`` are unsupported.
+    """
 
-    def __new__(
-        cls,
+    __slots__ = ("_game_id", "_game_date", "_home_team_id", "_away_team_id")
+
+    def __init__(
+        self,
         game_id: str,
         game_date: date,
         home_team_id: str,
         away_team_id: str,
-    ) -> "GameIdentity":
+    ) -> None:
         game_id = _safe_id(game_id, "game ID")
         if type(game_date) is not date:
             raise ValueError("game date must be a date")
         home_team_id = _safe_id(home_team_id, "home team ID")
         away_team_id = _safe_id(away_team_id, "away team ID")
+        if home_team_id == away_team_id:
+            raise ValueError("home and away team IDs must differ")
         game_id_date, encoded_home_team_id, encoded_away_team_id = _game_id_components(
             game_id
         )
@@ -140,23 +180,49 @@ class GameIdentity(tuple):
             or encoded_away_team_id != away_team_id
         ):
             raise ValueError("game ID teams do not match home/away orientation")
-        return tuple.__new__(cls, (game_id, game_date, home_team_id, away_team_id))
+        object.__setattr__(self, "_game_id", game_id)
+        object.__setattr__(self, "_game_date", game_date)
+        object.__setattr__(self, "_home_team_id", home_team_id)
+        object.__setattr__(self, "_away_team_id", away_team_id)
 
     @property
     def game_id(self) -> str:
-        return self[0]
+        return self._game_id
 
     @property
     def game_date(self) -> date:
-        return self[1]
+        return self._game_date
 
     @property
     def home_team_id(self) -> str:
-        return self[2]
+        return self._home_team_id
 
     @property
     def away_team_id(self) -> str:
-        return self[3]
+        return self._away_team_id
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not GameIdentity:
+            return NotImplemented
+        return (
+            self._game_id,
+            self._game_date,
+            self._home_team_id,
+            self._away_team_id,
+        ) == (
+            other._game_id,
+            other._game_date,
+            other._home_team_id,
+            other._away_team_id,
+        )
+
+    def __repr__(self) -> str:
+        return (
+            "GameIdentity("
+            f"game_id={self._game_id!r}, game_date={self._game_date!r}, "
+            f"home_team_id={self._home_team_id!r}, "
+            f"away_team_id={self._away_team_id!r})"
+        )
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise FrozenInstanceError("GameIdentity is immutable")
@@ -448,7 +514,7 @@ class IdentityRegistry:
         return stable_id
 
     def lock_game(self, schedule_record: ScheduleGame | Mapping[str, Any]) -> ScheduleGame:
-        """Lock a schedule record once; exact repeats return its original lock."""
+        """Revalidate and lock a schedule record; exact repeats return its lock."""
 
         if isinstance(schedule_record, ScheduleGame):
             game = _schedule_game_from_data(
