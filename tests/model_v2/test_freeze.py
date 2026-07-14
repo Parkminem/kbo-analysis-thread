@@ -481,6 +481,36 @@ class FreezeV1Test(unittest.TestCase):
                 with self.assertRaises(FileExistsError):
                     freeze_v1(source, snapshot, metadata, "abc123")
 
+    def test_repeated_existing_metadata_open_failures_do_not_leak_fds(self):
+        fd_directory = Path("/dev/fd")
+        if not fd_directory.is_dir():
+            self.skipTest("descriptor count is unavailable")
+        before = len(list(fd_directory.iterdir()))
+        original_open = os.open
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index in range(8):
+                source = root / f"source-{index}.md"
+                snapshot = root / f"snapshot-{index}.md"
+                metadata = root / f"metadata-{index}.json"
+                source.write_bytes(b"v1 rules\n")
+                snapshot.write_bytes(b"v1 rules\n")
+                metadata.write_text("{}", encoding="utf-8")
+
+                def fail_metadata(path, flags, mode=0o777):
+                    if Path(path) == metadata:
+                        raise OSError("injected metadata open failure")
+                    return original_open(path, flags, mode)
+
+                with mock.patch(
+                    "analysis_tools.model_v2.freeze.os.open", side_effect=fail_metadata
+                ):
+                    with self.assertRaises(OSError):
+                        freeze_v1(source, snapshot, metadata, "abc123")
+
+        self.assertLessEqual(len(list(fd_directory.iterdir())), before + 1)
+
     def test_case_folded_output_names_fail_closed_without_overwriting(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
