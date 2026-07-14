@@ -2,6 +2,7 @@ import unittest
 import warnings
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from json import loads
 
 from pydantic import ValidationError
@@ -9,6 +10,7 @@ from pydantic import ValidationError
 from analysis_tools.model_v2.schemas import (
     AuditArtifact,
     FittedArtifact,
+    FrozenJsonMapping,
     Phase,
     PostgameArtifact,
     PregameArtifact,
@@ -81,18 +83,71 @@ def market_product_payloads():
 
 
 def explicit_market_payloads():
-    return (
-        ("market context", {"inputs": {"markets": {"value": 1.5}}}),
-        ("sportsbook context", {"sportsbook": {"feed": "consensus"}}),
-        ("betman context", {"sources": {"betMan": {"value": 1.5}}}),
-        ("oddsportal context", {"oddsPortal": {"snapshot": "closing"}}),
-        ("raw odds", {"model": {"homeOdds": 1.55}}),
-        ("raw payout", {"model": {"payout_rate": 0.9}}),
-        ("decimal price", {"model": {"decimalPrice": 1.55}}),
-        ("moneyline price", {"model": {"moneyline-price": -120}}),
-        ("closing line", {"model": {"closingLine": 1.5}}),
-        ("line movement", {"line": {"movement": 0.25}}),
+    direct_keys = (
+        "moneyline",
+        "money_line",
+        "opening_line",
+        "closingLine",
+        "betting-line",
+        "wager_line",
+        "runLine",
+        "total-line",
+        "over_under",
+        "bookmaker",
+        "bookmakers",
+        "sportsbook",
+        "sports_book",
+        "betman",
+        "oddsportal",
+        "wager",
+        "betting",
+        "bet",
+        "vig",
+        "juice",
+        "payout",
+        "wager_price",
+        "marketPrice",
+        "moneyline-price",
+        "decimalprice",
+        "american_price",
+        "fractionalPrice",
+        "decimal_odds",
+        "decimalodds",
+        "AmericanOdds",
+        "americanodds",
+        "fractional_odds",
+        "fractionalodds",
+        "impliedOdds",
+        "impliedodds",
+        "marketmovement",
+        "lineMovement",
+        "oddsmovement",
+        "bet_odds_ratio",
+        "wagerOddsRatio",
+        "moneylineOddsRatio",
     )
+    payloads = [
+        (f"direct {key}", {"nested": {key: 1.5}}) for key in direct_keys
+    ]
+    payloads.extend(
+        (
+            ("market context", {"inputs": {"markets": {"value": 1.5}}}),
+            ("sportsbook context", {"sportsbook": {"feed": "consensus"}}),
+            ("betman context", {"sources": {"betMan": {"value": 1.5}}}),
+            ("oddsportal context", {"oddsPortal": {"snapshot": "closing"}}),
+            ("raw odds", {"model": {"homeOdds": 1.55}}),
+            ("raw payout", {"model": {"payout_rate": 0.9}}),
+            ("decimal price", {"model": {"decimalPrice": 1.55}}),
+            ("moneyline price", {"model": {"moneyline-price": -120}}),
+            ("closing line", {"model": {"closingLine": 1.5}}),
+            ("line movement", {"line": {"movement": 0.25}}),
+            ("odds movement", {"odds": {"movement": 0.25}}),
+            ("wager price path", {"wager": {"price": 1.55}}),
+            ("american price path", {"american": {"price": -120}}),
+            ("fractional price path", {"fractional": {"price": "5/4"}}),
+        )
+    )
+    return tuple(payloads)
 
 
 def legitimate_baseball_json():
@@ -107,7 +162,12 @@ def legitimate_baseball_json():
         "fatigue": {"warning_threshold": 0.75},
         "geometry": {"foul_line": {"detection_threshold": 0.8}},
         "statistics": {
+            "log_odds": -0.42,
+            "logodds": -0.42,
             "odds_ratio": 1.08,
+            "odds_ratios": [1.08, 0.96],
+            "adjusted_batting_odds_ratio": 1.04,
+            "parkAdjustedOddsRatios": [1.01, 0.99],
             "total_bases": 12,
             "thresholds": {"minimum_sample_size": 30},
         },
@@ -416,6 +476,33 @@ def minimal_fitted_payload():
 
 
 class ArtifactImmutabilityContractTest(unittest.TestCase):
+    def test_frozen_json_mapping_uses_indexed_lookup_and_ordered_iteration(self):
+        class CountingItems(tuple):
+            iterations = 0
+
+            def __iter__(self):
+                self.iterations += 1
+                return super().__iter__()
+
+        items = CountingItems((f"key-{index}", index) for index in range(1_000))
+        mapping = FrozenJsonMapping(items)
+        items.iterations = 0
+
+        for _ in range(100):
+            self.assertEqual(mapping["key-999"], 999)
+
+        self.assertEqual(items.iterations, 0)
+        self.assertEqual(len(mapping.items()), 1_000)
+        self.assertEqual(len(mapping.keys()), 1_000)
+        self.assertEqual(len(mapping.values()), 1_000)
+        self.assertEqual(list(mapping.items()), list(items))
+        self.assertEqual(list(mapping.keys())[:2], ["key-0", "key-1"])
+        self.assertEqual(list(mapping.values())[-2:], [998, 999])
+        self.assertEqual(mapping, dict(items))
+        self.assertIs(deepcopy(mapping), mapping)
+        with self.assertRaises(TypeError):
+            hash(mapping)
+
     def test_all_artifacts_support_deepcopy_and_deep_model_copy(self):
         cases = (
             (PregameArtifact, minimal_pregame_payload()),
@@ -444,6 +531,50 @@ class ArtifactImmutabilityContractTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             copied.features["statistics"]["total_bases"] = 13
 
+    def test_model_copy_without_update_honors_shallow_and_deep_modes(self):
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+
+        shallow = artifact.model_copy()
+        deep = artifact.model_copy(deep=True)
+
+        self.assertIs(shallow.home_team, artifact.home_team)
+        self.assertIsNot(deep.home_team, artifact.home_team)
+        self.assertEqual(deep, artifact)
+
+    def test_python_datetime_strings_are_rejected_but_json_strings_parse(self):
+        cases = (
+            ("generated_at",),
+            ("source_snapshots", 0, "captured_at"),
+        )
+        for path in cases:
+            with self.subTest(path=path):
+                payload = minimal_pregame_payload()
+                target = payload
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = target[path[-1]].isoformat()
+                with self.assertRaisesRegex(ValidationError, "datetime"):
+                    PregameArtifact.model_validate(payload)
+
+        artifact = PregameArtifact.model_validate(minimal_pregame_payload())
+        self.assertEqual(
+            PregameArtifact.model_validate_json(artifact.model_dump_json()),
+            artifact,
+        )
+
+    def test_enum_parsers_reject_unrelated_enum_instances(self):
+        class ForeignPhase(str, Enum):
+            FINAL = "FINAL"
+
+        payload = minimal_pregame_payload()
+        payload["phase"] = ForeignPhase.FINAL
+        with self.assertRaisesRegex(ValidationError, "Phase"):
+            PregameArtifact.model_validate(payload)
+
+        payload = minimal_pregame_payload()
+        payload["phase"] = Phase.FINAL
+        self.assertEqual(PregameArtifact.model_validate(payload).phase, Phase.FINAL)
+
     def test_extensible_json_rejects_excessive_depth_and_nodes(self):
         too_deep = {"value": 1}
         for _ in range(65):
@@ -468,6 +599,92 @@ class ArtifactImmutabilityContractTest(unittest.TestCase):
         payload["features"] = {"note": "x" * 1_000_001}
         with self.assertRaisesRegex(ValidationError, "string length"):
             PregameArtifact.model_validate(payload)
+
+    def test_extensible_collection_lengths_are_bounded(self):
+        cases = []
+
+        payload = minimal_pregame_payload()
+        payload["phase"] = "PRELINEUP"
+        payload["source_snapshots"] = [
+            {"source_name": f"source-{index}"} for index in range(65)
+        ]
+        cases.append(("sources", PregameArtifact, payload))
+
+        payload = minimal_pregame_payload()
+        payload["segment_predictions"].append(
+            deepcopy(payload["segment_predictions"][0])
+        )
+        cases.append(("predictions", PregameArtifact, payload))
+
+        payload = minimal_postgame_payload()
+        payload["inning_scores"].extend(
+            deepcopy(payload["inning_scores"][0]) for _ in range(22)
+        )
+        cases.append(("innings", PostgameArtifact, payload))
+
+        payload = minimal_postgame_payload()
+        payload["reliever_lines"] = [
+            {
+                "player_id": f"RP-{index}",
+                "team_id": "KT" if index % 2 == 0 else "LG",
+                "role": "RELIEF",
+                "entry_inning": 6,
+                "pitches": 0,
+                "inherited_runners": 0,
+                "runs": 0,
+            }
+            for index in range(65)
+        ]
+        cases.append(("relievers", PostgameArtifact, payload))
+
+        payload = minimal_audit_payload()
+        payload["component_scores"] = [
+            deepcopy(payload["component_scores"][0]) for _ in range(7)
+        ]
+        cases.append(("components", AuditArtifact, payload))
+
+        payload = minimal_audit_payload()
+        template = payload["market_results"][0]
+        payload["market_results"] = [
+            {**deepcopy(template), "market_id": f"market-{index}"}
+            for index in range(65)
+        ]
+        cases.append(("results", AuditArtifact, payload))
+
+        payload = minimal_audit_payload()
+        payload["secondary_tags"] = [f"TAG-{index}" for index in range(65)]
+        cases.append(("tags", AuditArtifact, payload))
+
+        payload = minimal_nonfinal_postgame_payload()
+        payload["exclusion_reasons"] = [
+            f"REASON-{index}" for index in range(33)
+        ]
+        cases.append(("reasons", PostgameArtifact, payload))
+
+        for name, model, payload in cases:
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValidationError, "at most"):
+                    model.model_validate(payload)
+
+    def test_combined_json_node_budget_is_artifact_wide(self):
+        payload = minimal_pregame_payload()
+        payload["lineups"] = {"values": list(range(5_400))}
+        payload["bullpen"] = {"values": list(range(5_400))}
+        payload["features"] = {"values": list(range(5_400))}
+        with self.assertRaisesRegex(ValidationError, "combined JSON node budget"):
+            PregameArtifact.model_validate(payload)
+
+        payload = minimal_audit_payload()
+        for component in payload["component_scores"]:
+            component["evidence"] = {"values": list(range(8_100))}
+        with self.assertRaisesRegex(ValidationError, "combined JSON node budget"):
+            AuditArtifact.model_validate(payload)
+
+        payload = minimal_fitted_payload()
+        payload["parameters"] = {"values": list(range(8_100))}
+        payload["metrics"] = {"values": list(range(8_100))}
+        with self.assertRaisesRegex(ValidationError, "combined JSON node budget"):
+            FittedArtifact.model_validate(payload)
 
     def test_enum_bytes_and_unordered_tuple_inputs_are_rejected(self):
         enum_cases = (
@@ -832,6 +1049,7 @@ class PostgameArtifactTest(unittest.TestCase):
             (
                 "strikeouts",
                 {
+                    "outs": 6,
                     "batters_faced": 6,
                     "strikeouts": 7,
                     "walks": 0,
@@ -845,6 +1063,61 @@ class PostgameArtifactTest(unittest.TestCase):
                 payload["starter_lines"][0].update(updates)
                 with self.assertRaisesRegex(ValidationError, error):
                     PostgameArtifact.model_validate(payload)
+
+    def test_starter_outs_cannot_exceed_batters_faced(self):
+        payload = minimal_postgame_payload()
+        payload["starter_lines"][0]["outs"] = 25
+
+        with self.assertRaisesRegex(
+            ValidationError, "outs cannot exceed batters faced"
+        ):
+            PostgameArtifact.model_validate(payload)
+
+    def test_pitcher_outs_and_entries_fit_represented_game_length(self):
+        payload = minimal_postgame_payload()
+        payload["inning_scores"] = payload["inning_scores"][:5]
+        payload["final_score"] = deepcopy(payload["first_five_score"])
+        payload["team_lines"][0]["runs"] = 2
+        payload["team_lines"][1]["runs"] = 2
+        payload["starter_lines"][0].update(outs=16, runs=2)
+        payload["starter_lines"][1].update(outs=15, runs=2)
+        payload["reliever_lines"] = []
+        with self.assertRaisesRegex(ValidationError, "defensive outs"):
+            PostgameArtifact.model_validate(payload)
+
+        entry_cases = (
+            ("after represented game", 0, 10),
+            ("unplayed away defensive half", 1, 9),
+        )
+        for name, reliever_index, inning in entry_cases:
+            with self.subTest(name=name):
+                payload = minimal_postgame_payload()
+                payload["reliever_lines"][reliever_index]["entry_inning"] = inning
+                with self.assertRaisesRegex(
+                    ValidationError, "entry inning.*represented defensive innings"
+                ):
+                    PostgameArtifact.model_validate(payload)
+
+    def test_pitcher_charged_runs_must_equal_opponent_final_score(self):
+        payload = minimal_postgame_payload()
+        payload["reliever_lines"][0]["runs"] = 0
+
+        with self.assertRaisesRegex(ValidationError, "charged pitcher runs"):
+            PostgameArtifact.model_validate(payload)
+
+    def test_valid_pitcher_lines_match_game_length_and_opponent_runs(self):
+        artifact = PostgameArtifact.model_validate(minimal_postgame_payload())
+
+        charged = {
+            team_id: sum(
+                line.runs
+                for line in (*artifact.starter_lines, *artifact.reliever_lines)
+                if line.team_id == team_id
+            )
+            for team_id in (artifact.home_team.team_id, artifact.away_team.team_id)
+        }
+        self.assertEqual(charged[artifact.home_team.team_id], artifact.final_score.away)
+        self.assertEqual(charged[artifact.away_team.team_id], artifact.final_score.home)
 
     def test_final_team_stat_lines_are_structurally_coherent(self):
         cases = (
@@ -993,6 +1266,8 @@ class PostgameArtifactTest(unittest.TestCase):
         payload["final_score"] = {"home": 5, "away": 4}
         payload["team_lines"][0]["runs"] = 5
         payload["team_lines"][1]["runs"] = 4
+        payload["reliever_lines"][0]["runs"] = 2
+        payload["reliever_lines"][1]["runs"] = 3
 
         walk_off = PostgameArtifact.model_validate(payload)
 
