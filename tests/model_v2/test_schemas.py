@@ -27,6 +27,31 @@ def kst_datetime(hour, minute=0):
     return datetime(2026, 7, 14, hour, minute, tzinfo=KST)
 
 
+def split_market_payloads():
+    return (
+        ("market movement", {"market": {"movement": 0.2}}),
+        ("line movement", {"line": {"movement": 0.2}}),
+        ("odds movement", {"odds": {"movement": 0.2}}),
+        ("decimal price", {"decimal": {"price": 1.55}}),
+        ("market price", {"market": {"price": 1.55}}),
+        ("moneyline price", {"moneyline": {"price": 1.55}}),
+        ("market thresholds", {"market": {"thresholds": {"total": 8.5}}}),
+        ("betman thresholds", {"betman": {"thresholds": {"total": 8.5}}}),
+        (
+            "oddsportal thresholds",
+            {"oddsportal": {"thresholds": {"total": 8.5}}},
+        ),
+        (
+            "camel ancestor threshold",
+            {"marketData": {"alert_threshold": 1.5}},
+        ),
+        (
+            "camel vendor threshold",
+            {"betMan": {"alertThreshold": 1.5}},
+        ),
+    )
+
+
 def minimal_pregame_payload():
     return {
         "schema_version": "2.0",
@@ -250,6 +275,25 @@ def minimal_postgame_payload():
     }
 
 
+def minimal_nonfinal_postgame_payload():
+    payload = minimal_postgame_payload()
+    payload["official_status"] = "POSTPONED"
+    payload["exclusion_reasons"] = ["RAINOUT"]
+    for field in (
+        "completed_at",
+        "final_score",
+        "first_five_score",
+        "inning_scores",
+        "starter_lines",
+        "reliever_lines",
+        "team_lines",
+        "base_runs",
+        "re24",
+    ):
+        del payload[field]
+    return payload
+
+
 def minimal_audit_payload():
     return {
         "schema_version": "2.0",
@@ -368,17 +412,30 @@ class PregameArtifactTest(unittest.TestCase):
 
     def test_baseball_price_and_movement_features_are_allowed(self):
         payload = minimal_pregame_payload()
-        payload["features"]["starter"]["home"].update(
-            pitch_movement={"horizontal": 11.2, "vertical": 15.7},
-            replacement_price_index=0.42,
-        )
+        payload["features"] = {
+            "physics": {
+                "pitch_movement": {"horizontal": 11.2, "vertical": 15.7}
+            },
+            "pitcher": {"movement_profile": {"arm_side": 8.1}},
+            "fatigue": {"warning_threshold": 0.75},
+            "geometry": {"foul_line": {"detection_threshold": 0.8}},
+            "replacement_price_index": 0.42,
+        }
 
         artifact = PregameArtifact.model_validate(payload)
 
         self.assertEqual(
-            artifact.features["starter"]["home"]["pitch_movement"]["horizontal"],
+            artifact.features["physics"]["pitch_movement"]["horizontal"],
             11.2,
         )
+
+    def test_split_market_paths_are_rejected_from_features(self):
+        for name, features in split_market_payloads():
+            with self.subTest(name=name):
+                payload = minimal_pregame_payload()
+                payload["features"] = features
+                with self.assertRaisesRegex(ValidationError, "market"):
+                    PregameArtifact.model_validate(payload)
 
     def test_final_requires_a_hashed_source_snapshot(self):
         for snapshots in ([], [{"source_name": "kbo", "sha256": None}]):
@@ -511,43 +568,9 @@ class PostgameArtifactTest(unittest.TestCase):
                     PostgameArtifact.model_validate(payload)
 
     def test_nonfinal_requires_reasons_and_rejects_complete_evidence(self):
-        payload = minimal_postgame_payload()
-        payload.update(
-            official_status="POSTPONED",
-            completed_at=None,
-            final_score=None,
-            first_five_score=None,
-            inning_scores=[],
-            starter_lines=[],
-            reliever_lines=[],
-            team_lines=[],
-            base_runs=[],
-            re24=[],
-            exclusion_reasons=["RAINOUT"],
-        )
-        for field in (
-            "completed_at",
-            "final_score",
-            "first_five_score",
-            "inning_scores",
-            "starter_lines",
-            "reliever_lines",
-            "team_lines",
-            "base_runs",
-            "re24",
-        ):
-            del payload[field]
+        payload = minimal_nonfinal_postgame_payload()
         artifact = PostgameArtifact.model_validate(payload)
         self.assertEqual(artifact.exclusion_reasons, ("RAINOUT",))
-
-        partial_evidence = deepcopy(payload)
-        final_payload = minimal_postgame_payload()
-        partial_evidence["official_status"] = "SUSPENDED"
-        partial_evidence["first_five_score"] = final_payload["first_five_score"]
-        partial_evidence["inning_scores"] = final_payload["inning_scores"][:5]
-        partial_evidence["starter_lines"] = final_payload["starter_lines"]
-        suspended = PostgameArtifact.model_validate(partial_evidence)
-        self.assertEqual(suspended.first_five_score.home, 2)
 
         without_reason = deepcopy(payload)
         without_reason["exclusion_reasons"] = []
@@ -556,12 +579,37 @@ class PostgameArtifactTest(unittest.TestCase):
         ):
             PostgameArtifact.model_validate(without_reason)
 
-        with_evidence = deepcopy(payload)
-        with_evidence["final_score"] = {"home": 0, "away": 0}
-        with self.assertRaisesRegex(
-            ValidationError, "non-final postgame cannot contain complete final evidence"
-        ):
-            PostgameArtifact.model_validate(with_evidence)
+    def test_nonfinal_rejects_every_completed_evidence_family(self):
+        final_payload = minimal_postgame_payload()
+        evidence_cases = (
+            ("completed time", "completed_at", final_payload["completed_at"]),
+            ("final score", "final_score", final_payload["final_score"]),
+            (
+                "first-five score",
+                "first_five_score",
+                final_payload["first_five_score"],
+            ),
+            ("inning lines", "inning_scores", final_payload["inning_scores"]),
+            ("starter lines", "starter_lines", final_payload["starter_lines"]),
+            (
+                "reliever lines",
+                "reliever_lines",
+                final_payload["reliever_lines"],
+            ),
+            ("team lines", "team_lines", final_payload["team_lines"]),
+            ("BaseRuns", "base_runs", final_payload["base_runs"]),
+            ("RE24", "re24", final_payload["re24"]),
+        )
+
+        for name, field, evidence in evidence_cases:
+            with self.subTest(name=name):
+                payload = minimal_nonfinal_postgame_payload()
+                payload[field] = deepcopy(evidence)
+                with self.assertRaisesRegex(
+                    ValidationError,
+                    "non-final postgame cannot contain completed-game evidence",
+                ):
+                    PostgameArtifact.model_validate(payload)
 
     def test_score_innings_and_team_runs_must_cohere(self):
         payload = minimal_postgame_payload()
@@ -796,16 +844,27 @@ class FittedArtifactTest(unittest.TestCase):
 
     def test_fitted_baseball_price_and_movement_parameters_are_allowed(self):
         payload = minimal_fitted_payload()
-        payload["parameters"]["starter"].update(
-            pitch_movement={"horizontal": 11.2},
-            replacement_price_index=0.42,
-        )
+        payload["parameters"] = {
+            "physics": {"pitch_movement": {"horizontal": 11.2}},
+            "pitcher": {"movement_profile": {"arm_side": 8.1}},
+            "fatigue": {"warning_threshold": 0.75},
+            "geometry": {"foul_line": {"detection_threshold": 0.8}},
+            "replacement_price_index": 0.42,
+        }
 
         artifact = FittedArtifact.model_validate(payload)
 
         self.assertEqual(
-            artifact.parameters["starter"]["pitch_movement"]["horizontal"], 11.2
+            artifact.parameters["physics"]["pitch_movement"]["horizontal"], 11.2
         )
+
+    def test_split_market_paths_are_rejected_from_fitted_parameters(self):
+        for name, parameters in split_market_payloads():
+            with self.subTest(name=name):
+                payload = minimal_fitted_payload()
+                payload["parameters"] = parameters
+                with self.assertRaisesRegex(ValidationError, "market"):
+                    FittedArtifact.model_validate(payload)
 
     def test_fitted_times_require_kst_and_ordered_training_bounds(self):
         payload = minimal_fitted_payload()

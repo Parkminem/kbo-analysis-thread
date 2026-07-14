@@ -136,31 +136,45 @@ _NON_ALNUM = re.compile(r"[^A-Za-z0-9]+")
 
 def _normalized_key_tokens(key: str) -> frozenset[str]:
     separated = _CAMEL_BOUNDARY.sub("_", key)
+    compact = "".join(part.casefold() for part in _NON_ALNUM.split(key) if part)
     singular = {
         "movements": "movement",
         "prices": "price",
         "thresholds": "threshold",
     }
-    return frozenset(
+    tokens = {
         singular.get(token, token)
         for token in (part.casefold() for part in _NON_ALNUM.split(separated))
         if token
-    )
+    }
+    for compound in ("betman", "moneyline", "oddsportal"):
+        if compound in compact:
+            tokens.add(compound)
+    return frozenset(tokens)
 
 
-def _is_forbidden_market_key(key: str) -> bool:
+def _is_forbidden_market_path(
+    key: str, path_tokens: frozenset[str]
+) -> bool:
     compact = "".join(part.casefold() for part in _NON_ALNUM.split(key) if part)
     if "odds" in compact or "payout" in compact:
         return True
 
-    tokens = _normalized_key_tokens(key)
-    if "moneyline" in tokens:
+    if "moneyline" in _normalized_key_tokens(key):
         return True
-    if "price" in tokens and tokens & {"decimal", "market", "moneyline"}:
+    if "price" in path_tokens and path_tokens & {
+        "decimal",
+        "market",
+        "moneyline",
+    }:
         return True
-    if "movement" in tokens and tokens & {"market", "line", "odds"}:
+    if "movement" in path_tokens and path_tokens & {"market", "line", "odds"}:
         return True
-    if "threshold" in tokens and "market" in tokens:
+    if "threshold" in path_tokens and path_tokens & {
+        "market",
+        "betman",
+        "oddsportal",
+    }:
         return True
 
     compact_patterns = (
@@ -175,19 +189,24 @@ def _is_forbidden_market_key(key: str) -> bool:
     return any(pattern in compact for pattern in compact_patterns)
 
 
-def _extended_market_keys(value: Any, prefix: str = "") -> frozenset[str]:
+def _extended_market_keys(
+    value: Any,
+    prefix: str = "",
+    path_tokens: frozenset[str] = frozenset(),
+) -> frozenset[str]:
     forbidden = set()
     if isinstance(value, Mapping):
         for raw_key, item in value.items():
             key = str(raw_key)
             path = f"{prefix}.{key}" if prefix else key
-            if _is_forbidden_market_key(key):
+            current_tokens = path_tokens | _normalized_key_tokens(key)
+            if _is_forbidden_market_path(key, current_tokens):
                 forbidden.add(path)
-            forbidden.update(_extended_market_keys(item, path))
+            forbidden.update(_extended_market_keys(item, path, current_tokens))
     elif isinstance(value, (list, tuple)):
         for index, item in enumerate(value):
             path = f"{prefix}[{index}]"
-            forbidden.update(_extended_market_keys(item, path))
+            forbidden.update(_extended_market_keys(item, path, path_tokens))
     return frozenset(forbidden)
 
 
@@ -459,11 +478,10 @@ class PostgameArtifact(StrictArtifactModel):
     def validate_postgame_evidence(self):
         if self.home_team.team_id == self.away_team.team_id:
             raise ValueError("home and away team IDs must differ")
+        team_ids = {self.home_team.team_id, self.away_team.team_id}
         if self.official_status == OfficialStatus.FINAL:
             self._validate_final_presence()
-        team_ids = {self.home_team.team_id, self.away_team.team_id}
-        self._validate_represented_evidence(team_ids)
-        if self.official_status == OfficialStatus.FINAL:
+            self._validate_represented_evidence(team_ids)
             self._validate_final_evidence(team_ids)
         else:
             self._validate_nonfinal_evidence()
@@ -579,12 +597,19 @@ class PostgameArtifact(StrictArtifactModel):
     def _validate_nonfinal_evidence(self) -> None:
         if not self.exclusion_reasons:
             raise ValueError("non-final postgame requires exclusion reasons")
-        complete_evidence = (
+        completed_game_evidence = (
             self.completed_at is not None or self.final_score is not None
+            or self.first_five_score is not None
+            or bool(self.inning_scores)
+            or bool(self.starter_lines)
+            or bool(self.reliever_lines)
+            or bool(self.team_lines)
+            or bool(self.base_runs)
+            or bool(self.re24)
         )
-        if complete_evidence:
+        if completed_game_evidence:
             raise ValueError(
-                "non-final postgame cannot contain complete final evidence"
+                "non-final postgame cannot contain completed-game evidence"
             )
 
     def _validate_metric_teams(self, team_ids: set[str]) -> None:
