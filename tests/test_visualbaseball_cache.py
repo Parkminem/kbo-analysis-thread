@@ -2,6 +2,8 @@ import json
 import math
 import os
 import secrets
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -244,6 +246,195 @@ class VisualBaseballCacheTest(unittest.TestCase):
             self.assertEqual(paths.raw_path.read_bytes(), committed)
             self.assertEqual(len(cache.manifest_records(game_date="2026-06-25")), 1)
 
+    def test_save_rejects_damaged_committed_snapshot_as_integrity_failure(self):
+        damage_cases = (
+            "raw_missing",
+            "normalized_missing",
+            "raw_hash_mismatch",
+            "row_count_mismatch",
+            "raw_identity_mismatch",
+            "normalized_identity_mismatch",
+            "duplicate_logical_commit",
+        )
+        for damage in damage_cases:
+            with self.subTest(damage=damage), tempfile.TemporaryDirectory() as tmp:
+                cache = VisualBaseballCache(_resolved_tmp(tmp))
+                paths = cache.save_snapshot(
+                    game_date="2026-06-25",
+                    phase="final",
+                    game_key="LG @ HH",
+                    payload={"batters": [{"hitter": "Original"}]},
+                    fetched_at="2026-06-25T17:00:00+09:00",
+                )
+                if damage == "raw_missing":
+                    paths.raw_path.unlink()
+                elif damage == "normalized_missing":
+                    paths.normalized_path.unlink()
+                elif damage == "raw_hash_mismatch":
+                    paths.raw_path.write_bytes(b'{"tampered": true}\n')
+                elif damage in ("row_count_mismatch", "duplicate_logical_commit"):
+                    records = cache.manifest_records(game_date="2026-06-25")
+                    if damage == "row_count_mismatch":
+                        records[0]["row_count"] += 1
+                    else:
+                        records.append(dict(records[0]))
+                    paths.manifest_path.write_text(
+                        "".join(
+                            json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+                            for record in records
+                        ),
+                        encoding="utf-8",
+                    )
+                elif damage == "raw_identity_mismatch":
+                    raw = json.loads(paths.raw_path.read_text(encoding="utf-8"))
+                    raw["metadata"]["game_key"] = "KT @ LT"
+                    raw_bytes = (
+                        json.dumps(raw, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+                    ).encode("utf-8")
+                    paths.raw_path.write_bytes(raw_bytes)
+                    records = cache.manifest_records(game_date="2026-06-25")
+                    records[0]["raw_sha256"] = visualbaseball_cache.hashlib.sha256(
+                        raw_bytes
+                    ).hexdigest()
+                    paths.manifest_path.write_text(
+                        "".join(json.dumps(record, sort_keys=True) + "\n" for record in records),
+                        encoding="utf-8",
+                    )
+                else:
+                    normalized = json.loads(paths.normalized_path.read_text(encoding="utf-8"))
+                    normalized["game_key"] = "KT @ LT"
+                    normalized_bytes = (
+                        json.dumps(normalized, ensure_ascii=False, sort_keys=True) + "\n"
+                    ).encode("utf-8")
+                    paths.normalized_path.write_bytes(normalized_bytes)
+                    records = cache.manifest_records(game_date="2026-06-25")
+                    records[0]["normalized_sha256"] = visualbaseball_cache.hashlib.sha256(
+                        normalized_bytes
+                    ).hexdigest()
+                    paths.manifest_path.write_text(
+                        "".join(json.dumps(record, sort_keys=True) + "\n" for record in records),
+                        encoding="utf-8",
+                    )
+
+                with self.assertRaises(
+                    visualbaseball_cache.VisualBaseballCacheIntegrityError
+                ) as caught:
+                    cache.save_snapshot(
+                        game_date="2026-06-25",
+                        phase="final",
+                        game_key="LG @ HH",
+                        payload={"batters": [{"hitter": "Replacement"}]},
+                        fetched_at="2026-06-25T17:01:00+09:00",
+                    )
+                self.assertNotIsInstance(caught.exception, FileExistsError)
+
+    def test_overwrite_repairs_damaged_commit_and_preserves_unrelated_commit(self):
+        damage_cases = (
+            "raw_missing",
+            "normalized_missing",
+            "raw_hash_mismatch",
+            "row_count_mismatch",
+            "raw_identity_mismatch",
+            "normalized_identity_mismatch",
+            "duplicate_logical_commit",
+        )
+        for damage in damage_cases:
+            with self.subTest(damage=damage), tempfile.TemporaryDirectory() as tmp:
+                cache = VisualBaseballCache(_resolved_tmp(tmp))
+                target = cache.save_snapshot(
+                    game_date="2026-06-25",
+                    phase="final",
+                    game_key="LG @ HH",
+                    payload={"batters": [{"hitter": "Original"}]},
+                    fetched_at="2026-06-25T17:00:00+09:00",
+                )
+                unrelated = cache.save_snapshot(
+                    game_date="2026-06-25",
+                    phase="final",
+                    game_key="KT @ LT",
+                    payload={"batters": [{"hitter": "Unrelated"}]},
+                    fetched_at="2026-06-25T17:00:00+09:00",
+                )
+                unrelated_raw = unrelated.raw_path.read_bytes()
+                unrelated_normalized = unrelated.normalized_path.read_bytes()
+                records = cache.manifest_records(game_date="2026-06-25")
+                target_record = next(
+                    record for record in records if record["raw_path"] == str(target.raw_path)
+                )
+                if damage == "raw_missing":
+                    target.raw_path.unlink()
+                elif damage == "normalized_missing":
+                    target.normalized_path.unlink()
+                elif damage == "raw_hash_mismatch":
+                    target.raw_path.write_bytes(b'{"tampered": true}\n')
+                elif damage == "row_count_mismatch":
+                    target_record["row_count"] += 1
+                    target.manifest_path.write_text(
+                        "".join(
+                            json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+                            for record in records
+                        ),
+                        encoding="utf-8",
+                    )
+                elif damage == "raw_identity_mismatch":
+                    raw = json.loads(target.raw_path.read_text(encoding="utf-8"))
+                    raw["metadata"]["game_key"] = "KT @ LT"
+                    raw_bytes = (
+                        json.dumps(raw, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+                    ).encode("utf-8")
+                    target.raw_path.write_bytes(raw_bytes)
+                    target_record["raw_sha256"] = visualbaseball_cache.hashlib.sha256(
+                        raw_bytes
+                    ).hexdigest()
+                    target.manifest_path.write_text(
+                        "".join(json.dumps(record, sort_keys=True) + "\n" for record in records),
+                        encoding="utf-8",
+                    )
+                elif damage == "normalized_identity_mismatch":
+                    normalized = json.loads(target.normalized_path.read_text(encoding="utf-8"))
+                    normalized["game_key"] = "KT @ LT"
+                    normalized_bytes = (
+                        json.dumps(normalized, ensure_ascii=False, sort_keys=True) + "\n"
+                    ).encode("utf-8")
+                    target.normalized_path.write_bytes(normalized_bytes)
+                    target_record["normalized_sha256"] = visualbaseball_cache.hashlib.sha256(
+                        normalized_bytes
+                    ).hexdigest()
+                    target.manifest_path.write_text(
+                        "".join(json.dumps(record, sort_keys=True) + "\n" for record in records),
+                        encoding="utf-8",
+                    )
+                else:
+                    target.manifest_path.write_text(
+                        "".join(
+                            json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+                            for record in (*records, dict(target_record))
+                        ),
+                        encoding="utf-8",
+                    )
+
+                repaired = cache.save_snapshot(
+                    game_date="2026-06-25",
+                    phase="final",
+                    game_key="LG @ HH",
+                    payload={"batters": [{"hitter": "Repaired"}]},
+                    fetched_at="2026-06-25T17:02:00+09:00",
+                    overwrite=True,
+                )
+
+                snapshot = cache.load_snapshot(
+                    game_date="2026-06-25", phase="final", game_key="LG @ HH"
+                )
+                repaired_records = cache.manifest_records(game_date="2026-06-25")
+                self.assertEqual(snapshot["payload"]["batters"][0]["hitter"], "Repaired")
+                self.assertEqual(len(repaired_records), 2)
+                self.assertEqual(
+                    sum(record["raw_path"] == str(repaired.raw_path) for record in repaired_records),
+                    1,
+                )
+                self.assertEqual(unrelated.raw_path.read_bytes(), unrelated_raw)
+                self.assertEqual(unrelated.normalized_path.read_bytes(), unrelated_normalized)
+
     def test_concurrent_visual_writers_publish_one_complete_commit(self):
         original_normalize = VisualBaseballCache.normalize_payload
         barrier = threading.Barrier(2)
@@ -396,6 +587,37 @@ class VisualBaseballCacheTest(unittest.TestCase):
             with patch.object(visualbaseball_cache, "MAX_MANIFEST_ROWS", 1, create=True):
                 with self.assertRaisesRegex(visualbaseball_cache.VisualBaseballCacheIntegrityError, "rows"):
                     cache.manifest_records(game_date="2026-06-25")
+
+    def test_save_captures_rollback_manifest_through_bounded_stream_parser(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = VisualBaseballCache(_resolved_tmp(tmp))
+            cache.save_snapshot(
+                game_date="2026-06-25",
+                phase="final",
+                game_key="LG @ HH",
+                payload={"batters": [{"hitter": "Fixture"}]},
+                fetched_at="2026-06-25T17:00:00+09:00",
+            )
+            real_read = visualbaseball_cache._read_bytes_at
+
+            def reject_unbounded_manifest_read(directory_fd, leaf, label):
+                if leaf == "manifest.jsonl":
+                    raise AssertionError("manifest bypassed bounded streaming parser")
+                return real_read(directory_fd, leaf, label)
+
+            with patch.object(
+                visualbaseball_cache,
+                "_read_bytes_at",
+                side_effect=reject_unbounded_manifest_read,
+            ):
+                with self.assertRaises(FileExistsError):
+                    cache.save_snapshot(
+                        game_date="2026-06-25",
+                        phase="final",
+                        game_key="LG @ HH",
+                        payload={"batters": [{"hitter": "Other"}]},
+                        fetched_at="2026-06-25T17:01:00+09:00",
+                    )
 
     def test_manifest_parser_rejects_ambiguous_or_malformed_rows_in_readers_and_writer(self):
         corruptions = {}
@@ -783,6 +1005,139 @@ class VisualBaseballCacheTest(unittest.TestCase):
             with self.assertRaises(visualbaseball_cache.VisualBaseballCacheIntegrityError):
                 cache.save_snapshot(game_date="2026-06-25", phase="final", game_key="KT @ LT", payload={"batters": [{"hitter": "Second"}]}, fetched_at="2026-06-25T17:01:00+09:00")
             self.assertEqual(manifest_target.read_bytes(), before)
+
+    def test_fifo_cache_leaves_reject_promptly_without_descriptor_leaks(self):
+        probe = """
+import os
+import sys
+from pathlib import Path
+
+from analysis_tools.visualbaseball_cache import (
+    VisualBaseballCache,
+    VisualBaseballCacheIntegrityError,
+)
+
+cache = VisualBaseballCache(Path(sys.argv[1]))
+kind = sys.argv[2]
+fd_root = Path('/dev/fd')
+before = len(list(fd_root.iterdir())) if fd_root.is_dir() else None
+for _ in range(20):
+    try:
+        if kind in ('manifest', 'lock'):
+            cache.manifest_records(game_date='2026-06-25')
+        else:
+            cache.load_snapshot(
+                game_date='2026-06-25', phase='final', game_key='LG @ HH'
+            )
+    except VisualBaseballCacheIntegrityError:
+        pass
+    else:
+        raise SystemExit(f'{kind} FIFO was accepted')
+after = len(list(fd_root.iterdir())) if before is not None else None
+if before is not None and after > before + 1:
+    raise SystemExit(f'descriptor leak: {before} -> {after}')
+"""
+        for kind in ("manifest", "raw", "normalized", "lock"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = _resolved_tmp(tmp) / "cache"
+                cache = VisualBaseballCache(root)
+                if kind in ("raw", "normalized"):
+                    paths = cache.save_snapshot(
+                        game_date="2026-06-25",
+                        phase="final",
+                        game_key="LG @ HH",
+                        payload={"batters": [{"hitter": "Fixture"}]},
+                        fetched_at="2026-06-25T17:00:00+09:00",
+                    )
+                    leaf = paths.raw_path if kind == "raw" else paths.normalized_path
+                    leaf.unlink()
+                    os.mkfifo(leaf)
+                else:
+                    date_root = root / "2026-06-25"
+                    date_root.mkdir(parents=True)
+                    if kind == "manifest":
+                        (date_root / ".manifest.jsonl.lock").write_bytes(b"")
+                        os.mkfifo(date_root / "manifest.jsonl")
+                    else:
+                        os.mkfifo(date_root / ".manifest.jsonl.lock")
+
+                try:
+                    result = subprocess.run(
+                        [sys.executable, "-c", probe, str(root), kind],
+                        cwd=Path(__file__).resolve().parents[1],
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    self.fail(f"{kind} FIFO blocked a cache operation")
+                self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_existing_cache_leaf_opens_always_request_nonblocking_mode(self):
+        if not hasattr(os, "O_NONBLOCK"):
+            self.skipTest("O_NONBLOCK is unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = _resolved_tmp(tmp)
+            (directory / "snapshot.json").write_bytes(b"{}")
+            (directory / ".manifest.jsonl.lock").write_bytes(b"")
+            directory_fd = os.open(directory, os.O_RDONLY)
+            opened_flags = []
+            real_open = os.open
+
+            def record_open(path, flags, *args, **kwargs):
+                if path in ("snapshot.json", ".manifest.jsonl.lock"):
+                    opened_flags.append(flags)
+                return real_open(path, flags, *args, **kwargs)
+
+            try:
+                with patch.object(visualbaseball_cache.os, "open", side_effect=record_open):
+                    descriptor = visualbaseball_cache._open_regular_at(
+                        directory_fd, "snapshot.json", os.O_RDONLY
+                    )
+                    os.close(descriptor)
+                    descriptor = visualbaseball_cache._open_lock_at(directory_fd)
+                    os.close(descriptor)
+            finally:
+                os.close(directory_fd)
+
+            self.assertEqual(len(opened_flags), 2)
+            self.assertTrue(all(flags & os.O_NONBLOCK for flags in opened_flags))
+
+    def test_directory_cache_leaves_are_typed_integrity_failures(self):
+        for kind in ("manifest", "raw", "normalized", "lock"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = _resolved_tmp(tmp) / "cache"
+                cache = VisualBaseballCache(root)
+                if kind in ("raw", "normalized"):
+                    paths = cache.save_snapshot(
+                        game_date="2026-06-25",
+                        phase="final",
+                        game_key="LG @ HH",
+                        payload={"batters": [{"hitter": "Fixture"}]},
+                        fetched_at="2026-06-25T17:00:00+09:00",
+                    )
+                    leaf = paths.raw_path if kind == "raw" else paths.normalized_path
+                    leaf.unlink()
+                    leaf.mkdir()
+                    operation = lambda: cache.load_snapshot(
+                        game_date="2026-06-25", phase="final", game_key="LG @ HH"
+                    )
+                else:
+                    date_root = root / "2026-06-25"
+                    date_root.mkdir(parents=True)
+                    leaf = date_root / (
+                        "manifest.jsonl" if kind == "manifest" else ".manifest.jsonl.lock"
+                    )
+                    if kind == "manifest":
+                        (date_root / ".manifest.jsonl.lock").write_bytes(b"")
+                    leaf.mkdir()
+                    operation = lambda: cache.manifest_records(game_date="2026-06-25")
+
+                with self.assertRaises(
+                    visualbaseball_cache.VisualBaseballCacheIntegrityError
+                ):
+                    operation()
 
     def test_missing_secure_filesystem_primitives_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:

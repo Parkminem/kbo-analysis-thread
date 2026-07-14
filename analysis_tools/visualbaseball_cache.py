@@ -183,29 +183,53 @@ class VisualBaseballCache:
                 handles.open_phase(phase, create=True)
                 raw_fd = _required_fd(handles.raw_fd)
                 normalized_fd = _required_fd(handles.normalized_fd)
-                records = _read_manifest_at(handles.date_fd, game_date, missing_ok=True) or []
+                manifest_lines: list[bytes] = []
+                manifest_records = _read_manifest_at(
+                    handles.date_fd,
+                    game_date,
+                    missing_ok=True,
+                    repair_paths=paths if overwrite else None,
+                    captured_lines=manifest_lines,
+                )
+                previous_manifest = (
+                    b"".join(manifest_lines) if manifest_records is not None else None
+                )
+                records = manifest_records or []
                 matching_records = _manifest_records_for_paths(records, paths)
                 committed = bool(matching_records)
-                if len(matching_records) > 1 and not overwrite:
-                    raise VisualBaseballCacheIntegrityError(
+                committed_error: VisualBaseballCacheIntegrityError | None = None
+                if len(matching_records) > 1:
+                    committed_error = VisualBaseballCacheIntegrityError(
                         "Visual Baseball snapshot has duplicate manifest commits"
                     )
-                if committed and not overwrite:
+                elif committed:
+                    try:
+                        _verified_snapshot_bytes(
+                            raw_fd,
+                            normalized_fd,
+                            raw_leaf,
+                            normalized_leaf,
+                            matching_records[0],
+                        )
+                    except VisualBaseballCacheIntegrityError as error:
+                        committed_error = error
+                if committed_error is not None and not overwrite:
+                    raise committed_error
+                if committed and committed_error is None and not overwrite:
                     raise FileExistsError(
                         f"snapshot already exists: {paths.raw_path}. "
                         "Pass overwrite=True only when intentionally replacing it."
                     )
                 previous_raw = (
-                    _read_bytes_at(raw_fd, raw_leaf, "raw snapshot") if committed else None
-                )
-                previous_normalized = (
-                    _read_bytes_at(normalized_fd, normalized_leaf, "normalized snapshot")
+                    _read_optional_bytes_at(raw_fd, raw_leaf, "raw snapshot")
                     if committed
                     else None
                 )
-                previous_manifest = (
-                    _serialize_manifest_records(records, expected_date=game_date)
-                    if records
+                previous_normalized = (
+                    _read_optional_bytes_at(
+                        normalized_fd, normalized_leaf, "normalized snapshot"
+                    )
+                    if committed
                     else None
                 )
                 if not committed:
@@ -598,7 +622,7 @@ def _open_cache_date(root: Path | str, game_date: str, *, create: bool):
 
 
 def _require_secure_filesystem_support() -> None:
-    required_constants = ("O_DIRECTORY", "O_NOFOLLOW")
+    required_constants = ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK")
     if os.name != "posix" or any(
         type(getattr(os, name, None)) is not int for name in required_constants
     ) or fcntl is None:
@@ -716,7 +740,7 @@ def _recover_directory_creation(parent_fd: int, component: str, *, created: bool
 
 def _open_lock_at(date_fd: int) -> int:
     leaf = ".manifest.jsonl.lock"
-    flags = os.O_RDWR | os.O_NOFOLLOW
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
     if hasattr(os, "O_CLOEXEC"):
         flags |= os.O_CLOEXEC
     descriptor: int | None = None
@@ -770,6 +794,8 @@ def _read_manifest_at(
     expected_date: str,
     *,
     missing_ok: bool,
+    repair_paths: SnapshotPaths | None = None,
+    captured_lines: list[bytes] | None = None,
 ) -> list[dict[str, Any]] | None:
     try:
         descriptor = _open_regular_at(date_fd, "manifest.jsonl", os.O_RDONLY)
@@ -780,7 +806,12 @@ def _read_manifest_at(
     try:
         with os.fdopen(descriptor, "rb") as source:
             descriptor = -1
-            return _parse_manifest_stream(source, expected_date=expected_date)
+            return _parse_manifest_stream(
+                source,
+                expected_date=expected_date,
+                repair_paths=repair_paths,
+                captured_lines=captured_lines,
+            )
     finally:
         if descriptor >= 0:
             os.close(descriptor)
@@ -790,11 +821,13 @@ def _parse_manifest_stream(
     source: BinaryIO,
     *,
     expected_date: str,
+    repair_paths: SnapshotPaths | None = None,
+    captured_lines: list[bytes] | None = None,
 ) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     logical_keys: set[tuple[str, str, str]] = set()
-    raw_paths: set[str] = set()
-    normalized_paths: set[str] = set()
+    raw_paths: dict[str, tuple[str, str, str]] = {}
+    normalized_paths: dict[str, tuple[str, str, str]] = {}
     total_bytes = 0
     while True:
         line = source.readline(MAX_MANIFEST_LINE_BYTES + 1)
@@ -817,6 +850,8 @@ def _parse_manifest_stream(
             raise VisualBaseballCacheIntegrityError(
                 "Visual Baseball manifest exceeds maximum rows"
             )
+        if captured_lines is not None:
+            captured_lines.append(line)
         try:
             record = json.loads(
                 line.decode("utf-8"), object_pairs_hook=_unique_manifest_object
@@ -831,23 +866,52 @@ def _parse_manifest_stream(
             record["phase"],
             record["safe_game_key"],
         )
-        if (
-            logical_key in logical_keys
-            or record["raw_path"] in raw_paths
-            or record["normalized_path"] in normalized_paths
+        collisions = []
+        if logical_key in logical_keys:
+            collisions.append(logical_key)
+        if record["raw_path"] in raw_paths:
+            collisions.append(raw_paths[record["raw_path"]])
+        if record["normalized_path"] in normalized_paths:
+            collisions.append(normalized_paths[record["normalized_path"]])
+        if collisions and not _is_repairable_target_duplicate(
+            record,
+            logical_key,
+            collisions,
+            repair_paths,
         ):
             raise VisualBaseballCacheIntegrityError(
                 "Visual Baseball manifest contains a duplicate logical snapshot/path row"
             )
         logical_keys.add(logical_key)
-        raw_paths.add(record["raw_path"])
-        normalized_paths.add(record["normalized_path"])
+        raw_paths[record["raw_path"]] = logical_key
+        normalized_paths[record["normalized_path"]] = logical_key
         records.append(record)
     if not records:
         raise VisualBaseballCacheIntegrityError(
             "Visual Baseball manifest must contain at least one row"
         )
     return records
+
+
+def _is_repairable_target_duplicate(
+    record: dict[str, Any],
+    logical_key: tuple[str, str, str],
+    collisions: list[tuple[str, str, str]],
+    repair_paths: SnapshotPaths | None,
+) -> bool:
+    if repair_paths is None:
+        return False
+    repair_key = (
+        repair_paths.manifest_path.parent.name,
+        repair_paths.raw_path.parent.parent.name,
+        repair_paths.raw_path.stem,
+    )
+    return (
+        logical_key == repair_key
+        and all(collision == repair_key for collision in collisions)
+        and record["raw_path"] == str(repair_paths.raw_path)
+        and record["normalized_path"] == str(repair_paths.normalized_path)
+    )
 
 
 def _unique_manifest_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -1021,7 +1085,81 @@ def _verified_snapshot_bytes(
         raise VisualBaseballCacheIntegrityError(
             "Visual Baseball normalized row count mismatch"
         )
+    _verify_raw_identity(raw_bytes, record)
+    _verify_normalized_identity(normalized_bytes, record)
     return raw_bytes
+
+
+def _verify_raw_identity(raw_bytes: bytes, record: dict[str, Any]) -> None:
+    try:
+        envelope = json.loads(
+            raw_bytes.decode("utf-8"), object_pairs_hook=_unique_snapshot_object
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise VisualBaseballCacheIntegrityError(
+            "Visual Baseball raw snapshot is not valid UTF-8 JSON"
+        ) from error
+    if not isinstance(envelope, dict) or not isinstance(envelope.get("metadata"), dict):
+        raise VisualBaseballCacheIntegrityError(
+            "Visual Baseball raw snapshot metadata is invalid"
+        )
+    metadata = envelope["metadata"]
+    for snapshot_field, manifest_field in (
+        ("game_date", "game_date"),
+        ("phase", "phase"),
+        ("game_key", "game_key"),
+        ("safe_game_key", "safe_game_key"),
+        ("fetched_at", "fetched_at"),
+        ("source_url", "source_url"),
+        ("lineup_version", "lineup_version"),
+    ):
+        if metadata.get(snapshot_field) != record[manifest_field]:
+            raise VisualBaseballCacheIntegrityError(
+                "Visual Baseball raw snapshot identity disagrees with its manifest"
+            )
+
+
+def _verify_normalized_identity(
+    normalized_bytes: bytes, record: dict[str, Any]
+) -> None:
+    expected = {
+        "snapshot_date": record["game_date"],
+        "snapshot_phase": record["phase"],
+        "game_key": record["game_key"],
+        "fetched_at": record["fetched_at"],
+        "source_url": record["source_url"],
+        "lineup_version": record["lineup_version"],
+    }
+    for line in normalized_bytes.splitlines():
+        if not line.strip():
+            raise VisualBaseballCacheIntegrityError(
+                "Visual Baseball normalized snapshot contains a blank row"
+            )
+        try:
+            row = json.loads(
+                line.decode("utf-8"), object_pairs_hook=_unique_snapshot_object
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise VisualBaseballCacheIntegrityError(
+                "Visual Baseball normalized snapshot is not valid UTF-8 JSONL"
+            ) from error
+        if not isinstance(row, dict) or any(
+            row.get(field) != value for field, value in expected.items()
+        ):
+            raise VisualBaseballCacheIntegrityError(
+                "Visual Baseball normalized snapshot identity disagrees with its manifest"
+            )
+
+
+def _unique_snapshot_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise VisualBaseballCacheIntegrityError(
+                f"Visual Baseball snapshot contains duplicate JSON key: {key}"
+            )
+        result[key] = value
+    return result
 
 
 def _required_fd(descriptor: int | None) -> int:
@@ -1036,7 +1174,7 @@ def _is_regular_fd(descriptor: int) -> bool:
 
 def _open_regular_at(directory_fd: int, leaf: str, flags: int) -> int:
     _validate_component(leaf, "cache file name")
-    secure_flags = flags | os.O_NOFOLLOW
+    secure_flags = flags | os.O_NOFOLLOW | os.O_NONBLOCK
     if hasattr(os, "O_CLOEXEC"):
         secure_flags |= os.O_CLOEXEC
     try:
@@ -1069,6 +1207,13 @@ def _read_bytes_at(directory_fd: int, leaf: str, label: str) -> bytes:
     finally:
         if descriptor >= 0:
             os.close(descriptor)
+
+
+def _read_optional_bytes_at(directory_fd: int, leaf: str, label: str) -> bytes | None:
+    try:
+        return _read_bytes_at(directory_fd, leaf, label)
+    except FileNotFoundError:
+        return None
 
 
 def _entry_exists_at(directory_fd: int, leaf: str) -> bool:
