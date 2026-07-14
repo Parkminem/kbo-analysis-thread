@@ -41,6 +41,9 @@ _GAME_ID = re.compile(r"^\d{8}-[A-Z0-9]+-[A-Z0-9]+(?:-G[12])?$")
 _NAVER_GAME_ID = re.compile(
     r"^(?P<date>\d{8})(?P<away>[A-Z0-9]{2})(?P<home>[A-Z0-9]{2})(?P<slot>\d)(?P<year>\d{4})$"
 )
+_NAVER_SPECIAL_GAME_ID = re.compile(
+    r"^(?P<phase>1111|2222|3333|4444|5555|6666|7777)(?P<month_day>\d{4})(?P<away>[A-Z0-9]{2})(?P<home>[A-Z0-9]{2})(?P<slot>\d)(?P<year>\d{4})$"
+)
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 _HIT_RESULTS = frozenset({"single", "double", "triple", "home_run"})
 _OUT_RESULTS = frozenset({"out", "field_out", "strikeout", "error", "fielders_choice"})
@@ -161,8 +164,15 @@ class TeamBattingLine:
     team_id: str
     runs: int
     hits: int
-    walks: int
+    walks: int | None
     home_runs: int
+    hit_by_pitch: int | None = None
+    walks_hbp: int | None = None
+    extra_base_hits: int | None = None
+    gdp: int | None = None
+    lob: int | None = None
+    inning_runs: tuple[int | None, ...] = ()
+    unavailable_fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -173,6 +183,15 @@ class PitcherAppearance:
     starter: bool
     outs: int
     runs: int
+    batters_faced: int | None = None
+    pitches: int | None = None
+    hits: int | None = None
+    walks: int | None = None
+    hit_by_pitch: int | None = None
+    walks_hbp: int | None = None
+    home_runs: int | None = None
+    strikeouts: int | None = None
+    unavailable_fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -180,6 +199,29 @@ class RecordRecord:
     game_id: str
     team_batting: tuple[TeamBattingLine, ...]
     pitcher_appearances: tuple[PitcherAppearance, ...]
+    regular_season: bool | None = None
+    completion_status: str = "unknown"
+    unavailable_fields: tuple[str, ...] = ()
+    season_type: str = "unknown"
+
+
+@dataclass(frozen=True)
+class OfficialBatterHit:
+    team_id: str
+    source_player_id: str
+    inning: int
+    outcome: str
+    source_token: str
+
+
+@dataclass(frozen=True)
+class OfficialBatterTotals:
+    team_id: str
+    source_player_id: str
+    at_bats: int
+    sacrifices: int
+    hits: int
+    walks: int
 
 
 @dataclass(frozen=True)
@@ -191,6 +233,13 @@ class RelayEvent:
     outs: int | None
     bases: tuple[bool | None, bool | None, bool | None]
     description: str
+    batting_team_id: str | None = None
+    pitcher_id: str | None = None
+    batter_id: str | None = None
+    event_at: datetime | None = None
+    away_score: int | None = None
+    home_score: int | None = None
+    outcome: str | None = None
 
 
 @dataclass(frozen=True)
@@ -591,7 +640,8 @@ class NaverSourceAdapter:
             cache_hits += not snapshot.written
 
         for game in schedule:
-            for kind in self.KINDS:
+            kinds = self.KINDS if game.official_status == "final" else ("lineup", "preview")
+            for kind in kinds:
                 if self.cache.exists("naver", game.game_date, game.game_id, kind):
                     snapshots_available += 1
                     cache_hits += 1
@@ -610,30 +660,107 @@ class NaverSourceAdapter:
                 stored.append(snapshot)
                 snapshots_available += 1
                 cache_hits += not snapshot.written
+            if game.official_status != "final":
+                continue
+            relay_envelope = self.cache.read("naver", game.game_date, game.game_id, "relay")
+            final_inning = _relay_final_inning(relay_envelope.payload, game)
+            if final_inning is None:
+                # Legacy/synthetic relay contracts remain usable for preflight, but
+                # Task 7 treats the missing inning pages as unavailable.
+                continue
+            endpoint = f"{NAVER_BASE_URL}/{game.source_game_id}/relay"
+            for inning in range(1, final_inning + 1):
+                page_kind = f"relay-inning-{inning:02d}"
+                if self.cache.exists("naver", game.game_date, game.game_id, page_kind):
+                    _validate_cached_relay_page(
+                        self.cache.read("naver", game.game_date, game.game_id, page_kind),
+                        game,
+                        inning,
+                    )
+                    snapshots_available += 1
+                    cache_hits += 1
+                    continue
+                params = {"inning": inning}
+                result = self.client.get_json(endpoint, params)
+                _validate_relay_inning_page(result.payload, game, inning)
+                normalized = normalize_relay(result.payload, game) + normalize_relay_pitch_events(result.payload)
+                snapshot = self.cache.store(
+                    source="naver",
+                    game_date=game.game_date,
+                    game_id=game.game_id,
+                    kind=page_kind,
+                    endpoint=endpoint,
+                    params=params,
+                    payload=result.payload,
+                    http_metadata=result.http_metadata,
+                    normalized=normalized,
+                )
+                stored.append(snapshot)
+                snapshots_available += 1
+                cache_hits += not snapshot.written
         return CacheFillResult(tuple(stored), snapshots_available, cache_hits)
+
+
+def _relay_final_inning(payload: Any, game: ScheduleRecord) -> int | None:
+    result = payload.get("result") if isinstance(payload, Mapping) else None
+    relay = result.get("textRelayData") if isinstance(result, Mapping) else None
+    if relay is None:
+        return None
+    if not isinstance(relay, Mapping):
+        raise SourceValidationError("result.textRelayData must be an object")
+    if _safe_external_id(relay.get("gameId"), "source game ID") != game.source_game_id:
+        raise SourceValidationError("default relay source game ID does not match schedule")
+    return _positive_int(relay.get("inn"), "final relay inning", maximum=30)
+
+
+def _validate_relay_inning_page(payload: Any, game: ScheduleRecord, inning: int) -> None:
+    result = payload.get("result") if isinstance(payload, Mapping) else None
+    relay = result.get("textRelayData") if isinstance(result, Mapping) else None
+    relay = _mapping(relay, "relay inning page textRelayData")
+    if _safe_external_id(relay.get("gameId"), "source game ID") != game.source_game_id:
+        raise SourceValidationError("relay inning page source game ID mismatch")
+    blocks = relay.get("textRelays")
+    if type(blocks) is not list or not blocks:
+        raise SourceValidationError("relay inning page must contain relay blocks")
+    seen_blocks: set[str] = set()
+    for raw in blocks:
+        block = _mapping(raw, "relay inning page block")
+        if _positive_int(block.get("inn"), "relay inning page block inning", maximum=30) != inning:
+            raise SourceValidationError("relay inning page contains a mismatched inning")
+        _current_half(block.get("homeOrAway"))
+        block_hash = canonical_json_hash(block)
+        if block_hash in seen_blocks:
+            raise SourceValidationError("relay inning page contains duplicate blocks")
+        seen_blocks.add(block_hash)
+
+
+def _validate_cached_relay_page(envelope: RawEnvelope, game: ScheduleRecord, inning: int) -> None:
+    if dict(envelope.request_params) != {"inning": inning}:
+        raise SourceCacheError("cached relay inning page request parameters mismatch")
+    _validate_relay_inning_page(_jsonable(envelope.payload), game, inning)
 
 
 def normalize_schedule(payload: Any) -> tuple[ScheduleRecord, ...]:
     games = _nested_list(payload, "result", "games")
     if len(games) > 20:
         raise SourceValidationError("schedule game count exceeds maximum")
-    result = []
+    provisional: list[ScheduleRecord] = []
     seen_source: set[str] = set()
-    seen_stable: set[str] = set()
     for raw in games:
         row = _mapping(raw, "schedule game")
         source_id = _safe_external_id(row.get("gameId"), "source game ID")
         if source_id in seen_source:
             raise SourceValidationError("duplicate source game ID")
         first_pitch = _parse_naver_schedule_timestamp(row.get("gameDateTime"))
+        if _is_official_all_star_schedule(row, source_id, first_pitch):
+            seen_source.add(source_id)
+            continue
         away = _team(row.get("awayTeamCode"), row.get("awayTeamName"))
         home = _team(row.get("homeTeamCode"), row.get("homeTeamName"))
         if away == home:
             raise SourceValidationError("schedule teams are ambiguous")
         slot = _naver_game_slot(source_id, row, first_pitch)
         game_id = f"{first_pitch:%Y%m%d}-{away}-{home}" + (f"-G{slot}" if slot else "")
-        if game_id in seen_stable:
-            raise SourceValidationError("duplicate stable game ID")
         status_value = row.get("gameStatusCode", row.get("statusCode"))
         status_raw = _text(status_value, "official status").upper()
         statuses = {"BEFORE": "scheduled", "READY": "scheduled", "SCHEDULED": "scheduled", "STARTED": "in_progress", "LIVE": "in_progress", "PLAY": "in_progress", "END": "final", "ENDED": "final", "RESULT": "final", "CANCEL": "cancelled", "CANCELED": "cancelled", "CANCELLED": "cancelled", "POSTPONED": "postponed"}
@@ -642,10 +769,46 @@ def normalize_schedule(payload: Any) -> tuple[ScheduleRecord, ...]:
         official_status = "cancelled" if row.get("cancel") is True else statuses[status_raw]
         venue_value = row.get("stadium")
         venue = _text(venue_value, "venue") if venue_value is not None else None
-        result.append(ScheduleRecord(game_id, source_id, first_pitch.date(), away, home, venue, first_pitch, official_status))
+        provisional.append(ScheduleRecord(game_id, source_id, first_pitch.date(), away, home, venue, first_pitch, official_status))
         seen_source.add(source_id)
-        seen_stable.add(game_id)
+    grouped: dict[str, list[ScheduleRecord]] = defaultdict(list)
+    for game in provisional:
+        grouped[game.game_id].append(game)
+    result: list[ScheduleRecord] = []
+    for game_id, records in grouped.items():
+        if len(records) == 1:
+            result.append(records[0])
+            continue
+        special_doubleheader = (
+            len(records) == 2
+            and not game_id.endswith(("-G1", "-G2"))
+            and all(_NAVER_SPECIAL_GAME_ID.fullmatch(game.source_game_id) is not None for game in records)
+            and records[0].first_pitch != records[1].first_pitch
+        )
+        if not special_doubleheader:
+            raise SourceValidationError("duplicate stable game ID")
+        for slot, game in enumerate(sorted(records, key=lambda item: (item.first_pitch, item.source_game_id)), 1):
+            result.append(ScheduleRecord(
+                f"{game_id}-G{slot}", game.source_game_id, game.game_date, game.away_team_id,
+                game.home_team_id, game.venue, game.first_pitch, game.official_status,
+            ))
     return tuple(sorted(result, key=lambda item: (item.first_pitch, item.game_id)))
+
+
+def _is_official_all_star_schedule(row: Mapping[str, Any], source_id: str, first_pitch: datetime) -> bool:
+    match = re.fullmatch(r"9999(?P<month_day>\d{4})(?P<away>WE|EA)(?P<home>WE|EA)0(?P<year>\d{4})", source_id)
+    if match is None:
+        return False
+    names = {"WE": "나눔", "EA": "드림"}
+    return (
+        match["month_day"] == first_pitch.strftime("%m%d")
+        and match["year"] == first_pitch.strftime("%Y")
+        and match["away"] != match["home"]
+        and row.get("awayTeamCode") == match["away"]
+        and row.get("homeTeamCode") == match["home"]
+        and row.get("awayTeamName") == names[match["away"]]
+        and row.get("homeTeamName") == names[match["home"]]
+    )
 
 
 def normalize_lineup(payload: Any, game: ScheduleRecord) -> tuple[LineupPlayer, ...]:
@@ -728,17 +891,43 @@ def normalize_lineup(payload: Any, game: ScheduleRecord) -> tuple[LineupPlayer, 
 def normalize_preview(payload: Any, game: ScheduleRecord) -> PreviewRecord:
     result_data = payload.get("result") if type(payload) is dict else None
     preview_data = result_data.get("previewData") if type(result_data) is dict else None
+    if type(result_data) is dict and "previewData" in result_data and preview_data is None:
+        return PreviewRecord(game.game_id, ())
     if type(preview_data) is dict:
         rows = []
-        for side in ("awayStarter", "homeStarter"):
+        cancelled = False
+        starters_undeclared = False
+        preview_game_info = preview_data.get("gameInfo")
+        if preview_game_info is not None:
+            preview_game_info = _mapping(preview_game_info, "previewData.gameInfo")
+            cancel_flag = preview_game_info.get("cancelFlag")
+            if cancel_flag not in (None, "Y", "N"):
+                raise SourceValidationError("preview cancelFlag must be Y or N")
+            cancelled = cancel_flag == "Y"
+            starters_undeclared = (
+                "aPCode" in preview_game_info
+                and "hPCode" in preview_game_info
+                and preview_game_info.get("aPCode") == ""
+                and preview_game_info.get("hPCode") == ""
+            )
+            preview_away = preview_game_info.get("aCode")
+            preview_home = preview_game_info.get("hCode")
+            if preview_away is not None and preview_home is not None and (_team(preview_away), _team(preview_home)) != (game.away_team_id, game.home_team_id):
+                raise SourceValidationError("preview game teams do not match schedule")
+        for side, scheduled_team in (("awayStarter", game.away_team_id), ("homeStarter", game.home_team_id)):
             starter = preview_data.get(side)
             if starter is None:
                 continue
             starter = _mapping(starter, f"previewData.{side}")
             player = _mapping(starter.get("playerInfo"), f"previewData.{side}.playerInfo")
             season = _mapping(starter.get("currentSeasonStats"), f"previewData.{side}.currentSeasonStats")
+            if not player and (cancelled or starters_undeclared):
+                continue
+            declared_team = season.get("teamCode")
+            if declared_team is not None and _team(declared_team) != scheduled_team:
+                raise SourceValidationError("preview starter team disagrees with scheduled side")
             rows.append({
-                "teamCode": season.get("teamCode"),
+                "teamCode": scheduled_team,
                 "pCode": player.get("pCode"),
                 "name": player.get("name"),
                 "throwingHand": _hand_from_text(player.get("hitType")),
@@ -804,14 +993,99 @@ def normalize_record(payload: Any, game: ScheduleRecord) -> RecordRecord:
     return RecordRecord(game.game_id, tuple(batting), tuple(pitchers))
 
 
+def normalize_record_batter_hits(payload: Any, game: ScheduleRecord) -> tuple[OfficialBatterHit, ...]:
+    """Expose final official batter hit rulings for legacy normalized envelopes."""
+    batter_rows = _normalized_record_batter_rows(payload, game)
+    hits: list[OfficialBatterHit] = []
+    for team, row in batter_rows:
+        player_id = _safe_external_id(row.get("playerCode"), "batter player ID")
+        expected_hits = _nonnegative_int(row.get("hit"), "official batter hit total")
+        player_hits: list[OfficialBatterHit] = []
+        for inning in range(1, 31):
+            value = row.get(f"inn{inning}")
+            if value in (None, ""):
+                continue
+            token = _text(value, f"official batter inning {inning} result")
+            outcome = _compact_official_hit_outcome(token)
+            if outcome is not None:
+                player_hits.append(OfficialBatterHit(team, player_id, inning, outcome, token))
+        if len(player_hits) != expected_hits:
+            raise SourceValidationError("official batter hit total disagrees with narrow inning result tokens")
+        hits.extend(player_hits)
+    return tuple(hits)
+
+
+def normalize_record_batter_totals(payload: Any, game: ScheduleRecord) -> tuple[OfficialBatterTotals, ...]:
+    return tuple(
+        OfficialBatterTotals(
+            team,
+            _safe_external_id(row.get("playerCode"), "batter player ID"),
+            _nonnegative_int(row.get("ab"), "official batter at-bat total"),
+            sum(
+                1
+                for inning in range(1, 31)
+                if type(row.get(f"inn{inning}")) is str
+                and re.fullmatch(r"[가-힣1-9]{1,4}희(?:비|번)", row[f"inn{inning}"])
+            ),
+            _nonnegative_int(row.get("hit"), "official batter hit total"),
+            _nonnegative_int(row.get("bb"), "official batter walk total"),
+        )
+        for team, row in _normalized_record_batter_rows(payload, game)
+    )
+
+
+def _normalized_record_batter_rows(payload: Any, game: ScheduleRecord) -> tuple[tuple[str, Mapping[str, Any]], ...]:
+    if not isinstance(payload, Mapping):
+        raise SourceValidationError("record payload must be an object")
+    result_data = payload.get("result")
+    if not isinstance(result_data, Mapping):
+        raise SourceValidationError("record result must be an object")
+    record_data = result_data.get("recordData")
+    if not isinstance(record_data, Mapping):
+        raise SourceValidationError("recordData must be an object")
+    boxscore = record_data.get("battersBoxscore")
+    if not isinstance(boxscore, Mapping):
+        raise SourceValidationError("recordData.battersBoxscore must be an object")
+    result: list[tuple[str, Mapping[str, Any]]] = []
+    seen_players: set[str] = set()
+    for side, team in (("away", game.away_team_id), ("home", game.home_team_id)):
+        rows = boxscore.get(side)
+        if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)) or len(rows) > 100:
+            raise SourceValidationError(f"battersBoxscore.{side} must be a bounded list")
+        for raw in rows:
+            if not isinstance(raw, Mapping):
+                raise SourceValidationError(f"battersBoxscore.{side} row must be an object")
+            row = raw
+            player_id = _safe_external_id(row.get("playerCode"), "batter player ID")
+            if player_id in seen_players:
+                raise SourceValidationError("duplicate official batter player ID")
+            result.append((team, row))
+            seen_players.add(player_id)
+    return tuple(result)
+
+
+def _compact_official_hit_outcome(token: str) -> str | None:
+    if re.fullmatch(r"(?:[가-힣]{1,4}|[1-9])안", token):
+        return "single"
+    if re.fullmatch(r"[가-힣]{1,4}2", token):
+        return "double"
+    if re.fullmatch(r"[가-힣]{1,4}3", token):
+        return "triple"
+    if re.fullmatch(r"[가-힣]{1,4}홈", token):
+        return "home_run"
+    return None
+
+
 def normalize_relay(payload: Any, game: ScheduleRecord) -> tuple[RelayEvent, ...]:
     current_rows = _current_relay_options(payload)
     if current_rows is not None:
         result = []
         identity_counts: dict[str, int] = defaultdict(int)
+        terminal_outcomes = _consolidated_relay_outcomes(current_rows)
         for source_game_id, relay, option in current_rows:
             inning = _positive_int(relay.get("inn"), "inning", maximum=30)
             half = _current_half(relay.get("homeOrAway"))
+            _validate_relay_title(relay, half)
             sequence = _integer_text(option.get("seqno"), "relay sequence", minimum=0, maximum=1_000_000)
             base_event_id = f"{inning}-{half}-{sequence}"
             identity_counts[base_event_id] += 1
@@ -821,6 +1095,9 @@ def normalize_relay(payload: Any, game: ScheduleRecord) -> tuple[RelayEvent, ...
             )
             state = _mapping(option.get("currentGameState"), "relay currentGameState")
             outs = _integer_text(state.get("out"), "relay outs", minimum=0, maximum=3)
+            event_at = _optional_pitch_timestamp(option.get("ptsPitchId")) if _is_pitch_option(option) else None
+            pitcher = _optional_relay_identity(state.get("pitcher"), "relay pitcher ID")
+            batter = _optional_relay_identity(state.get("batter"), "relay batter ID")
             result.append(RelayEvent(
                 game.game_id,
                 event_id,
@@ -829,6 +1106,13 @@ def normalize_relay(payload: Any, game: ScheduleRecord) -> tuple[RelayEvent, ...
                 outs,
                 tuple(_occupied(state.get(name), f"relay {name}") for name in ("base1", "base2", "base3")),
                 _text(option.get("text", ""), "relay description", allow_empty=True),
+                game.away_team_id if half == "top" else game.home_team_id,
+                pitcher,
+                batter,
+                event_at,
+                _optional_integer_text(state.get("awayScore"), "relay away score", minimum=0, maximum=100),
+                _optional_integer_text(state.get("homeScore"), "relay home score", minimum=0, maximum=100),
+                terminal_outcomes.get(id(option)),
             ))
         return tuple(result)
     rows = _nested_list(payload, "result", "events")
@@ -848,7 +1132,16 @@ def normalize_relay(payload: Any, game: ScheduleRecord) -> tuple[RelayEvent, ...
         if type(bases_raw) is not dict:
             raise SourceValidationError("relay bases must be an object")
         bases = tuple(_optional_bool(bases_raw.get(name), f"base {name}") for name in ("first", "second", "third"))
-        result.append(RelayEvent(game.game_id, event_id, inning, half, outs, bases, _text(row.get("description", ""), "relay description", allow_empty=True)))
+        result.append(RelayEvent(
+            game.game_id,
+            event_id,
+            inning,
+            half,
+            outs,
+            bases,
+            _text(row.get("description", ""), "relay description", allow_empty=True),
+            game.away_team_id if half == "top" else game.home_team_id,
+        ))
         seen.add(event_id)
     return tuple(result)
 
@@ -859,7 +1152,7 @@ def normalize_relay_pitch_events(payload: Any) -> tuple[PitchEvent, ...]:
         result = []
         identity_counts: dict[str, int] = defaultdict(int)
         for index, (source_game_id, relay, option) in enumerate(current_rows):
-            if option.get("type") != 1 and not any(key in option for key in ("pitchResult", "speed", "ptsPitchId")):
+            if not _is_pitch_option(option):
                 continue
             inning = _positive_int(relay.get("inn"), "inning", maximum=30)
             half = _current_half(relay.get("homeOrAway"))
@@ -888,7 +1181,7 @@ def normalize_relay_pitch_events(payload: Any) -> tuple[PitchEvent, ...]:
             else:
                 normalized_result = pitch_call
             timestamp_value = option.get("ptsPitchId")
-            pitch_timestamp = _pitch_id_timestamp(timestamp_value) if timestamp_value is not None else None
+            pitch_timestamp = _optional_pitch_timestamp(timestamp_value)
             result.append(PitchEvent(
                 event_id,
                 _safe_external_id(source_game_id, "source game ID"),
@@ -1789,16 +2082,8 @@ def _normalize_current_record(record_data: dict[str, Any], game: ScheduleRecord)
     home = _team(game_info.get("hCode"))
     if (away, home) != (game.away_team_id, game.home_team_id):
         raise SourceValidationError("recordData teams do not match schedule")
-    pitching_totals = _mapping(record_data.get("teamPitchingBoxscore"), "recordData.teamPitchingBoxscore")
-    # Each team's pitching total describes the opponent's batting production.
-    home_pitching = _mapping(pitching_totals.get("home"), "home pitching total")
-    away_pitching = _mapping(pitching_totals.get("away"), "away pitching total")
-    batting = (
-        TeamBattingLine(away, _nonnegative_int(home_pitching.get("r"), "away runs"), _nonnegative_int(home_pitching.get("hit"), "away hits"), _nonnegative_int(home_pitching.get("bbhp"), "away walks/HBP"), _nonnegative_int(home_pitching.get("hr"), "away home runs")),
-        TeamBattingLine(home, _nonnegative_int(away_pitching.get("r"), "home runs"), _nonnegative_int(away_pitching.get("hit"), "home hits"), _nonnegative_int(away_pitching.get("bbhp"), "home walks/HBP"), _nonnegative_int(away_pitching.get("hr"), "home home runs")),
-    )
     boxes = _mapping(record_data.get("pitchersBoxscore"), "recordData.pitchersBoxscore")
-    appearances = []
+    appearances: list[PitcherAppearance] = []
     seen = set()
     for side, team in (("away", away), ("home", home)):
         rows = boxes.get(side)
@@ -1809,6 +2094,23 @@ def _normalize_current_record(record_data: dict[str, Any], game: ScheduleRecord)
             source_id = _safe_external_id(row.get("pcode"), "pitcher player ID")
             if source_id in seen:
                 raise SourceValidationError("duplicate pitcher appearance")
+            walks = _optional_nonnegative_int(row.get("bb"), "pitcher walks")
+            walks_hbp = _optional_nonnegative_int(row.get("bbhp"), "pitcher BB+HBP")
+            hit_by_pitch = None
+            if walks is not None and walks_hbp is not None:
+                if walks_hbp < walks:
+                    raise SourceValidationError("pitcher BB+HBP must be greater than or equal to walks")
+                hit_by_pitch = walks_hbp - walks
+            optional_values = {
+                "batters_faced": _optional_nonnegative_int(row.get("pa"), "pitcher batters faced"),
+                "pitches": _optional_nonnegative_int(row.get("bf"), "pitcher pitch count"),
+                "hits": _optional_nonnegative_int(row.get("hit"), "pitcher hits"),
+                "walks": walks,
+                "hit_by_pitch": hit_by_pitch,
+                "walks_hbp": walks_hbp,
+                "home_runs": _optional_nonnegative_int(row.get("hr"), "pitcher home runs"),
+                "strikeouts": _optional_nonnegative_int(row.get("kk"), "pitcher strikeouts"),
+            }
             appearances.append(PitcherAppearance(
                 team,
                 source_id,
@@ -1816,10 +2118,107 @@ def _normalize_current_record(record_data: dict[str, Any], game: ScheduleRecord)
                 index == 0,
                 _baseball_innings_to_outs(row.get("inn")),
                 _nonnegative_int(row.get("r"), "pitcher runs"),
+                **optional_values,
+                unavailable_fields=tuple(sorted(name for name, value in optional_values.items() if value is None)),
             ))
             seen.add(source_id)
     _require_complete_pitcher_contract(appearances, game)
-    return RecordRecord(game.game_id, batting, tuple(appearances))
+
+    scoreboard = record_data.get("scoreBoard")
+    rheb = None
+    innings = None
+    if scoreboard is not None:
+        scoreboard = _mapping(scoreboard, "recordData.scoreBoard")
+        rheb = _mapping(scoreboard.get("rheb"), "recordData.scoreBoard.rheb")
+        innings = scoreboard.get("inn")
+        if innings is not None:
+            innings = _mapping(innings, "recordData.scoreBoard.inn")
+    pitching_totals = record_data.get("teamPitchingBoxscore")
+    if pitching_totals is not None:
+        pitching_totals = _mapping(pitching_totals, "recordData.teamPitchingBoxscore")
+    if rheb is None and pitching_totals is None:
+        raise SourceValidationError("recordData requires scoreBoard.rheb or teamPitchingBoxscore")
+    key_stats = record_data.get("todayKeyStats")
+    if key_stats is not None:
+        key_stats = _mapping(key_stats, "recordData.todayKeyStats")
+
+    batting_rows: list[TeamBattingLine] = []
+    for batting_side, team, opponent_side in (("away", away, "home"), ("home", home, "away")):
+        if rheb is not None:
+            official = _mapping(rheb.get(batting_side), f"scoreBoard.rheb.{batting_side}")
+            runs = _nonnegative_int(_first_present(official, "r", "runs"), f"{batting_side} runs")
+            hits = _nonnegative_int(_first_present(official, "h", "hit", "hits"), f"{batting_side} hits")
+            walks_hbp = _nonnegative_int(_first_present(official, "b", "bbhp"), f"{batting_side} BB+HBP")
+        else:
+            assert pitching_totals is not None
+            official = _mapping(pitching_totals.get(opponent_side), f"{opponent_side} pitching total")
+            runs = _nonnegative_int(official.get("r"), f"{batting_side} runs")
+            hits = _nonnegative_int(official.get("hit"), f"{batting_side} hits")
+            walks_hbp = _nonnegative_int(official.get("bbhp"), f"{batting_side} BB+HBP")
+
+        opposing = tuple(row for row in appearances if row.team_id != team)
+        exact_split = bool(opposing) and all(row.walks is not None and row.hit_by_pitch is not None for row in opposing)
+        walks = sum(row.walks or 0 for row in opposing) if exact_split else None
+        hit_by_pitch = sum(row.hit_by_pitch or 0 for row in opposing) if exact_split else None
+        if exact_split and walks + hit_by_pitch != walks_hbp:
+            raise SourceValidationError(f"{batting_side} official BB+HBP disagrees with opposing pitcher splits")
+
+        stats = _mapping(key_stats.get(batting_side), f"todayKeyStats.{batting_side}") if key_stats is not None else {}
+        home_runs = _optional_nonnegative_int(stats.get("hr"), f"{batting_side} home runs")
+        if home_runs is None and pitching_totals is not None:
+            total = _mapping(pitching_totals.get(opponent_side), f"{opponent_side} pitching total")
+            home_runs = _optional_nonnegative_int(total.get("hr"), f"{batting_side} home runs")
+        if home_runs is None:
+            raise SourceValidationError(f"{batting_side} home runs are unavailable")
+        gdp = _optional_nonnegative_int(stats.get("gd"), f"{batting_side} GDP")
+        inning_runs = _inning_run_values(innings.get(batting_side), batting_side) if innings is not None else ()
+        unavailable = {
+            "walks": walks is None,
+            "hit_by_pitch": hit_by_pitch is None,
+            "extra_base_hits": True,
+            "gdp": gdp is None,
+            "lob": True,
+            "inning_runs": not inning_runs,
+        }
+        batting_rows.append(TeamBattingLine(
+            team,
+            runs,
+            hits,
+            walks,
+            home_runs,
+            hit_by_pitch,
+            walks_hbp,
+            None,
+            gdp,
+            None,
+            inning_runs,
+            tuple(sorted(name for name, missing in unavailable.items() if missing)),
+        ))
+
+    game_flag = game_info.get("gameFlag")
+    flag_text = str(game_flag) if type(game_flag) in (str, int) and type(game_flag) is not bool else ""
+    if re.fullmatch(r"\d", flag_text):
+        regular_season = flag_text == "0"
+        season_type = {"0": "regular", "1": "preseason", "4": "wild_card", "5": "postseason"}.get(flag_text, f"nonregular-{flag_text}")
+    else:
+        regular_season = None
+        season_type = "unknown"
+    status_code = game_info.get("statusCode")
+    completion_status = "final" if status_code in ("4", 4) else "unknown"
+    record_unavailable = []
+    if regular_season is None:
+        record_unavailable.append("regular_season")
+    if completion_status == "unknown":
+        record_unavailable.append("completion_status")
+    return RecordRecord(
+        game_id=game.game_id,
+        team_batting=tuple(batting_rows),
+        pitcher_appearances=tuple(appearances),
+        regular_season=regular_season,
+        completion_status=completion_status,
+        unavailable_fields=tuple(record_unavailable),
+        season_type=season_type,
+    )
 
 
 def _require_complete_pitcher_contract(appearances: Sequence[PitcherAppearance], game: ScheduleRecord) -> None:
@@ -1855,7 +2254,78 @@ def _current_relay_options(payload: Any) -> list[tuple[str, dict[str, Any], dict
             flattened.append((source_game_id, relay, _mapping(raw_option, "text relay option")))
             if len(flattened) > MAX_ROWS:
                 raise SourceValidationError("flattened text relay count exceeds maximum")
-    return flattened
+    indexed = tuple(enumerate(flattened))
+    return [row for _, row in sorted(indexed, key=lambda item: _relay_option_sort_key(item[1], item[0]))]
+
+
+def _relay_option_sort_key(
+    row: tuple[str, dict[str, Any], dict[str, Any]],
+    original_index: int,
+) -> tuple[int, int, datetime, int]:
+    _, relay, option = row
+    inning = _positive_int(relay.get("inn"), "inning", maximum=30)
+    sequence = _integer_text(option.get("seqno"), "relay sequence", minimum=0, maximum=1_000_000)
+    timestamp = _optional_pitch_timestamp(option.get("ptsPitchId")) if _is_pitch_option(option) else None
+    return (inning, sequence, timestamp or datetime.max.replace(tzinfo=KST), original_index)
+
+
+def _is_pitch_option(option: Mapping[str, Any]) -> bool:
+    option_type = option.get("type")
+    if option_type is not None:
+        return option_type == 1
+    return any(key in option for key in ("pitchResult", "speed", "ptsPitchId"))
+
+
+def _consolidated_relay_outcomes(
+    rows: Sequence[tuple[str, dict[str, Any], dict[str, Any]]],
+) -> dict[int, str]:
+    """Attach one batter result to each PA block's final official state."""
+    blocks: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for _, relay, option in rows:
+        blocks[id(relay)].append(option)
+    outcomes: dict[int, str] = {}
+    for options in blocks.values():
+        groups: dict[tuple[int | None, Any], list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+        anchor_index: int | None = None
+        anchor_batter: Any = None
+        for index, option in enumerate(options):
+            if option.get("type") in (0, 1, 8):
+                state = option.get("currentGameState")
+                anchor_index = index
+                anchor_batter = state.get("batter") if type(state) is dict else None
+            if option.get("type") not in (13, 23):
+                continue
+            state = option.get("currentGameState")
+            terminal_batter = state.get("batter") if type(state) is dict else None
+            if anchor_batter not in (None, "") and terminal_batter != anchor_batter:
+                continue
+            groups[(anchor_index, terminal_batter)].append((index, option))
+
+        for candidates in groups.values():
+            normalized = []
+            for index, option in candidates:
+                outcome = _terminal_relay_outcome(option.get("text"))
+                state = _mapping(option.get("currentGameState"), "relay terminal currentGameState")
+                sequence = _integer_text(option.get("seqno"), "relay sequence", minimum=0, maximum=1_000_000)
+                text_value = option.get("text")
+                description = " ".join(text_value.split()) if type(text_value) is str else ""
+                normalized.append((index, option, outcome, sequence, description, state))
+            signatures = {
+                (outcome, description, canonical_json_hash(state))
+                for _, _, outcome, _, description, state in normalized
+            }
+            sequences = [sequence for _, _, _, sequence, _, _ in normalized]
+            if len(signatures) != 1 or max(sequences) - min(sequences) > 2:
+                raise SourceValidationError("relay plate appearance has duplicate batter terminal outcomes")
+            chosen_index, _, outcome, _, _, _ = max(normalized, key=lambda item: item[3])
+            if outcome is None:
+                continue
+            boundary = next(
+                (index for index in range(chosen_index + 1, len(options)) if options[index].get("type") in (1, 8)),
+                len(options),
+            )
+            outcomes[id(options[boundary - 1])] = outcome
+    return outcomes
 
 
 def _following_plate_result(
@@ -1869,14 +2339,19 @@ def _following_plate_result(
     subsequent plate-appearance result before the next pitch can make the
     current pitch an at-bat result.
     """
-    for _, _, option in rows[pitch_index + 1:]:
-        if any(key in option for key in ("pitchResult", "speed", "ptsPitchId")):
+    pitch_relay = rows[pitch_index][1]
+    for _, relay, option in rows[pitch_index + 1:]:
+        if relay is not pitch_relay:
+            return None
+        if _is_pitch_option(option):
             return None
         state = option.get("currentGameState")
         if type(state) is dict and state.get("batter") not in (None, batter_id):
             return None
         if option.get("type") == 8:
             return None
+        if option.get("type") not in (13, 23):
+            continue
         text_value = option.get("text")
         if type(text_value) is not str:
             continue
@@ -1907,6 +2382,38 @@ def _following_plate_result(
             return "strikeout"
         if any(label in text for label in ("아웃", "병살타", "땅볼", "뜬공", "라인드라이브")):
             return "out"
+    return None
+
+
+def _terminal_relay_outcome(value: Any) -> str | None:
+    """Normalize only enumerated official terminal outcome tokens."""
+    if type(value) is not str:
+        return None
+    text = " ".join(value.split())
+    if not text:
+        return None
+    if "몸에 맞" in text:
+        return "hit_by_pitch"
+    if "고의4구" in text or "볼넷" in text:
+        return "walk"
+    if "홈런" in text:
+        return "home_run"
+    if "3루타" in text:
+        return "triple"
+    if "2루타" in text:
+        return "double"
+    if "병살타" in text:
+        return "double_play"
+    if "안타" in text or "1루타" in text:
+        return "single"
+    if "삼진" in text:
+        return "strikeout"
+    if "실책" in text:
+        return "error"
+    if "야수선택" in text:
+        return "fielders_choice"
+    if any(token in text for token in ("아웃", "땅볼", "뜬공", "라인드라이브")):
+        return "out"
     return None
 
 
@@ -1973,6 +2480,55 @@ def _integer_text(value: Any, label: str, *, minimum: int, maximum: int) -> int:
     return parsed
 
 
+def _optional_integer_text(value: Any, label: str, *, minimum: int, maximum: int) -> int | None:
+    if value is None:
+        return None
+    return _integer_text(value, label, minimum=minimum, maximum=maximum)
+
+
+def _optional_nonnegative_int(value: Any, label: str) -> int | None:
+    if value is None:
+        return None
+    return _nonnegative_int(value, label)
+
+
+def _optional_external_id(value: Any, label: str) -> str | None:
+    if value is None:
+        return None
+    return _safe_external_id(value, label)
+
+
+def _optional_relay_identity(value: Any, label: str) -> str | None:
+    if value is None or value == "":
+        return None
+    return _safe_external_id(value, label)
+
+
+def _optional_pitch_timestamp(value: Any) -> datetime | None:
+    if value is None or value == "-1":
+        return None
+    return _pitch_id_timestamp(value)
+
+
+def _first_present(values: Mapping[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in values:
+            return values[key]
+    return None
+
+
+def _inning_run_values(value: Any, side: str) -> tuple[int | None, ...]:
+    if type(value) is not list or not value or len(value) > 30:
+        raise SourceValidationError(f"scoreBoard.inn.{side} must be a bounded nonempty list")
+    result: list[int | None] = []
+    for raw in value:
+        if raw in (None, "-"):
+            result.append(None)
+        else:
+            result.append(_nonnegative_int(raw, f"{side} inning runs"))
+    return tuple(result)
+
+
 def _occupied(value: Any, label: str) -> bool:
     if type(value) is int:
         return value != 0
@@ -1982,11 +2538,21 @@ def _occupied(value: Any, label: str) -> bool:
 
 
 def _current_half(value: Any) -> str:
-    if value in ("1", 1):
-        return "top"
     if value in ("0", 0):
+        return "top"
+    if value in ("1", 1):
         return "bottom"
     raise SourceValidationError("current relay homeOrAway must be 0 or 1")
+
+
+def _validate_relay_title(relay: Mapping[str, Any], half: str) -> None:
+    title = relay.get("title")
+    if type(title) is not str:
+        return
+    if "회초" in title and half != "top":
+        raise SourceValidationError("relay inning title conflicts with top/away mapping")
+    if "회말" in title and half != "bottom":
+        raise SourceValidationError("relay inning title conflicts with bottom/home mapping")
 
 
 def _pitch_id_timestamp(value: Any) -> datetime:
@@ -2166,13 +2732,32 @@ def _require_game_team(team: str, game: ScheduleRecord) -> None:
 
 
 def _naver_game_slot(source_id: str, row: Mapping[str, Any], first_pitch: datetime) -> int:
+    away_code = _text(row.get("awayTeamCode"), "raw away team code").upper()
+    home_code = _text(row.get("homeTeamCode"), "raw home team code").upper()
+    special = _NAVER_SPECIAL_GAME_ID.fullmatch(source_id)
+    if special is not None:
+        try:
+            source_date = datetime.strptime(special["year"] + special["month_day"], "%Y%m%d").date()
+        except ValueError as error:
+            raise SourceValidationError("Naver source game ID has an invalid special-phase date") from error
+        date_shift = (first_pitch.date() - source_date).days
+        allowed_postponement = special["phase"] == "7777" and 1 <= date_shift <= 7
+        if (
+            (source_date != first_pitch.date() and not allowed_postponement)
+            or special["away"] != away_code
+            or special["home"] != home_code
+            or special["year"] != first_pitch.strftime("%Y")
+        ):
+            raise SourceValidationError("Naver source game ID disagrees with schedule date, teams, or year")
+        slot = int(special["slot"])
+        if slot not in {0, 1, 2}:
+            raise SourceValidationError("Naver source game ID slot must be 0, 1, or 2")
+        return slot
     match = _NAVER_GAME_ID.fullmatch(source_id)
     if match is None:
         if re.match(r"^\d{8}", source_id):
             raise SourceValidationError("Naver source game ID has an invalid contract")
         return 0
-    away_code = _text(row.get("awayTeamCode"), "raw away team code").upper()
-    home_code = _text(row.get("homeTeamCode"), "raw home team code").upper()
     expected_date = first_pitch.strftime("%Y%m%d")
     expected_year = first_pitch.strftime("%Y")
     if (match["date"], match["away"], match["home"], match["year"]) != (
@@ -2244,7 +2829,7 @@ def _velocity_band(velocity: float) -> str:
 
 
 def _source_velocity(value: Any) -> float | None:
-    if value is None:
+    if value is None or value in ("0", 0, 0.0):
         return None
     if type(value) is str and re.fullmatch(r"\d{2,3}(?:\.\d+)?", value):
         parsed = float(value)

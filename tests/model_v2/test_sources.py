@@ -36,6 +36,8 @@ from analysis_tools.model_v2.sources import (
     normalize_lineup,
     normalize_preview,
     normalize_record,
+    normalize_record_batter_hits,
+    normalize_record_batter_totals,
     normalize_relay,
     normalize_relay_pitch_events,
     normalize_schedule,
@@ -111,6 +113,25 @@ class NaverNormalizerTest(unittest.TestCase):
         regular["result"]["games"][0]["gameId"] = "20250517KTLG02025"
         self.assertEqual(normalize_schedule(regular)[0].game_id, "20250517-KT-LG")
 
+    def test_official_all_star_schedule_entry_is_not_a_canonical_club_game(self):
+        all_star = {
+            "gameId": "99990706WEEA02024", "gameDateTime": "2024-07-06T18:00:00+09:00",
+            "gameStatusCode": "RESULT", "awayTeamCode": "WE", "homeTeamCode": "EA",
+            "awayTeamName": "나눔", "homeTeamName": "드림",
+        }
+
+        self.assertEqual(normalize_schedule({"result": {"games": [all_star]}}), ())
+
+        reversed_sides = {
+            "gameId": "99990712EAWE02025", "gameDateTime": "2025-07-12T18:00:00+09:00",
+            "gameStatusCode": "RESULT", "awayTeamCode": "EA", "homeTeamCode": "WE",
+            "awayTeamName": "드림", "homeTeamName": "나눔",
+        }
+        self.assertEqual(normalize_schedule({"result": {"games": [reversed_sides]}}), ())
+
+        with self.assertRaisesRegex(SourceValidationError, "team"):
+            normalize_schedule({"result": {"games": [{**all_star, "gameId": "20240706WEEA02024"}]}})
+
     def test_naver_slot_requires_matching_date_raw_teams_year_and_known_slot(self):
         base = {"gameId": "20250517KTLG12025", "gameDateTime": "2025-05-17T14:00:00+09:00", "gameStatusCode": "END", "awayTeamCode": "KT", "homeTeamCode": "LG"}
         invalid = (
@@ -122,6 +143,52 @@ class NaverNormalizerTest(unittest.TestCase):
         for row in invalid:
             with self.subTest(source_game_id=row["gameId"]), self.assertRaises(SourceValidationError):
                 normalize_schedule({"result": {"games": [row]}})
+
+    def test_official_fifth_place_tiebreaker_id_maps_but_remains_nonregular(self):
+        schedule = normalize_schedule({"result": {"games": [{
+            "gameId": "66661001SKKT02024", "gameDateTime": "2024-10-01T17:00:00+09:00",
+            "statusCode": "RESULT", "awayTeamCode": "SK", "homeTeamCode": "KT",
+            "awayTeamName": "SSG", "homeTeamName": "KT",
+        }]}})
+
+        self.assertEqual(schedule[0].game_id, "20241001-SSG-KT")
+
+        with self.assertRaisesRegex(SourceValidationError, "disagrees"):
+            normalize_schedule({"result": {"games": [{
+                "gameId": "66671001SKKT02024", "gameDateTime": "2024-10-01T17:00:00+09:00",
+                "statusCode": "RESULT", "awayTeamCode": "SK", "homeTeamCode": "KT",
+            }]}})
+
+    def test_official_postseason_phase_ids_map_to_scheduled_clubs(self):
+        payload = {"result": {"games": [
+            {"gameId": "44441002KTOB02024", "gameDateTime": "2024-10-02T18:30:00+09:00", "statusCode": "RESULT", "awayTeamCode": "KT", "homeTeamCode": "OB"},
+            {"gameId": "55551013LGSS02024", "gameDateTime": "2024-10-13T14:00:00+09:00", "statusCode": "RESULT", "awayTeamCode": "LG", "homeTeamCode": "SS"},
+        ]}}
+
+        self.assertEqual(
+            [game.game_id for game in normalize_schedule(payload)],
+            ["20241002-KT-OB", "20241013-LG-SS"],
+        )
+
+        payload["result"]["games"][0]["gameId"] = "88881002KTOB02024"
+        with self.assertRaisesRegex(SourceValidationError, "disagrees"):
+            normalize_schedule(payload)
+
+    def test_postponed_special_phase_doubleheader_gets_deterministic_slots(self):
+        payload = {"result": {"games": [
+            {"gameId": "77771023SSHT02024", "gameDateTime": "2024-10-23T18:30:00+09:00", "statusCode": "RESULT", "awayTeamCode": "SS", "homeTeamCode": "HT"},
+            {"gameId": "77771021SSHT02024", "gameDateTime": "2024-10-23T16:00:00+09:00", "statusCode": "RESULT", "awayTeamCode": "SS", "homeTeamCode": "HT"},
+        ]}}
+
+        games = normalize_schedule(payload)
+
+        self.assertEqual(
+            [(game.game_id, game.source_game_id) for game in games],
+            [
+                ("20241023-SS-KIA-G1", "77771021SSHT02024"),
+                ("20241023-SS-KIA-G2", "77771023SSHT02024"),
+            ],
+        )
 
     def test_current_schedule_contract_localizes_declared_korea_time_and_preserves_missing_venue(self):
         payload = fixture("naver_schedule.json")
@@ -193,6 +260,53 @@ class NaverNormalizerTest(unittest.TestCase):
         preview = normalize_preview(payload, self.schedule)
         self.assertEqual([(row.team_id, row.handedness) for row in preview.starters], [("LG", "L"), ("HH", "R")])
 
+    def test_current_preview_binds_side_when_opening_day_season_stats_have_no_team(self):
+        payload = {"result": {"previewData": {
+            "gameInfo": {"aCode": "LG", "hCode": "HH"},
+            "awayStarter": {"playerInfo": {"pCode": "fixture-lg-p-01", "name": "LG Starter", "hitType": "좌투좌타"}, "currentSeasonStats": {}},
+            "homeStarter": {"playerInfo": {"pCode": "fixture-hh-p-01", "name": "HH Starter", "hitType": "우투우타"}, "currentSeasonStats": {}},
+        }}}
+
+        preview = normalize_preview(payload, self.schedule)
+
+        self.assertEqual([(row.team_id, row.source_player_id) for row in preview.starters], [("LG", "fixture-lg-p-01"), ("HH", "fixture-hh-p-01")])
+
+        payload["result"]["previewData"]["awayStarter"]["currentSeasonStats"]["teamCode"] = "HH"
+        with self.assertRaisesRegex(SourceValidationError, "preview starter team"):
+            normalize_preview(payload, self.schedule)
+
+    def test_current_preview_null_data_is_explicitly_unavailable(self):
+        preview = normalize_preview({"success": True, "result": {"previewData": None}}, self.schedule)
+
+        self.assertEqual(preview.game_id, self.schedule.game_id)
+        self.assertEqual(preview.starters, ())
+
+    def test_cancelled_preview_empty_starter_objects_are_explicitly_unavailable(self):
+        payload = {"success": True, "result": {"previewData": {
+            "gameInfo": {"aCode": "LG", "hCode": "HH", "cancelFlag": "Y"},
+            "awayStarter": {"playerInfo": {}, "currentSeasonStats": {}},
+            "homeStarter": {"playerInfo": {}, "currentSeasonStats": {}},
+        }}}
+
+        self.assertEqual(normalize_preview(payload, self.schedule).starters, ())
+
+        payload["result"]["previewData"]["gameInfo"]["cancelFlag"] = "N"
+        with self.assertRaisesRegex(SourceValidationError, "starter player ID"):
+            normalize_preview(payload, self.schedule)
+
+    def test_preview_with_bilateral_blank_official_starter_codes_is_unavailable(self):
+        payload = {"success": True, "result": {"previewData": {
+            "gameInfo": {"aCode": "LG", "hCode": "HH", "cancelFlag": "N", "aPCode": "", "hPCode": "", "gameFlag": "0", "statusCode": "1"},
+            "awayStarter": {"playerInfo": {}, "currentSeasonStats": {}},
+            "homeStarter": {"playerInfo": {}, "currentSeasonStats": {}},
+        }}}
+
+        self.assertEqual(normalize_preview(payload, self.schedule).starters, ())
+
+        payload["result"]["previewData"]["gameInfo"]["aPCode"] = "fixture-lg-p"
+        with self.assertRaisesRegex(SourceValidationError, "starter player ID"):
+            normalize_preview(payload, self.schedule)
+
     def test_record_preserves_team_batting_and_every_pitcher_appearance(self):
         record = normalize_record(fixture("naver_record.json"), self.schedule)
 
@@ -245,6 +359,108 @@ class NaverNormalizerTest(unittest.TestCase):
         self.assertEqual([(row.team_id, row.runs, row.hits) for row in record.team_batting], [("LG", 4, 9), ("HH", 5, 10)])
         self.assertEqual([(row.source_player_id, row.starter, row.outs) for row in record.pitcher_appearances], [("fixture-lg-p-01", True, 15), ("fixture-lg-p-02", False, 1), ("fixture-hh-p-01", True, 27)])
 
+    def test_official_batter_hits_preserve_narrow_final_scoring_corrections(self):
+        payload = {"result": {"recordData": {"battersBoxscore": {
+            "away": [{"playerCode": "away-1", "ab": 1, "hit": 0, "bb": 0, "inn1": "삼진", "inn2": "좌희비"}],
+            "home": [
+                {"playerCode": "79231", "ab": 2, "hit": 2, "bb": 0, "inn7": "유좌2", "inn8": "우안"},
+                {"playerCode": "67207", "ab": 1, "hit": 1, "bb": 0, "inn8": "좌안"},
+                {"playerCode": "51907", "ab": 1, "hit": 1, "bb": 0, "inn6": "2안"},
+            ],
+        }}}}
+
+        hits = normalize_record_batter_hits(payload, self.schedule)
+        totals = normalize_record_batter_totals(payload, self.schedule)
+
+        self.assertEqual(
+            [(row.team_id, row.source_player_id, row.inning, row.outcome, row.source_token) for row in hits],
+            [("HH", "79231", 7, "double", "유좌2"), ("HH", "79231", 8, "single", "우안"), ("HH", "67207", 8, "single", "좌안"), ("HH", "51907", 6, "single", "2안")],
+        )
+        self.assertEqual(
+            [(row.team_id, row.source_player_id, row.at_bats, row.sacrifices, row.hits, row.walks) for row in totals],
+            [("LG", "away-1", 1, 1, 0, 0), ("HH", "79231", 2, 0, 2, 0), ("HH", "67207", 1, 0, 1, 0), ("HH", "51907", 1, 0, 1, 0)],
+        )
+        payload["result"]["recordData"]["battersBoxscore"]["home"][0]["inn7"] = "unknown-hit-code"
+        with self.assertRaisesRegex(SourceValidationError, "official batter hit total"):
+            normalize_record_batter_hits(payload, self.schedule)
+
+    def test_real_shape_record_preserves_regular_status_and_exact_official_splits(self):
+        payload = {"result": {"recordData": {
+            "gameInfo": {"aCode": "LG", "hCode": "HH", "gameFlag": "0", "statusCode": "4"},
+            "scoreBoard": {
+                "rheb": {
+                    "away": {"r": 4, "h": 9, "b": 3},
+                    "home": {"r": 5, "h": 10, "b": 4},
+                },
+                "inn": {
+                    "away": [1, 0, 0, 1, 0, 0, 0, 2, 0],
+                    "home": [0, 2, 0, 0, 0, 1, 0, 0, 2],
+                },
+            },
+            "todayKeyStats": {
+                "away": {"gd": 1, "hr": 1, "hit": 9},
+                "home": {"gd": 2, "hr": 2, "hit": 10},
+            },
+            "pitchersBoxscore": {
+                "away": [
+                    {"pcode": "fixture-lg-p-01", "name": "LG Starter", "inn": "5", "pa": 26, "bf": 102, "hit": 8, "bb": 2, "bbhp": 3, "hr": 1, "kk": 6, "r": 3},
+                    {"pcode": "fixture-lg-p-02", "name": "LG Relief", "inn": "4", "pa": 15, "bf": 55, "hit": 2, "bb": 1, "bbhp": 1, "hr": 1, "kk": 3, "r": 2},
+                ],
+                "home": [
+                    {"pcode": "fixture-hh-p-01", "name": "HH Starter", "inn": "6", "pa": 25, "bf": 97, "hit": 7, "bb": 2, "bbhp": 2, "hr": 1, "kk": 5, "r": 2},
+                    {"pcode": "fixture-hh-p-02", "name": "HH Relief", "inn": "3", "pa": 12, "bf": 41, "hit": 2, "bb": 1, "bbhp": 1, "hr": 0, "kk": 2, "r": 2},
+                ],
+            },
+        }}}
+
+        record = normalize_record(payload, self.schedule)
+
+        self.assertTrue(record.regular_season)
+        self.assertEqual(record.completion_status, "final")
+        starter = record.pitcher_appearances[0]
+        self.assertEqual(
+            (starter.batters_faced, starter.pitches, starter.hits, starter.walks, starter.hit_by_pitch, starter.walks_hbp, starter.home_runs, starter.strikeouts),
+            (26, 102, 8, 2, 1, 3, 1, 6),
+        )
+        self.assertEqual(
+            [(row.team_id, row.walks, row.hit_by_pitch, row.walks_hbp, row.gdp, row.inning_runs[:5]) for row in record.team_batting],
+            [("LG", 3, 0, 3, 1, (1, 0, 0, 1, 0)), ("HH", 3, 1, 4, 2, (0, 2, 0, 0, 0))],
+        )
+
+    def test_real_shape_record_rejects_bbhp_below_walks(self):
+        payload = {"result": {"recordData": {
+            "gameInfo": {"aCode": "LG", "hCode": "HH", "gameFlag": "0", "statusCode": "4"},
+            "teamPitchingBoxscore": {
+                "away": {"r": 1, "hit": 1, "bbhp": 0, "hr": 0},
+                "home": {"r": 1, "hit": 1, "bbhp": 0, "hr": 0},
+            },
+            "pitchersBoxscore": {
+                "away": [{"pcode": "fixture-lg-p-01", "name": "LG Starter", "inn": "9", "pa": 30, "bf": 100, "hit": 1, "bb": 2, "bbhp": 1, "hr": 0, "kk": 8, "r": 1}],
+                "home": [{"pcode": "fixture-hh-p-01", "name": "HH Starter", "inn": "9", "pa": 30, "bf": 100, "hit": 1, "bb": 0, "bbhp": 0, "hr": 0, "kk": 8, "r": 1}],
+            },
+        }}}
+        with self.assertRaisesRegex(SourceValidationError, r"BB\+HBP"):
+            normalize_record(payload, self.schedule)
+
+    def test_postseason_game_flag_is_recognized_as_explicit_nonregular(self):
+        payload = {"result": {"recordData": {
+            "gameInfo": {"aCode": "LG", "hCode": "HH", "gameFlag": "4", "statusCode": "4"},
+            "teamPitchingBoxscore": {
+                "away": {"r": 0, "hit": 0, "bbhp": 0, "hr": 0},
+                "home": {"r": 0, "hit": 0, "bbhp": 0, "hr": 0},
+            },
+            "pitchersBoxscore": {
+                "away": [{"pcode": "fixture-lg-p-01", "name": "LG Starter", "inn": "9", "r": 0}],
+                "home": [{"pcode": "fixture-hh-p-01", "name": "HH Starter", "inn": "9", "r": 0}],
+            },
+        }}}
+
+        record = normalize_record(payload, self.schedule)
+
+        self.assertFalse(record.regular_season)
+        self.assertEqual(record.season_type, "wild_card")
+        self.assertNotIn("regular_season", record.unavailable_fields)
+
     def test_relay_preserves_inning_half_outs_and_base_state(self):
         relay = normalize_relay(fixture("naver_relay.json"), self.schedule)
 
@@ -282,9 +498,155 @@ class NaverNormalizerTest(unittest.TestCase):
         }}}
         relay = normalize_relay(payload, self.schedule)
         pitches = normalize_relay_pitch_events(payload)
-        self.assertEqual((relay[0].inning, relay[0].half, relay[0].outs, relay[0].bases), (3, "top", 2, (False, True, False)))
+        self.assertEqual((relay[0].inning, relay[0].half, relay[0].outs, relay[0].bases), (3, "bottom", 2, (False, True, False)))
         self.assertEqual((pitches[0].pitch_type, pitches[0].velocity, pitches[0].result), ("FAST", 145.0, "called_strike"))
         self.assertEqual(pitches[0].event_at, datetime(2026, 7, 9, 17, 15, tzinfo=KST))
+
+    def test_current_relay_half_mapping_is_anchored_to_inning_text_and_batting_team(self):
+        state = {"out": "0", "base1": "0", "base2": "0", "base3": "0", "pitcher": "fixture-p", "batter": "fixture-b"}
+        payload = {"result": {"textRelayData": {"gameId": self.schedule.source_game_id, "inn": 1, "textRelays": [
+            {"inn": 1, "homeOrAway": "1", "title": "1회말 한화 공격", "textOptions": [{"seqno": 2, "text": "home", "currentGameState": state}]},
+            {"inn": 1, "homeOrAway": "0", "title": "1회초 LG 공격", "textOptions": [{"seqno": 1, "text": "away", "currentGameState": state}]},
+        ]}}}
+
+        rows = normalize_relay(payload, self.schedule)
+
+        self.assertEqual([(row.source_event_id, row.half, row.batting_team_id) for row in rows], [("1-top-1", "top", "LG"), ("1-bottom-2", "bottom", "HH")])
+
+    def test_relay_page_rows_are_sorted_by_official_sequence_not_reverse_list_order(self):
+        state = {"out": "0", "base1": "0", "base2": "0", "base3": "0", "pitcher": "fixture-p", "batter": "fixture-b"}
+        payload = {"result": {"textRelayData": {"gameId": self.schedule.source_game_id, "inn": 1, "textRelays": [
+            {"inn": 1, "homeOrAway": "1", "textOptions": [{"seqno": 9, "text": "late", "currentGameState": state}]},
+            {"inn": 1, "homeOrAway": "0", "textOptions": [{"seqno": 2, "text": "early", "currentGameState": state}]},
+        ]}}}
+
+        self.assertEqual([row.source_event_id for row in normalize_relay(payload, self.schedule)], ["1-top-2", "1-bottom-9"])
+
+    def test_relay_terminal_outcomes_use_only_narrow_official_tokens(self):
+        state = {"out": "1", "base1": "0", "base2": "0", "base3": "0", "pitcher": "fixture-p", "batter": "fixture-b"}
+        texts = ["좌중간 2루타", "우중간 3루타", "좌월 홈런", "볼넷", "몸에 맞는 볼", "유격수 병살타", "ambiguous contact"]
+        payload = {"result": {"textRelayData": {"gameId": self.schedule.source_game_id, "inn": 1, "textRelays": [
+            {"inn": 1, "homeOrAway": "0", "textOptions": [
+                {"seqno": index, "type": 13, "text": text, "currentGameState": state}
+            ]}
+            for index, text in enumerate(texts, 1)
+        ]}}}
+
+        rows = normalize_relay(payload, self.schedule)
+
+        self.assertEqual([row.outcome for row in rows], ["double", "triple", "home_run", "walk", "hit_by_pitch", "double_play", None])
+
+    def test_relay_consolidates_batter_outcome_onto_final_block_state(self):
+        def state(*, outs, first="0", second="0", third="0", away="0"):
+            return {
+                "out": str(outs), "base1": first, "base2": second, "base3": third,
+                "awayScore": away, "homeScore": "0", "pitcher": "fixture-p", "batter": "fixture-b",
+            }
+
+        payload = {"result": {"textRelayData": {"gameId": self.schedule.source_game_id, "inn": 2, "textRelays": [
+            {"inn": 1, "homeOrAway": "0", "textOptions": [
+                {"seqno": 12, "type": 14, "text": "1루주자 2루에서 포스아웃", "currentGameState": state(outs=2)},
+                {"seqno": 11, "type": 13, "text": "타자 유격수 병살타", "currentGameState": state(outs=1, first="1")},
+            ]},
+            {"inn": 2, "homeOrAway": "0", "textOptions": [
+                {"seqno": 23, "type": 7, "text": "비디오 판독 결과 아웃", "currentGameState": state(outs=3, away="1")},
+                {"seqno": 22, "type": 14, "text": "2루주자 홈에서 아웃", "currentGameState": state(outs=3, away="1")},
+                {"seqno": 21, "type": 13, "text": "타자 볼넷", "currentGameState": state(outs=2, first="1", third="1", away="1")},
+            ]},
+        ]}}}
+
+        terminals = [row for row in normalize_relay(payload, self.schedule) if row.outcome is not None]
+
+        self.assertEqual(
+            [(row.outcome, row.outs, row.bases, row.away_score, row.source_event_id) for row in terminals],
+            [
+                ("double_play", 2, (False, False, False), 0, "1-top-12"),
+                ("walk", 3, (False, False, False), 1, "2-top-23"),
+            ],
+        )
+
+    def test_relay_rejects_multiple_batter_outcomes_in_one_pa_block(self):
+        state = {"out": "1", "base1": "0", "base2": "0", "base3": "0", "pitcher": "fixture-p", "batter": "fixture-b"}
+        payload = {"result": {"textRelayData": {"gameId": self.schedule.source_game_id, "inn": 1, "textRelays": [{
+            "inn": 1, "homeOrAway": "0", "textOptions": [
+                {"seqno": 1, "type": 13, "text": "유격수 땅볼 아웃", "currentGameState": state},
+                {"seqno": 2, "type": 23, "text": "삼진 아웃", "currentGameState": state},
+            ],
+        }]}}}
+
+        with self.assertRaisesRegex(SourceValidationError, "duplicate batter terminal"):
+            normalize_relay(payload, self.schedule)
+
+    def test_relay_suppresses_correction_terminal_when_header_batter_conflicts(self):
+        payload = {"result": {"textRelayData": {"gameId": "20240404LTHH02024", "inn": 5, "textRelays": [{
+            "inn": 5, "homeOrAway": "1", "title": "7번타자 임종찬", "textOptions": [
+                {"seqno": 273, "type": 8, "text": "7번타자 임종찬", "currentGameState": {"out": "1", "base1": "0", "base2": "0", "base3": "0", "awayScore": "0", "homeScore": "2", "pitcher": "fixture-p", "batter": "50704"}},
+                {"seqno": 274, "type": 13, "text": "최재훈 : 중견수 앞 1루타", "currentGameState": {"out": "1", "base1": "1", "base2": "0", "base3": "0", "awayScore": "0", "homeScore": "2", "pitcher": "fixture-p", "batter": "78288"}},
+            ],
+        }]}}}
+
+        rows = normalize_relay(payload, self.schedule)
+
+        self.assertTrue(all(row.outcome is None for row in rows))
+
+    def test_relay_suppresses_prior_half_terminal_repeated_after_inning_header(self):
+        payload = {"result": {"textRelayData": {"gameId": "20240724WOOB02024", "inn": 5, "textRelays": [{
+            "inn": 5, "homeOrAway": "1", "title": "5회말 두산 공격", "textOptions": [
+                {"seqno": 259, "type": 0, "text": "5회말 두산 공격", "currentGameState": {"out": "0", "base1": "0", "base2": "0", "base3": "0", "awayScore": "2", "homeScore": "2", "pitcher": "fixture-p", "batter": "66209"}},
+                {"seqno": 260, "type": 13, "text": "도슨 : 우익수 플라이 아웃", "currentGameState": {"out": "3", "base1": "0", "base2": "0", "base3": "0", "awayScore": "2", "homeScore": "2", "pitcher": "fixture-p", "batter": "53327"}},
+            ],
+        }]}}}
+
+        rows = normalize_relay(payload, self.schedule)
+
+        self.assertTrue(all(row.outcome is None for row in rows))
+
+    def test_relay_consolidates_multiple_anchored_pas_and_adjacent_terminal_correction(self):
+        def state(batter, *, outs, first="0"):
+            return {
+                "out": str(outs), "base1": first, "base2": "0", "base3": "0",
+                "awayScore": "3", "homeScore": "2", "pitcher": "fixture-p", "batter": batter,
+            }
+
+        payload = {"result": {"textRelayData": {"gameId": "20240504OBLG02024", "inn": 7, "textRelays": [{
+            "inn": 7, "homeOrAway": "0", "title": "9번타자 조수행", "textOptions": [
+                {"seqno": 332, "type": 8, "text": "9번타자 조수행", "currentGameState": state("66209", outs=0)},
+                {"seqno": 338, "type": 1, "text": "3구 타격", "pitchResult": "H", "ptsPitchId": "240504_160001", "speed": "140", "stuff": "직구", "currentGameState": state("66209", outs=0)},
+                {"seqno": 339, "type": 13, "text": "조수행 : 1루수 땅볼 아웃", "currentGameState": state("66209", outs=1)},
+                {"seqno": 348, "type": 1, "text": "9구 볼", "pitchResult": "B", "ptsPitchId": "240504_160200", "speed": "130", "stuff": "체인지업", "currentGameState": state("79231", outs=1)},
+                {"seqno": 349, "type": 13, "text": "정수빈 : 볼넷", "currentGameState": state("79231", outs=1, first="1")},
+                {"seqno": 350, "type": 13, "text": "정수빈 : 볼넷", "currentGameState": state("79231", outs=1, first="1")},
+            ],
+        }]}}}
+
+        terminals = [row for row in normalize_relay(payload, self.schedule) if row.outcome is not None]
+
+        self.assertEqual(
+            [(row.source_event_id, row.batter_id, row.outcome, row.outs, row.bases) for row in terminals],
+            [
+                ("7-top-339", "66209", "out", 1, (False, False, False)),
+                ("7-top-350", "79231", "walk", 1, (True, False, False)),
+            ],
+        )
+
+    def test_nonterminal_foul_error_does_not_create_pitch_opportunity(self):
+        state = {
+            "out": "0", "base1": "0", "base2": "0", "base3": "0",
+            "awayScore": "0", "homeScore": "0", "pitcher": "fixture-p", "batter": "fixture-b",
+        }
+        payload = {"result": {"textRelayData": {"gameId": "fixture-game", "inn": 1, "textRelays": [{
+            "inn": 1, "homeOrAway": "0", "textOptions": [
+                {"seqno": 31, "type": 1, "text": "1구", "pitchResult": "타격", "ptsPitchId": "250330_140001", "speed": 140, "stuff": "직구", "currentGameState": state},
+                {"seqno": 32, "type": 44, "text": "1구 포수 파울 플라이 포구 실책", "currentGameState": state},
+                {"seqno": 33, "type": 1, "text": "2구", "pitchResult": "타격", "ptsPitchId": "250330_140010", "speed": 141, "stuff": "직구", "currentGameState": state},
+                {"seqno": 34, "type": 13, "text": "타자 유격수 땅볼 아웃", "currentGameState": {**state, "out": "1"}},
+            ],
+        }]}}}
+
+        events = normalize_relay_pitch_events(payload)
+
+        self.assertEqual([event.result for event in events], ["in_play_unresolved", "out"])
+        self.assertEqual(sum(event.result in {"single", "double", "triple", "home_run", "error", "out", "strikeout"} for event in events), 1)
 
     def test_current_relay_blank_pitch_label_is_explicitly_missing(self):
         payload = {"result": {"textRelayData": {"gameId": "fixture-game", "textRelays": [{"inn": 1, "homeOrAway": "1", "textOptions": [{
@@ -293,6 +655,18 @@ class NaverNormalizerTest(unittest.TestCase):
         }]}]}}}
         event = normalize_relay_pitch_events(payload)[0]
         self.assertIsNone(event.pitch_type)
+
+    def test_current_relay_zero_velocity_sentinel_is_explicitly_missing(self):
+        payload = {"result": {"textRelayData": {"gameId": "fixture-game", "textRelays": [{"inn": 9, "homeOrAway": "0", "textOptions": [{
+            "seqno": 1, "type": 1, "text": "1구 스트라이크", "pitchResult": "T", "ptsPitchId": "240314_155000", "speed": "0", "stuff": "직구",
+            "currentGameState": {"out": "0", "base1": "0", "base2": "0", "base3": "0", "pitcher": "fixture-p", "batter": "fixture-b"},
+        }]}]}}}
+
+        self.assertIsNone(normalize_relay_pitch_events(payload)[0].velocity)
+
+        payload["result"]["textRelayData"]["textRelays"][0]["textOptions"][0]["speed"] = "unknown"
+        with self.assertRaisesRegex(SourceValidationError, "pitch velocity must be numeric"):
+            normalize_relay_pitch_events(payload)
 
     def test_current_relay_missing_pitch_result_is_preserved_as_unknown(self):
         payload = {"result": {"textRelayData": {"gameId": "fixture-game", "textRelays": [{"inn": 1, "homeOrAway": "1", "textOptions": [{
@@ -310,6 +684,35 @@ class NaverNormalizerTest(unittest.TestCase):
         event = normalize_relay_pitch_events(payload)[0]
         self.assertIsNone(event.event_at)
 
+    def test_current_relay_official_negative_pitch_timestamp_sentinel_is_unavailable(self):
+        payload = {"result": {"textRelayData": {"gameId": "20250330SSOB02025", "textRelays": [{"inn": 3, "homeOrAway": "1", "textOptions": [{
+            "seqno": 159, "type": 1, "text": "1구 스트라이크", "pitchResult": "T", "ptsPitchId": "-1", "speed": 145, "stuff": "직구",
+            "currentGameState": {"out": "1", "base1": "0", "base2": "0", "base3": "0", "pitcher": "fixture-p", "batter": "fixture-b"},
+        }]}]}}}
+
+        relay_event = normalize_relay(payload, self.schedule)[0]
+        pitch_event = normalize_relay_pitch_events(payload)[0]
+
+        self.assertIsNone(relay_event.event_at)
+        self.assertIsNone(pitch_event.event_at)
+
+        payload["result"]["textRelayData"]["textRelays"][0]["textOptions"][0]["ptsPitchId"] = "malformed"
+        with self.assertRaisesRegex(SourceValidationError, "pitch timestamp ID has invalid format"):
+            normalize_relay_pitch_events(payload)
+
+    def test_current_relay_inning_header_allows_blank_non_pitch_batter(self):
+        payload = {"result": {"textRelayData": {"gameId": self.schedule.source_game_id, "inn": 5, "textRelays": [{
+            "inn": 5, "homeOrAway": "1", "title": "5회말 한화 공격", "textOptions": [{
+                "seqno": 226, "type": 0, "text": "5회말 한화 공격",
+                "currentGameState": {"out": "0", "base1": "0", "base2": "0", "base3": "0", "pitcher": "68856", "batter": ""},
+            }],
+        }]}}}
+
+        row = normalize_relay(payload, self.schedule)[0]
+
+        self.assertIsNone(row.batter_id)
+        self.assertEqual(normalize_relay_pitch_events(payload), ())
+
     def test_current_relay_event_identity_is_composite_across_innings(self):
         state = {"out": "0", "base1": "0", "base2": "0", "base3": "0", "pitcher": "fixture-p", "batter": "fixture-b"}
         payload = {"result": {"textRelayData": {"gameId": "fixture-game", "textRelays": [
@@ -318,7 +721,7 @@ class NaverNormalizerTest(unittest.TestCase):
         ]}}}
         events = normalize_relay(payload, self.schedule)
         self.assertEqual(len(events), 2)
-        self.assertEqual({event.source_event_id for event in events}, {"1-top-1", "2-top-1"})
+        self.assertEqual({event.source_event_id for event in events}, {"1-bottom-1", "2-bottom-1"})
 
     def test_current_relay_retains_multi_part_events_with_same_sequence(self):
         state = {"out": "0", "base1": "0", "base2": "0", "base3": "0", "pitcher": "fixture-p", "batter": "fixture-b"}
@@ -327,7 +730,7 @@ class NaverNormalizerTest(unittest.TestCase):
             {"seqno": 498, "text": "Player change", "currentGameState": state}
         ]}]}}}
         events = normalize_relay(payload, self.schedule)
-        self.assertEqual([event.source_event_id for event in events], ["9-bottom-498", "9-bottom-498-2"])
+        self.assertEqual([event.source_event_id for event in events], ["9-top-498", "9-top-498-2"])
 
     def test_malformed_or_ambiguous_payloads_are_rejected(self):
         bad = fixture("naver_schedule.json")
@@ -569,6 +972,77 @@ class NaverHttpClientTest(unittest.TestCase):
             self.assertEqual(len(second), 0)
             self.assertEqual(len(transport.calls), 5)
             self.assertTrue(all("fixture-game-20260709-lg-hh" in call[0] for call in transport.calls[1:]))
+
+    def test_cancelled_schedule_does_not_request_postgame_endpoints(self):
+        schedule = fixture("naver_schedule.json")
+        schedule["result"]["games"][0]["gameStatusCode"] = "CANCEL"
+        responses = [FakeResponse(schedule), FakeResponse({"result": {"lineUpData": None}}), FakeResponse({"result": {"starters": []}})]
+        transport = FakeTransport(responses)
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = NaverSourceAdapter(SourceSnapshotCache(tmp), NaverHttpClient(transport=transport, max_attempts=1, rate_limit_seconds=0))
+
+            result = adapter.cache_date_result(date(2026, 7, 9))
+
+            self.assertEqual(result.snapshots_available, 3)
+            self.assertEqual(len(transport.calls), 3)
+            self.assertTrue(all(not call[0].endswith(("/record", "/relay")) for call in transport.calls))
+
+    def test_final_game_cache_fill_persists_each_relay_inning_as_its_own_envelope(self):
+        state = {"out": "0", "base1": "0", "base2": "0", "base3": "0", "pitcher": "fixture-p", "batter": "fixture-b", "awayScore": "0", "homeScore": "0"}
+
+        def relay_payload(inning, half, sequence):
+            return {"result": {"textRelayData": {
+                "gameId": "fixture-game-20260709-lg-hh",
+                "inn": 2,
+                "textRelays": [{"inn": inning, "homeOrAway": half, "title": f"{inning} inning", "textOptions": [
+                    {"seqno": sequence, "text": "Synthetic relay", "currentGameState": state},
+                ]}],
+            }}}
+
+        responses = [
+            FakeResponse(fixture("naver_schedule.json")),
+            FakeResponse(fixture("naver_lineup.json")),
+            FakeResponse({"result": {"starters": []}}),
+            FakeResponse(fixture("naver_record.json")),
+            FakeResponse(relay_payload(2, "1", 20)),
+            FakeResponse(relay_payload(1, "0", 10)),
+            FakeResponse(relay_payload(2, "1", 20)),
+        ]
+        transport = FakeTransport(responses)
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = SourceSnapshotCache(tmp, clock=lambda: datetime(2026, 7, 9, 22, tzinfo=KST))
+            adapter = NaverSourceAdapter(cache, NaverHttpClient(transport=transport, max_attempts=1, rate_limit_seconds=0))
+
+            first = adapter.cache_date_result(date(2026, 7, 9))
+            second = adapter.cache_date_result(date(2026, 7, 9))
+
+            self.assertEqual(first.snapshots_available, 7)
+            self.assertEqual(second.snapshots_available, 7)
+            self.assertEqual(len(transport.calls), 7)
+            for inning in (1, 2):
+                kind = f"relay-inning-{inning:02d}"
+                envelope = cache.read("naver", date(2026, 7, 9), "20260709-LG-HH", kind)
+                self.assertEqual(dict(envelope.request_params), {"inning": inning})
+                self.assertTrue(envelope.normalized_hash)
+
+    def test_relay_inning_page_mismatch_is_rejected_without_publishing_page(self):
+        state = {"out": "0", "base1": "0", "base2": "0", "base3": "0", "pitcher": "fixture-p", "batter": "fixture-b"}
+        default = {"result": {"textRelayData": {"gameId": "fixture-game-20260709-lg-hh", "inn": 1, "textRelays": [
+            {"inn": 1, "homeOrAway": "0", "textOptions": [{"seqno": 1, "text": "default", "currentGameState": state}]},
+        ]}}}
+        mismatch = copy.deepcopy(default)
+        mismatch["result"]["textRelayData"]["textRelays"][0]["inn"] = 2
+        responses = [
+            FakeResponse(fixture("naver_schedule.json")), FakeResponse(fixture("naver_lineup.json")),
+            FakeResponse({"result": {"starters": []}}), FakeResponse(fixture("naver_record.json")),
+            FakeResponse(default), FakeResponse(mismatch),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = SourceSnapshotCache(tmp, clock=lambda: datetime(2026, 7, 9, 22, tzinfo=KST))
+            adapter = NaverSourceAdapter(cache, NaverHttpClient(transport=FakeTransport(responses), max_attempts=1, rate_limit_seconds=0))
+            with self.assertRaisesRegex(SourceValidationError, "relay inning page"):
+                adapter.cache_date(date(2026, 7, 9))
+            self.assertFalse(cache.exists("naver", date(2026, 7, 9), "20260709-LG-HH", "relay-inning-01"))
 
 
 class HistoricalReconstructionTest(unittest.TestCase):

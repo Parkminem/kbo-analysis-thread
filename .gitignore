@@ -7,5 +7,5 @@ __pycache__/
 .ipynb_checkpoints/
 *.pyc
 /cache/model-v2-sources/
-/data/training/**/*.parquet
+/data/training/
 /data/shadow/inbox/

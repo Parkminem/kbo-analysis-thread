@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 import argparse
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
+import subprocess
 import sys
+
+from analysis_tools.model_v2.reference_stats import (
+    ReferenceStatsError,
+    build_reference_statistics,
+    validate_reference_statistics,
+    write_reference_statistics,
+)
 
 from analysis_tools.model_v2.sources import (
     NaverHttpClient,
@@ -16,6 +24,14 @@ from analysis_tools.model_v2.sources import (
     SourceSnapshotCache,
     SourceValidationError,
     write_inventory,
+)
+from analysis_tools.model_v2.training_data import (
+    TrainingDataError,
+    build_training_rows,
+    load_normalized_history,
+    load_normalized_source_cache,
+    read_training_dataset,
+    write_training_dataset,
 )
 
 
@@ -41,6 +57,20 @@ def build_parser() -> argparse.ArgumentParser:
     preflight.add_argument("--source-cache", type=Path, default=Path("cache/model-v2-sources"))
     preflight.add_argument("--approved-exclusions", type=Path, default=Path("data/audit-inputs/approved-exclusions.json"))
     preflight.add_argument("--output", type=Path, default=Path("/tmp/kbo-v2-source-inventory.json"))
+
+    training = commands.add_parser("build-training-data", help="build canonical immutable training rows")
+    _date_arguments(training)
+    training.add_argument("--regular-season-only", action="store_true")
+    training.add_argument("--source-cache", type=Path, required=True)
+    training.add_argument("--output-root", type=Path, required=True)
+
+    reference = commands.add_parser("build-reference-stats", help="freeze training-only reference statistics")
+    reference.add_argument("--training-root", type=Path, required=True)
+    reference.add_argument("--through-season", type=int, required=True)
+    reference.add_argument("--output", type=Path, required=True)
+
+    validate = commands.add_parser("validate-reference-stats", help="strictly validate frozen reference statistics")
+    validate.add_argument("path", type=Path)
     return parser
 
 
@@ -48,19 +78,25 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
-        start = _iso_date(args.start, "start")
-        end = _iso_date(args.end, "end")
-        _validate_range(start, end)
-        if args.command == "cache-sources":
-            return _cache_sources(args, start, end)
-        return _preflight_sources(args, start, end)
+        if args.command in {"cache-sources", "preflight-sources", "build-training-data"}:
+            start = _iso_date(args.start, "start")
+            end = _iso_date(args.end, "end")
+            _validate_range(start, end)
+            if args.command == "cache-sources":
+                return _cache_sources(args, start, end)
+            if args.command == "preflight-sources":
+                return _preflight_sources(args, start, end)
+            return _build_training_data(args, start, end)
+        if args.command == "build-reference-stats":
+            return _build_reference_stats(args)
+        return _validate_reference_stats(args)
     except SourceValidationError as error:
         print(f"error: {error}", file=sys.stderr)
         return EXIT_USAGE
     except SourceError as error:
         print(f"source error: {error}", file=sys.stderr)
         return EXIT_SOURCE_ERROR
-    except (OSError, ValueError) as error:
+    except (TrainingDataError, ReferenceStatsError, OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return EXIT_USAGE
 
@@ -85,8 +121,8 @@ def _iso_date(value: str, label: str) -> date:
 def _validate_range(start: date, end: date) -> None:
     if start > end:
         raise SourceValidationError("start date must not be after end date")
-    if (end - start).days + 1 > 366:
-        raise SourceValidationError("date range must not exceed 366 days")
+    if (end - start).days + 1 > 1000:
+        raise SourceValidationError("date range must not exceed 1000 days")
 
 
 def _cache_sources(args: argparse.Namespace, start: date, end: date) -> int:
@@ -145,6 +181,104 @@ def _preflight_sources(args: argparse.Namespace, start: date, end: date) -> int:
     }
     print(json.dumps(summary, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     return EXIT_OK if report["ready"] else EXIT_NOT_READY
+
+
+def _build_training_data(args: argparse.Namespace, start: date, end: date) -> int:
+    builder_commit = _builder_revision(require_clean=True)
+    if args.source_cache.is_file():
+        games = load_normalized_history(args.source_cache)
+        games = tuple(game for game in games if start <= game.game_date <= end)
+    else:
+        games = load_normalized_source_cache(args.source_cache, start=start, end=end, regular_season_only=args.regular_season_only)
+    dataset = build_training_rows(games, regular_season_only=args.regular_season_only)
+    publication = write_training_dataset(dataset, args.output_root, builder_commit=builder_commit)
+    print(json.dumps({
+        "builder_commit": builder_commit,
+        "manifest": str(publication.manifest_path),
+        "row_counts": dataset.row_counts,
+        "training_hash": dataset.training_hash,
+    }, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK
+
+
+def _build_reference_stats(args: argparse.Namespace) -> int:
+    if args.through_season != 2025:
+        raise ReferenceStatsError("through-season must be exactly 2025 for reference-stats-v1")
+    builder_commit = _builder_revision(require_clean=True)
+    training = read_training_dataset(
+        args.training_root,
+        expected_builder_commit=builder_commit,
+    ).select_through_season(args.through_season)
+    if training.builder_commit is None:
+        raise ReferenceStatsError("training manifest builder provenance is unavailable")
+    artifact = build_reference_statistics(
+        training,
+        builder_commit=training.builder_commit,
+        generated_at=_builder_commit_timestamp(training.builder_commit),
+    )
+    write_reference_statistics(artifact, args.output)
+    print(_reference_summary(artifact, args.output))
+    return EXIT_OK
+
+
+def _validate_reference_stats(args: argparse.Namespace) -> int:
+    artifact = validate_reference_statistics(args.path, expected_builder_commit=_builder_revision(require_clean=False))
+    print(_reference_summary(artifact, args.path))
+    return EXIT_OK
+
+
+def _reference_summary(artifact: object, path: Path) -> str:
+    return json.dumps({
+        "builder_commit": artifact.builder_commit,
+        "content_hash": artifact.content_hash,
+        "path": str(path),
+        "relief_runs_per_inning": artifact.league_relief_runs_per_inning,
+        "run_expectancy_state_count": len(artifact.run_expectancy),
+        "scoreboard_conversion_cutpoints": [artifact.scoreboard_conversion_cutpoints.lower, artifact.scoreboard_conversion_cutpoints.upper],
+        "source_hash_digest": artifact.source_hash_digest,
+        "traffic_cutpoints": [artifact.traffic_cutpoints.lower, artifact.traffic_cutpoints.upper],
+        "training_hash": artifact.training_hash,
+        "training_range": [artifact.training_first_date.isoformat(), artifact.training_last_date.isoformat()],
+        "training_row_counts": dict(artifact.row_counts),
+    }, sort_keys=True, separators=(",", ":"))
+
+
+def _builder_revision(*, require_clean: bool) -> str:
+    root = Path(__file__).resolve().parents[2]
+    implementation = [
+        "analysis_tools/model_v2/training_data.py",
+        "analysis_tools/model_v2/reference_stats.py",
+        "analysis_tools/model_v2/sources.py",
+        "analysis_tools/model_v2/cli.py",
+        "tools/model_v2.py",
+    ]
+    if require_clean:
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all", "--", *implementation],
+            cwd=root, text=True, capture_output=True, check=True,
+        ).stdout.strip()
+        if status:
+            raise ReferenceStatsError("builder implementation is dirty or uncommitted")
+    revision = subprocess.run(
+        ["git", "log", "-1", "--format=%H", "--", *implementation],
+        cwd=root, text=True, capture_output=True, check=True,
+    ).stdout.strip()
+    if len(revision) != 40:
+        raise ReferenceStatsError("cannot determine committed builder revision")
+    return revision
+
+
+def _builder_commit_timestamp(revision: str):
+    root = Path(__file__).resolve().parents[2]
+    value = subprocess.run(
+        ["git", "show", "-s", "--format=%cI", revision],
+        cwd=root, text=True, capture_output=True, check=True,
+    ).stdout.strip()
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise ReferenceStatsError("builder commit timestamp is invalid") from error
+    return parsed.astimezone(timezone(timedelta(hours=9)))
 
 
 def _require_file(path: Path, label: str) -> None:
