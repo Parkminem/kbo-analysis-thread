@@ -6,7 +6,6 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, is_dataclass
 from datetime import date, datetime, timedelta, timezone
-import fcntl
 import hashlib
 import heapq
 import json
@@ -14,9 +13,7 @@ import math
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
-import tempfile
 import time
 from types import MappingProxyType
 from typing import Any
@@ -35,6 +32,17 @@ from analysis_tools.model_v2.sources import (
     normalize_record_batter_hits,
     normalize_record_batter_totals,
 )
+from analysis_tools.model_v2.training_store import (
+    TrainingStoreError,
+    hash_descriptor as _hash_open_descriptor,
+    open_directory as _open_secure_directory,
+    open_directory_at as _open_secure_directory_at,
+    open_regular_at as _open_secure_regular_at,
+    publication_lock as _secure_publication_lock,
+    publication_read_lock as _secure_publication_read_lock,
+    read_descriptor as _read_open_descriptor,
+    verify_entry as _verify_open_entry,
+)
 
 
 KST = timezone(timedelta(hours=9))
@@ -49,6 +57,9 @@ MAX_PARQUET_FILE_BYTES = 1024 * 1024 * 1024
 MAX_PARQUET_ROW_GROUPS = 100_000
 MAX_PARQUET_CELL_BYTES = 1024 * 1024
 MAX_PARQUET_BATCH_BYTES = 64 * 1024 * 1024
+MAX_PARQUET_ROW_GROUP_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
+MAX_PARQUET_COLUMN_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
+MAX_PARQUET_COLUMN_VALUES = 5_000_000
 PARQUET_BATCH_ROWS = 1024
 CACHE_LABEL_AVAILABILITY_POLICY = "next-local-0600-after-reliable-relay-v2"
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -1291,25 +1302,61 @@ def _has_ambiguous_untimed_tail(
     relay_rows: Sequence[tuple[Mapping[str, Any], Any]],
     pitch_rows: Sequence[tuple[Mapping[str, Any], Any]],
 ) -> bool:
-    timed_innings = [
-        int(row["inning"]) for row, _ in pitch_rows
+    timed = tuple(
+        row for row, _ in pitch_rows
         if row.get("event_at") is not None and type(row.get("inning")) is int
-    ]
-    if not timed_innings:
+    )
+    if not timed:
         return True
-    latest_timed_inning = max(timed_innings)
+    latest_timed = max(timed, key=_relay_order)
+    latest_order = _relay_order(latest_timed)
+    timed_event_id = latest_timed.get("source_event_id")
+    timed_relay = next(
+        (row for row, _ in relay_rows if row.get("source_event_id") == timed_event_id), None,
+    )
+    timed_block = timed_relay.get("relay_block_id") if timed_relay is not None else None
+    corroborated = None
+    if timed_block is not None:
+        same_block = tuple(
+            row for row, _ in relay_rows if row.get("relay_block_id") == timed_block
+        )
+        if same_block:
+            corroborated = max(same_block, key=_relay_order)
     for row, _ in pitch_rows:
-        if row.get("event_at") is None and type(row.get("inning")) is int and int(row["inning"]) > latest_timed_inning:
+        if row.get("event_at") is None and _relay_order(row) > latest_order:
             return True
     for row, _ in relay_rows:
+        if row.get("event_at") is not None or _relay_order(row) <= latest_order:
+            continue
+        if timed_block is not None and row.get("relay_block_id") == timed_block:
+            continue
+        state_changed = corroborated is not None and any(
+            row.get(field) != corroborated.get(field)
+            for field in ("outs", "bases", "away_score", "home_score")
+        )
+        state_option = row.get("option_type") in {13, 14, 23, 24}
         if (
-            row.get("event_at") is None
-            and type(row.get("inning")) is int
-            and int(row["inning"]) > latest_timed_inning
-            and (row.get("outcome") is not None or row.get("option_type") in {13, 14, 23, 24})
+            row.get("outcome") is not None
+            or row.get("option_type") == 1
+            or state_changed
+            or (state_option and corroborated is None)
         ):
             return True
     return False
+
+
+def _relay_order(row: Mapping[str, Any]) -> tuple[int, int, int, int]:
+    inning = row.get("inning")
+    if type(inning) is not int:
+        return (-1, -1, -1, -1)
+    half = row.get("half")
+    half_order = {"top": 0, "bottom": 1}.get(half, -1)
+    event_id = row.get("source_event_id")
+    if type(event_id) is str:
+        match = re.fullmatch(r"\d+-(top|bottom)-(\d+)(?:-(\d+))?", event_id)
+        if match is not None:
+            return (inning, half_order, int(match.group(2)), int(match.group(3) or 0))
+    return (inning, half_order, -1, -1)
 
 
 def _re_observations(
@@ -1999,57 +2046,6 @@ def _validate_complete_game_contract(game: NormalizedHistoricalGame) -> None:
         rows = tuple(row for row in game.pitchers if row.team_id == team)
         if sum(row.starter for row in rows) != 1:
             raise TrainingDataError(f"completed game {game.game_id} lacks exact starter coverage")
-
-
-def _response_features(games: Sequence[NormalizedHistoricalGame], team_id: str, first_pitch: datetime) -> tuple[tuple[ResponseFeature, ...], tuple[ResponseFeature, ...], str, str | None, int, tuple[str, ...], tuple[str, ...], datetime | None]:
-    eligible_games = tuple(
-        game
-        for game in games
-        if game.regular_season
-        and game.completion_status == "final"
-        and game.label_available_at < first_pitch
-    )
-    opportunities = tuple(
-        event
-        for game in eligible_games
-        for event in game.pitch_events
-        if event.batting_team_id == team_id and event.result in _OPPORTUNITIES
-    )
-    missing_times = tuple(event for event in opportunities if event.event_at is None)
-    relevant = tuple(sorted(
-        (event for event in opportunities if event.event_at is not None and event.event_at < first_pitch),
-        key=lambda event: (event.event_at, event.game_id, event.source_event_id),
-    ))
-    considered = (*relevant, *missing_times)
-    event_hashes = tuple(sorted(canonical_json_hash(event.canonical_data()) for event in considered))
-    source_hashes = tuple(sorted({value for event in considered for value in event.source_hashes}))
-    source_game_ids = {event.game_id for event in considered}
-    latest_label = max((game.label_available_at for game in eligible_games if game.game_id in source_game_ids), default=None)
-    if missing_times:
-        return (), (), "unavailable", "relay_pitch_timestamp_missing", len(considered), source_hashes, event_hashes, latest_label
-    if not relevant:
-        return (), (), "unavailable", "no_prior_relay_pitch_events", 0, (), (), None
-    if any(event.pitch_type is None or event.velocity_band is None for event in relevant):
-        return (), (), "unavailable", "relay_pitch_metadata_missing", len(relevant), source_hashes, event_hashes, latest_label
-    pitch: dict[str, list[int]] = {}
-    velocity: dict[str, list[int]] = {}
-    for event in relevant:
-        hit = int(event.result in _HITS)
-        for target, label in ((pitch, event.pitch_type), (velocity, event.velocity_band)):
-            assert label is not None
-            target.setdefault(label, [0, 0])
-            target[label][0] += 1
-            target[label][1] += hit
-    return (
-        tuple(ResponseFeature(label, count, hits / count) for label, (count, hits) in sorted(pitch.items())),
-        tuple(ResponseFeature(label, count, hits / count) for label, (count, hits) in sorted(velocity.items())),
-        "available", None, len(relevant), source_hashes, event_hashes, latest_label,
-    )
-
-
-def _evidence(games: Iterable[NormalizedHistoricalGame]) -> tuple[FeatureEvidence, ...]:
-    unique = {game.game_id: game for game in games}
-    return tuple(FeatureEvidence(game.game_id, game.label_available_at, game.source_hashes) for game in sorted(unique.values(), key=lambda item: (item.label_available_at, item.game_id)))
 
 
 def validate_training_rows(rows: Iterable[TrainingRow]) -> tuple[TrainingRow, ...]:
@@ -2791,9 +2787,10 @@ def _schema_maps(
     return schemas, digests, physical
 
 
-def _write_parquet_batches(path: Path, values: Sequence[Any], schema: pa.Schema) -> int:
+def _write_parquet_descriptor(descriptor: int, values: Sequence[Any], schema: pa.Schema) -> int:
+    handle = os.fdopen(os.dup(descriptor), "wb")
     writer = pq.ParquetWriter(
-        path, schema, version=_PARQUET_WRITER["format_version"],
+        handle, schema, version=_PARQUET_WRITER["format_version"],
         compression=_PARQUET_WRITER["compression"],
         use_dictionary=_PARQUET_WRITER["use_dictionary"],
         write_statistics=_PARQUET_WRITER["write_statistics"],
@@ -2810,9 +2807,11 @@ def _write_parquet_batches(path: Path, values: Sequence[Any], schema: pa.Schema)
             )
     finally:
         writer.close()
-    with path.open("rb") as handle:
-        os.fsync(handle.fileno())
-    return pq.ParquetFile(path).num_row_groups
+        if not handle.closed:
+            handle.close()
+    os.fsync(descriptor)
+    with os.fdopen(os.dup(descriptor), "rb") as source:
+        return pq.ParquetFile(source).num_row_groups
 
 
 def _pointer_data(generation_id: str, manifest_hash: str) -> bytes:
@@ -2820,52 +2819,77 @@ def _pointer_data(generation_id: str, manifest_hash: str) -> bytes:
 
 
 def _publish_current_pointer(root: Path, generation_id: str, manifest_hash: str) -> None:
-    pointer = root / _CURRENT
-    if pointer.exists() or pointer.is_symlink():
-        _require_single_link_file(pointer, "training CURRENT")
-        existing = _read_json(pointer)
-        if pointer.read_bytes() != _pointer_data(generation_id, manifest_hash) or existing != {
-            "generation_id": generation_id, "manifest_hash": manifest_hash,
-        }:
-            raise TrainingDataError("conflicting existing training CURRENT pointer")
-        return
-    fd, temporary = tempfile.mkstemp(prefix=".CURRENT-", dir=root)
+    root_fd = None
+    descriptor = None
+    temporary = f".CURRENT-{os.getpid()}-{time.time_ns()}"
     try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(_pointer_data(generation_id, manifest_hash))
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, pointer)
-        _fsync_directory(root)
+        root_fd = _open_secure_directory(root)
+        try:
+            existing_fd = _open_secure_regular_at(root_fd, _CURRENT)
+        except FileNotFoundError:
+            existing_fd = None
+        if existing_fd is not None:
+            try:
+                existing_bytes = _read_open_descriptor(existing_fd, MAX_HISTORY_BYTES)
+                existing = _json_from_bytes(existing_bytes, "training CURRENT")
+                _verify_open_entry(root_fd, _CURRENT, existing_fd)
+            finally:
+                os.close(existing_fd)
+            if existing_bytes != _pointer_data(generation_id, manifest_hash) or existing != {
+                "generation_id": generation_id, "manifest_hash": manifest_hash,
+            }:
+                raise TrainingDataError("conflicting existing training CURRENT pointer")
+            return
+        descriptor = _open_secure_regular_at(
+            root_fd, temporary, write=True, create_exclusive=True,
+        )
+        data = _pointer_data(generation_id, manifest_hash)
+        if os.write(descriptor, data) != len(data):
+            raise TrainingDataError("training CURRENT short write")
+        os.fsync(descriptor)
+        os.close(descriptor)
+        descriptor = None
+        try:
+            os.link(
+                temporary, _CURRENT, src_dir_fd=root_fd, dst_dir_fd=root_fd,
+                follow_symlinks=False,
+            )
+        except FileExistsError:
+            existing_fd = _open_secure_regular_at(root_fd, _CURRENT)
+            try:
+                existing_bytes = _read_open_descriptor(existing_fd, MAX_HISTORY_BYTES)
+                _verify_open_entry(root_fd, _CURRENT, existing_fd)
+            finally:
+                os.close(existing_fd)
+            if existing_bytes != data:
+                raise TrainingDataError("conflicting existing training CURRENT pointer")
+        os.unlink(temporary, dir_fd=root_fd)
+        os.fsync(root_fd)
+    except TrainingStoreError as error:
+        raise TrainingDataError(str(error)) from error
     finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-
-
-def _require_single_link_file(path: Path, label: str) -> os.stat_result:
-    if path.is_symlink():
-        raise TrainingDataError(f"{label} must not be a symlink")
-    _require_regular_file(path, label)
-    info = path.stat()
-    if info.st_nlink != 1:
-        raise TrainingDataError(f"{label} hardlink count is invalid")
-    return info
+        if descriptor is not None:
+            os.close(descriptor)
+        if root_fd is not None:
+            try:
+                os.unlink(temporary, dir_fd=root_fd)
+            except FileNotFoundError:
+                pass
+            os.close(root_fd)
 
 
 def _publication_lock(root: Path):
     class _Lock:
         def __enter__(self):
-            path = root / ".publication.lock"
-            self.handle = path.open("a+b")
-            if os.fstat(self.handle.fileno()).st_nlink != 1:
-                self.handle.close()
-                raise TrainingDataError("training publication lock hardlink count is invalid")
-            fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX)
+            self.context = _secure_publication_lock(root)
+            try:
+                self.context.__enter__()
+            except TrainingStoreError as error:
+                raise TrainingDataError(str(error)) from error
             return self
 
         def __exit__(self, exc_type, exc, traceback):
-            fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
-            self.handle.close()
+            return self.context.__exit__(exc_type, exc, traceback)
     return _Lock()
 
 
@@ -2884,6 +2908,60 @@ def _reference_season_summary(dataset: TrainingDataset) -> dict[str, Any] | None
         "max_game_date": max(dates).isoformat(),
         "source_hashes": list(source_hashes),
     }
+
+
+def _validate_generation_at(
+    generation_fd: int,
+    generation_id: str,
+    filenames: Iterable[str],
+) -> tuple[str, dict[str, Any]]:
+    manifest_fd = _open_secure_regular_at(generation_fd, _MANIFEST)
+    try:
+        manifest_bytes = _read_open_descriptor(manifest_fd, MAX_HISTORY_BYTES)
+        manifest_hash = _hash_open_descriptor(manifest_fd)
+        _verify_open_entry(generation_fd, _MANIFEST, manifest_fd)
+    finally:
+        os.close(manifest_fd)
+    manifest = _json_from_bytes(manifest_bytes, "training manifest")
+    if manifest_bytes != _canonical_bytes(manifest) + b"\n":
+        raise TrainingDataError("training manifest must use canonical JSON encoding")
+    if manifest.get("generation_id") != generation_id:
+        raise TrainingDataError("training manifest generation ID mismatch")
+    file_hashes = manifest.get("file_hashes")
+    expected = set(filenames)
+    if type(file_hashes) is not dict or set(file_hashes) != expected:
+        raise TrainingDataError("training manifest file_hashes fields are invalid")
+    for filename in sorted(expected):
+        descriptor = _open_secure_regular_at(generation_fd, filename)
+        try:
+            if os.fstat(descriptor).st_size > MAX_PARQUET_FILE_BYTES:
+                raise TrainingDataError("training Parquet exceeds physical size limit")
+            if _hash_open_descriptor(descriptor) != file_hashes[filename]:
+                raise TrainingDataError(f"training file hash mismatch: {filename}")
+            _verify_open_entry(generation_fd, filename, descriptor)
+        finally:
+            os.close(descriptor)
+    return manifest_hash, manifest
+
+
+def _remove_generation_at(
+    generations_fd: int,
+    name: str,
+    filenames: Iterable[str],
+) -> None:
+    try:
+        directory_fd = _open_secure_directory_at(generations_fd, name)
+    except FileNotFoundError:
+        return
+    try:
+        for filename in (*tuple(filenames), _MANIFEST):
+            try:
+                os.unlink(filename, dir_fd=directory_fd)
+            except FileNotFoundError:
+                pass
+    finally:
+        os.close(directory_fd)
+    os.rmdir(name, dir_fd=generations_fd)
 
 
 def write_training_dataset(dataset: TrainingDataset, output_root: str | os.PathLike[str], *, builder_commit: str) -> TrainingPublication:
@@ -2916,29 +2994,42 @@ def write_training_dataset(dataset: TrainingDataset, output_root: str | os.PathL
     }).removeprefix("sha256:")
     generation_id = f"g-{generation_digest}"
     root = Path(output_root)
-    _prepare_output_directory(root)
-    generations = root / "generations"
-    if generations.exists() and generations.is_symlink():
-        raise TrainingDataError("training generations directory must not be a symlink")
-    generations.mkdir(mode=0o700, exist_ok=True)
-    _fsync_directory(root)
+    try:
+        root_fd = _open_secure_directory(root, create=True)
+        generations_fd = _open_secure_directory_at(root_fd, "generations", create=True)
+        os.fsync(generations_fd)
+        os.fsync(root_fd)
+        os.close(generations_fd)
+        os.close(root_fd)
+    except TrainingStoreError as error:
+        raise TrainingDataError(str(error)) from error
     with _publication_lock(root):
-        pointer = root / _CURRENT
-        if pointer.exists() or pointer.is_symlink():
+        try:
             current = _read_training_pointer(root)
+        except FileNotFoundError:
+            current = None
+        if current is not None:
             if current[0] != generation_id:
                 raise TrainingDataError("conflicting existing training CURRENT pointer")
-            manifest_path = _validate_generation_files(root, current[0], current[1])
-            manifest = _read_json(manifest_path)
-            return TrainingPublication(
-                manifest_path, dataset.training_hash,
-                tuple(sorted(manifest["file_hashes"].items())),
-            )
+            with _OpenedTrainingGeneration(root, lock=False) as opened:
+                return TrainingPublication(
+                    opened.manifest_path, dataset.training_hash,
+                    tuple(sorted(opened.manifest["file_hashes"].items())),
+                )
 
-        destination = generations / generation_id
-        if not destination.exists():
-            temporary = Path(tempfile.mkdtemp(prefix=".generation-", dir=generations))
+        generations_fd = None
+        temporary_fd = None
+        temporary_name = f".generation-{os.getpid()}-{time.time_ns()}"
+        filenames = {**_FAMILY_FILES, **_LEDGER_FILES}
+        try:
+            root_fd = _open_secure_directory(root)
+            generations_fd = _open_secure_directory_at(root_fd, "generations")
+            os.close(root_fd)
             try:
+                destination_fd = _open_secure_directory_at(generations_fd, generation_id)
+            except FileNotFoundError:
+                os.mkdir(temporary_name, 0o700, dir_fd=generations_fd)
+                temporary_fd = _open_secure_directory_at(generations_fd, temporary_name)
                 grouped: dict[str, Sequence[Any]] = {
                     "starter-appearance": dataset.starter_appearances,
                     "team-game-segment": dataset.team_game_segments,
@@ -2948,13 +3039,20 @@ def write_training_dataset(dataset: TrainingDataset, output_root: str | os.PathL
                     "evidence_ledger": dataset.evidence_ledger,
                     "response_evidence_ledger": dataset.response_evidence_ledger,
                 }
-                filenames = {**_FAMILY_FILES, **_LEDGER_FILES}
                 file_hashes: dict[str, str] = {}
                 row_groups: dict[str, int] = {}
                 for name, filename in filenames.items():
-                    target = temporary / filename
-                    row_groups[filename] = _write_parquet_batches(target, grouped[name], schemas[name])
-                    file_hashes[filename] = _file_hash(target)
+                    descriptor = _open_secure_regular_at(
+                        temporary_fd, filename, write=True, create_exclusive=True,
+                    )
+                    try:
+                        row_groups[filename] = _write_parquet_descriptor(
+                            descriptor, grouped[name], schemas[name],
+                        )
+                        file_hashes[filename] = _hash_open_descriptor(descriptor)
+                        _verify_open_entry(temporary_fd, filename, descriptor)
+                    finally:
+                        os.close(descriptor)
                 dates = [row.game_date for row in dataset.all_rows]
                 source_hashes = tuple(sorted({
                     value for item in dataset.source_hash_ledger for value in item.source_hashes
@@ -2990,33 +3088,67 @@ def write_training_dataset(dataset: TrainingDataset, output_root: str | os.PathL
                     "unavailable_counts": _training_unavailable_counts(dataset),
                     "label_availability_quality_counts": dict(sorted(label_quality.items())),
                 }
-                manifest_path = temporary / _MANIFEST
-                manifest_path.write_bytes(_canonical_bytes(manifest) + b"\n")
-                with manifest_path.open("rb") as handle:
-                    os.fsync(handle.fileno())
-                _fsync_directory(temporary)
+                manifest_descriptor = _open_secure_regular_at(
+                    temporary_fd, _MANIFEST, write=True, create_exclusive=True,
+                )
                 try:
-                    os.rename(temporary, destination)
+                    manifest_bytes = _canonical_bytes(manifest) + b"\n"
+                    if os.write(manifest_descriptor, manifest_bytes) != len(manifest_bytes):
+                        raise TrainingDataError("training manifest short write")
+                    os.fsync(manifest_descriptor)
+                finally:
+                    os.close(manifest_descriptor)
+                os.fsync(temporary_fd)
+                os.close(temporary_fd)
+                temporary_fd = None
+                try:
+                    os.rename(
+                        temporary_name, generation_id,
+                        src_dir_fd=generations_fd, dst_dir_fd=generations_fd,
+                    )
                 except FileExistsError:
-                    pass
-                _fsync_directory(generations)
+                    _remove_generation_at(generations_fd, temporary_name, filenames.values())
+                os.fsync(generations_fd)
+                destination_fd = _open_secure_directory_at(generations_fd, generation_id)
+            try:
+                manifest_hash, manifest = _validate_generation_at(
+                    destination_fd, generation_id, filenames.values(),
+                )
             finally:
-                if temporary.exists():
-                    shutil.rmtree(temporary)
-        manifest_path = destination / _MANIFEST
-        manifest_hash = _file_hash(manifest_path)
-        _validate_generation_files(root, generation_id, manifest_hash)
+                os.close(destination_fd)
+        except TrainingStoreError as error:
+            raise TrainingDataError(str(error)) from error
+        finally:
+            if temporary_fd is not None:
+                os.close(temporary_fd)
+            if generations_fd is not None:
+                try:
+                    _remove_generation_at(generations_fd, temporary_name, filenames.values())
+                except (FileNotFoundError, OSError):
+                    pass
+                os.close(generations_fd)
         _publish_current_pointer(root, generation_id, manifest_hash)
-        manifest = _read_json(manifest_path)
+        manifest_path = root / "generations" / generation_id / _MANIFEST
         return TrainingPublication(
             manifest_path, dataset.training_hash, tuple(sorted(manifest["file_hashes"].items())),
         )
 
 
 def _read_training_pointer(root: Path) -> tuple[str, str]:
-    path = root / _CURRENT
-    _require_single_link_file(path, "training CURRENT")
-    raw = _read_json(path)
+    root_fd = descriptor = None
+    try:
+        root_fd = _open_secure_directory(root)
+        descriptor = _open_secure_regular_at(root_fd, _CURRENT)
+        data = _read_open_descriptor(descriptor, MAX_HISTORY_BYTES)
+        raw = _json_from_bytes(data, "training CURRENT")
+        _verify_open_entry(root_fd, _CURRENT, descriptor)
+    except TrainingStoreError as error:
+        raise TrainingDataError(str(error)) from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if root_fd is not None:
+            os.close(root_fd)
     if type(raw) is not dict or set(raw) != {"generation_id", "manifest_hash"}:
         raise TrainingDataError("training CURRENT fields are invalid")
     generation_id = raw["generation_id"]
@@ -3025,39 +3157,106 @@ def _read_training_pointer(root: Path) -> tuple[str, str]:
         raise TrainingDataError("training CURRENT generation ID is invalid")
     if type(manifest_hash) is not str or not _SHA256.fullmatch(manifest_hash):
         raise TrainingDataError("training CURRENT manifest hash is invalid")
-    if path.read_bytes() != _pointer_data(generation_id, manifest_hash):
+    if data != _pointer_data(generation_id, manifest_hash):
         raise TrainingDataError("training CURRENT must use canonical JSON encoding")
     return generation_id, manifest_hash
 
 
-def _validate_generation_files(root: Path, generation_id: str, manifest_hash: str) -> Path:
-    generations = root / "generations"
-    if generations.is_symlink():
-        raise TrainingDataError("training generations directory must not be a symlink")
-    directory = generations / generation_id
-    if directory.is_symlink() or not directory.is_dir():
-        raise TrainingDataError("training generation directory is invalid")
-    manifest_path = directory / _MANIFEST
-    _require_single_link_file(manifest_path, "training manifest")
-    if _file_hash(manifest_path) != manifest_hash:
-        raise TrainingDataError("training manifest hash mismatch")
-    raw = _read_json(manifest_path)
-    if raw.get("generation_id") != generation_id:
-        raise TrainingDataError("training manifest generation ID mismatch")
-    file_hashes = raw.get("file_hashes")
-    expected_files = set((*_FAMILY_FILES.values(), *_LEDGER_FILES.values()))
-    if type(file_hashes) is not dict or set(file_hashes) != expected_files:
-        raise TrainingDataError("training manifest file_hashes fields are invalid")
-    for filename, digest in file_hashes.items():
-        if type(digest) is not str or not _SHA256.fullmatch(digest):
-            raise TrainingDataError("training manifest file hash is invalid")
-        target = directory / filename
-        info = _require_single_link_file(target, "training Parquet")
-        if info.st_size > MAX_PARQUET_FILE_BYTES:
-            raise TrainingDataError("training Parquet exceeds physical size limit")
-        if _file_hash(target) != digest:
-            raise TrainingDataError(f"training file hash mismatch: {filename}")
-    return manifest_path
+class _OpenedTrainingGeneration:
+    def __init__(self, root: Path, *, lock: bool = True):
+        self.root = root
+        self.descriptors: list[int] = []
+        self.files: dict[str, int] = {}
+        self.lock_context = None
+        try:
+            if lock:
+                self.lock_context = _secure_publication_read_lock(root)
+                self.lock_context.__enter__()
+            self.root_fd = self._keep(_open_secure_directory(root))
+            current_fd = self._keep(_open_secure_regular_at(self.root_fd, _CURRENT))
+            current_bytes = _read_open_descriptor(current_fd, MAX_HISTORY_BYTES)
+            current = _json_from_bytes(current_bytes, "training CURRENT")
+            if type(current) is not dict or set(current) != {"generation_id", "manifest_hash"}:
+                raise TrainingDataError("training CURRENT fields are invalid")
+            self.generation_id = current["generation_id"]
+            self.manifest_hash = current["manifest_hash"]
+            if type(self.generation_id) is not str or not re.fullmatch(r"g-[0-9a-f]{64}", self.generation_id):
+                raise TrainingDataError("training CURRENT generation ID is invalid")
+            if type(self.manifest_hash) is not str or not _SHA256.fullmatch(self.manifest_hash):
+                raise TrainingDataError("training CURRENT manifest hash is invalid")
+            if current_bytes != _pointer_data(self.generation_id, self.manifest_hash):
+                raise TrainingDataError("training CURRENT must use canonical JSON encoding")
+            _verify_open_entry(self.root_fd, _CURRENT, current_fd)
+
+            generations_fd = self._keep(_open_secure_directory_at(self.root_fd, "generations"))
+            self.generation_fd = self._keep(
+                _open_secure_directory_at(generations_fd, self.generation_id),
+            )
+            manifest_fd = self._keep(_open_secure_regular_at(self.generation_fd, _MANIFEST))
+            self.manifest_bytes = _read_open_descriptor(manifest_fd, MAX_HISTORY_BYTES)
+            if _hash_open_descriptor(manifest_fd) != self.manifest_hash:
+                raise TrainingDataError("training manifest hash mismatch")
+            _verify_open_entry(self.generation_fd, _MANIFEST, manifest_fd)
+            self.manifest = _json_from_bytes(self.manifest_bytes, "training manifest")
+            if self.manifest.get("generation_id") != self.generation_id:
+                raise TrainingDataError("training manifest generation ID mismatch")
+            file_hashes = self.manifest.get("file_hashes")
+            expected = set((*_FAMILY_FILES.values(), *_LEDGER_FILES.values()))
+            if type(file_hashes) is not dict or set(file_hashes) != expected:
+                raise TrainingDataError("training manifest file_hashes fields are invalid")
+            for filename in sorted(expected):
+                digest = file_hashes[filename]
+                if type(digest) is not str or not _SHA256.fullmatch(digest):
+                    raise TrainingDataError("training manifest file hash is invalid")
+                descriptor = self._keep(_open_secure_regular_at(self.generation_fd, filename))
+                if os.fstat(descriptor).st_size > MAX_PARQUET_FILE_BYTES:
+                    raise TrainingDataError("training Parquet exceeds physical size limit")
+                if _hash_open_descriptor(descriptor) != digest:
+                    raise TrainingDataError(f"training file hash mismatch: {filename}")
+                _verify_open_entry(self.generation_fd, filename, descriptor)
+                self.files[filename] = descriptor
+            self.manifest_path = root / "generations" / self.generation_id / _MANIFEST
+        except TrainingStoreError as error:
+            self.close()
+            raise TrainingDataError(str(error)) from error
+        except BaseException:
+            self.close()
+            raise
+
+    def _keep(self, descriptor: int) -> int:
+        self.descriptors.append(descriptor)
+        return descriptor
+
+    def verify(self) -> None:
+        for filename, descriptor in self.files.items():
+            try:
+                _verify_open_entry(self.generation_fd, filename, descriptor)
+            except TrainingStoreError as error:
+                raise TrainingDataError(str(error)) from error
+
+    def close(self) -> None:
+        for descriptor in reversed(getattr(self, "descriptors", ())):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        self.descriptors = []
+        if self.lock_context is not None:
+            self.lock_context.__exit__(None, None, None)
+            self.lock_context = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+
+
+def _json_from_bytes(data: bytes, label: str) -> Any:
+    try:
+        return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object)
+    except (UnicodeDecodeError, json.JSONDecodeError, TrainingDataError) as error:
+        raise TrainingDataError(f"invalid {label} JSON: {error}") from error
 
 
 def _bounded_batch_values(batch: pa.RecordBatch) -> list[dict[str, Any]]:
@@ -3070,28 +3269,68 @@ def _bounded_batch_values(batch: pa.RecordBatch) -> list[dict[str, Any]]:
 
 
 def _read_parquet_values(
-    path: Path,
+    descriptor: int,
     schema: pa.Schema,
     expected_rows: int,
     expected_row_groups: int,
-) -> list[dict[str, Any]]:
-    with path.open("rb") as handle:
+    *,
+    columns: Sequence[str] | None = None,
+) -> Iterable[dict[str, Any]]:
+    with os.fdopen(os.dup(descriptor), "rb") as handle:
         parquet = pq.ParquetFile(handle)
-        if parquet.num_row_groups > MAX_PARQUET_ROW_GROUPS:
-            raise TrainingDataError("training Parquet row-group count exceeds maximum")
-        if parquet.num_row_groups != expected_row_groups:
-            raise TrainingDataError("training manifest row-group count mismatch")
-        if not parquet.schema_arrow.equals(schema, check_metadata=True):
-            raise TrainingDataError("training Parquet physical schema mismatch")
-        if parquet.metadata.num_rows != expected_rows:
-            raise TrainingDataError("training Parquet row count mismatch")
-        result: list[dict[str, Any]] = []
-        for batch in parquet.iter_batches(batch_size=PARQUET_BATCH_ROWS):
+        _preflight_parquet_file(
+            parquet, schema, expected_rows, expected_row_groups,
+            file_size=os.fstat(descriptor).st_size, columns=columns,
+        )
+        count = 0
+        for batch in parquet.iter_batches(batch_size=PARQUET_BATCH_ROWS, columns=columns):
             for value in _bounded_batch_values(batch):
-                result.append(value)
-                if len(result) > expected_rows:
+                count += 1
+                if count > expected_rows:
                     raise TrainingDataError("training Parquet row count exceeds manifest")
-        return result
+                yield value
+        if count != expected_rows:
+            raise TrainingDataError("training Parquet row count mismatch")
+
+
+def _preflight_parquet_file(
+    parquet: pq.ParquetFile,
+    schema: pa.Schema,
+    expected_rows: int,
+    expected_row_groups: int,
+    *,
+    file_size: int,
+    columns: Sequence[str] | None = None,
+) -> None:
+    if parquet.num_row_groups > MAX_PARQUET_ROW_GROUPS:
+        raise TrainingDataError("training Parquet row-group count exceeds maximum")
+    if parquet.num_row_groups != expected_row_groups:
+        raise TrainingDataError("training manifest row-group count mismatch")
+    if not parquet.schema_arrow.equals(schema, check_metadata=True):
+        raise TrainingDataError("training Parquet physical schema mismatch")
+    if parquet.metadata.num_rows != expected_rows:
+        raise TrainingDataError("training Parquet row count mismatch")
+    selected = None if columns is None else set(columns)
+    for group_index in range(parquet.num_row_groups):
+        group = parquet.metadata.row_group(group_index)
+        if group.num_rows < 0 or group.num_rows > MAX_ROWS:
+            raise TrainingDataError("training Parquet row-group row count exceeds maximum")
+        if group.total_byte_size < 0 or group.total_byte_size > MAX_PARQUET_ROW_GROUP_UNCOMPRESSED_BYTES:
+            raise TrainingDataError("training Parquet row-group uncompressed size exceeds maximum")
+        for column_index in range(group.num_columns):
+            column = group.column(column_index)
+            top_level = str(column.path_in_schema).split(".", 1)[0]
+            if selected is not None and top_level not in selected:
+                continue
+            if column.num_values < 0 or column.num_values > MAX_PARQUET_COLUMN_VALUES:
+                raise TrainingDataError("training Parquet column values exceed maximum")
+            if (
+                column.total_uncompressed_size < 0
+                or column.total_uncompressed_size > MAX_PARQUET_COLUMN_UNCOMPRESSED_BYTES
+            ):
+                raise TrainingDataError("training Parquet column uncompressed size exceeds maximum")
+            if column.total_compressed_size < 0 or column.total_compressed_size > file_size:
+                raise TrainingDataError("training Parquet column compressed size is invalid")
 
 
 def read_training_dataset(
@@ -3099,11 +3338,16 @@ def read_training_dataset(
     *,
     expected_builder_commit: str | None = None,
 ) -> TrainingDataset:
-    directory = Path(root)
-    _require_directory(directory, "training root")
-    generation_id, manifest_hash = _read_training_pointer(directory)
-    manifest_path = _validate_generation_files(directory, generation_id, manifest_hash)
-    raw = _read_json(manifest_path)
+    with _OpenedTrainingGeneration(Path(root)) as opened:
+        return _read_training_dataset_opened(opened, expected_builder_commit)
+
+
+def _read_training_dataset_opened(
+    opened: _OpenedTrainingGeneration,
+    expected_builder_commit: str | None,
+) -> TrainingDataset:
+    manifest_path = opened.manifest_path
+    raw = opened.manifest
     expected_fields = {
         "schema_version", "logical_schema_version", "logical_schema_hash", "feature_schema_hash",
         "physical_schema_hash", "file_schema_hashes", "parquet_writer", "builder_commit",
@@ -3114,7 +3358,7 @@ def read_training_dataset(
     }
     if type(raw) is not dict or set(raw) != expected_fields:
         raise TrainingDataError("training manifest fields are invalid")
-    if manifest_path.read_bytes() != _canonical_bytes(raw) + b"\n":
+    if opened.manifest_bytes != _canonical_bytes(raw) + b"\n":
         raise TrainingDataError("training manifest must use canonical JSON encoding")
     writer_identity = raw["parquet_writer"]
     expected_writer_fields = {*_PARQUET_WRITER, "batch_rows"}
@@ -3166,7 +3410,6 @@ def read_training_dataset(
     }
     if raw["file_schema_hashes"] != expected_schema_hashes or raw["physical_schema_hash"] != physical_schema_hash:
         raise TrainingDataError("training manifest physical schema fingerprint mismatch")
-    generation = manifest_path.parent
     family_types = {
         "starter-appearance": StarterAppearanceRow,
         "team-game-segment": TeamGameSegmentRow,
@@ -3175,29 +3418,35 @@ def read_training_dataset(
     }
     rows: list[TrainingRow] = []
     for family, filename in _FAMILY_FILES.items():
-        values = _read_parquet_values(
-            generation / filename, schemas[family], row_counts[family], row_groups[filename],
-        )
-        for value in values:
+        for value in _read_parquet_values(
+            opened.files[filename], schemas[family], row_counts[family], row_groups[filename],
+        ):
             row = _row_from_json(_arrow_row_to_json(value))
             if type(row) is not family_types[family]:
                 raise TrainingDataError("training Parquet row family mismatch")
             rows.append(row)
-    source_values = _read_parquet_values(
-        generation / _LEDGER_FILES["source_hash_ledger"], schemas["source_hash_ledger"],
-        ledger_counts["source_hash_ledger"], row_groups[_LEDGER_FILES["source_hash_ledger"]],
+    source_filename = _LEDGER_FILES["source_hash_ledger"]
+    evidence_filename = _LEDGER_FILES["evidence_ledger"]
+    response_filename = _LEDGER_FILES["response_evidence_ledger"]
+    source_ledger = tuple(
+        SourceHashSet(value["set_hash"], tuple(value["source_hashes"]))
+        for value in _read_parquet_values(
+            opened.files[source_filename], schemas["source_hash_ledger"],
+            ledger_counts["source_hash_ledger"], row_groups[source_filename],
+        )
     )
-    evidence_values = _read_parquet_values(
-        generation / _LEDGER_FILES["evidence_ledger"], schemas["evidence_ledger"],
-        ledger_counts["evidence_ledger"], row_groups[_LEDGER_FILES["evidence_ledger"]],
+    evidence_ledger = tuple(
+        EvidenceNode(**value) for value in _read_parquet_values(
+            opened.files[evidence_filename], schemas["evidence_ledger"],
+            ledger_counts["evidence_ledger"], row_groups[evidence_filename],
+        )
     )
-    response_values = _read_parquet_values(
-        generation / _LEDGER_FILES["response_evidence_ledger"], schemas["response_evidence_ledger"],
-        ledger_counts["response_evidence_ledger"], row_groups[_LEDGER_FILES["response_evidence_ledger"]],
+    response_ledger = tuple(
+        ResponseEvidenceNode(**value) for value in _read_parquet_values(
+            opened.files[response_filename], schemas["response_evidence_ledger"],
+            ledger_counts["response_evidence_ledger"], row_groups[response_filename],
+        )
     )
-    source_ledger = tuple(SourceHashSet(value["set_hash"], tuple(value["source_hashes"])) for value in source_values)
-    evidence_ledger = tuple(EvidenceNode(**value) for value in evidence_values)
-    response_ledger = tuple(ResponseEvidenceNode(**value) for value in response_values)
     dataset = _dataset_from_rows(
         rows, source_hash_ledger=source_ledger, evidence_ledger=evidence_ledger,
         response_evidence_ledger=response_ledger,
@@ -3218,6 +3467,7 @@ def read_training_dataset(
         raise TrainingDataError("training manifest label availability quality counts do not match rows")
     if raw["reference_through_2025"] != _reference_season_summary(dataset):
         raise TrainingDataError("training manifest through-2025 summary does not match rows")
+    opened.verify()
     return TrainingDataset(
         dataset.starter_appearances, dataset.team_game_segments, dataset.reliever_appearances,
         dataset.bullpen_segments, dataset.training_hash, tuple(sorted(excluded_counts.items())),
@@ -3235,12 +3485,17 @@ def read_reference_training_dataset(
     """Scan projected reference columns without materializing feature histories."""
     if through_season != 2025:
         raise TrainingDataError("reference training projection supports through-season 2025 only")
-    directory = Path(root)
-    _require_directory(directory, "training root")
-    generation_id, manifest_hash = _read_training_pointer(directory)
-    manifest_path = _validate_generation_files(directory, generation_id, manifest_hash)
-    raw = _read_json(manifest_path)
-    if manifest_path.read_bytes() != _canonical_bytes(raw) + b"\n":
+    with _OpenedTrainingGeneration(Path(root)) as opened:
+        return _read_reference_training_dataset_opened(opened, through_season, expected_builder_commit)
+
+
+def _read_reference_training_dataset_opened(
+    opened: _OpenedTrainingGeneration,
+    through_season: int,
+    expected_builder_commit: str | None,
+) -> ReferenceTrainingDataset:
+    raw = opened.manifest
+    if opened.manifest_bytes != _canonical_bytes(raw) + b"\n":
         raise TrainingDataError("training manifest must use canonical JSON encoding")
     builder_commit = raw.get("builder_commit")
     if type(builder_commit) is not str or not _COMMIT.fullmatch(builder_commit):
@@ -3295,62 +3550,53 @@ def read_reference_training_dataset(
     source_values: set[str] = set()
     team_rows: list[ReferenceTeamStatRow] = []
     bullpen_rows: list[ReferenceBullpenStatRow] = []
-    generation = manifest_path.parent
     for family, filename in _FAMILY_FILES.items():
-        path = generation / filename
-        with path.open("rb") as handle:
-            parquet = pq.ParquetFile(handle)
-            if not parquet.schema_arrow.equals(schemas[family], check_metadata=True):
-                raise TrainingDataError("training Parquet physical schema mismatch")
-            if (
-                parquet.metadata.num_rows != full_counts[family]
-                or parquet.num_row_groups > MAX_PARQUET_ROW_GROUPS
-                or parquet.num_row_groups != row_groups[filename]
-            ):
-                raise TrainingDataError("training Parquet physical bounds mismatch")
-            for batch in parquet.iter_batches(batch_size=PARQUET_BATCH_ROWS, columns=columns):
-                for value in _bounded_batch_values(batch):
-                    game_date = value["game_date"]
-                    if game_date.year > through_season:
-                        continue
-                    if game_date.year not in (2024, 2025):
-                        raise TrainingDataError("reference projection contains a non-2024/2025 row")
-                    if value["regular_season"] is not True or value["completion_status"] != "final":
-                        raise TrainingDataError("reference projection contains a nonregular or incomplete row")
-                    label_at = _aware_kst(value["label_available_at"], "label_available_at")
-                    if label_at >= datetime(2026, 1, 1, tzinfo=KST):
-                        raise TrainingDataError("reference projection label is unavailable by cutoff")
-                    hashes = tuple(value["source_hashes"])
-                    _hashes(hashes, "reference projection source hashes")
-                    if value["feature_schema_hash"] != FEATURE_SCHEMA_HASH:
-                        raise TrainingDataError("reference projection feature schema hash mismatch")
-                    actual_counts[family] += 1
-                    dates.append(game_date)
-                    source_values.update(hashes)
-                    if family == "team-game-segment" and value["segment_id"] == "full_game":
-                        labels = _labels_from_json(TeamGameLabels, value["labels"])
-                        _validate_reference_team_labels(labels, hashes)
-                        team_rows.append(ReferenceTeamStatRow(
-                            value["game_id"], game_date, label_at, hashes,
-                            value["feature_schema_hash"], True, "final", "full_game", labels,
-                        ))
-                    elif family == "bullpen-segment":
-                        raw_labels = dict(value["labels"])
-                        raw_labels["role_mixture"] = [
-                            [item["role"], item["count"]] for item in raw_labels["role_mixture"]
-                        ]
-                        labels = _labels_from_json(BullpenLabels, raw_labels)
-                        _validate_reference_bullpen_labels(labels)
-                        bullpen_rows.append(ReferenceBullpenStatRow(
-                            value["game_id"], game_date, label_at, hashes,
-                            value["feature_schema_hash"], True, "final", labels,
-                        ))
+        for value in _read_parquet_values(
+            opened.files[filename], schemas[family], full_counts[family], row_groups[filename],
+            columns=columns,
+        ):
+            game_date = value["game_date"]
+            if game_date.year > through_season:
+                continue
+            if game_date.year not in (2024, 2025):
+                raise TrainingDataError("reference projection contains a non-2024/2025 row")
+            if value["regular_season"] is not True or value["completion_status"] != "final":
+                raise TrainingDataError("reference projection contains a nonregular or incomplete row")
+            label_at = _aware_kst(value["label_available_at"], "label_available_at")
+            if label_at >= datetime(2026, 1, 1, tzinfo=KST):
+                raise TrainingDataError("reference projection label is unavailable by cutoff")
+            hashes = tuple(value["source_hashes"])
+            _hashes(hashes, "reference projection source hashes")
+            if value["feature_schema_hash"] != FEATURE_SCHEMA_HASH:
+                raise TrainingDataError("reference projection feature schema hash mismatch")
+            actual_counts[family] += 1
+            dates.append(game_date)
+            source_values.update(hashes)
+            if family == "team-game-segment" and value["segment_id"] == "full_game":
+                labels = _labels_from_json(TeamGameLabels, value["labels"])
+                _validate_reference_team_labels(labels, hashes)
+                team_rows.append(ReferenceTeamStatRow(
+                    value["game_id"], game_date, label_at, hashes,
+                    value["feature_schema_hash"], True, "final", "full_game", labels,
+                ))
+            elif family == "bullpen-segment":
+                raw_labels = dict(value["labels"])
+                raw_labels["role_mixture"] = [
+                    [item["role"], item["count"]] for item in raw_labels["role_mixture"]
+                ]
+                labels = _labels_from_json(BullpenLabels, raw_labels)
+                _validate_reference_bullpen_labels(labels)
+                bullpen_rows.append(ReferenceBullpenStatRow(
+                    value["game_id"], game_date, label_at, hashes,
+                    value["feature_schema_hash"], True, "final", labels,
+                ))
     if {family: actual_counts[family] for family in _FAMILY_FILES} != summary_counts:
         raise TrainingDataError("training through-2025 projected row counts mismatch")
     if not dates or min(dates) != summary_first or max(dates) != summary_last:
         raise TrainingDataError("training through-2025 projected date range mismatch")
     if tuple(sorted(source_values)) != summary_sources:
         raise TrainingDataError("training through-2025 projected source hashes mismatch")
+    opened.verify()
     return ReferenceTrainingDataset(
         tuple(team_rows), tuple(bullpen_rows), summary["training_hash"],
         tuple(sorted(summary_counts.items())), summary_sources,
@@ -3680,20 +3926,6 @@ def _read_json(path: Path) -> Any:
         return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
     except (UnicodeDecodeError, json.JSONDecodeError, TrainingDataError) as error:
         raise TrainingDataError(f"invalid JSON artifact: {error}") from error
-
-
-def _prepare_output_directory(path: Path) -> None:
-    absolute = Path(os.path.abspath(os.fspath(path)))
-    for ancestor in (absolute, *absolute.parents):
-        if ancestor.is_symlink() and (ancestor == absolute or os.access(ancestor.parent, os.W_OK)):
-            raise TrainingDataError("training output ancestry cannot contain a symlink")
-    if path.is_symlink():
-        raise TrainingDataError("training output root cannot be a symlink")
-    if path.exists() and not path.is_dir():
-        raise TrainingDataError("training output root must be a directory")
-    if path.parent.exists() and path.parent.is_symlink():
-        raise TrainingDataError("training output parent cannot be a symlink")
-    path.mkdir(parents=True, exist_ok=True)
 
 
 def _require_regular_file(path: Path, label: str) -> None:

@@ -42,7 +42,7 @@ class ReferenceStatisticsTest(unittest.TestCase):
 
     def test_completed_2024_2025_rows_produce_frozen_cutpoints_relief_rate_and_all_states(self):
         artifact = self.reference
-        self.assertEqual(artifact.artifact_schema_version, "1.0")
+        self.assertEqual(artifact.artifact_schema_version, "1.1")
         self.assertEqual(artifact.reference_version, "reference-stats-v1")
         self.assertEqual(artifact.seasons, (2024, 2025))
         self.assertEqual((artifact.training_first_date.isoformat(), artifact.training_last_date.isoformat()), ("2024-04-01", "2025-05-17"))
@@ -78,6 +78,8 @@ class ReferenceStatisticsTest(unittest.TestCase):
             builder_tree_hash="2" * 40,
             builder_blob_hashes=(("analysis_tools/model_v2/reference_stats.py", "3" * 40),),
             generated_at=generated_at,
+            generation_time_source="explicit-cli",
+            generation_time_value="2026-07-15T09:30:00+09:00",
         )
         first = build_reference_statistics(self.training, **kwargs)
         second = build_reference_statistics(self.training, **kwargs)
@@ -86,6 +88,59 @@ class ReferenceStatisticsTest(unittest.TestCase):
         self.assertEqual(first.generated_at, generated_at)
         self.assertEqual(first.builder_committed_at, committed_at)
         self.assertNotEqual(first.generated_at, first.builder_committed_at)
+        self.assertEqual(first.generation_time_source, "explicit-cli")
+        self.assertEqual(first.generation_time_value, "2026-07-15T09:30:00+09:00")
+
+    def test_default_generation_time_is_self_describing_and_deterministic(self):
+        committed_at = datetime(2026, 7, 14, 12, 0, tzinfo=KST)
+        artifact = build_reference_statistics(
+            self.training, builder_commit="1" * 40, generated_at=committed_at,
+            builder_committed_at=committed_at, generation_time_source="builder-commit-default",
+            generation_time_value=committed_at.isoformat(),
+        )
+        self.assertEqual(artifact.generated_at, committed_at)
+        self.assertEqual(artifact.generation_time_source, "builder-commit-default")
+        self.assertEqual(artifact.generation_time_value, committed_at.isoformat())
+
+    def test_deep_recomputation_preserves_nondefault_builder_identity(self):
+        artifact = build_reference_statistics(
+            self.training,
+            builder_commit="4" * 40,
+            generated_at=datetime(2026, 7, 15, 9, 30, tzinfo=KST),
+            builder_committed_at=datetime(2026, 7, 14, 12, 0, tzinfo=KST),
+            builder_tree_hash="5" * 40,
+            builder_blob_hashes=(("analysis_tools/model_v2/reference_stats.py", "6" * 40),),
+            generation_time_source="explicit-cli",
+            generation_time_value="2026-07-15T09:30:00+09:00",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reference.json"
+            write_reference_statistics(artifact, path)
+            self.assertEqual(
+                validate_reference_statistics(path, training=self.training), artifact,
+            )
+
+    def test_generation_time_provenance_is_required_and_tamper_evident(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reference.json"
+            artifact = build_reference_statistics(
+                self.training, builder_commit="1" * 40,
+                generated_at=datetime(2026, 7, 15, 9, 30, tzinfo=KST),
+                generation_time_source="explicit-cli",
+                generation_time_value="2026-07-15T09:30:00+09:00",
+            )
+            write_reference_statistics(artifact, path)
+            for label, mutate in (
+                ("missing", lambda raw: raw.pop("generation_time_source")),
+                ("source", lambda raw: raw.__setitem__("generation_time_source", "wall-clock")),
+                ("value", lambda raw: raw.__setitem__("generation_time_value", "2026-07-15T09:31:00+09:00")),
+            ):
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                mutate(raw)
+                path.write_text(json.dumps(raw), encoding="utf-8")
+                with self.subTest(label=label), self.assertRaises(ReferenceStatsError):
+                    validate_reference_statistics(path)
+                write_reference_statistics(artifact, path, replace_existing=True)
 
     def test_reference_build_cli_requires_explicit_replace_option_for_refresh(self):
         args = build_parser().parse_args([
@@ -155,7 +210,7 @@ class ReferenceStatisticsTest(unittest.TestCase):
             self.assertEqual(validated.content_hash, self.reference.content_hash)
 
             text = path.read_text(encoding="utf-8")
-            duplicate = text.replace('"artifact_schema_version":"1.0"', '"artifact_schema_version":"1.0","artifact_schema_version":"1.0"', 1)
+            duplicate = text.replace('"artifact_schema_version":"1.1"', '"artifact_schema_version":"1.1","artifact_schema_version":"1.1"', 1)
             path.write_text(duplicate, encoding="utf-8")
             with self.assertRaisesRegex(ReferenceStatsError, "duplicate"):
                 validate_reference_statistics(path)

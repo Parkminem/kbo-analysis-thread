@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 from analysis_tools.model_v2.reference_stats import (
     ReferenceStatsError,
@@ -76,6 +77,11 @@ def build_parser() -> argparse.ArgumentParser:
     validate = commands.add_parser("validate-reference-stats", help="strictly validate frozen reference statistics")
     validate.add_argument("path", type=Path)
     validate.add_argument("--require-current-builder", action="store_true")
+    validate_training = commands.add_parser(
+        "validate-training-data", help="deep-validate an untrusted training publication",
+    )
+    validate_training.add_argument("path", type=Path)
+    validate_training.add_argument("--expected-builder-commit")
     return parser
 
 
@@ -94,6 +100,8 @@ def main(argv: list[str] | None = None) -> int:
             return _build_training_data(args, start, end)
         if args.command == "build-reference-stats":
             return _build_reference_stats(args)
+        if args.command == "validate-training-data":
+            return _validate_training_data(args)
         return _validate_reference_stats(args)
     except SourceValidationError as error:
         print(f"error: {error}", file=sys.stderr)
@@ -211,18 +219,26 @@ def _build_reference_stats(args: argparse.Namespace) -> int:
         raise ReferenceStatsError("through-season must be exactly 2025 for reference-stats-v1")
     builder_commit = _builder_revision(require_clean=True)
     committed_at, tree_hash, blob_hashes = _builder_identity(builder_commit)
+    _run_constrained_training_validation(
+        args.training_root, expected_builder_commit=builder_commit,
+    )
     training = read_reference_training_dataset(
         args.training_root,
         through_season=args.through_season,
         expected_builder_commit=builder_commit,
     )
+    generated_at, generation_time_source, generation_time_value = _generation_timestamp(
+        args.generated_at, committed_at,
+    )
     artifact = build_reference_statistics(
         training,
         builder_commit=training.builder_commit,
-        generated_at=_generation_timestamp(args.generated_at, committed_at),
+        generated_at=generated_at,
         builder_committed_at=committed_at,
         builder_tree_hash=tree_hash,
         builder_blob_hashes=blob_hashes,
+        generation_time_source=generation_time_source,
+        generation_time_value=generation_time_value,
     )
     write_reference_statistics(artifact, args.output, replace_existing=args.replace_existing)
     print(_reference_summary(artifact, args.output))
@@ -234,6 +250,56 @@ def _validate_reference_stats(args: argparse.Namespace) -> int:
     artifact = validate_reference_statistics(args.path, expected_builder_commit=expected)
     print(_reference_summary(artifact, args.path))
     return EXIT_OK
+
+
+def _validate_training_data(args: argparse.Namespace) -> int:
+    summary = _run_constrained_training_validation(
+        args.path, expected_builder_commit=args.expected_builder_commit,
+    )
+    print(json.dumps(summary, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK
+
+
+def _run_constrained_training_validation(
+    path: Path,
+    *,
+    expected_builder_commit: str | None,
+) -> dict[str, object]:
+    command = [sys.executable, "-m", "analysis_tools.model_v2.training_worker", "validate", str(path)]
+    if expected_builder_commit is not None:
+        command.append(expected_builder_commit)
+    process = subprocess.Popen(
+        command, cwd=Path(__file__).resolve().parents[2], text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    deadline = time.monotonic() + 300
+    while process.poll() is None:
+        if time.monotonic() >= deadline:
+            process.kill()
+            process.communicate()
+            raise TrainingDataError("constrained training validation timed out")
+        usage = subprocess.run(
+            ["/bin/ps", "-o", "rss=", "-p", str(process.pid)], text=True,
+            capture_output=True, check=False,
+        ).stdout.strip()
+        if usage and int(usage) * 1024 > 4 * 1024 * 1024 * 1024:
+            process.kill()
+            process.communicate()
+            raise TrainingDataError("constrained training validation exceeded memory limit")
+        time.sleep(0.02)
+    stdout, stderr = process.communicate()
+    if process.returncode != 0:
+        message = stderr.strip().removeprefix("error: ")
+        raise TrainingDataError(message or "constrained training validation failed")
+    if len(stdout.encode("utf-8")) > 1024 * 1024:
+        raise TrainingDataError("constrained training validation output exceeds limit")
+    try:
+        value = json.loads(stdout)
+    except json.JSONDecodeError as error:
+        raise TrainingDataError("constrained training validation returned invalid JSON") from error
+    if type(value) is not dict or set(value) != {"builder_commit", "row_counts", "training_hash"}:
+        raise TrainingDataError("constrained training validation summary is invalid")
+    return value
 
 
 def _reference_summary(artifact: object, path: Path) -> str:
@@ -256,6 +322,7 @@ def _builder_revision(*, require_clean: bool) -> str:
     root = Path(__file__).resolve().parents[2]
     builder_files = [
         "analysis_tools/model_v2/training_data.py",
+        "analysis_tools/model_v2/training_store.py",
         "analysis_tools/model_v2/reference_stats.py",
         "analysis_tools/model_v2/sources.py",
     ]
@@ -298,6 +365,7 @@ def _builder_identity(revision: str) -> tuple[datetime, str, tuple[tuple[str, st
         "analysis_tools/model_v2/reference_stats.py",
         "analysis_tools/model_v2/sources.py",
         "analysis_tools/model_v2/training_data.py",
+        "analysis_tools/model_v2/training_store.py",
     )
     tree_hash = subprocess.run(
         ["git", "show", "-s", "--format=%T", revision], cwd=root,
@@ -315,7 +383,7 @@ def _builder_identity(revision: str) -> tuple[datetime, str, tuple[tuple[str, st
     return _builder_commit_timestamp(revision), tree_hash, blobs
 
 
-def _generation_timestamp(value: str | None, fallback: datetime) -> datetime:
+def _generation_timestamp(value: str | None, fallback: datetime) -> tuple[datetime, str, str]:
     if value is not None:
         try:
             parsed = datetime.fromisoformat(value)
@@ -323,7 +391,7 @@ def _generation_timestamp(value: str | None, fallback: datetime) -> datetime:
             raise ReferenceStatsError("generated-at must be an aware ISO timestamp") from error
         if parsed.tzinfo is None:
             raise ReferenceStatsError("generated-at must be an aware ISO timestamp")
-        return parsed.astimezone(timezone(timedelta(hours=9)))
+        return parsed.astimezone(timezone(timedelta(hours=9))), "explicit-cli", value
     epoch = os.environ.get("SOURCE_DATE_EPOCH")
     if epoch is not None:
         try:
@@ -331,8 +399,8 @@ def _generation_timestamp(value: str | None, fallback: datetime) -> datetime:
             parsed = datetime.fromtimestamp(seconds, timezone.utc)
         except (ValueError, OverflowError, OSError) as error:
             raise ReferenceStatsError("SOURCE_DATE_EPOCH must be a valid Unix timestamp") from error
-        return parsed.astimezone(timezone(timedelta(hours=9)))
-    return fallback
+        return parsed.astimezone(timezone(timedelta(hours=9))), "source-date-epoch", epoch
+    return fallback, "builder-commit-default", fallback.isoformat()
 
 
 def _require_file(path: Path, label: str) -> None:

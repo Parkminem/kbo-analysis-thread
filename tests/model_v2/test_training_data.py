@@ -718,17 +718,60 @@ class TrainingPublicationTest(unittest.TestCase):
         self.assertGreater(ordinary[0], datetime(2025, 4, 1, 17, 0, tzinfo=KST))
         self.assertFalse(ordinary[0] < ordinary[0])
 
-    def test_untimestamped_later_inning_tail_is_quarantined_but_same_inning_terminal_is_ordinary(self):
-        timed_pitch = ({"inning": 8, "event_at": "2025-04-01T21:00:00+09:00"}, "sha256:" + "1" * 64)
-        same_inning_terminal = ({"inning": 8, "outcome": "out", "outs": 3, "event_at": None}, "sha256:" + "1" * 64)
-        later_inning_terminal = ({"inning": 9, "outcome": "out", "outs": 3, "event_at": None}, "sha256:" + "2" * 64)
+    def test_untimestamped_relay_tail_uses_official_order_and_final_timed_block(self):
+        source_hash = "sha256:" + "1" * 64
 
-        self.assertFalse(training_data_module._has_ambiguous_untimed_tail(
-            (same_inning_terminal,), (timed_pitch,),
-        ))
-        self.assertTrue(training_data_module._has_ambiguous_untimed_tail(
-            (same_inning_terminal, later_inning_terminal), (timed_pitch,),
-        ))
+        def row(sequence, option_type, *, block, event_at=None, outs=2, bases=(True, False, False), score=2, outcome=None):
+            return ({
+                "inning": 8, "half": "bottom", "source_event_id": f"8-bottom-{sequence}",
+                "relay_block_id": block, "option_type": option_type, "event_at": event_at,
+                "outs": outs, "bases": list(bases), "away_score": 1, "home_score": score,
+                "outcome": outcome,
+            }, source_hash)
+
+        timed = row(200, 1, block="8-bottom-pa-20", event_at="2025-04-01T21:00:00+09:00")
+        corroborated_terminal = row(
+            201, 13, block="8-bottom-pa-20", outs=3, bases=(False, False, False), outcome="out",
+        )
+        later_untimed_pitch = row(210, 1, block="8-bottom-pa-21")
+        later_runner_score = row(
+            211, 24, block="8-bottom-runner-21", outs=3, bases=(False, False, False), score=3,
+        )
+        harmless_earlier_metadata = row(190, 7, block="8-bottom-review-19")
+        correction_overlay = row(
+            202, 13, block="8-bottom-correction-20", outs=3,
+            bases=(False, False, False), outcome=None,
+        )
+        later_inning = ({
+            **later_runner_score[0], "inning": 9, "half": "top",
+            "source_event_id": "9-top-220", "relay_block_id": "9-top-pa-1",
+        }, source_hash)
+
+        cases = (
+            ("ordinary timed PA terminal", (corroborated_terminal,), (timed,), False),
+            ("same-inning untimed pitch", (corroborated_terminal,), (timed, later_untimed_pitch), True),
+            ("same-inning runner state change", (corroborated_terminal, later_runner_score), (timed,), True),
+            ("earlier metadata", (harmless_earlier_metadata, corroborated_terminal), (timed,), False),
+            ("later unchanged correction overlay", (corroborated_terminal, correction_overlay), (timed,), False),
+            ("later inning", (corroborated_terminal, later_inning), (timed,), True),
+        )
+        for label, relay, pitches, expected in cases:
+            with self.subTest(label=label):
+                self.assertEqual(
+                    training_data_module._has_ambiguous_untimed_tail((timed, *relay), pitches), expected,
+                )
+
+    def test_label_availability_rolls_to_next_local_day_and_preserves_strict_boundary(self):
+        first_pitch = datetime(2025, 4, 1, 23, 50, tzinfo=KST)
+        last_pitch = datetime(2025, 4, 2, 0, 15, tzinfo=KST)
+        available_at, policy, quality = training_data_module._label_availability(
+            first_pitch, (last_pitch,), timing_ambiguous=False,
+        )
+
+        self.assertEqual(available_at, datetime(2025, 4, 2, 6, 0, tzinfo=KST))
+        self.assertEqual(policy, training_data_module.CACHE_LABEL_AVAILABILITY_POLICY)
+        self.assertEqual(quality, "inferred_next_day_0600")
+        self.assertFalse(available_at < available_at)
 
     def test_official_batter_hits_reconcile_exact_scoring_correction_and_missing_terminal(self):
         relay_hash = "sha256:" + "a" * 64
@@ -1192,15 +1235,95 @@ class TrainingPublicationTest(unittest.TestCase):
             pointer.write_bytes(pointer_bytes)
             self.assertEqual(read_training_dataset(root).training_hash, dataset.training_hash)
 
-    def test_training_reader_rejects_oversized_arrow_batch_before_materialization(self):
+    def test_publication_lock_and_ancestor_components_reject_symlinks(self):
+        dataset = build_training_rows(load_normalized_history(FIXTURE), regular_season_only=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "training"
+            root.mkdir()
+            external = base / "external-lock"
+            external.write_bytes(b"unchanged")
+            (root / ".publication.lock").symlink_to(external)
+            with self.assertRaisesRegex(TrainingDataError, "lock.*symlink|symlink.*lock"):
+                write_training_dataset(dataset, root, builder_commit="1" * 40)
+            self.assertEqual(external.read_bytes(), b"unchanged")
+
+            real_parent = base / "real-parent"
+            real_parent.mkdir()
+            alias = base / "alias"
+            alias.symlink_to(real_parent, target_is_directory=True)
+            with self.assertRaisesRegex(TrainingDataError, "ancestr|symlink"):
+                write_training_dataset(dataset, alias / "training", builder_commit="1" * 40)
+
+    def test_reader_rejects_file_swapped_after_hash_before_decode(self):
+        dataset = build_training_rows(load_normalized_history(FIXTURE), regular_season_only=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "training"
+            publication = write_training_dataset(dataset, root, builder_commit="1" * 40)
+            target = publication.manifest_path.parent / "starter-appearance-v3.parquet"
+            replacement = target.with_name("replacement.parquet")
+            replacement.write_bytes(target.read_bytes())
+            original_hash = training_data_module._hash_open_descriptor
+            swapped = False
+
+            def swap_after_hash(descriptor):
+                nonlocal swapped
+                digest = original_hash(descriptor)
+                if not swapped and os.fstat(descriptor).st_ino == target.stat().st_ino:
+                    backup = target.with_name("original.parquet")
+                    target.replace(backup)
+                    replacement.replace(target)
+                    swapped = True
+                return digest
+
+            with patch.object(training_data_module, "_hash_open_descriptor", side_effect=swap_after_hash):
+                with self.assertRaisesRegex(TrainingDataError, "changed during secure read"):
+                    read_training_dataset(root)
+
+    def test_training_reader_preflights_footer_bounds_before_arrow_decode(self):
         dataset = build_training_rows(load_normalized_history(FIXTURE), regular_season_only=True)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "training"
             write_training_dataset(dataset, root, builder_commit="1" * 40)
+            cases = (
+                ("row-group uncompressed", "MAX_PARQUET_ROW_GROUP_UNCOMPRESSED_BYTES", 1, "row-group"),
+                ("column values", "MAX_PARQUET_COLUMN_VALUES", 0, "column.*values"),
+                ("many row groups", "MAX_PARQUET_ROW_GROUPS", 0, "row-group|file_row_groups"),
+            )
+            for label, limit, value, message in cases:
+                with self.subTest(label=label), patch.object(training_data_module, limit, value), patch.object(
+                    training_data_module.pq.ParquetFile, "iter_batches",
+                    side_effect=AssertionError("decoder must not run before footer preflight"),
+                ) as decoder:
+                    with self.assertRaisesRegex(TrainingDataError, message):
+                        read_training_dataset(root)
+                    decoder.assert_not_called()
 
-            with patch.object(training_data_module, "MAX_PARQUET_BATCH_BYTES", 1):
-                with self.assertRaisesRegex(TrainingDataError, "batch exceeds decoded size"):
-                    read_training_dataset(root)
+    def test_cli_deep_validation_is_constrained_and_rejects_corrupt_parquet(self):
+        dataset = build_training_rows(load_normalized_history(FIXTURE), regular_season_only=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "training"
+            publication = write_training_dataset(dataset, root, builder_commit="1" * 40)
+            stdout, stderr = StringIO(), StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = cli_main(["validate-training-data", str(root)])
+            self.assertEqual(code, 0)
+            self.assertIn(dataset.training_hash, stdout.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+
+            target = publication.manifest_path.parent / "starter-appearance-v3.parquet"
+            target.write_bytes(target.read_bytes()[:128])
+            stdout, stderr = StringIO(), StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = cli_main(["validate-training-data", str(root)])
+            self.assertNotEqual(code, 0)
+            self.assertIn("error:", stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_reproducible_dependencies_pin_the_exact_parquet_runtime(self):
+        requirements = (Path(__file__).parents[2] / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        self.assertIn("pyarrow==25.0.0", requirements)
+        self.assertNotIn("pyarrow", requirements)
 
     def test_same_content_concurrent_writers_share_one_committed_generation(self):
         dataset = build_training_rows(load_normalized_history(FIXTURE), regular_season_only=True)

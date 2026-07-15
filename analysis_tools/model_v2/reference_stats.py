@@ -28,7 +28,7 @@ from analysis_tools.model_v2.training_data import (
 
 
 KST = timezone(timedelta(hours=9))
-ARTIFACT_SCHEMA_VERSION = "1.0"
+ARTIFACT_SCHEMA_VERSION = "1.1"
 REFERENCE_VERSION = "reference-stats-v1"
 MAX_ARTIFACT_BYTES = 2 * 1024 * 1024
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
@@ -70,6 +70,8 @@ class ReferenceStatistics:
     artifact_schema_version: str
     reference_version: str
     generated_at: datetime
+    generation_time_source: str
+    generation_time_value: str
     builder_commit: str
     builder_committed_at: datetime
     builder_tree_hash: str
@@ -109,6 +111,8 @@ def build_reference_statistics(
     builder_committed_at: datetime | None = None,
     builder_tree_hash: str | None = None,
     builder_blob_hashes: tuple[tuple[str, str], ...] | None = None,
+    generation_time_source: str | None = None,
+    generation_time_value: str | None = None,
 ) -> ReferenceStatistics:
     if type(training) not in (TrainingDataset, ReferenceTrainingDataset):
         raise ReferenceStatsError("reference builder requires canonical or projected training data")
@@ -124,6 +128,12 @@ def build_reference_statistics(
     builder_tree_hash = builder_commit if builder_tree_hash is None else builder_tree_hash
     builder_blob_hashes = builder_blob_hashes or (("analysis_tools/model_v2/reference_stats.py", builder_commit),)
     _validate_builder_identity(builder_tree_hash, builder_blob_hashes)
+    if generation_time_source is None and generation_time_value is None:
+        generation_time_source = "builder-commit-default"
+        generation_time_value = builder_committed_at.isoformat()
+    _validate_generation_time(
+        generated_at, builder_committed_at, generation_time_source, generation_time_value,
+    )
     projected = type(training) is ReferenceTrainingDataset
     rows = (
         (*training.full_game_rows, *training.bullpen_rows)
@@ -201,6 +211,8 @@ def build_reference_statistics(
         ARTIFACT_SCHEMA_VERSION,
         REFERENCE_VERSION,
         generated_at,
+        generation_time_source,
+        generation_time_value,
         builder_commit,
         builder_committed_at,
         builder_tree_hash,
@@ -279,7 +291,16 @@ def validate_reference_statistics(
     if expected_builder_commit is not None and artifact.builder_commit != expected_builder_commit:
         raise ReferenceStatsError("reference builder commit provenance does not match expected builder commit")
     if training is not None:
-        rebuilt = build_reference_statistics(training, builder_commit=artifact.builder_commit, generated_at=artifact.generated_at)
+        rebuilt = build_reference_statistics(
+            training,
+            builder_commit=artifact.builder_commit,
+            generated_at=artifact.generated_at,
+            builder_committed_at=artifact.builder_committed_at,
+            builder_tree_hash=artifact.builder_tree_hash,
+            builder_blob_hashes=artifact.builder_blob_hashes,
+            generation_time_source=artifact.generation_time_source,
+            generation_time_value=artifact.generation_time_value,
+        )
         if rebuilt != artifact:
             raise ReferenceStatsError("reference content does not recompute from supplied training rows")
     return artifact
@@ -336,6 +357,8 @@ def _artifact_from_json(raw: Any) -> ReferenceStatistics:
         _text(raw["artifact_schema_version"], "artifact_schema_version"),
         _text(raw["reference_version"], "reference_version"),
         _timestamp(raw["generated_at"], "generated_at"),
+        _text(raw["generation_time_source"], "generation_time_source"),
+        _text(raw["generation_time_value"], "generation_time_value"),
         _text(raw["builder_commit"], "builder_commit"),
         _timestamp(raw["builder_committed_at"], "builder_committed_at"),
         _text(raw["builder_tree_hash"], "builder_tree_hash"),
@@ -364,6 +387,10 @@ def _validate_artifact(artifact: ReferenceStatistics) -> None:
         raise ReferenceStatsError("reference artifact schema/version mismatch")
     _kst(artifact.generated_at, "generated_at")
     _kst(artifact.builder_committed_at, "builder_committed_at")
+    _validate_generation_time(
+        artifact.generated_at, artifact.builder_committed_at,
+        artifact.generation_time_source, artifact.generation_time_value,
+    )
     if not _COMMIT.fullmatch(artifact.builder_commit):
         raise ReferenceStatsError("builder commit is invalid")
     _validate_builder_identity(artifact.builder_tree_hash, artifact.builder_blob_hashes)
@@ -386,6 +413,32 @@ def _validate_artifact(artifact: ReferenceStatistics) -> None:
     expected_content = canonical_json_hash(_without_content_hash(artifact))
     if artifact.content_hash != expected_content:
         raise ReferenceStatsError("reference content hash mismatch")
+
+
+def _validate_generation_time(
+    generated_at: datetime,
+    builder_committed_at: datetime,
+    source: str,
+    value: str,
+) -> None:
+    if source not in {"explicit-cli", "source-date-epoch", "builder-commit-default"}:
+        raise ReferenceStatsError("generation time source is invalid")
+    if type(value) is not str or not value or len(value) > 128:
+        raise ReferenceStatsError("generation time value is invalid")
+    try:
+        if source == "source-date-epoch":
+            expected = datetime.fromtimestamp(int(value), timezone.utc).astimezone(KST)
+        else:
+            expected = datetime.fromisoformat(value)
+            if expected.tzinfo is None:
+                raise ValueError
+            expected = expected.astimezone(KST)
+    except (ValueError, OverflowError, OSError) as error:
+        raise ReferenceStatsError("generation time value is invalid") from error
+    if expected != generated_at:
+        raise ReferenceStatsError("generation time provenance does not reproduce generated_at")
+    if source == "builder-commit-default" and expected != builder_committed_at:
+        raise ReferenceStatsError("default generation time must equal builder commit time")
 
 
 def _builder_blob_hashes(value: Any) -> tuple[tuple[str, str], ...]:
