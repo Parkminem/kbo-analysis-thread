@@ -7,10 +7,12 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
 import analysis_tools.model_v2.training_data as training_data_module
+import analysis_tools.model_v2.training_store as training_store_module
 from analysis_tools.model_v2.cli import main as cli_main
 from analysis_tools.model_v2.training_data import (
     FEATURE_SCHEMA_HASH,
@@ -1235,7 +1237,7 @@ class TrainingPublicationTest(unittest.TestCase):
             pointer.write_bytes(pointer_bytes)
             self.assertEqual(read_training_dataset(root).training_hash, dataset.training_hash)
 
-    def test_publication_lock_and_ancestor_components_reject_symlinks(self):
+    def test_obsolete_lock_symlink_is_removed_and_ancestor_components_reject_symlinks(self):
         dataset = build_training_rows(load_normalized_history(FIXTURE), regular_season_only=True)
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -1244,9 +1246,9 @@ class TrainingPublicationTest(unittest.TestCase):
             external = base / "external-lock"
             external.write_bytes(b"unchanged")
             (root / ".publication.lock").symlink_to(external)
-            with self.assertRaisesRegex(TrainingDataError, "lock.*symlink|symlink.*lock"):
-                write_training_dataset(dataset, root, builder_commit="1" * 40)
+            write_training_dataset(dataset, root, builder_commit="1" * 40)
             self.assertEqual(external.read_bytes(), b"unchanged")
+            self.assertFalse((root / ".publication.lock").exists())
 
             real_parent = base / "real-parent"
             real_parent.mkdir()
@@ -1254,6 +1256,109 @@ class TrainingPublicationTest(unittest.TestCase):
             alias.symlink_to(real_parent, target_is_directory=True)
             with self.assertRaisesRegex(TrainingDataError, "ancestr|symlink"):
                 write_training_dataset(dataset, alias / "training", builder_commit="1" * 40)
+
+    def test_recreating_obsolete_lock_file_cannot_split_directory_lock_authority(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "training"
+            root.mkdir()
+            lock_path = root / ".publication.lock"
+            lock_path.write_bytes(b"legacy")
+            acquired = threading.Event()
+            attempted = threading.Event()
+
+            def second_lock():
+                attempted.set()
+                with training_store_module.publication_lock(root):
+                    acquired.set()
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with training_store_module.publication_lock(root):
+                    lock_path.unlink(missing_ok=True)
+                    lock_path.write_bytes(b"replacement")
+                    future = pool.submit(second_lock)
+                    self.assertTrue(attempted.wait(1))
+                    self.assertFalse(acquired.wait(0.1))
+                future.result(timeout=1)
+                self.assertTrue(acquired.is_set())
+
+    def test_directory_lock_allows_readers_and_serializes_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "training"
+            root.mkdir()
+            second_reader = threading.Event()
+            writer_attempted = threading.Event()
+            writer_acquired = threading.Event()
+
+            def read_lock():
+                with training_store_module.publication_read_lock(root):
+                    second_reader.set()
+
+            def write_lock():
+                writer_attempted.set()
+                with training_store_module.publication_lock(root):
+                    writer_acquired.set()
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                with training_store_module.publication_read_lock(root):
+                    reader = pool.submit(read_lock)
+                    writer = pool.submit(write_lock)
+                    self.assertTrue(second_reader.wait(1))
+                    self.assertTrue(writer_attempted.wait(1))
+                    self.assertFalse(writer_acquired.wait(0.1))
+                reader.result(timeout=1)
+                writer.result(timeout=1)
+                self.assertTrue(writer_acquired.is_set())
+
+    def test_root_replacement_immediately_before_current_commit_fails_closed(self):
+        dataset = build_training_rows(load_normalized_history(FIXTURE), regular_season_only=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "training"
+
+            def replace_before(stage, handle):
+                if stage == "before":
+                    root.rename(root.with_name("displaced-before"))
+                    root.mkdir()
+
+            with patch.object(
+                training_data_module, "_publication_root_hook", side_effect=replace_before,
+                create=True,
+            ), self.assertRaisesRegex(TrainingDataError, "root.*changed"):
+                write_training_dataset(dataset, root, builder_commit="1" * 40)
+            self.assertFalse((root / "CURRENT").exists())
+
+    def test_root_replacement_after_current_write_fails_before_success_return(self):
+        dataset = build_training_rows(load_normalized_history(FIXTURE), regular_season_only=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "training"
+
+            def replace_after(stage, handle):
+                if stage == "after":
+                    root.rename(root.with_name("displaced-after"))
+                    root.mkdir()
+
+            with patch.object(
+                training_data_module, "_publication_root_hook", side_effect=replace_after,
+                create=True,
+            ), self.assertRaisesRegex(TrainingDataError, "root.*changed"):
+                write_training_dataset(dataset, root, builder_commit="1" * 40)
+            self.assertFalse((root / "CURRENT").exists())
+
+    def test_reader_root_replacement_before_return_fails_closed(self):
+        dataset = build_training_rows(load_normalized_history(FIXTURE), regular_season_only=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "training"
+            write_training_dataset(dataset, root, builder_commit="1" * 40)
+
+            def replace_reader(handle):
+                root.rename(root.with_name("displaced-reader"))
+                root.mkdir()
+
+            with patch.object(
+                training_data_module, "_reader_root_hook", side_effect=replace_reader,
+                create=True,
+            ), self.assertRaisesRegex(TrainingDataError, "root.*changed"):
+                read_training_dataset(root)
+            self.assertFalse((root / "CURRENT").exists())
 
     def test_reader_rejects_file_swapped_after_hash_before_decode(self):
         dataset = build_training_rows(load_normalized_history(FIXTURE), regular_season_only=True)

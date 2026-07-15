@@ -33,9 +33,9 @@ from analysis_tools.model_v2.sources import (
     normalize_record_batter_totals,
 )
 from analysis_tools.model_v2.training_store import (
+    RootHandle,
     TrainingStoreError,
     hash_descriptor as _hash_open_descriptor,
-    open_directory as _open_secure_directory,
     open_directory_at as _open_secure_directory_at,
     open_regular_at as _open_secure_regular_at,
     publication_lock as _secure_publication_lock,
@@ -2818,12 +2818,17 @@ def _pointer_data(generation_id: str, manifest_hash: str) -> bytes:
     return _canonical_bytes({"generation_id": generation_id, "manifest_hash": manifest_hash}) + b"\n"
 
 
-def _publish_current_pointer(root: Path, generation_id: str, manifest_hash: str) -> None:
-    root_fd = None
+def _publish_current_pointer(
+    root_handle: RootHandle,
+    generation_id: str,
+    manifest_hash: str,
+) -> None:
+    root_fd = root_handle.root_fd
     descriptor = None
     temporary = f".CURRENT-{os.getpid()}-{time.time_ns()}"
     try:
-        root_fd = _open_secure_directory(root)
+        _publication_root_hook("before", root_handle)
+        _verify_root_handle(root_handle)
         try:
             existing_fd = _open_secure_regular_at(root_fd, _CURRENT)
         except FileNotFoundError:
@@ -2839,6 +2844,8 @@ def _publish_current_pointer(root: Path, generation_id: str, manifest_hash: str)
                 "generation_id": generation_id, "manifest_hash": manifest_hash,
             }:
                 raise TrainingDataError("conflicting existing training CURRENT pointer")
+            _publication_root_hook("after", root_handle)
+            _verify_root_handle(root_handle)
             return
         descriptor = _open_secure_regular_at(
             root_fd, temporary, write=True, create_exclusive=True,
@@ -2865,31 +2872,63 @@ def _publish_current_pointer(root: Path, generation_id: str, manifest_hash: str)
                 raise TrainingDataError("conflicting existing training CURRENT pointer")
         os.unlink(temporary, dir_fd=root_fd)
         os.fsync(root_fd)
+        _publication_root_hook("after", root_handle)
+        _verify_root_handle(root_handle)
     except TrainingStoreError as error:
         raise TrainingDataError(str(error)) from error
     finally:
         if descriptor is not None:
             os.close(descriptor)
-        if root_fd is not None:
-            try:
-                os.unlink(temporary, dir_fd=root_fd)
-            except FileNotFoundError:
-                pass
-            os.close(root_fd)
+        try:
+            os.unlink(temporary, dir_fd=root_fd)
+        except FileNotFoundError:
+            pass
 
 
-def _publication_lock(root: Path):
+def _publication_root_hook(stage: str, root_handle: RootHandle) -> None:
+    """Synchronization point for deterministic replacement testing."""
+
+
+def _verify_root_handle(root_handle: RootHandle) -> None:
+    try:
+        root_handle.verify()
+    except TrainingStoreError as error:
+        raise TrainingDataError(str(error)) from error
+
+
+def _publication_lock(root: Path, *, create: bool):
     class _Lock:
         def __enter__(self):
-            self.context = _secure_publication_lock(root)
+            self.context = _secure_publication_lock(root, create=create)
             try:
-                self.context.__enter__()
+                self.handle = self.context.__enter__()
             except TrainingStoreError as error:
                 raise TrainingDataError(str(error)) from error
-            return self
+            return self.handle
 
         def __exit__(self, exc_type, exc, traceback):
-            return self.context.__exit__(exc_type, exc, traceback)
+            try:
+                return self.context.__exit__(exc_type, exc, traceback)
+            except TrainingStoreError as error:
+                raise TrainingDataError(str(error)) from error
+    return _Lock()
+
+
+def _reader_lock(root: Path):
+    class _Lock:
+        def __enter__(self):
+            self.context = _secure_publication_read_lock(root)
+            try:
+                self.handle = self.context.__enter__()
+            except TrainingStoreError as error:
+                raise TrainingDataError(str(error)) from error
+            return self.handle
+
+        def __exit__(self, exc_type, exc, traceback):
+            try:
+                return self.context.__exit__(exc_type, exc, traceback)
+            except TrainingStoreError as error:
+                raise TrainingDataError(str(error)) from error
     return _Lock()
 
 
@@ -2994,24 +3033,22 @@ def write_training_dataset(dataset: TrainingDataset, output_root: str | os.PathL
     }).removeprefix("sha256:")
     generation_id = f"g-{generation_digest}"
     root = Path(output_root)
-    try:
-        root_fd = _open_secure_directory(root, create=True)
-        generations_fd = _open_secure_directory_at(root_fd, "generations", create=True)
+    with _publication_lock(root, create=True) as root_handle:
+        _verify_root_handle(root_handle)
+        generations_fd = _open_secure_directory_at(
+            root_handle.root_fd, "generations", create=True,
+        )
         os.fsync(generations_fd)
-        os.fsync(root_fd)
         os.close(generations_fd)
-        os.close(root_fd)
-    except TrainingStoreError as error:
-        raise TrainingDataError(str(error)) from error
-    with _publication_lock(root):
         try:
-            current = _read_training_pointer(root)
+            current = _read_training_pointer(root_handle)
         except FileNotFoundError:
             current = None
         if current is not None:
             if current[0] != generation_id:
                 raise TrainingDataError("conflicting existing training CURRENT pointer")
-            with _OpenedTrainingGeneration(root, lock=False) as opened:
+            with _OpenedTrainingGeneration(root_handle, root) as opened:
+                _verify_root_handle(root_handle)
                 return TrainingPublication(
                     opened.manifest_path, dataset.training_hash,
                     tuple(sorted(opened.manifest["file_hashes"].items())),
@@ -3022,9 +3059,7 @@ def write_training_dataset(dataset: TrainingDataset, output_root: str | os.PathL
         temporary_name = f".generation-{os.getpid()}-{time.time_ns()}"
         filenames = {**_FAMILY_FILES, **_LEDGER_FILES}
         try:
-            root_fd = _open_secure_directory(root)
-            generations_fd = _open_secure_directory_at(root_fd, "generations")
-            os.close(root_fd)
+            generations_fd = _open_secure_directory_at(root_handle.root_fd, "generations")
             try:
                 destination_fd = _open_secure_directory_at(generations_fd, generation_id)
             except FileNotFoundError:
@@ -3127,28 +3162,28 @@ def write_training_dataset(dataset: TrainingDataset, output_root: str | os.PathL
                 except (FileNotFoundError, OSError):
                     pass
                 os.close(generations_fd)
-        _publish_current_pointer(root, generation_id, manifest_hash)
+        _publish_current_pointer(root_handle, generation_id, manifest_hash)
+        _verify_root_handle(root_handle)
         manifest_path = root / "generations" / generation_id / _MANIFEST
         return TrainingPublication(
             manifest_path, dataset.training_hash, tuple(sorted(manifest["file_hashes"].items())),
         )
 
 
-def _read_training_pointer(root: Path) -> tuple[str, str]:
-    root_fd = descriptor = None
+def _read_training_pointer(root_handle: RootHandle) -> tuple[str, str]:
+    descriptor = None
     try:
-        root_fd = _open_secure_directory(root)
-        descriptor = _open_secure_regular_at(root_fd, _CURRENT)
+        _verify_root_handle(root_handle)
+        descriptor = _open_secure_regular_at(root_handle.root_fd, _CURRENT)
         data = _read_open_descriptor(descriptor, MAX_HISTORY_BYTES)
         raw = _json_from_bytes(data, "training CURRENT")
-        _verify_open_entry(root_fd, _CURRENT, descriptor)
+        _verify_open_entry(root_handle.root_fd, _CURRENT, descriptor)
+        _verify_root_handle(root_handle)
     except TrainingStoreError as error:
         raise TrainingDataError(str(error)) from error
     finally:
         if descriptor is not None:
             os.close(descriptor)
-        if root_fd is not None:
-            os.close(root_fd)
     if type(raw) is not dict or set(raw) != {"generation_id", "manifest_hash"}:
         raise TrainingDataError("training CURRENT fields are invalid")
     generation_id = raw["generation_id"]
@@ -3163,16 +3198,14 @@ def _read_training_pointer(root: Path) -> tuple[str, str]:
 
 
 class _OpenedTrainingGeneration:
-    def __init__(self, root: Path, *, lock: bool = True):
-        self.root = root
+    def __init__(self, root_handle: RootHandle, display_root: Path):
+        self.root_handle = root_handle
+        self.root = display_root
         self.descriptors: list[int] = []
         self.files: dict[str, int] = {}
-        self.lock_context = None
         try:
-            if lock:
-                self.lock_context = _secure_publication_read_lock(root)
-                self.lock_context.__enter__()
-            self.root_fd = self._keep(_open_secure_directory(root))
+            _verify_root_handle(root_handle)
+            self.root_fd = root_handle.root_fd
             current_fd = self._keep(_open_secure_regular_at(self.root_fd, _CURRENT))
             current_bytes = _read_open_descriptor(current_fd, MAX_HISTORY_BYTES)
             current = _json_from_bytes(current_bytes, "training CURRENT")
@@ -3215,7 +3248,8 @@ class _OpenedTrainingGeneration:
                     raise TrainingDataError(f"training file hash mismatch: {filename}")
                 _verify_open_entry(self.generation_fd, filename, descriptor)
                 self.files[filename] = descriptor
-            self.manifest_path = root / "generations" / self.generation_id / _MANIFEST
+            _verify_root_handle(root_handle)
+            self.manifest_path = display_root / "generations" / self.generation_id / _MANIFEST
         except TrainingStoreError as error:
             self.close()
             raise TrainingDataError(str(error)) from error
@@ -3233,6 +3267,7 @@ class _OpenedTrainingGeneration:
                 _verify_open_entry(self.generation_fd, filename, descriptor)
             except TrainingStoreError as error:
                 raise TrainingDataError(str(error)) from error
+        _verify_root_handle(self.root_handle)
 
     def close(self) -> None:
         for descriptor in reversed(getattr(self, "descriptors", ())):
@@ -3241,9 +3276,6 @@ class _OpenedTrainingGeneration:
             except OSError:
                 pass
         self.descriptors = []
-        if self.lock_context is not None:
-            self.lock_context.__exit__(None, None, None)
-            self.lock_context = None
 
     def __enter__(self):
         return self
@@ -3338,8 +3370,10 @@ def read_training_dataset(
     *,
     expected_builder_commit: str | None = None,
 ) -> TrainingDataset:
-    with _OpenedTrainingGeneration(Path(root)) as opened:
-        return _read_training_dataset_opened(opened, expected_builder_commit)
+    path = Path(root)
+    with _reader_lock(path) as root_handle:
+        with _OpenedTrainingGeneration(root_handle, path) as opened:
+            return _read_training_dataset_opened(opened, expected_builder_commit)
 
 
 def _read_training_dataset_opened(
@@ -3467,6 +3501,7 @@ def _read_training_dataset_opened(
         raise TrainingDataError("training manifest label availability quality counts do not match rows")
     if raw["reference_through_2025"] != _reference_season_summary(dataset):
         raise TrainingDataError("training manifest through-2025 summary does not match rows")
+    _reader_root_hook(opened.root_handle)
     opened.verify()
     return TrainingDataset(
         dataset.starter_appearances, dataset.team_game_segments, dataset.reliever_appearances,
@@ -3485,8 +3520,12 @@ def read_reference_training_dataset(
     """Scan projected reference columns without materializing feature histories."""
     if through_season != 2025:
         raise TrainingDataError("reference training projection supports through-season 2025 only")
-    with _OpenedTrainingGeneration(Path(root)) as opened:
-        return _read_reference_training_dataset_opened(opened, through_season, expected_builder_commit)
+    path = Path(root)
+    with _reader_lock(path) as root_handle:
+        with _OpenedTrainingGeneration(root_handle, path) as opened:
+            return _read_reference_training_dataset_opened(
+                opened, through_season, expected_builder_commit,
+            )
 
 
 def _read_reference_training_dataset_opened(
@@ -3596,12 +3635,17 @@ def _read_reference_training_dataset_opened(
         raise TrainingDataError("training through-2025 projected date range mismatch")
     if tuple(sorted(source_values)) != summary_sources:
         raise TrainingDataError("training through-2025 projected source hashes mismatch")
+    _reader_root_hook(opened.root_handle)
     opened.verify()
     return ReferenceTrainingDataset(
         tuple(team_rows), tuple(bullpen_rows), summary["training_hash"],
         tuple(sorted(summary_counts.items())), summary_sources,
         summary_first, summary_last, builder_commit,
     )
+
+
+def _reader_root_hook(root_handle: RootHandle) -> None:
+    """Synchronization point for deterministic replacement testing."""
 
 
 def _validate_reference_team_labels(labels: TeamGameLabels, source_hashes: tuple[str, ...]) -> None:

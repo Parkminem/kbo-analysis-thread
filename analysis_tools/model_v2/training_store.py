@@ -20,38 +20,89 @@ _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
-def open_directory(path: str | os.PathLike[str], *, create: bool = False) -> int:
-    """Open every absolute path component without following a symlink."""
-    raw = os.path.abspath(os.fspath(path))
-    # macOS exposes these fixed system aliases even when callers use tempfile.
-    for alias, target in (("/var", "/private/var"), ("/tmp", "/private/tmp")):
-        if raw == alias or raw.startswith(alias + os.sep):
-            raw = target + raw[len(alias):]
-            break
-    absolute = Path(raw)
-    descriptor = os.open(os.path.sep, _DIRECTORY_FLAGS)
+class RootHandle:
+    """A locked root directory anchored through every no-follow parent entry."""
+
+    def __init__(
+        self,
+        path: Path,
+        descriptors: list[int],
+        links: list[tuple[int, str, int]],
+    ):
+        self.path = path
+        self._descriptors = descriptors
+        self._links = links
+        self.root_fd = descriptors[-1]
+        self.parent_fd = descriptors[-2]
+        self.root_name = links[-1][1]
+
+    def verify(self) -> None:
+        for parent_fd, name, child_fd in self._links:
+            opened = os.fstat(child_fd)
+            try:
+                current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError as error:
+                raise TrainingStoreError("training root changed during secured operation") from error
+            if (
+                not stat.S_ISDIR(current.st_mode)
+                or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
+            ):
+                raise TrainingStoreError("training root changed during secured operation")
+
+    def close(self) -> None:
+        for descriptor in reversed(self._descriptors):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        self._descriptors = []
+
+
+def open_root_handle(path: str | os.PathLike[str], *, create: bool = False) -> RootHandle:
+    absolute = _absolute_path(path)
+    if len(absolute.parts) < 2:
+        raise TrainingStoreError("training root cannot be the filesystem root")
+    descriptors = [os.open(os.path.sep, _DIRECTORY_FLAGS)]
+    links: list[tuple[int, str, int]] = []
     try:
         for component in absolute.parts[1:]:
+            parent_fd = descriptors[-1]
             try:
-                child = os.open(component, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=descriptor)
+                child = os.open(component, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=parent_fd)
             except FileNotFoundError:
                 if not create:
                     raise TrainingStoreError(f"training directory does not exist: {absolute}") from None
                 try:
-                    os.mkdir(component, 0o700, dir_fd=descriptor)
+                    os.mkdir(component, 0o700, dir_fd=parent_fd)
+                    os.fsync(parent_fd)
                 except FileExistsError:
                     pass
-                child = os.open(component, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=descriptor)
+                child = os.open(component, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=parent_fd)
             except OSError as error:
                 if error.errno in {errno.ELOOP, errno.ENOTDIR}:
                     raise TrainingStoreError("training path ancestry cannot contain a symlink") from error
                 raise
-            os.close(descriptor)
-            descriptor = child
-        return descriptor
+            if not stat.S_ISDIR(os.fstat(child).st_mode):
+                os.close(child)
+                raise TrainingStoreError("training path component is not a directory")
+            descriptors.append(child)
+            links.append((parent_fd, component, child))
+        handle = RootHandle(absolute, descriptors, links)
+        handle.verify()
+        return handle
     except BaseException:
-        os.close(descriptor)
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
         raise
+
+
+def open_directory(path: str | os.PathLike[str], *, create: bool = False) -> int:
+    """Open every absolute path component without following a symlink."""
+    handle = open_root_handle(path, create=create)
+    try:
+        return os.dup(handle.root_fd)
+    finally:
+        handle.close()
 
 
 def open_directory_at(parent_fd: int, name: str, *, create: bool = False) -> int:
@@ -59,6 +110,7 @@ def open_directory_at(parent_fd: int, name: str, *, create: bool = False) -> int
     if create:
         try:
             os.mkdir(name, 0o700, dir_fd=parent_fd)
+            os.fsync(parent_fd)
         except FileExistsError:
             pass
     try:
@@ -143,35 +195,51 @@ def read_descriptor(descriptor: int, maximum: int) -> bytes:
 
 
 @contextmanager
-def _publication_lock(root: str | os.PathLike[str], operation: int) -> Iterator[None]:
-    root_fd = open_directory(root)
-    descriptor = None
+def _publication_lock(
+    root: str | os.PathLike[str],
+    operation: int,
+    *,
+    create: bool,
+) -> Iterator[RootHandle]:
+    handle = open_root_handle(root, create=create)
     try:
-        try:
-            descriptor = open_regular_at(root_fd, ".publication.lock", write=True)
-        except FileNotFoundError:
+        fcntl.flock(handle.root_fd, operation)
+        handle.verify()
+        if operation == fcntl.LOCK_EX:
             try:
-                descriptor = open_regular_at(
-                    root_fd, ".publication.lock", write=True, create_exclusive=True,
-                )
-            except FileExistsError:
-                descriptor = open_regular_at(root_fd, ".publication.lock", write=True)
-        fcntl.flock(descriptor, operation)
-        verify_entry(root_fd, ".publication.lock", descriptor)
-        yield
+                os.unlink(".publication.lock", dir_fd=handle.root_fd)
+                os.fsync(handle.root_fd)
+            except FileNotFoundError:
+                pass
+            except IsADirectoryError as error:
+                raise TrainingStoreError(
+                    "obsolete publication lock entry must not be a directory"
+                ) from error
+        yield handle
+        handle.verify()
     finally:
-        if descriptor is not None:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-            os.close(descriptor)
-        os.close(root_fd)
+        fcntl.flock(handle.root_fd, fcntl.LOCK_UN)
+        handle.close()
 
 
-def publication_lock(root: str | os.PathLike[str]) -> Iterator[None]:
-    return _publication_lock(root, fcntl.LOCK_EX)
+def publication_lock(
+    root: str | os.PathLike[str], *, create: bool = False,
+) -> Iterator[RootHandle]:
+    return _publication_lock(root, fcntl.LOCK_EX, create=create)
 
 
-def publication_read_lock(root: str | os.PathLike[str]) -> Iterator[None]:
-    return _publication_lock(root, fcntl.LOCK_SH)
+def publication_read_lock(root: str | os.PathLike[str]) -> Iterator[RootHandle]:
+    return _publication_lock(root, fcntl.LOCK_SH, create=False)
+
+
+def _absolute_path(path: str | os.PathLike[str]) -> Path:
+    raw = os.path.abspath(os.fspath(path))
+    # macOS exposes these fixed system aliases even when callers use tempfile.
+    for alias, target in (("/var", "/private/var"), ("/tmp", "/private/tmp")):
+        if raw == alias or raw.startswith(alias + os.sep):
+            raw = target + raw[len(alias):]
+            break
+    return Path(raw)
 
 
 def _name(value: str) -> None:
@@ -180,7 +248,7 @@ def _name(value: str) -> None:
 
 
 __all__ = [
-    "TrainingStoreError", "hash_descriptor", "open_directory", "open_directory_at",
-    "open_regular_at", "publication_lock", "publication_read_lock", "read_descriptor",
-    "verify_entry",
+    "RootHandle", "TrainingStoreError", "hash_descriptor", "open_directory",
+    "open_directory_at", "open_regular_at", "open_root_handle", "publication_lock",
+    "publication_read_lock", "read_descriptor", "verify_entry",
 ]
