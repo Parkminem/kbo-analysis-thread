@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from datetime import date, datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -30,6 +31,7 @@ from analysis_tools.model_v2.training_data import (
     build_training_rows,
     load_normalized_history,
     load_normalized_source_cache,
+    read_reference_training_dataset,
     read_training_dataset,
     write_training_dataset,
 )
@@ -68,9 +70,12 @@ def build_parser() -> argparse.ArgumentParser:
     reference.add_argument("--training-root", type=Path, required=True)
     reference.add_argument("--through-season", type=int, required=True)
     reference.add_argument("--output", type=Path, required=True)
+    reference.add_argument("--generated-at", help="aware ISO timestamp; defaults to SOURCE_DATE_EPOCH or builder commit time")
+    reference.add_argument("--replace-existing", action="store_true", help="atomically replace a conflicting validated artifact")
 
     validate = commands.add_parser("validate-reference-stats", help="strictly validate frozen reference statistics")
     validate.add_argument("path", type=Path)
+    validate.add_argument("--require-current-builder", action="store_true")
     return parser
 
 
@@ -205,24 +210,28 @@ def _build_reference_stats(args: argparse.Namespace) -> int:
     if args.through_season != 2025:
         raise ReferenceStatsError("through-season must be exactly 2025 for reference-stats-v1")
     builder_commit = _builder_revision(require_clean=True)
-    training = read_training_dataset(
+    committed_at, tree_hash, blob_hashes = _builder_identity(builder_commit)
+    training = read_reference_training_dataset(
         args.training_root,
+        through_season=args.through_season,
         expected_builder_commit=builder_commit,
-    ).select_through_season(args.through_season)
-    if training.builder_commit is None:
-        raise ReferenceStatsError("training manifest builder provenance is unavailable")
+    )
     artifact = build_reference_statistics(
         training,
         builder_commit=training.builder_commit,
-        generated_at=_builder_commit_timestamp(training.builder_commit),
+        generated_at=_generation_timestamp(args.generated_at, committed_at),
+        builder_committed_at=committed_at,
+        builder_tree_hash=tree_hash,
+        builder_blob_hashes=blob_hashes,
     )
-    write_reference_statistics(artifact, args.output)
+    write_reference_statistics(artifact, args.output, replace_existing=args.replace_existing)
     print(_reference_summary(artifact, args.output))
     return EXIT_OK
 
 
 def _validate_reference_stats(args: argparse.Namespace) -> int:
-    artifact = validate_reference_statistics(args.path, expected_builder_commit=_builder_revision(require_clean=False))
+    expected = _builder_revision(require_clean=False) if args.require_current_builder else None
+    artifact = validate_reference_statistics(args.path, expected_builder_commit=expected)
     print(_reference_summary(artifact, args.path))
     return EXIT_OK
 
@@ -245,22 +254,24 @@ def _reference_summary(artifact: object, path: Path) -> str:
 
 def _builder_revision(*, require_clean: bool) -> str:
     root = Path(__file__).resolve().parents[2]
-    implementation = [
+    builder_files = [
         "analysis_tools/model_v2/training_data.py",
         "analysis_tools/model_v2/reference_stats.py",
         "analysis_tools/model_v2/sources.py",
+    ]
+    invocation_files = [
         "analysis_tools/model_v2/cli.py",
         "tools/model_v2.py",
     ]
     if require_clean:
         status = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=all", "--", *implementation],
+            ["git", "status", "--porcelain", "--untracked-files=all", "--", *builder_files, *invocation_files],
             cwd=root, text=True, capture_output=True, check=True,
         ).stdout.strip()
         if status:
             raise ReferenceStatsError("builder implementation is dirty or uncommitted")
     revision = subprocess.run(
-        ["git", "log", "-1", "--format=%H", "--", *implementation],
+        ["git", "log", "-1", "--format=%H", "--", *builder_files],
         cwd=root, text=True, capture_output=True, check=True,
     ).stdout.strip()
     if len(revision) != 40:
@@ -279,6 +290,49 @@ def _builder_commit_timestamp(revision: str):
     except ValueError as error:
         raise ReferenceStatsError("builder commit timestamp is invalid") from error
     return parsed.astimezone(timezone(timedelta(hours=9)))
+
+
+def _builder_identity(revision: str) -> tuple[datetime, str, tuple[tuple[str, str], ...]]:
+    root = Path(__file__).resolve().parents[2]
+    paths = (
+        "analysis_tools/model_v2/reference_stats.py",
+        "analysis_tools/model_v2/sources.py",
+        "analysis_tools/model_v2/training_data.py",
+    )
+    tree_hash = subprocess.run(
+        ["git", "show", "-s", "--format=%T", revision], cwd=root,
+        text=True, capture_output=True, check=True,
+    ).stdout.strip()
+    blobs = tuple(
+        (path, subprocess.run(
+            ["git", "rev-parse", f"{revision}:{path}"], cwd=root,
+            text=True, capture_output=True, check=True,
+        ).stdout.strip())
+        for path in paths
+    )
+    if len(tree_hash) != 40 or any(len(digest) != 40 for _, digest in blobs):
+        raise ReferenceStatsError("cannot determine committed builder tree/blob identity")
+    return _builder_commit_timestamp(revision), tree_hash, blobs
+
+
+def _generation_timestamp(value: str | None, fallback: datetime) -> datetime:
+    if value is not None:
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError as error:
+            raise ReferenceStatsError("generated-at must be an aware ISO timestamp") from error
+        if parsed.tzinfo is None:
+            raise ReferenceStatsError("generated-at must be an aware ISO timestamp")
+        return parsed.astimezone(timezone(timedelta(hours=9)))
+    epoch = os.environ.get("SOURCE_DATE_EPOCH")
+    if epoch is not None:
+        try:
+            seconds = int(epoch)
+            parsed = datetime.fromtimestamp(seconds, timezone.utc)
+        except (ValueError, OverflowError, OSError) as error:
+            raise ReferenceStatsError("SOURCE_DATE_EPOCH must be a valid Unix timestamp") from error
+        return parsed.astimezone(timezone(timedelta(hours=9)))
+    return fallback
 
 
 def _require_file(path: Path, label: str) -> None:

@@ -6,14 +6,18 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, is_dataclass
 from datetime import date, datetime, timedelta, timezone
+import fcntl
 import hashlib
+import heapq
 import json
 import math
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import tempfile
+import time
 from types import MappingProxyType
 from typing import Any
 
@@ -35,12 +39,18 @@ from analysis_tools.model_v2.sources import (
 
 KST = timezone(timedelta(hours=9))
 SCHEMA_VERSION = "2.0"
+TRAINING_LOGICAL_SCHEMA_VERSION = "3.0"
 ID_MAPPING_CONTRACT = "naver-source-player-v1"
 MAX_HISTORY_BYTES = 32 * 1024 * 1024
 MAX_LINE_BYTES = 2 * 1024 * 1024
 MAX_GAMES = 10_000
 MAX_ROWS = 250_000
-CACHE_LABEL_AVAILABILITY_POLICY = "last-observed-pitch-or-first-pitch-plus-24h-v1"
+MAX_PARQUET_FILE_BYTES = 1024 * 1024 * 1024
+MAX_PARQUET_ROW_GROUPS = 100_000
+MAX_PARQUET_CELL_BYTES = 1024 * 1024
+MAX_PARQUET_BATCH_BYTES = 64 * 1024 * 1024
+PARQUET_BATCH_ROWS = 1024
+CACHE_LABEL_AVAILABILITY_POLICY = "next-local-0600-after-reliable-relay-v2"
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _GAME_ID = re.compile(r"^\d{8}-[A-Z0-9]+-[A-Z0-9]+(?:-G[12])?$")
@@ -155,6 +165,8 @@ class NormalizedHistoricalGame:
     pitchers: tuple[NormalizedPitcher, ...]
     bullpens: tuple[NormalizedBullpen, ...]
     pitch_events: tuple[NormalizedPitchEvent, ...]
+    label_availability_policy: str = "provided-label-availability-v1"
+    label_availability_quality: str = "provided"
 
     @property
     def regular_season(self) -> bool:
@@ -166,6 +178,64 @@ class FeatureEvidence:
     game_id: str
     label_available_at: datetime
     source_hashes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class EvidenceReference:
+    head: str | None
+    count: int
+
+    def __bool__(self) -> bool:
+        return self.count > 0
+
+    def __len__(self) -> int:
+        return self.count
+
+
+@dataclass(frozen=True)
+class ResponseEvidenceReference:
+    head: str | None
+    count: int
+
+    def __bool__(self) -> bool:
+        return self.count > 0
+
+    def __len__(self) -> int:
+        return self.count
+
+
+@dataclass(frozen=True)
+class SourceHashSet:
+    set_hash: str
+    source_hashes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class EvidenceNode:
+    node_hash: str
+    previous_hash: str | None
+    scope: str
+    count: int
+    game_id: str
+    label_available_at: datetime
+    source_set_hash: str
+
+
+@dataclass(frozen=True)
+class ResponseEvidenceNode:
+    node_hash: str
+    previous_hash: str | None
+    scope: str
+    count: int
+    game_id: str
+    source_event_id: str
+    label_available_at: datetime
+    event_at: datetime | None
+    event_hash: str
+    source_set_hash: str
+    pitch_type: str | None
+    velocity_band: str | None
+    result: str
 
 
 @dataclass(frozen=True)
@@ -185,7 +255,7 @@ class StarterFeatures:
     prior_home_runs: int
     prior_strikeouts: int
     prior_runs: int
-    prior_evidence: tuple[FeatureEvidence, ...]
+    prior_evidence: EvidenceReference
 
 
 @dataclass(frozen=True)
@@ -193,13 +263,12 @@ class TeamGameFeatures:
     prior_games: int
     prior_traffic: int
     prior_runs: int
-    prior_evidence: tuple[FeatureEvidence, ...]
+    prior_evidence: EvidenceReference
     pitch_responses: tuple[ResponseFeature, ...]
     velocity_responses: tuple[ResponseFeature, ...]
     pitch_response_quality: str
     pitch_response_unavailable_reason: str | None
-    pitch_response_source_hashes: tuple[str, ...]
-    pitch_response_event_hashes: tuple[str, ...]
+    pitch_response_evidence: ResponseEvidenceReference
     pitch_response_event_count: int
 
 
@@ -209,7 +278,7 @@ class RelieverFeatures:
     prior_outs: int
     prior_runs: int
     prior_inherited_runners: int
-    prior_evidence: tuple[FeatureEvidence, ...]
+    prior_evidence: EvidenceReference
 
 
 @dataclass(frozen=True)
@@ -217,7 +286,7 @@ class BullpenFeatures:
     prior_segments: int
     prior_outs: int
     prior_runs: int
-    prior_evidence: tuple[FeatureEvidence, ...]
+    prior_evidence: EvidenceReference
 
 
 @dataclass(frozen=True)
@@ -300,6 +369,8 @@ class StarterAppearanceRow:
     completion_status: str
     features: StarterFeatures
     labels: StarterLabels
+    label_availability_policy: str = "provided-label-availability-v1"
+    label_availability_quality: str = "provided"
 
 
 @dataclass(frozen=True)
@@ -323,6 +394,8 @@ class TeamGameSegmentRow:
     completion_status: str
     features: TeamGameFeatures
     labels: TeamGameLabels
+    label_availability_policy: str = "provided-label-availability-v1"
+    label_availability_quality: str = "provided"
 
 
 @dataclass(frozen=True)
@@ -346,6 +419,8 @@ class RelieverAppearanceRow:
     completion_status: str
     features: RelieverFeatures
     labels: RelieverLabels
+    label_availability_policy: str = "provided-label-availability-v1"
+    label_availability_quality: str = "provided"
 
 
 @dataclass(frozen=True)
@@ -369,6 +444,8 @@ class BullpenSegmentRow:
     completion_status: str
     features: BullpenFeatures
     labels: BullpenLabels
+    label_availability_policy: str = "provided-label-availability-v1"
+    label_availability_quality: str = "provided"
 
 
 TrainingRow = StarterAppearanceRow | TeamGameSegmentRow | RelieverAppearanceRow | BullpenSegmentRow
@@ -383,6 +460,9 @@ class TrainingDataset:
     training_hash: str
     excluded_reasons: tuple[tuple[str, int], ...] = ()
     builder_commit: str | None = None
+    source_hash_ledger: tuple[SourceHashSet, ...] = ()
+    evidence_ledger: tuple[EvidenceNode, ...] = ()
+    response_evidence_ledger: tuple[ResponseEvidenceNode, ...] = ()
 
     @property
     def all_rows(self) -> tuple[TrainingRow, ...]:
@@ -398,20 +478,84 @@ class TrainingDataset:
         }
 
     def select_through_season(self, season: int) -> TrainingDataset:
-        selected = _dataset_from_rows(row for row in self.all_rows if row.game_date.year <= season)
+        rows = tuple(row for row in self.all_rows if row.game_date.year <= season)
+        source_ledger, evidence_ledger, response_ledger = _pruned_ledgers(self, rows)
+        selected = _dataset_from_rows(
+            rows, source_hash_ledger=source_ledger,
+            evidence_ledger=evidence_ledger,
+            response_evidence_ledger=response_ledger,
+        )
         return TrainingDataset(
             selected.starter_appearances, selected.team_game_segments,
             selected.reliever_appearances, selected.bullpen_segments,
             selected.training_hash, (), self.builder_commit,
+            selected.source_hash_ledger, selected.evidence_ledger, selected.response_evidence_ledger,
         )
 
     def with_rows(self, rows: Iterable[TrainingRow]) -> TrainingDataset:
-        selected = _dataset_from_rows(rows, validate=False)
+        rows = tuple(rows)
+        source_ledger, evidence_ledger, response_ledger = _pruned_ledgers(self, rows)
+        selected = _dataset_from_rows(
+            rows, validate=False,
+            source_hash_ledger=source_ledger,
+            evidence_ledger=evidence_ledger,
+            response_evidence_ledger=response_ledger,
+        )
         return TrainingDataset(
             selected.starter_appearances, selected.team_game_segments,
             selected.reliever_appearances, selected.bullpen_segments,
             selected.training_hash, self.excluded_reasons, self.builder_commit,
+            selected.source_hash_ledger, selected.evidence_ledger, selected.response_evidence_ledger,
         )
+
+    def resolve_prior_evidence(self, row: TrainingRow) -> tuple[FeatureEvidence, ...]:
+        reference = row.features.prior_evidence
+        if type(reference) is not EvidenceReference:
+            raise TrainingDataError("row prior evidence is not a content-addressed reference")
+        nodes = {item.node_hash: item for item in self.evidence_ledger}
+        source_sets = {item.set_hash: item.source_hashes for item in self.source_hash_ledger}
+        resolved: list[FeatureEvidence] = []
+        current = reference.head
+        while current is not None:
+            node = nodes.get(current)
+            if node is None:
+                raise TrainingDataError("prior evidence chain head is unresolved")
+            hashes = source_sets.get(node.source_set_hash)
+            if hashes is None:
+                raise TrainingDataError("prior evidence source set is unresolved")
+            resolved.append(FeatureEvidence(node.game_id, node.label_available_at, hashes))
+            current = node.previous_hash
+            if len(resolved) > reference.count:
+                raise TrainingDataError("prior evidence chain contains a cycle or impossible count")
+        resolved.reverse()
+        if len(resolved) != reference.count:
+            raise TrainingDataError("prior evidence chain count mismatch")
+        return tuple(resolved)
+
+    def resolve_response_event_hashes(self, row: TeamGameSegmentRow) -> tuple[str, ...]:
+        return tuple(sorted(node.event_hash for node in self._resolve_response_nodes(row)))
+
+    def resolve_response_source_hashes(self, row: TeamGameSegmentRow) -> tuple[str, ...]:
+        source_sets = {item.set_hash: item.source_hashes for item in self.source_hash_ledger}
+        return tuple(sorted({value for node in self._resolve_response_nodes(row) for value in source_sets[node.source_set_hash]}))
+
+    def _resolve_response_nodes(self, row: TeamGameSegmentRow) -> tuple[ResponseEvidenceNode, ...]:
+        reference = row.features.pitch_response_evidence
+        nodes = {item.node_hash: item for item in self.response_evidence_ledger}
+        resolved: list[ResponseEvidenceNode] = []
+        current = reference.head
+        while current is not None:
+            node = nodes.get(current)
+            if node is None:
+                raise TrainingDataError("pitch response evidence chain head is unresolved")
+            resolved.append(node)
+            current = node.previous_hash
+            if len(resolved) > reference.count:
+                raise TrainingDataError("pitch response evidence chain contains a cycle or impossible count")
+        resolved.reverse()
+        if len(resolved) != reference.count:
+            raise TrainingDataError("pitch response evidence chain count mismatch")
+        return tuple(resolved)
 
 
 @dataclass(frozen=True)
@@ -421,11 +565,53 @@ class TrainingPublication:
     file_hashes: tuple[tuple[str, str], ...]
 
 
+@dataclass(frozen=True)
+class ReferenceTeamStatRow:
+    game_id: str
+    game_date: date
+    label_available_at: datetime
+    source_hashes: tuple[str, ...]
+    feature_schema_hash: str
+    regular_season: bool
+    completion_status: str
+    segment_id: str
+    labels: TeamGameLabels
+
+
+@dataclass(frozen=True)
+class ReferenceBullpenStatRow:
+    game_id: str
+    game_date: date
+    label_available_at: datetime
+    source_hashes: tuple[str, ...]
+    feature_schema_hash: str
+    regular_season: bool
+    completion_status: str
+    labels: BullpenLabels
+
+
+@dataclass(frozen=True)
+class ReferenceTrainingDataset:
+    full_game_rows: tuple[ReferenceTeamStatRow, ...]
+    bullpen_rows: tuple[ReferenceBullpenStatRow, ...]
+    training_hash: str
+    row_count_items: tuple[tuple[str, int], ...]
+    source_hashes: tuple[str, ...]
+    training_first_date: date
+    training_last_date: date
+    builder_commit: str
+
+    @property
+    def row_counts(self) -> dict[str, int]:
+        return dict(self.row_count_items)
+
+
 _HISTORY_FIELDS = {
     "schema_version", "game_id", "source_game_id", "game_date", "scheduled_first_pitch",
     "label_available_at", "season_type", "completion_status", "away_team_id", "home_team_id",
     "source_hashes", "team_segments", "pitchers", "bullpens", "pitch_events",
 }
+_HISTORY_OPTIONAL_FIELDS = {"label_availability_policy", "label_availability_quality"}
 
 
 def load_normalized_history(path: str | os.PathLike[str]) -> tuple[NormalizedHistoricalGame, ...]:
@@ -592,10 +778,15 @@ def _game_from_verified_cache(
     last_observed_pitch = max(event_times)
     if last_observed_pitch < first_pitch:
         raise TrainingDataError(f"{game_id}: official relay timestamps precede first pitch")
-    # Historical Naver payloads timestamp pitches but not the later terminal,
-    # runner, review, or postgame rows. A 24-hour watermark keeps those labels
-    # out of same-day and doubleheader features without claiming an exact end time.
-    label_at = max(last_observed_pitch, first_pitch + timedelta(days=1))
+    next_local_0600 = datetime.combine(first_pitch.date() + timedelta(days=1), datetime.min.time(), KST) + timedelta(hours=6)
+    timing_ambiguous = (
+        min(event_times) < first_pitch
+        or last_observed_pitch >= next_local_0600
+        or _has_ambiguous_untimed_tail(relay_rows, pitch_rows)
+    )
+    label_at, label_policy, label_quality = _label_availability(
+        first_pitch, event_times, timing_ambiguous=timing_ambiguous,
+    )
 
     try:
         team_segments = _segments_from_cache(game_id, away, home, batting_rows, relay_rows)
@@ -624,6 +815,7 @@ def _game_from_verified_cache(
         "task6-normalized-v2", game_id, source_game_id, game_date, first_pitch, label_at,
         str(record.get("season_type", "regular" if record.get("regular_season") is True else "nonregular")),
         "final", away, home, source_hashes, team_segments, pitchers, bullpens, pitch_events,
+        label_policy, label_quality,
     )
 
 
@@ -635,6 +827,38 @@ def _deduplicate_terminal_states(
     seen_cross_half: dict[tuple[Any, ...], tuple[int, str]] = {}
     for row, source_hash in rows:
         if row.get("outcome") is None:
+            if row.get("option_type") in {13, 23}:
+                event_id = str(row.get("source_event_id", ""))
+                match = re.fullmatch(r"\d+-(?:top|bottom)-(\d+)(?:-\d+)?", event_id)
+                if match is None:
+                    raise TrainingDataError("relay event ID lacks official sequence")
+                sequence = int(match.group(1))
+                repeated = False
+                for previous_row, _ in reversed(result):
+                    previous_id = str(previous_row.get("source_event_id", ""))
+                    previous_match = re.fullmatch(r"\d+-(?:top|bottom)-(\d+)(?:-\d+)?", previous_id)
+                    if previous_match is None:
+                        continue
+                    previous_sequence = int(previous_match.group(1))
+                    if sequence - previous_sequence > 2:
+                        break
+                    if previous_row.get("outcome") is None:
+                        continue
+                    repeated = (
+                        row.get("inning") == previous_row.get("inning")
+                        and row.get("half") != previous_row.get("half")
+                        and row.get("batter_id") == previous_row.get("batter_id")
+                        and row.get("pitcher_id") == previous_row.get("pitcher_id")
+                        and " ".join(str(row.get("description", "")).split())
+                        == " ".join(str(previous_row.get("description", "")).split())
+                        and row.get("outs") == previous_row.get("outs") == 3
+                        and tuple(row.get("bases", ())) == tuple(previous_row.get("bases", ()))
+                        and row.get("away_score") == previous_row.get("away_score")
+                        and row.get("home_score") == previous_row.get("home_score")
+                    )
+                    break
+                if repeated:
+                    continue
             result.append((row, source_hash))
             continue
         bases = row.get("bases")
@@ -675,9 +899,58 @@ def _deduplicate_terminal_states(
             if sequence < previous[0]:
                 result[previous[1]] = (row, source_hash)
                 seen[fingerprint] = (sequence, previous[1])
+            else:
+                block_id = row.get("relay_block_id")
+                trailing = result[previous[1] + 1:]
+                if (
+                    type(block_id) is str
+                    and block_id
+                    and trailing
+                    and all(
+                        item.get("relay_block_id") == block_id and item.get("outcome") is None
+                        for item, _ in trailing
+                    )
+                ):
+                    del result[previous[1] + 1:]
         else:
             seen[fingerprint] = (sequence, len(result))
             result.append((row, source_hash))
+    return _remove_interleaved_state_replays(result)
+
+
+def _remove_interleaved_state_replays(
+    rows: Sequence[tuple[Mapping[str, Any], str]],
+) -> tuple[tuple[Mapping[str, Any], str], ...]:
+    result: list[tuple[Mapping[str, Any], str]] = []
+    outs_by_half: dict[tuple[int, str], int] = defaultdict(int)
+    seen_by_half: dict[tuple[int, str], set[tuple[Any, ...]]] = defaultdict(set)
+    replay_detected: set[tuple[int, str]] = set()
+    stale_blocks: set[str] = set()
+    for row, source_hash in rows:
+        key = (int(row["inning"]), str(row["half"]))
+        block_id = row.get("relay_block_id")
+        if type(block_id) is str and block_id in stale_blocks:
+            continue
+        fingerprint = (
+            row.get("option_type"), row.get("batter_id"), row.get("pitcher_id"),
+            " ".join(str(row.get("description", "")).split()), int(row["outs"]),
+            tuple(row.get("bases", ())), row.get("away_score"), row.get("home_score"),
+            row.get("outcome"),
+        )
+        current_outs = outs_by_half[key]
+        row_outs = int(row["outs"])
+        if row_outs < current_outs and row.get("option_type") != 99:
+            exact_header_replay = row.get("option_type") == 0 and fingerprint in seen_by_half[key]
+            if exact_header_replay:
+                replay_detected.add(key)
+            if key in replay_detected:
+                if type(block_id) is str and block_id:
+                    stale_blocks.add(block_id)
+                continue
+        result.append((row, source_hash))
+        seen_by_half[key].add(fingerprint)
+        if row_outs >= current_outs:
+            outs_by_half[key] = row_outs
     return tuple(result)
 
 
@@ -712,6 +985,8 @@ def _segments_from_cache(
             raise TrainingDataError(f"{game_id}: first-five inning runs are unavailable for {team}")
         first = _terminal_totals(team_terminal, through_inning=5)
         full = _terminal_totals(team_terminal, through_inning=30)
+        first["lob"] = _stateful_lob(team_rows, through_inning=5)
+        full["lob"] = _stateful_lob(team_rows, through_inning=30)
         first_runs = sum(int(value) for value in inning_runs[:5])
         full_runs = _nonnegative_int(official.get("runs"), "team runs")
         if full["hits"] != official.get("hits") or full["walks"] != official.get("walks") or full["hit_by_pitch"] != official.get("hit_by_pitch") or full["home_runs"] != official.get("home_runs"):
@@ -725,9 +1000,14 @@ def _segments_from_cache(
             )
             first = _terminal_totals(team_terminal, through_inning=5)
             full = _terminal_totals(team_terminal, through_inning=30)
+            first["lob"] = _stateful_lob(team_rows, through_inning=5)
+            full["lob"] = _stateful_lob(team_rows, through_inning=30)
             if full["hits"] != official.get("hits") or full["walks"] != official.get("walks") or full["hit_by_pitch"] != official.get("hit_by_pitch") or full["home_runs"] != official.get("home_runs"):
                 raise TrainingDataError(f"{game_id}: reconciled relay totals disagree with official record for {team}")
-        re_observations = _re_observations(team, away, team_terminal, inning_runs)
+        try:
+            re_observations = _re_observations(team, away, team_rows, inning_runs)
+        except TrainingDataError as error:
+            raise TrainingDataError(f"{game_id}: {error}") from error
         result.append(NormalizedTeamSegment(team, "first_five", first["hits"], first["walks"], first["hit_by_pitch"], first["extra_base_hits"], first["home_runs"], first["gdp"], first["lob"], first_runs))
         result.append(NormalizedTeamSegment(team, "full_game", int(official["hits"]), int(official["walks"]), int(official["hit_by_pitch"]), full["extra_base_hits"], int(official["home_runs"]), int(official["gdp"]), full["lob"], full_runs, re_observations))
     return tuple(result)
@@ -963,13 +1243,82 @@ def _terminal_totals(rows: Sequence[tuple[Mapping[str, Any], str | tuple[str, ..
     }
 
 
+def _stateful_lob(
+    rows: Sequence[tuple[Mapping[str, Any], str | tuple[str, ...]]],
+    *,
+    through_inning: int,
+) -> int:
+    ended: dict[tuple[int, str], tuple[bool, bool, bool]] = {}
+    for row, _ in rows:
+        inning = int(row["inning"])
+        if inning > through_inning or int(row["outs"]) != 3:
+            continue
+        bases = row.get("bases")
+        if not isinstance(bases, Sequence) or isinstance(bases, (str, bytes)) or len(bases) != 3 or any(type(value) is not bool for value in bases):
+            raise TrainingDataError("inning-ending relay base state is unavailable")
+        ended[(inning, str(row["half"]))] = tuple(bases)  # type: ignore[assignment]
+    return sum(sum(bases) for bases in ended.values())
+
+
+def _label_availability(
+    first_pitch: datetime,
+    reliable_event_times: Sequence[datetime],
+    *,
+    timing_ambiguous: bool,
+) -> tuple[datetime, str, str]:
+    first_pitch = _aware_kst(first_pitch, "scheduled_first_pitch")
+    if not reliable_event_times:
+        raise TrainingDataError("official label availability requires a reliable relay timestamp")
+    event_times = tuple(_aware_kst(value, "reliable relay timestamp") for value in reliable_event_times)
+    last_event = max(event_times)
+    next_local_0600 = datetime.combine(
+        first_pitch.date() + timedelta(days=1), datetime.min.time(), KST,
+    ) + timedelta(hours=6)
+    if timing_ambiguous:
+        return (
+            max(last_event, next_local_0600 + timedelta(days=1)),
+            "next-local-0600-plus-24h-quarantine-v2",
+            "quarantined_ambiguous_relay_timing",
+        )
+    return (
+        max(last_event, next_local_0600),
+        CACHE_LABEL_AVAILABILITY_POLICY,
+        "inferred_next_day_0600",
+    )
+
+
+def _has_ambiguous_untimed_tail(
+    relay_rows: Sequence[tuple[Mapping[str, Any], Any]],
+    pitch_rows: Sequence[tuple[Mapping[str, Any], Any]],
+) -> bool:
+    timed_innings = [
+        int(row["inning"]) for row, _ in pitch_rows
+        if row.get("event_at") is not None and type(row.get("inning")) is int
+    ]
+    if not timed_innings:
+        return True
+    latest_timed_inning = max(timed_innings)
+    for row, _ in pitch_rows:
+        if row.get("event_at") is None and type(row.get("inning")) is int and int(row["inning"]) > latest_timed_inning:
+            return True
+    for row, _ in relay_rows:
+        if (
+            row.get("event_at") is None
+            and type(row.get("inning")) is int
+            and int(row["inning"]) > latest_timed_inning
+            and (row.get("outcome") is not None or row.get("option_type") in {13, 14, 23, 24})
+        ):
+            return True
+    return False
+
+
 def _re_observations(
     team: str,
     away: str,
     rows: Sequence[tuple[Mapping[str, Any], str | tuple[str, ...]]],
     inning_runs: Sequence[int | None],
 ) -> tuple[RunExpectancyObservation, ...]:
-    grouped: dict[int, list[tuple[Mapping[str, Any], str]]] = defaultdict(list)
+    grouped: dict[int, list[tuple[Mapping[str, Any], str | tuple[str, ...]]]] = defaultdict(list)
     for row, source_hash in rows:
         grouped[int(row["inning"])].append((row, source_hash))
     observations: list[RunExpectancyObservation] = []
@@ -977,28 +1326,76 @@ def _re_observations(
     for inning in sorted(grouped):
         inning_total = inning_runs[inning - 1] if inning - 1 < len(inning_runs) else None
         if inning_total is None:
+            score_field = "away_score" if team == away else "home_score"
+            administrative_only = all(
+                row.get("outcome") is None
+                and row.get("option_type") not in {1, 13, 14, 23, 24}
+                and int(row["outs"]) == 0
+                and tuple(row.get("bases", ())) == (False, False, False)
+                and row.get(score_field) == cumulative
+                for row, _ in grouped[inning]
+            )
+            if administrative_only:
+                continue
             raise TrainingDataError("run-expectancy inning score is unavailable")
-        previous_outs = 0
-        previous_bases = (False, False, False)
-        previous_score = cumulative
         final_score = cumulative + inning_total
+        current_outs = 0
+        current_bases = (False, False, False)
+        current_score = cumulative
+        current_state_hashes: tuple[str, ...] = ()
+        pa_before: tuple[int, tuple[bool, bool, bool], int] | None = None
+        pa_hashes: set[str] = set()
         for row, source_hash in grouped[inning]:
-            source_hashes = (source_hash,) if type(source_hash) is str else tuple(source_hash)
-            observations.append(RunExpectancyObservation(
-                previous_outs,
-                sum((1 << index) for index, occupied in enumerate(previous_bases) if occupied),
-                final_score - previous_score,
-                source_hashes,
-            ))
+            hashes = (source_hash,) if type(source_hash) is str else tuple(source_hash)
+            option_type = row.get("option_type")
+            starts_pa = option_type in {1, 8, 13, 23} or row.get("outcome") is not None
+            if pa_before is None and starts_pa:
+                pa_before = (current_outs, current_bases, current_score)
+                pa_hashes = set(current_state_hashes)
+            if pa_before is not None:
+                pa_hashes.update(hashes)
             bases = row.get("bases")
             if not isinstance(bases, Sequence) or isinstance(bases, (str, bytes)) or len(bases) != 3 or any(type(value) is not bool for value in bases):
                 raise TrainingDataError("run-expectancy relay base state is unavailable")
-            previous_bases = tuple(bases)  # type: ignore[assignment]
-            previous_outs = int(row["outs"])
+            outs = int(row["outs"])
             score_value = row.get("away_score" if team == away else "home_score")
-            if type(score_value) is not int:
-                raise TrainingDataError("run-expectancy relay score state is unavailable")
-            previous_score = score_value
+            if (
+                current_outs == 3
+                and option_type not in {1, 13, 14, 23, 24}
+                and row.get("outcome") is None
+                and outs == 0
+                and tuple(bases) == (False, False, False)
+                and score_value == current_score
+            ):
+                continue
+            if type(score_value) is not int or outs < current_outs or score_value < current_score:
+                raise TrainingDataError(
+                    "run-expectancy relay state is not chronological "
+                    f"(inning={inning}, event={row.get('source_event_id')}, "
+                    f"outs={current_outs}->{outs}, score={current_score}->{score_value})"
+                )
+            state_changed = outs != current_outs or tuple(bases) != current_bases or score_value != current_score
+            current_outs = outs
+            current_bases = tuple(bases)  # type: ignore[assignment]
+            current_score = score_value
+            if state_changed:
+                current_state_hashes = tuple(sorted(set(hashes)))
+            if row.get("outcome") is not None:
+                if pa_before is None:
+                    raise TrainingDataError("plate-appearance outcome lacks a before state")
+                before_outs, before_bases, before_score = pa_before
+                if not 0 <= before_outs <= 2:
+                    raise TrainingDataError("plate appearance starts after the half inning ended")
+                observations.append(RunExpectancyObservation(
+                    before_outs,
+                    sum((1 << index) for index, occupied in enumerate(before_bases) if occupied),
+                    final_score - before_score,
+                    tuple(sorted(pa_hashes)),
+                ))
+                pa_before = None
+                pa_hashes = set()
+        if current_score != final_score:
+            raise TrainingDataError("run-expectancy relay score disagrees with official inning runs")
         cumulative = final_score
     return tuple(observations)
 
@@ -1071,12 +1468,11 @@ def _bullpens_from_cache(
 ) -> tuple[NormalizedBullpen, ...]:
     """Build innings 5-9 scoreboard exposure, not official charged pitcher runs.
 
-    Runs and outs are official score/out transitions at terminal plate
-    appearances while a nonstarter is active. Retained state rows after the
-    final terminal may close a game-ending transition such as a walk-off wild
-    pitch where no later plate appearance exists. This deliberately includes
-    inherited-run conversion as bullpen segment effect and slices appearances
-    that cross segment bounds.
+    Runs and outs are every official score/out transition while a nonstarter
+    is active, including steals, caught stealing, pickoffs, wild pitches, and
+    other runner-only records between plate appearances. This deliberately
+    includes inherited-run conversion as bullpen segment effect and slices
+    appearances that cross segment bounds.
     """
     batting = {row.get("team_id"): row for row in batting_rows if isinstance(row, Mapping)}
     starter_ids = {row.source_player_id for row in pitchers if row.starter}
@@ -1100,25 +1496,32 @@ def _bullpens_from_cache(
         for row in state_rows:
             grouped[(int(row["inning"]), str(row["half"]))].append(row)
         for (inning, _half), rows in sorted(grouped.items()):
-            terminal_indexes = [index for index, row in enumerate(rows) if row.get("outcome") is not None]
-            if not terminal_indexes:
-                continue
-            last_terminal = terminal_indexes[-1]
             previous_score = sum(int(value) for value in inning_runs[: inning - 1] if value is not None)
             if inning - 1 >= len(inning_runs) or inning_runs[inning - 1] is None:
+                administrative_only = all(
+                    row.get("outcome") is None
+                    and int(row["outs"]) == 0
+                    and row.get("away_score" if opponent == away else "home_score") == previous_score
+                    for row in rows
+                )
+                if administrative_only:
+                    continue
                 raise TrainingDataError(f"{game_id}: inning {inning} score is unavailable")
             previous_outs = 0
             expected_final_score = previous_score + int(inning_runs[inning - 1])
             score_field = "away_score" if opponent == away else "home_score"
-            checkpoints = [row for row in rows if row.get("outcome") is not None]
-            if checkpoints[-1].get(score_field) != expected_final_score:
-                for row in rows[last_terminal + 1:]:
-                    checkpoints.append(row)
-                    if row.get(score_field) == expected_final_score:
-                        break
-            for row in checkpoints:
+            for row in rows:
                 current_outs = int(row["outs"])
-                current_score = row.get("away_score" if opponent == away else "home_score")
+                current_score = row.get(score_field)
+                if (
+                    previous_outs == 3
+                    and row.get("option_type") not in {1, 13, 14, 23, 24}
+                    and row.get("outcome") is None
+                    and current_outs == 0
+                    and tuple(row.get("bases", ())) == (False, False, False)
+                    and current_score == previous_score
+                ):
+                    continue
                 if type(current_score) is not int or current_score < previous_score or current_outs < previous_outs:
                     raise TrainingDataError(f"{game_id}: ordered bullpen scoreboard state is invalid")
                 pitcher_id = row.get("pitcher_id")
@@ -1137,6 +1540,9 @@ def _bullpens_from_cache(
                 raise TrainingDataError(f"{game_id}: bullpen scoreboard state disagrees with official inning runs")
         roles = Counter(row.role for row in pitchers if row.source_player_id in reliever_ids)
         outs = sum(outs_by_pitcher.values())
+        official_reliever_outs = sum(row.outs for row in pitchers if row.team_id == pitching_team and not row.starter)
+        if outs > official_reliever_outs:
+            raise TrainingDataError(f"{game_id}: bullpen segment outs exceed official relief exposure")
         leverage = max((row.leverage_band for row in pitchers if row.source_player_id in reliever_ids), key={"low": 0, "medium": 1, "high": 2}.get, default="low")
         result.append(NormalizedBullpen(pitching_team, outs, runs, tuple(sorted(roles.items())), leverage))
     return tuple(result)
@@ -1174,7 +1580,7 @@ def parse_normalized_game(raw: Any) -> NormalizedHistoricalGame:
     _reject_market(raw)
     if type(raw) is not dict:
         raise TrainingDataError("normalized game must be an object")
-    unknown = set(raw) - _HISTORY_FIELDS
+    unknown = set(raw) - _HISTORY_FIELDS - _HISTORY_OPTIONAL_FIELDS
     missing = _HISTORY_FIELDS - set(raw)
     if unknown:
         raise TrainingDataError(f"normalized game has unknown fields: {sorted(unknown)}")
@@ -1206,6 +1612,8 @@ def parse_normalized_game(raw: Any) -> NormalizedHistoricalGame:
     return NormalizedHistoricalGame(
         raw["schema_version"], game_id, source_game_id, game_date, first_pitch, label_at,
         season_type, completion, away, home, source_hashes, segments, pitchers, bullpens, events,
+        _bounded_text(raw.get("label_availability_policy", "provided-label-availability-v1"), "label availability policy"),
+        _bounded_text(raw.get("label_availability_quality", "provided"), "label availability quality"),
     )
 
 
@@ -1280,7 +1688,39 @@ def _parse_pitch_event(value: Any, teams: set[str], game_id: str, source_hashes:
     )
 
 
+@dataclass
+class _AggregateState:
+    scope: str
+    count: int = 0
+    head: str | None = None
+    latest_label: datetime | None = None
+    totals: Counter[str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.totals is None:
+            self.totals = Counter()
+
+
+@dataclass
+class _ResponseState:
+    scope: str
+    count: int = 0
+    head: str | None = None
+    latest_label: datetime | None = None
+    pitch: dict[str, list[int]] | None = None
+    velocity: dict[str, list[int]] | None = None
+    missing_timestamp: bool = False
+    missing_metadata: bool = False
+
+    def __post_init__(self) -> None:
+        if self.pitch is None:
+            self.pitch = {}
+        if self.velocity is None:
+            self.velocity = {}
+
+
 def build_training_rows(games: Iterable[NormalizedHistoricalGame], *, regular_season_only: bool = False) -> TrainingDataset:
+    """Build compact rows in official first-pitch order with prior-only accumulators."""
     game_rows = tuple(games)
     if not game_rows or any(type(game) is not NormalizedHistoricalGame for game in game_rows):
         raise TrainingDataError("training builder requires normalized historical games")
@@ -1299,39 +1739,165 @@ def build_training_rows(games: Iterable[NormalizedHistoricalGame], *, regular_se
         _validate_complete_game_contract(game)
         eligible.append(game)
 
+    source_sets: dict[str, SourceHashSet] = {}
+    evidence_nodes: dict[str, EvidenceNode] = {}
+    response_nodes: dict[str, ResponseEvidenceNode] = {}
+    aggregates: dict[str, _AggregateState] = {}
+    responses: dict[str, _ResponseState] = {}
+    pending: list[tuple[datetime, str, NormalizedHistoricalGame]] = []
+
+    def source_set(hashes: tuple[str, ...]) -> str:
+        values = _hashes(hashes, "ledger source hashes")
+        digest = canonical_json_hash(list(values))
+        source_sets.setdefault(digest, SourceHashSet(digest, values))
+        return digest
+
+    def aggregate(scope: str) -> _AggregateState:
+        return aggregates.setdefault(scope, _AggregateState(scope))
+
+    def append_aggregate(scope: str, game: NormalizedHistoricalGame, values: Mapping[str, int]) -> None:
+        state = aggregate(scope)
+        count = state.count + 1
+        data = {
+            "previous_hash": state.head, "scope": scope, "count": count,
+            "game_id": game.game_id, "label_available_at": game.label_available_at.isoformat(),
+            "source_set_hash": source_set(game.source_hashes),
+        }
+        node_hash = canonical_json_hash(data)
+        evidence_nodes[node_hash] = EvidenceNode(
+            node_hash, state.head, scope, count, game.game_id,
+            game.label_available_at, data["source_set_hash"],
+        )
+        state.count = count
+        state.head = node_hash
+        state.latest_label = game.label_available_at
+        assert state.totals is not None
+        state.totals.update(values)
+
+    def append_response(game: NormalizedHistoricalGame, event: NormalizedPitchEvent) -> None:
+        if event.result not in _OPPORTUNITIES:
+            return
+        if event.game_id != game.game_id:
+            raise TrainingDataError("pitch response event parent game is inconsistent")
+        if event.event_at is not None and event.event_at > game.label_available_at:
+            return
+        scope = f"response:{event.batting_team_id}"
+        state = responses.setdefault(scope, _ResponseState(scope))
+        count = state.count + 1
+        event_hash = canonical_json_hash(event.canonical_data())
+        data = {
+            "previous_hash": state.head, "scope": scope, "count": count,
+            "game_id": game.game_id, "source_event_id": event.source_event_id,
+            "label_available_at": game.label_available_at.isoformat(),
+            "event_at": None if event.event_at is None else event.event_at.isoformat(),
+            "event_hash": event_hash, "source_set_hash": source_set(event.source_hashes),
+            "pitch_type": event.pitch_type, "velocity_band": event.velocity_band, "result": event.result,
+        }
+        node_hash = canonical_json_hash(data)
+        if node_hash in response_nodes:
+            raise TrainingDataError("duplicate pitch response evidence node")
+        response_nodes[node_hash] = ResponseEvidenceNode(
+            node_hash, state.head, scope, count, game.game_id, event.source_event_id,
+            game.label_available_at, event.event_at, event_hash, data["source_set_hash"],
+            event.pitch_type, event.velocity_band, event.result,
+        )
+        state.count = count
+        state.head = node_hash
+        state.latest_label = game.label_available_at
+        if event.event_at is None:
+            state.missing_timestamp = True
+            return
+        if event.pitch_type is None or event.velocity_band is None:
+            state.missing_metadata = True
+            return
+        hit = int(event.result in _HITS)
+        assert state.pitch is not None and state.velocity is not None
+        for target, label in ((state.pitch, event.pitch_type), (state.velocity, event.velocity_band)):
+            target.setdefault(label, [0, 0])
+            target[label][0] += 1
+            target[label][1] += hit
+
+    def activate(game: NormalizedHistoricalGame) -> None:
+        for pitcher in game.pitchers:
+            if pitcher.starter:
+                append_aggregate(f"starter:{pitcher.source_player_id}", game, {
+                    "outs": pitcher.outs, "batters_faced": pitcher.batters_faced,
+                    "hits": pitcher.hits, "walks_hbp": pitcher.walks_hbp,
+                    "home_runs": pitcher.home_runs, "strikeouts": pitcher.strikeouts,
+                    "runs": pitcher.runs,
+                })
+            else:
+                append_aggregate(f"reliever:{pitcher.source_player_id}", game, {
+                    "outs": pitcher.outs, "runs": pitcher.runs,
+                    "inherited_runners": pitcher.inherited_runners or 0,
+                })
+        for segment in game.team_segments:
+            append_aggregate(f"team:{segment.team_id}:{segment.segment_id}", game, {
+                "traffic": segment.traffic, "runs": segment.runs,
+            })
+        for bullpen in game.bullpens:
+            append_aggregate(f"bullpen:{bullpen.team_id}", game, {
+                "outs": bullpen.outs, "runs": bullpen.runs,
+            })
+        # Response features are regular-season evidence even when callers retain nonregular rows.
+        if game.regular_season:
+            for event in sorted(
+                game.pitch_events,
+                key=lambda item: (item.event_at or datetime.max.replace(tzinfo=KST), item.source_event_id),
+            ):
+                append_response(game, event)
+
+    def evidence_ref(scope: str) -> tuple[EvidenceReference, _AggregateState]:
+        state = aggregate(scope)
+        return EvidenceReference(state.head, state.count), state
+
+    def response_feature(team_id: str) -> tuple[
+        tuple[ResponseFeature, ...], tuple[ResponseFeature, ...], str, str | None,
+        ResponseEvidenceReference, int, datetime | None,
+    ]:
+        state = responses.get(f"response:{team_id}")
+        if state is None:
+            return (), (), "unavailable", "no_prior_relay_pitch_events", ResponseEvidenceReference(None, 0), 0, None
+        reference = ResponseEvidenceReference(state.head, state.count)
+        if state.missing_timestamp:
+            return (), (), "unavailable", "relay_pitch_timestamp_missing", reference, state.count, state.latest_label
+        if state.missing_metadata:
+            return (), (), "unavailable", "relay_pitch_metadata_missing", reference, state.count, state.latest_label
+        assert state.pitch is not None and state.velocity is not None
+        pitch = tuple(ResponseFeature(label, value[0], value[1] / value[0]) for label, value in sorted(state.pitch.items()))
+        velocity = tuple(ResponseFeature(label, value[0], value[1] / value[0]) for label, value in sorted(state.velocity.items()))
+        return pitch, velocity, "available", None, reference, state.count, state.latest_label
+
     starters: list[StarterAppearanceRow] = []
     teams: list[TeamGameSegmentRow] = []
     relievers: list[RelieverAppearanceRow] = []
     bullpens: list[BullpenSegmentRow] = []
     for game in eligible:
-        prior_games = tuple(item for item in eligible if item.game_id != game.game_id and item.label_available_at < game.scheduled_first_pitch)
+        while pending and pending[0][0] < game.scheduled_first_pitch:
+            _, _, prior_game = heapq.heappop(pending)
+            activate(prior_game)
         baseline = datetime(game.game_date.year, 1, 1, tzinfo=KST)
         for pitcher in game.pitchers:
-            prior_pitchers = tuple(
-                (prior, appearance)
-                for prior in prior_games
-                for appearance in prior.pitchers
-                if appearance.source_player_id == pitcher.source_player_id and appearance.starter == pitcher.starter
-            )
-            evidence = _evidence(prior for prior, _ in prior_pitchers)
-            feature_as_of = max((item.label_available_at for item in evidence), default=baseline)
-            source_hashes = _combined_hashes(game.source_hashes, *(item.source_hashes for item in evidence))
+            scope = f"{'starter' if pitcher.starter else 'reliever'}:{pitcher.source_player_id}"
+            evidence, state = evidence_ref(scope)
+            totals = state.totals or Counter()
+            feature_as_of = state.latest_label or baseline
             player_id = f"naver-player:{pitcher.source_player_id}"
             common = dict(
                 schema_version=SCHEMA_VERSION, game_id=game.game_id, team_id=pitcher.team_id,
                 player_id=player_id, source_player_id=pitcher.source_player_id,
                 id_mapping_contract=ID_MAPPING_CONTRACT, game_date=game.game_date,
                 scheduled_first_pitch=game.scheduled_first_pitch, feature_as_of=feature_as_of,
-                label_available_at=game.label_available_at, source_hashes=source_hashes,
+                label_available_at=game.label_available_at, source_hashes=game.source_hashes,
                 feature_schema_hash=FEATURE_SCHEMA_HASH, regular_season=game.regular_season,
                 completion_status=game.completion_status,
+                label_availability_policy=game.label_availability_policy,
+                label_availability_quality=game.label_availability_quality,
             )
             if pitcher.starter:
                 feature = StarterFeatures(
-                    len(prior_pitchers), sum(row.outs for _, row in prior_pitchers),
-                    sum(row.batters_faced for _, row in prior_pitchers), sum(row.hits for _, row in prior_pitchers),
-                    sum(row.walks_hbp for _, row in prior_pitchers), sum(row.home_runs for _, row in prior_pitchers),
-                    sum(row.strikeouts for _, row in prior_pitchers), sum(row.runs for _, row in prior_pitchers), evidence,
+                    state.count, totals["outs"], totals["batters_faced"], totals["hits"],
+                    totals["walks_hbp"], totals["home_runs"], totals["strikeouts"], totals["runs"], evidence,
                 )
                 labels = StarterLabels(
                     pitcher.outs, pitcher.batters_faced, pitcher.hits, pitcher.walks, pitcher.hit_by_pitch,
@@ -1346,60 +1912,74 @@ def build_training_rows(games: Iterable[NormalizedHistoricalGame], *, regular_se
                 if pitcher.entry_inning is None or pitcher.inherited_runners is None:
                     raise TrainingDataError("reliever labels require entry inning and inherited runners")
                 feature = RelieverFeatures(
-                    len(prior_pitchers), sum(row.outs for _, row in prior_pitchers), sum(row.runs for _, row in prior_pitchers),
-                    sum(row.inherited_runners or 0 for _, row in prior_pitchers), evidence,
+                    state.count, totals["outs"], totals["runs"], totals["inherited_runners"], evidence,
                 )
-                labels = RelieverLabels(pitcher.role, pitcher.tier_evidence, pitcher.entry_inning, pitcher.pitches, pitcher.inherited_runners, pitcher.runs)
                 relievers.append(RelieverAppearanceRow(
                     row_family="reliever-appearance", natural_key=f"{game.game_id}:reliever:{player_id}",
-                    segment_id=f"reliever:{player_id}", features=feature, labels=labels, **common,
+                    segment_id=f"reliever:{player_id}", features=feature,
+                    labels=RelieverLabels(
+                        pitcher.role, pitcher.tier_evidence, pitcher.entry_inning,
+                        pitcher.pitches, pitcher.inherited_runners, pitcher.runs,
+                    ), **common,
                 ))
 
         for segment in game.team_segments:
-            prior_segments = tuple(
-                (prior, item) for prior in prior_games for item in prior.team_segments
-                if item.team_id == segment.team_id and item.segment_id == segment.segment_id
-            )
-            evidence = _evidence(prior for prior, _ in prior_segments)
-            response = _response_features(prior_games, segment.team_id, game.scheduled_first_pitch)
-            feature_times = [item.label_available_at for item in evidence]
-            if response[7] is not None:
-                feature_times.append(response[7])
-            feature_as_of = max(feature_times, default=baseline)
-            source_hashes = _combined_hashes(game.source_hashes, *(item.source_hashes for item in evidence), response[5])
+            evidence, state = evidence_ref(f"team:{segment.team_id}:{segment.segment_id}")
+            totals = state.totals or Counter()
+            pitch, velocity, quality, reason, response_evidence, event_count, response_time = response_feature(segment.team_id)
+            feature_as_of = max((value for value in (state.latest_label, response_time) if value is not None), default=baseline)
             feature = TeamGameFeatures(
-                len(prior_segments), sum(item.traffic for _, item in prior_segments), sum(item.runs for _, item in prior_segments),
-                evidence, response[0], response[1], response[2], response[3], response[5], response[6], response[4],
+                state.count, totals["traffic"], totals["runs"], evidence,
+                pitch, velocity, quality, reason, response_evidence, event_count,
             )
-            labels = TeamGameLabels(
-                segment.traffic, segment.hits, segment.walks, segment.hit_by_pitch, segment.extra_base_hits,
-                segment.home_runs, segment.gdp, segment.lob, segment.runs, segment.re_observations,
+            common = dict(
+                schema_version=SCHEMA_VERSION, row_family="team-game-segment",
+                natural_key=f"{game.game_id}:team:{segment.team_id}:{segment.segment_id}",
+                game_id=game.game_id, team_id=segment.team_id, player_id=None,
+                source_player_id=None, segment_id=segment.segment_id,
+                id_mapping_contract=ID_MAPPING_CONTRACT, game_date=game.game_date,
+                scheduled_first_pitch=game.scheduled_first_pitch, feature_as_of=feature_as_of,
+                label_available_at=game.label_available_at, source_hashes=game.source_hashes,
+                feature_schema_hash=FEATURE_SCHEMA_HASH, regular_season=game.regular_season,
+                completion_status=game.completion_status,
+                label_availability_policy=game.label_availability_policy,
+                label_availability_quality=game.label_availability_quality,
             )
             teams.append(TeamGameSegmentRow(
-                SCHEMA_VERSION, "team-game-segment", f"{game.game_id}:team:{segment.team_id}:{segment.segment_id}",
-                game.game_id, segment.team_id, None, None, segment.segment_id, ID_MAPPING_CONTRACT,
-                game.game_date, game.scheduled_first_pitch, feature_as_of, game.label_available_at, source_hashes,
-                FEATURE_SCHEMA_HASH, game.regular_season, game.completion_status, feature, labels,
+                features=feature,
+                labels=TeamGameLabels(
+                    segment.traffic, segment.hits, segment.walks, segment.hit_by_pitch,
+                    segment.extra_base_hits, segment.home_runs, segment.gdp, segment.lob,
+                    segment.runs, segment.re_observations,
+                ),
+                **common,
             ))
 
         for bullpen in game.bullpens:
-            prior_bullpens = tuple((prior, item) for prior in prior_games for item in prior.bullpens if item.team_id == bullpen.team_id)
-            evidence = _evidence(prior for prior, _ in prior_bullpens)
-            feature_as_of = max((item.label_available_at for item in evidence), default=baseline)
-            feature = BullpenFeatures(len(prior_bullpens), sum(item.outs for _, item in prior_bullpens), sum(item.runs for _, item in prior_bullpens), evidence)
-            labels = BullpenLabels(bullpen.outs, bullpen.outs / 3.0, bullpen.role_mixture, bullpen.runs, bullpen.leverage_band)
+            evidence, state = evidence_ref(f"bullpen:{bullpen.team_id}")
+            totals = state.totals or Counter()
+            feature_as_of = state.latest_label or baseline
             bullpens.append(BullpenSegmentRow(
                 SCHEMA_VERSION, "bullpen-segment", f"{game.game_id}:bullpen:{bullpen.team_id}:innings-5-9",
                 game.game_id, bullpen.team_id, None, None, "innings-5-9", ID_MAPPING_CONTRACT,
                 game.game_date, game.scheduled_first_pitch, feature_as_of, game.label_available_at,
-                _combined_hashes(game.source_hashes, *(item.source_hashes for item in evidence)), FEATURE_SCHEMA_HASH,
-                game.regular_season, game.completion_status, feature, labels,
+                game.source_hashes, FEATURE_SCHEMA_HASH, game.regular_season, game.completion_status,
+                BullpenFeatures(state.count, totals["outs"], totals["runs"], evidence),
+                BullpenLabels(bullpen.outs, bullpen.outs / 3.0, bullpen.role_mixture, bullpen.runs, bullpen.leverage_band),
+                game.label_availability_policy, game.label_availability_quality,
             ))
+        heapq.heappush(pending, (game.label_available_at, game.game_id, game))
 
-    dataset = _dataset_from_rows((*starters, *teams, *relievers, *bullpens))
+    dataset = _dataset_from_rows(
+        (*starters, *teams, *relievers, *bullpens),
+        source_hash_ledger=tuple(source_sets.values()),
+        evidence_ledger=tuple(evidence_nodes.values()),
+        response_evidence_ledger=tuple(response_nodes.values()),
+    )
     return TrainingDataset(
         dataset.starter_appearances, dataset.team_game_segments, dataset.reliever_appearances,
-        dataset.bullpen_segments, dataset.training_hash, tuple(sorted(exclusions.items())),
+        dataset.bullpen_segments, dataset.training_hash, tuple(sorted(exclusions.items())), None,
+        dataset.source_hash_ledger, dataset.evidence_ledger, dataset.response_evidence_ledger,
     )
 
 
@@ -1506,6 +2086,12 @@ def validate_training_rows(rows: Iterable[TrainingRow]) -> tuple[TrainingRow, ..
             raise TrainingDataError("regular_season must be a boolean")
         if row.completion_status != "final":
             raise TrainingDataError("completion_status must be final")
+        _bounded_text(row.label_availability_policy, "label availability policy")
+        _choice(
+            row.label_availability_quality,
+            "label availability quality",
+            {"provided", "inferred_next_day_0600", "quarantined_ambiguous_relay_timing"},
+        )
         if row.source_hashes != tuple(sorted(set(row.source_hashes))) or not row.source_hashes:
             raise TrainingDataError("source hashes must be sorted, unique, and nonempty")
         _hashes(row.source_hashes, "source_hashes")
@@ -1518,34 +2104,20 @@ def validate_training_rows(rows: Iterable[TrainingRow]) -> tuple[TrainingRow, ..
         else:
             assert type(row) is BullpenSegmentRow
             _validate_bullpen_row(row)
-        prior = _validate_prior_evidence(row)
-        for evidence in prior:
-            if evidence.game_id == row.game_id:
-                raise TrainingDataError("current game label cannot enter its own features")
-            if evidence.label_available_at >= row.scheduled_first_pitch:
-                raise TrainingDataError("feature source label_available_at must be strictly before scheduled_first_pitch")
-            if any(value not in row.source_hashes for value in evidence.source_hashes):
-                raise TrainingDataError("feature evidence source hashes must be represented in row source_hashes")
-        if prior and row.feature_as_of < max(item.label_available_at for item in prior):
-            raise TrainingDataError("feature_as_of cannot precede prior evidence")
+        _validate_prior_evidence(row)
     return result
 
 
-def _validate_prior_evidence(row: TrainingRow) -> tuple[FeatureEvidence, ...]:
+def _validate_prior_evidence(row: TrainingRow) -> EvidenceReference:
     prior = row.features.prior_evidence
-    if type(prior) is not tuple or any(type(item) is not FeatureEvidence for item in prior):
-        raise TrainingDataError("prior_evidence must contain strict FeatureEvidence rows")
-    keys: list[tuple[datetime, str]] = []
-    for item in prior:
-        try:
-            _game_id(item.game_id)
-        except TrainingDataError as error:
-            raise TrainingDataError("evidence game_id is missing or invalid") from error
-        _aware_kst(item.label_available_at, "evidence label_available_at")
-        _hashes(item.source_hashes, "evidence source_hashes")
-        keys.append((item.label_available_at, item.game_id))
-    if len({item.game_id for item in prior}) != len(prior) or keys != sorted(keys):
-        raise TrainingDataError("prior_evidence must be unique and deterministically sorted")
+    if type(prior) is not EvidenceReference:
+        raise TrainingDataError("prior_evidence must be a strict content-addressed reference")
+    _bounded_int(prior.count, "prior evidence count", 0, MAX_ROWS)
+    if prior.count == 0:
+        if prior.head is not None:
+            raise TrainingDataError("empty prior evidence must not have a chain head")
+    elif type(prior.head) is not str or not _SHA256.fullmatch(prior.head):
+        raise TrainingDataError("nonempty prior evidence requires a SHA-256 chain head")
     return prior
 
 
@@ -1632,16 +2204,21 @@ def _validate_team_row(row: TeamGameSegmentRow) -> None:
     )
     _validate_response_rows(features.pitch_responses, "pitch")
     _validate_response_rows(features.velocity_responses, "velocity")
-    response_sources = _optional_hashes(features.pitch_response_source_hashes, "pitch response source hashes")
-    response_events = _optional_hashes(features.pitch_response_event_hashes, "pitch response event hashes")
-    if any(value not in row.source_hashes for value in response_sources):
-        raise TrainingDataError("pitch response source hashes must be represented in row source_hashes")
-    if features.pitch_response_event_count != len(response_events):
-        raise TrainingDataError("pitch response event count must match unique event hashes")
+    response_reference = features.pitch_response_evidence
+    if type(response_reference) is not ResponseEvidenceReference:
+        raise TrainingDataError("pitch response evidence must be a strict content-addressed reference")
+    _bounded_int(response_reference.count, "pitch response evidence count", 0, MAX_ROWS)
+    if response_reference.count == 0:
+        if response_reference.head is not None:
+            raise TrainingDataError("empty pitch response evidence must not have a chain head")
+    elif type(response_reference.head) is not str or not _SHA256.fullmatch(response_reference.head):
+        raise TrainingDataError("pitch response evidence requires a SHA-256 chain head")
+    if features.pitch_response_event_count != response_reference.count:
+        raise TrainingDataError("pitch response event count must match evidence count")
     if features.pitch_response_quality == "available":
         if features.pitch_response_unavailable_reason is not None or not features.pitch_responses or not features.velocity_responses:
             raise TrainingDataError("available pitch response structure is incoherent")
-        if features.pitch_response_event_count <= 0 or not response_sources or not response_events:
+        if features.pitch_response_event_count <= 0:
             raise TrainingDataError("available pitch response evidence is incomplete")
         if (
             sum(item.opportunities for item in features.pitch_responses) != features.pitch_response_event_count
@@ -1656,9 +2233,9 @@ def _validate_team_row(row: TeamGameSegmentRow) -> None:
         if features.pitch_responses or features.velocity_responses:
             raise TrainingDataError("unavailable pitch response values must be empty")
         if features.pitch_response_unavailable_reason == "no_prior_relay_pitch_events":
-            if features.pitch_response_event_count or response_sources or response_events:
+            if features.pitch_response_event_count or response_reference:
                 raise TrainingDataError("no-prior pitch response evidence must be empty")
-        elif features.pitch_response_event_count <= 0 or not response_sources or not response_events:
+        elif features.pitch_response_event_count <= 0 or not response_reference:
             raise TrainingDataError("unavailable pitch response evidence is incomplete")
     else:
         raise TrainingDataError("pitch response quality is invalid")
@@ -1783,7 +2360,51 @@ def _optional_hashes(value: Any, label: str) -> tuple[str, ...]:
     return _hashes(value, label)
 
 
-def _dataset_from_rows(rows: Iterable[TrainingRow], *, validate: bool = True) -> TrainingDataset:
+def _pruned_ledgers(
+    dataset: TrainingDataset, rows: Sequence[TrainingRow],
+) -> tuple[tuple[SourceHashSet, ...], tuple[EvidenceNode, ...], tuple[ResponseEvidenceNode, ...]]:
+    evidence_map = {item.node_hash: item for item in dataset.evidence_ledger}
+    response_map = {item.node_hash: item for item in dataset.response_evidence_ledger}
+    evidence_hashes: set[str] = set()
+    response_hashes: set[str] = set()
+    source_set_hashes: set[str] = set()
+
+    def collect(head: str | None, nodes: Mapping[str, Any], selected: set[str]) -> None:
+        current = head
+        while current is not None:
+            if current in selected:
+                return
+            node = nodes.get(current)
+            if node is None:
+                raise TrainingDataError("selected row references unresolved provenance")
+            selected.add(current)
+            source_set_hashes.add(node.source_set_hash)
+            current = node.previous_hash
+
+    for row in rows:
+        collect(row.features.prior_evidence.head, evidence_map, evidence_hashes)
+        if type(row) is TeamGameSegmentRow:
+            collect(row.features.pitch_response_evidence.head, response_map, response_hashes)
+    source_ledger = tuple(
+        item for item in dataset.source_hash_ledger if item.set_hash in source_set_hashes
+    )
+    evidence_ledger = tuple(
+        item for item in dataset.evidence_ledger if item.node_hash in evidence_hashes
+    )
+    response_ledger = tuple(
+        item for item in dataset.response_evidence_ledger if item.node_hash in response_hashes
+    )
+    return source_ledger, evidence_ledger, response_ledger
+
+
+def _dataset_from_rows(
+    rows: Iterable[TrainingRow],
+    *,
+    validate: bool = True,
+    source_hash_ledger: Iterable[SourceHashSet] = (),
+    evidence_ledger: Iterable[EvidenceNode] = (),
+    response_evidence_ledger: Iterable[ResponseEvidenceNode] = (),
+) -> TrainingDataset:
     values = tuple(rows)
     if validate:
         validate_training_rows(values)
@@ -1791,92 +2412,686 @@ def _dataset_from_rows(rows: Iterable[TrainingRow], *, validate: bool = True) ->
     teams = tuple(sorted((row for row in values if type(row) is TeamGameSegmentRow), key=lambda row: row.natural_key))
     relievers = tuple(sorted((row for row in values if type(row) is RelieverAppearanceRow), key=lambda row: row.natural_key))
     bullpens = tuple(sorted((row for row in values if type(row) is BullpenSegmentRow), key=lambda row: row.natural_key))
-    canonical_rows = tuple(_jsonable(row) for row in (*starters, *teams, *relievers, *bullpens))
-    return TrainingDataset(starters, teams, relievers, bullpens, canonical_json_hash(canonical_rows))
+    source_sets = tuple(sorted(source_hash_ledger, key=lambda item: item.set_hash))
+    evidence_nodes = tuple(sorted(evidence_ledger, key=lambda item: item.node_hash))
+    response_nodes = tuple(sorted(response_evidence_ledger, key=lambda item: item.node_hash))
+    if validate:
+        _validate_ledgers((*starters, *teams, *relievers, *bullpens), source_sets, evidence_nodes, response_nodes)
+    training_hash = _incremental_training_hash(
+        (*starters, *teams, *relievers, *bullpens), source_sets, evidence_nodes, response_nodes,
+    )
+    return TrainingDataset(
+        starters, teams, relievers, bullpens, training_hash, (), None,
+        source_sets, evidence_nodes, response_nodes,
+    )
 
 
+def _incremental_training_hash(
+    rows: Iterable[TrainingRow],
+    source_sets: Iterable[SourceHashSet],
+    evidence_nodes: Iterable[EvidenceNode],
+    response_nodes: Iterable[ResponseEvidenceNode],
+) -> str:
+    digest = hashlib.sha256()
+    digest.update(b"model-v2-canonical-training-v3\n")
+    for section, values in (
+        ("rows", rows),
+        ("source_hash_ledger", source_sets),
+        ("evidence_ledger", evidence_nodes),
+        ("response_evidence_ledger", response_nodes),
+    ):
+        digest.update(section.encode("ascii") + b"\n")
+        for value in values:
+            digest.update(_canonical_bytes(_jsonable(value)) + b"\n")
+    return "sha256:" + digest.hexdigest()
+
+
+def _row_evidence_scope(row: TrainingRow) -> str:
+    if type(row) is StarterAppearanceRow:
+        return f"starter:{row.source_player_id}"
+    if type(row) is RelieverAppearanceRow:
+        return f"reliever:{row.source_player_id}"
+    if type(row) is TeamGameSegmentRow:
+        return f"team:{row.team_id}:{row.segment_id}"
+    return f"bullpen:{row.team_id}"
+
+
+def _validate_ledgers(
+    rows: Sequence[TrainingRow],
+    source_sets: tuple[SourceHashSet, ...],
+    evidence_nodes: tuple[EvidenceNode, ...],
+    response_nodes: tuple[ResponseEvidenceNode, ...],
+) -> None:
+    if len(source_sets) > MAX_ROWS or len(evidence_nodes) > MAX_ROWS or len(response_nodes) > MAX_ROWS * 10:
+        raise TrainingDataError("training provenance ledger exceeds maximum")
+    source_map: dict[str, SourceHashSet] = {}
+    for item in source_sets:
+        if type(item) is not SourceHashSet or item.set_hash in source_map:
+            raise TrainingDataError("source hash ledger entries must be strict and unique")
+        hashes = _hashes(item.source_hashes, "source hash ledger values")
+        if item.set_hash != canonical_json_hash(list(hashes)):
+            raise TrainingDataError("source hash ledger digest mismatch")
+        source_map[item.set_hash] = item
+    evidence_map: dict[str, EvidenceNode] = {}
+    for item in evidence_nodes:
+        if type(item) is not EvidenceNode or item.node_hash in evidence_map:
+            raise TrainingDataError("prior evidence ledger entries must be strict and unique")
+        _safe_id(item.scope, "prior evidence scope")
+        _bounded_int(item.count, "prior evidence node count", 1, MAX_ROWS)
+        _game_id(item.game_id)
+        _aware_kst(item.label_available_at, "prior evidence label availability")
+        if item.source_set_hash not in source_map:
+            raise TrainingDataError("prior evidence source set is unresolved")
+        expected = canonical_json_hash({
+            "previous_hash": item.previous_hash, "scope": item.scope, "count": item.count,
+            "game_id": item.game_id, "label_available_at": item.label_available_at.isoformat(),
+            "source_set_hash": item.source_set_hash,
+        })
+        if item.node_hash != expected:
+            raise TrainingDataError("prior evidence node digest mismatch")
+        evidence_map[item.node_hash] = item
+    for item in evidence_nodes:
+        previous = evidence_map.get(item.previous_hash) if item.previous_hash is not None else None
+        if (item.count == 1) != (previous is None):
+            raise TrainingDataError("prior evidence chain origin is invalid")
+        if previous is not None and (previous.scope != item.scope or previous.count + 1 != item.count):
+            raise TrainingDataError("prior evidence chain linkage is invalid")
+
+    response_map: dict[str, ResponseEvidenceNode] = {}
+    event_hashes: set[str] = set()
+    for item in response_nodes:
+        if type(item) is not ResponseEvidenceNode or item.node_hash in response_map:
+            raise TrainingDataError("response evidence ledger entries must be strict and unique")
+        _safe_id(item.scope, "response evidence scope")
+        _bounded_int(item.count, "response evidence node count", 1, MAX_ROWS * 10)
+        _game_id(item.game_id)
+        _safe_id(item.source_event_id, "response source event ID")
+        _aware_kst(item.label_available_at, "response label availability")
+        if item.event_at is not None:
+            _aware_kst(item.event_at, "response event timestamp")
+            if item.event_at > item.label_available_at:
+                raise TrainingDataError("response event follows parent label availability")
+        if type(item.event_hash) is not str or not _SHA256.fullmatch(item.event_hash) or item.event_hash in event_hashes:
+            raise TrainingDataError("response event hashes must be unique SHA-256 values")
+        event_hashes.add(item.event_hash)
+        if item.source_set_hash not in source_map:
+            raise TrainingDataError("response evidence source set is unresolved")
+        expected = canonical_json_hash({
+            "previous_hash": item.previous_hash, "scope": item.scope, "count": item.count,
+            "game_id": item.game_id, "source_event_id": item.source_event_id,
+            "label_available_at": item.label_available_at.isoformat(),
+            "event_at": None if item.event_at is None else item.event_at.isoformat(),
+            "event_hash": item.event_hash, "source_set_hash": item.source_set_hash,
+            "pitch_type": item.pitch_type, "velocity_band": item.velocity_band, "result": item.result,
+        })
+        if item.node_hash != expected:
+            raise TrainingDataError("response evidence node digest mismatch")
+        response_map[item.node_hash] = item
+    for item in response_nodes:
+        previous = response_map.get(item.previous_hash) if item.previous_hash is not None else None
+        if (item.count == 1) != (previous is None):
+            raise TrainingDataError("response evidence chain origin is invalid")
+        if previous is not None and (previous.scope != item.scope or previous.count + 1 != item.count):
+            raise TrainingDataError("response evidence chain linkage is invalid")
+
+    for row in rows:
+        reference = row.features.prior_evidence
+        node = evidence_map.get(reference.head) if reference.head is not None else None
+        if reference.count == 0:
+            if node is not None:
+                raise TrainingDataError("empty prior evidence unexpectedly resolves")
+        elif node is None or node.count != reference.count or node.scope != _row_evidence_scope(row):
+            raise TrainingDataError("row prior evidence reference is unresolved or mismatched")
+        if node is not None:
+            if node.label_available_at >= row.scheduled_first_pitch:
+                raise TrainingDataError("feature source label availability must be strictly before first pitch")
+            if row.feature_as_of < node.label_available_at:
+                raise TrainingDataError("feature_as_of cannot precede prior evidence")
+        if type(row) is TeamGameSegmentRow:
+            response_reference = row.features.pitch_response_evidence
+            response_node = response_map.get(response_reference.head) if response_reference.head is not None else None
+            if response_reference.count == 0:
+                if response_node is not None:
+                    raise TrainingDataError("empty response evidence unexpectedly resolves")
+            elif (
+                response_node is None
+                or response_node.count != response_reference.count
+                or response_node.scope != f"response:{row.team_id}"
+            ):
+                raise TrainingDataError("row response evidence reference is unresolved or mismatched")
+            if response_node is not None:
+                if response_node.label_available_at >= row.scheduled_first_pitch:
+                    raise TrainingDataError("response source label availability must be strictly before first pitch")
+                if row.feature_as_of < response_node.label_available_at:
+                    raise TrainingDataError("feature_as_of cannot precede response evidence")
+
+
+# The logical row schema remains 2.0; publication v3 describes compact
+# content-addressed ledgers and structured physical storage.
 _FAMILY_FILES = MappingProxyType({
-    "starter-appearance": "starter-appearance-v2.parquet",
-    "team-game-segment": "team-game-segment-v2.parquet",
-    "reliever-appearance": "reliever-appearance-v2.parquet",
-    "bullpen-segment": "bullpen-segment-v2.parquet",
+    "starter-appearance": "starter-appearance-v3.parquet",
+    "team-game-segment": "team-game-segment-v3.parquet",
+    "reliever-appearance": "reliever-appearance-v3.parquet",
+    "bullpen-segment": "bullpen-segment-v3.parquet",
 })
-_MANIFEST = "training-manifest-v2.json"
+_LEDGER_FILES = MappingProxyType({
+    "source_hash_ledger": "source-hash-ledger-v3.parquet",
+    "evidence_ledger": "evidence-ledger-v3.parquet",
+    "response_evidence_ledger": "response-evidence-ledger-v3.parquet",
+})
+_MANIFEST = "training-manifest-v3.json"
+_CURRENT = "CURRENT"
 _PARQUET_PROVENANCE_KEY = b"model_v2.provenance"
+_PARQUET_WRITER = MappingProxyType({
+    "pyarrow_version": pa.__version__,
+    "format_version": "2.6",
+    "compression": "zstd",
+    "use_dictionary": False,
+    "write_statistics": False,
+    "data_page_version": "1.0",
+})
+
+
+def _parquet_writer_identity(batch_rows: int | None = None) -> dict[str, Any]:
+    return {**dict(_PARQUET_WRITER), "batch_rows": PARQUET_BATCH_ROWS if batch_rows is None else batch_rows}
+
+
+def _struct(fields_: list[tuple[str, pa.DataType, bool]]) -> pa.StructType:
+    return pa.struct([pa.field(name, kind, nullable=nullable) for name, kind, nullable in fields_])
+
+
+def _list_arrow(kind: pa.DataType) -> pa.ListType:
+    return pa.list_(pa.field("element", kind))
+
+
+_HASH_LIST = _list_arrow(pa.string())
+_EVIDENCE_REF_ARROW = _struct([("head", pa.string(), True), ("count", pa.int64(), False)])
+_RESPONSE_ARROW = _struct([
+    ("label", pa.string(), False), ("opportunities", pa.int64(), False), ("avg", pa.float64(), False),
+])
+_RE_OBSERVATION_ARROW = _struct([
+    ("outs", pa.int64(), False), ("base_mask", pa.int64(), False),
+    ("runs_to_end", pa.int64(), False), ("source_hashes", _HASH_LIST, False),
+])
+_ROLE_ARROW = _struct([("role", pa.string(), False), ("count", pa.int64(), False)])
+_COMMON_ARROW_FIELDS = [
+    pa.field("schema_version", pa.string(), nullable=False),
+    pa.field("row_family", pa.string(), nullable=False),
+    pa.field("natural_key", pa.string(), nullable=False),
+    pa.field("game_id", pa.string(), nullable=False),
+    pa.field("team_id", pa.string(), nullable=False),
+    pa.field("player_id", pa.string(), nullable=True),
+    pa.field("source_player_id", pa.string(), nullable=True),
+    pa.field("segment_id", pa.string(), nullable=False),
+    pa.field("id_mapping_contract", pa.string(), nullable=False),
+    pa.field("game_date", pa.date32(), nullable=False),
+    pa.field("scheduled_first_pitch", pa.timestamp("us", tz="Asia/Seoul"), nullable=False),
+    pa.field("feature_as_of", pa.timestamp("us", tz="Asia/Seoul"), nullable=False),
+    pa.field("label_available_at", pa.timestamp("us", tz="Asia/Seoul"), nullable=False),
+    pa.field("source_hashes", _HASH_LIST, nullable=False),
+    pa.field("feature_schema_hash", pa.string(), nullable=False),
+    pa.field("regular_season", pa.bool_(), nullable=False),
+    pa.field("completion_status", pa.string(), nullable=False),
+    pa.field("label_availability_policy", pa.string(), nullable=False),
+    pa.field("label_availability_quality", pa.string(), nullable=False),
+]
+
+
+def _row_arrow_schemas() -> dict[str, pa.Schema]:
+    return {
+        "starter-appearance": pa.schema([*_COMMON_ARROW_FIELDS,
+            pa.field("features", _struct([
+                ("prior_appearances", pa.int64(), False), ("prior_outs", pa.int64(), False),
+                ("prior_batters_faced", pa.int64(), False), ("prior_hits", pa.int64(), False),
+                ("prior_walks_hbp", pa.int64(), False), ("prior_home_runs", pa.int64(), False),
+                ("prior_strikeouts", pa.int64(), False), ("prior_runs", pa.int64(), False),
+                ("prior_evidence", _EVIDENCE_REF_ARROW, False),
+            ]), nullable=False),
+            pa.field("labels", _struct([
+                ("outs", pa.int64(), False), ("batters_faced", pa.int64(), False),
+                ("hits", pa.int64(), False), ("walks", pa.int64(), False),
+                ("hit_by_pitch", pa.int64(), False), ("walks_hbp", pa.int64(), False),
+                ("home_runs", pa.int64(), False), ("strikeouts", pa.int64(), False),
+                ("runs", pa.int64(), False), ("exit_before_4", pa.bool_(), False),
+                ("exit_before_5", pa.bool_(), False), ("exit_before_6", pa.bool_(), False),
+            ]), nullable=False),
+        ]),
+        "team-game-segment": pa.schema([*_COMMON_ARROW_FIELDS,
+            pa.field("features", _struct([
+                ("prior_games", pa.int64(), False), ("prior_traffic", pa.int64(), False),
+                ("prior_runs", pa.int64(), False), ("prior_evidence", _EVIDENCE_REF_ARROW, False),
+                ("pitch_responses", _list_arrow(_RESPONSE_ARROW), False),
+                ("velocity_responses", _list_arrow(_RESPONSE_ARROW), False),
+                ("pitch_response_quality", pa.string(), False),
+                ("pitch_response_unavailable_reason", pa.string(), True),
+                ("pitch_response_evidence", _EVIDENCE_REF_ARROW, False),
+                ("pitch_response_event_count", pa.int64(), False),
+            ]), nullable=False),
+            pa.field("labels", _struct([
+                ("traffic", pa.int64(), False), ("hits", pa.int64(), False),
+                ("walks", pa.int64(), False), ("hit_by_pitch", pa.int64(), False),
+                ("extra_base_hits", pa.int64(), False), ("home_runs", pa.int64(), False),
+                ("gdp", pa.int64(), False), ("lob", pa.int64(), False),
+                ("runs", pa.int64(), False), ("re_observations", _list_arrow(_RE_OBSERVATION_ARROW), False),
+            ]), nullable=False),
+        ]),
+        "reliever-appearance": pa.schema([*_COMMON_ARROW_FIELDS,
+            pa.field("features", _struct([
+                ("prior_appearances", pa.int64(), False), ("prior_outs", pa.int64(), False),
+                ("prior_runs", pa.int64(), False), ("prior_inherited_runners", pa.int64(), False),
+                ("prior_evidence", _EVIDENCE_REF_ARROW, False),
+            ]), nullable=False),
+            pa.field("labels", _struct([
+                ("role", pa.string(), False), ("tier_evidence", _list_arrow(pa.string()), False),
+                ("entry_inning", pa.int64(), False), ("pitches", pa.int64(), False),
+                ("inherited_runners", pa.int64(), False), ("runs", pa.int64(), False),
+            ]), nullable=False),
+        ]),
+        "bullpen-segment": pa.schema([*_COMMON_ARROW_FIELDS,
+            pa.field("features", _struct([
+                ("prior_segments", pa.int64(), False), ("prior_outs", pa.int64(), False),
+                ("prior_runs", pa.int64(), False), ("prior_evidence", _EVIDENCE_REF_ARROW, False),
+            ]), nullable=False),
+            pa.field("labels", _struct([
+                ("outs", pa.int64(), False), ("innings", pa.float64(), False),
+                ("role_mixture", _list_arrow(_ROLE_ARROW), False), ("runs", pa.int64(), False),
+                ("leverage_band", pa.string(), False),
+            ]), nullable=False),
+        ]),
+    }
+
+
+def _ledger_arrow_schemas() -> dict[str, pa.Schema]:
+    return {
+        "source_hash_ledger": pa.schema([
+            pa.field("set_hash", pa.string(), nullable=False),
+            pa.field("source_hashes", _HASH_LIST, nullable=False),
+        ]),
+        "evidence_ledger": pa.schema([
+            pa.field("node_hash", pa.string(), nullable=False),
+            pa.field("previous_hash", pa.string(), nullable=True),
+            pa.field("scope", pa.string(), nullable=False),
+            pa.field("count", pa.int64(), nullable=False),
+            pa.field("game_id", pa.string(), nullable=False),
+            pa.field("label_available_at", pa.timestamp("us", tz="Asia/Seoul"), nullable=False),
+            pa.field("source_set_hash", pa.string(), nullable=False),
+        ]),
+        "response_evidence_ledger": pa.schema([
+            pa.field("node_hash", pa.string(), nullable=False),
+            pa.field("previous_hash", pa.string(), nullable=True),
+            pa.field("scope", pa.string(), nullable=False),
+            pa.field("count", pa.int64(), nullable=False),
+            pa.field("game_id", pa.string(), nullable=False),
+            pa.field("source_event_id", pa.string(), nullable=False),
+            pa.field("label_available_at", pa.timestamp("us", tz="Asia/Seoul"), nullable=False),
+            pa.field("event_at", pa.timestamp("us", tz="Asia/Seoul"), nullable=True),
+            pa.field("event_hash", pa.string(), nullable=False),
+            pa.field("source_set_hash", pa.string(), nullable=False),
+            pa.field("pitch_type", pa.string(), nullable=True),
+            pa.field("velocity_band", pa.string(), nullable=True),
+            pa.field("result", pa.string(), nullable=False),
+        ]),
+    }
+
+
+def _logical_schema_hash() -> str:
+    types = (
+        StarterAppearanceRow, TeamGameSegmentRow, RelieverAppearanceRow, BullpenSegmentRow,
+        SourceHashSet, EvidenceNode, ResponseEvidenceNode,
+    )
+    return canonical_json_hash({
+        "version": TRAINING_LOGICAL_SCHEMA_VERSION,
+        "types": {
+            kind.__name__: [(field.name, str(field.type)) for field in fields(kind)]
+            for kind in types
+        },
+    })
+
+
+LOGICAL_SCHEMA_HASH = _logical_schema_hash()
+
+
+def _arrow_value(value: Any, *, field_name: str | None = None) -> Any:
+    if is_dataclass(value):
+        return {field.name: _arrow_value(getattr(value, field.name), field_name=field.name) for field in fields(value)}
+    if isinstance(value, tuple):
+        if field_name == "role_mixture":
+            return [{"role": item[0], "count": item[1]} for item in value]
+        return [_arrow_value(item) for item in value]
+    return value
+
+
+def _arrow_row_to_json(value: Mapping[str, Any]) -> dict[str, Any]:
+    result = dict(value)
+    result["game_date"] = result["game_date"].isoformat()
+    for name in ("scheduled_first_pitch", "feature_as_of", "label_available_at"):
+        result[name] = result[name].isoformat()
+    labels = dict(result["labels"])
+    if "role_mixture" in labels:
+        labels["role_mixture"] = [[item["role"], item["count"]] for item in labels["role_mixture"]]
+    result["labels"] = labels
+    return result
+
+
+def _schema_digest(schema: pa.Schema) -> str:
+    return "sha256:" + hashlib.sha256(schema.serialize().to_pybytes()).hexdigest()
+
+
+def _schema_maps(
+    provenance: Mapping[str, Any], *, writer_identity: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, pa.Schema], dict[str, str], str]:
+    base = {**_row_arrow_schemas(), **_ledger_arrow_schemas()}
+    metadata = {_PARQUET_PROVENANCE_KEY: _canonical_bytes(provenance)}
+    schemas = {name: schema.with_metadata(metadata) for name, schema in base.items()}
+    digests = {name: _schema_digest(schema) for name, schema in schemas.items()}
+    physical = canonical_json_hash({
+        "schemas": dict(sorted(digests.items())),
+        "writer": dict(writer_identity or _parquet_writer_identity()),
+    })
+    return schemas, digests, physical
+
+
+def _write_parquet_batches(path: Path, values: Sequence[Any], schema: pa.Schema) -> int:
+    writer = pq.ParquetWriter(
+        path, schema, version=_PARQUET_WRITER["format_version"],
+        compression=_PARQUET_WRITER["compression"],
+        use_dictionary=_PARQUET_WRITER["use_dictionary"],
+        write_statistics=_PARQUET_WRITER["write_statistics"],
+        data_page_version=_PARQUET_WRITER["data_page_version"],
+    )
+    try:
+        if not values:
+            writer.write_table(pa.Table.from_pylist([], schema=schema))
+        for start in range(0, len(values), PARQUET_BATCH_ROWS):
+            batch_values = [_arrow_value(item) for item in values[start:start + PARQUET_BATCH_ROWS]]
+            writer.write_table(
+                pa.Table.from_pylist(batch_values, schema=schema),
+                row_group_size=PARQUET_BATCH_ROWS,
+            )
+    finally:
+        writer.close()
+    with path.open("rb") as handle:
+        os.fsync(handle.fileno())
+    return pq.ParquetFile(path).num_row_groups
+
+
+def _pointer_data(generation_id: str, manifest_hash: str) -> bytes:
+    return _canonical_bytes({"generation_id": generation_id, "manifest_hash": manifest_hash}) + b"\n"
+
+
+def _publish_current_pointer(root: Path, generation_id: str, manifest_hash: str) -> None:
+    pointer = root / _CURRENT
+    if pointer.exists() or pointer.is_symlink():
+        _require_single_link_file(pointer, "training CURRENT")
+        existing = _read_json(pointer)
+        if pointer.read_bytes() != _pointer_data(generation_id, manifest_hash) or existing != {
+            "generation_id": generation_id, "manifest_hash": manifest_hash,
+        }:
+            raise TrainingDataError("conflicting existing training CURRENT pointer")
+        return
+    fd, temporary = tempfile.mkstemp(prefix=".CURRENT-", dir=root)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(_pointer_data(generation_id, manifest_hash))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, pointer)
+        _fsync_directory(root)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _require_single_link_file(path: Path, label: str) -> os.stat_result:
+    if path.is_symlink():
+        raise TrainingDataError(f"{label} must not be a symlink")
+    _require_regular_file(path, label)
+    info = path.stat()
+    if info.st_nlink != 1:
+        raise TrainingDataError(f"{label} hardlink count is invalid")
+    return info
+
+
+def _publication_lock(root: Path):
+    class _Lock:
+        def __enter__(self):
+            path = root / ".publication.lock"
+            self.handle = path.open("a+b")
+            if os.fstat(self.handle.fileno()).st_nlink != 1:
+                self.handle.close()
+                raise TrainingDataError("training publication lock hardlink count is invalid")
+            fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX)
+            return self
+
+        def __exit__(self, exc_type, exc, traceback):
+            fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+            self.handle.close()
+    return _Lock()
+
+
+def _reference_season_summary(dataset: TrainingDataset) -> dict[str, Any] | None:
+    rows = tuple(row for row in dataset.all_rows if row.game_date.year <= 2025)
+    if not rows:
+        return None
+    selected = dataset.select_through_season(2025)
+    dates = [row.game_date for row in rows]
+    source_hashes = tuple(sorted({value for row in rows for value in row.source_hashes}))
+    return {
+        "through_season": 2025,
+        "training_hash": selected.training_hash,
+        "row_counts": selected.row_counts,
+        "min_game_date": min(dates).isoformat(),
+        "max_game_date": max(dates).isoformat(),
+        "source_hashes": list(source_hashes),
+    }
 
 
 def write_training_dataset(dataset: TrainingDataset, output_root: str | os.PathLike[str], *, builder_commit: str) -> TrainingPublication:
-    if not _COMMIT.fullmatch(builder_commit):
+    if type(builder_commit) is not str or not _COMMIT.fullmatch(builder_commit):
         raise TrainingDataError("builder_commit must be a full Git SHA-1")
     if dataset.builder_commit is not None and dataset.builder_commit != builder_commit:
         raise TrainingDataError("training dataset builder_commit does not match publication builder_commit")
-    validate_training_rows(dataset.all_rows)
-    if dataset.training_hash != _dataset_from_rows(dataset.all_rows).training_hash:
-        raise TrainingDataError("training hash does not match rows")
+    rebuilt = _dataset_from_rows(
+        dataset.all_rows, source_hash_ledger=dataset.source_hash_ledger,
+        evidence_ledger=dataset.evidence_ledger,
+        response_evidence_ledger=dataset.response_evidence_ledger,
+    )
+    if dataset.training_hash != rebuilt.training_hash:
+        raise TrainingDataError("training hash does not match rows and ledgers")
     excluded_counts = _manifest_counts(dict(dataset.excluded_reasons), "excluded_counts", allow_zero=False)
-    if dataset.excluded_reasons != tuple(sorted(excluded_counts.items())):
-        raise TrainingDataError("training excluded_reasons must be unique and sorted")
-    parquet_provenance = _canonical_bytes({
+    reference_summary = _reference_season_summary(dataset)
+    if reference_summary is None:
+        raise TrainingDataError("training publication requires rows through season 2025")
+    provenance = {
         "builder_commit": builder_commit,
         "excluded_counts": excluded_counts,
-    })
+        "reference_through_2025_hash": reference_summary["training_hash"],
+        "logical_schema_hash": LOGICAL_SCHEMA_HASH,
+        "logical_schema_version": TRAINING_LOGICAL_SCHEMA_VERSION,
+    }
+    schemas, schema_hashes, physical_schema_hash = _schema_maps(provenance)
+    generation_digest = canonical_json_hash({
+        "builder_commit": builder_commit, "training_hash": dataset.training_hash,
+        "physical_schema_hash": physical_schema_hash,
+    }).removeprefix("sha256:")
+    generation_id = f"g-{generation_digest}"
     root = Path(output_root)
     _prepare_output_directory(root)
-    grouped = {
-        "starter-appearance": dataset.starter_appearances,
-        "team-game-segment": dataset.team_game_segments,
-        "reliever-appearance": dataset.reliever_appearances,
-        "bullpen-segment": dataset.bullpen_segments,
-    }
-    with tempfile.TemporaryDirectory(prefix=".training-build-", dir=root.parent) as temp:
-        temp_root = Path(temp)
-        file_hashes: dict[str, str] = {}
-        for family, filename in _FAMILY_FILES.items():
-            row_json = [_canonical_text(_jsonable(row)) for row in grouped[family]]
-            table = pa.table(
-                {"natural_key": [row.natural_key for row in grouped[family]], "row_json": row_json},
-                schema=pa.schema(
-                    [("natural_key", pa.string()), ("row_json", pa.string())],
-                    metadata={_PARQUET_PROVENANCE_KEY: parquet_provenance},
-                ),
+    generations = root / "generations"
+    if generations.exists() and generations.is_symlink():
+        raise TrainingDataError("training generations directory must not be a symlink")
+    generations.mkdir(mode=0o700, exist_ok=True)
+    _fsync_directory(root)
+    with _publication_lock(root):
+        pointer = root / _CURRENT
+        if pointer.exists() or pointer.is_symlink():
+            current = _read_training_pointer(root)
+            if current[0] != generation_id:
+                raise TrainingDataError("conflicting existing training CURRENT pointer")
+            manifest_path = _validate_generation_files(root, current[0], current[1])
+            manifest = _read_json(manifest_path)
+            return TrainingPublication(
+                manifest_path, dataset.training_hash,
+                tuple(sorted(manifest["file_hashes"].items())),
             )
-            target = temp_root / filename
-            pq.write_table(table, target, compression="zstd", version="2.6", use_dictionary=False, write_statistics=False)
-            file_hashes[filename] = _file_hash(target)
-        dates = [row.game_date for row in dataset.all_rows]
-        source_hashes = tuple(sorted({value for row in dataset.all_rows for value in row.source_hashes}))
-        unavailable = Counter()
-        for row in dataset.team_game_segments:
-            if row.features.pitch_response_quality != "available":
-                unavailable[row.features.pitch_response_unavailable_reason or "unknown"] += 1
-        manifest = {
-            "schema_version": SCHEMA_VERSION,
-            "feature_schema_hash": FEATURE_SCHEMA_HASH,
-            "builder_commit": builder_commit,
-            "canonical_training_hash": dataset.training_hash,
-            "row_counts": dataset.row_counts,
-            "min_game_date": min(dates).isoformat(),
-            "max_game_date": max(dates).isoformat(),
-            "source_hashes": list(source_hashes),
-            "file_hashes": dict(sorted(file_hashes.items())),
-            "excluded_counts": excluded_counts,
-            "unavailable_counts": dict(sorted(unavailable.items())),
-        }
-        manifest_path = temp_root / _MANIFEST
-        manifest_path.write_bytes(_canonical_bytes(manifest) + b"\n")
-        expected = {**file_hashes, _MANIFEST: _file_hash(manifest_path)}
-        for filename, digest in expected.items():
-            destination = root / filename
-            if destination.exists() or destination.is_symlink():
-                _require_regular_file(destination, "existing training output")
-                if _file_hash(destination) != digest:
-                    raise TrainingDataError(f"conflicting existing training output: {destination}")
-        for filename in expected:
-            destination = root / filename
-            if not destination.exists():
-                os.replace(temp_root / filename, destination)
-        _fsync_directory(root)
-    return TrainingPublication(root / _MANIFEST, dataset.training_hash, tuple(sorted(file_hashes.items())))
+
+        destination = generations / generation_id
+        if not destination.exists():
+            temporary = Path(tempfile.mkdtemp(prefix=".generation-", dir=generations))
+            try:
+                grouped: dict[str, Sequence[Any]] = {
+                    "starter-appearance": dataset.starter_appearances,
+                    "team-game-segment": dataset.team_game_segments,
+                    "reliever-appearance": dataset.reliever_appearances,
+                    "bullpen-segment": dataset.bullpen_segments,
+                    "source_hash_ledger": dataset.source_hash_ledger,
+                    "evidence_ledger": dataset.evidence_ledger,
+                    "response_evidence_ledger": dataset.response_evidence_ledger,
+                }
+                filenames = {**_FAMILY_FILES, **_LEDGER_FILES}
+                file_hashes: dict[str, str] = {}
+                row_groups: dict[str, int] = {}
+                for name, filename in filenames.items():
+                    target = temporary / filename
+                    row_groups[filename] = _write_parquet_batches(target, grouped[name], schemas[name])
+                    file_hashes[filename] = _file_hash(target)
+                dates = [row.game_date for row in dataset.all_rows]
+                source_hashes = tuple(sorted({
+                    value for item in dataset.source_hash_ledger for value in item.source_hashes
+                } | {value for row in dataset.all_rows for value in row.source_hashes}))
+                label_quality = Counter(row.label_availability_quality for row in dataset.all_rows)
+                manifest = {
+                    "schema_version": SCHEMA_VERSION,
+                    "logical_schema_version": TRAINING_LOGICAL_SCHEMA_VERSION,
+                    "logical_schema_hash": LOGICAL_SCHEMA_HASH,
+                    "feature_schema_hash": FEATURE_SCHEMA_HASH,
+                    "physical_schema_hash": physical_schema_hash,
+                    "file_schema_hashes": {
+                        ({**_FAMILY_FILES, **_LEDGER_FILES})[name]: value
+                        for name, value in sorted(schema_hashes.items())
+                    },
+                    "parquet_writer": _parquet_writer_identity(),
+                    "builder_commit": builder_commit,
+                    "generation_id": generation_id,
+                    "canonical_training_hash": dataset.training_hash,
+                    "row_counts": dataset.row_counts,
+                    "ledger_counts": {
+                        "source_hash_ledger": len(dataset.source_hash_ledger),
+                        "evidence_ledger": len(dataset.evidence_ledger),
+                        "response_evidence_ledger": len(dataset.response_evidence_ledger),
+                    },
+                    "reference_through_2025": reference_summary,
+                    "min_game_date": min(dates).isoformat(),
+                    "max_game_date": max(dates).isoformat(),
+                    "source_hashes": list(source_hashes),
+                    "file_hashes": dict(sorted(file_hashes.items())),
+                    "file_row_groups": dict(sorted(row_groups.items())),
+                    "excluded_counts": excluded_counts,
+                    "unavailable_counts": _training_unavailable_counts(dataset),
+                    "label_availability_quality_counts": dict(sorted(label_quality.items())),
+                }
+                manifest_path = temporary / _MANIFEST
+                manifest_path.write_bytes(_canonical_bytes(manifest) + b"\n")
+                with manifest_path.open("rb") as handle:
+                    os.fsync(handle.fileno())
+                _fsync_directory(temporary)
+                try:
+                    os.rename(temporary, destination)
+                except FileExistsError:
+                    pass
+                _fsync_directory(generations)
+            finally:
+                if temporary.exists():
+                    shutil.rmtree(temporary)
+        manifest_path = destination / _MANIFEST
+        manifest_hash = _file_hash(manifest_path)
+        _validate_generation_files(root, generation_id, manifest_hash)
+        _publish_current_pointer(root, generation_id, manifest_hash)
+        manifest = _read_json(manifest_path)
+        return TrainingPublication(
+            manifest_path, dataset.training_hash, tuple(sorted(manifest["file_hashes"].items())),
+        )
+
+
+def _read_training_pointer(root: Path) -> tuple[str, str]:
+    path = root / _CURRENT
+    _require_single_link_file(path, "training CURRENT")
+    raw = _read_json(path)
+    if type(raw) is not dict or set(raw) != {"generation_id", "manifest_hash"}:
+        raise TrainingDataError("training CURRENT fields are invalid")
+    generation_id = raw["generation_id"]
+    manifest_hash = raw["manifest_hash"]
+    if type(generation_id) is not str or not re.fullmatch(r"g-[0-9a-f]{64}", generation_id):
+        raise TrainingDataError("training CURRENT generation ID is invalid")
+    if type(manifest_hash) is not str or not _SHA256.fullmatch(manifest_hash):
+        raise TrainingDataError("training CURRENT manifest hash is invalid")
+    if path.read_bytes() != _pointer_data(generation_id, manifest_hash):
+        raise TrainingDataError("training CURRENT must use canonical JSON encoding")
+    return generation_id, manifest_hash
+
+
+def _validate_generation_files(root: Path, generation_id: str, manifest_hash: str) -> Path:
+    generations = root / "generations"
+    if generations.is_symlink():
+        raise TrainingDataError("training generations directory must not be a symlink")
+    directory = generations / generation_id
+    if directory.is_symlink() or not directory.is_dir():
+        raise TrainingDataError("training generation directory is invalid")
+    manifest_path = directory / _MANIFEST
+    _require_single_link_file(manifest_path, "training manifest")
+    if _file_hash(manifest_path) != manifest_hash:
+        raise TrainingDataError("training manifest hash mismatch")
+    raw = _read_json(manifest_path)
+    if raw.get("generation_id") != generation_id:
+        raise TrainingDataError("training manifest generation ID mismatch")
+    file_hashes = raw.get("file_hashes")
+    expected_files = set((*_FAMILY_FILES.values(), *_LEDGER_FILES.values()))
+    if type(file_hashes) is not dict or set(file_hashes) != expected_files:
+        raise TrainingDataError("training manifest file_hashes fields are invalid")
+    for filename, digest in file_hashes.items():
+        if type(digest) is not str or not _SHA256.fullmatch(digest):
+            raise TrainingDataError("training manifest file hash is invalid")
+        target = directory / filename
+        info = _require_single_link_file(target, "training Parquet")
+        if info.st_size > MAX_PARQUET_FILE_BYTES:
+            raise TrainingDataError("training Parquet exceeds physical size limit")
+        if _file_hash(target) != digest:
+            raise TrainingDataError(f"training file hash mismatch: {filename}")
+    return manifest_path
+
+
+def _bounded_batch_values(batch: pa.RecordBatch) -> list[dict[str, Any]]:
+    if batch.nbytes > MAX_PARQUET_BATCH_BYTES:
+        raise TrainingDataError("training Parquet batch exceeds decoded size limit")
+    for index in range(batch.num_rows):
+        if batch.slice(index, 1).nbytes > MAX_PARQUET_CELL_BYTES:
+            raise TrainingDataError("training Parquet row exceeds decoded size limit")
+    return batch.to_pylist()
+
+
+def _read_parquet_values(
+    path: Path,
+    schema: pa.Schema,
+    expected_rows: int,
+    expected_row_groups: int,
+) -> list[dict[str, Any]]:
+    with path.open("rb") as handle:
+        parquet = pq.ParquetFile(handle)
+        if parquet.num_row_groups > MAX_PARQUET_ROW_GROUPS:
+            raise TrainingDataError("training Parquet row-group count exceeds maximum")
+        if parquet.num_row_groups != expected_row_groups:
+            raise TrainingDataError("training manifest row-group count mismatch")
+        if not parquet.schema_arrow.equals(schema, check_metadata=True):
+            raise TrainingDataError("training Parquet physical schema mismatch")
+        if parquet.metadata.num_rows != expected_rows:
+            raise TrainingDataError("training Parquet row count mismatch")
+        result: list[dict[str, Any]] = []
+        for batch in parquet.iter_batches(batch_size=PARQUET_BATCH_ROWS):
+            for value in _bounded_batch_values(batch):
+                result.append(value)
+                if len(result) > expected_rows:
+                    raise TrainingDataError("training Parquet row count exceeds manifest")
+        return result
 
 
 def read_training_dataset(
@@ -1886,18 +3101,37 @@ def read_training_dataset(
 ) -> TrainingDataset:
     directory = Path(root)
     _require_directory(directory, "training root")
-    manifest_path = directory / _MANIFEST
+    generation_id, manifest_hash = _read_training_pointer(directory)
+    manifest_path = _validate_generation_files(directory, generation_id, manifest_hash)
     raw = _read_json(manifest_path)
     expected_fields = {
-        "schema_version", "feature_schema_hash", "builder_commit", "canonical_training_hash", "row_counts",
-        "min_game_date", "max_game_date", "source_hashes", "file_hashes", "excluded_counts", "unavailable_counts",
+        "schema_version", "logical_schema_version", "logical_schema_hash", "feature_schema_hash",
+        "physical_schema_hash", "file_schema_hashes", "parquet_writer", "builder_commit",
+        "generation_id", "canonical_training_hash", "row_counts", "ledger_counts",
+        "reference_through_2025",
+        "min_game_date", "max_game_date", "source_hashes", "file_hashes", "file_row_groups",
+        "excluded_counts", "unavailable_counts", "label_availability_quality_counts",
     }
     if type(raw) is not dict or set(raw) != expected_fields:
         raise TrainingDataError("training manifest fields are invalid")
     if manifest_path.read_bytes() != _canonical_bytes(raw) + b"\n":
         raise TrainingDataError("training manifest must use canonical JSON encoding")
-    if raw["schema_version"] != SCHEMA_VERSION or raw["feature_schema_hash"] != FEATURE_SCHEMA_HASH:
-        raise TrainingDataError("training manifest schema mismatch")
+    writer_identity = raw["parquet_writer"]
+    expected_writer_fields = {*_PARQUET_WRITER, "batch_rows"}
+    if type(writer_identity) is not dict or set(writer_identity) != expected_writer_fields:
+        raise TrainingDataError("training manifest Parquet writer fields are invalid")
+    batch_rows = writer_identity.get("batch_rows")
+    if type(batch_rows) is not int or not 1 <= batch_rows <= MAX_ROWS:
+        raise TrainingDataError("training manifest Parquet batch size is invalid")
+    if {key: writer_identity[key] for key in _PARQUET_WRITER} != dict(_PARQUET_WRITER):
+        raise TrainingDataError("training manifest Parquet writer version/options mismatch")
+    if (
+        raw["schema_version"] != SCHEMA_VERSION
+        or raw["logical_schema_version"] != TRAINING_LOGICAL_SCHEMA_VERSION
+        or raw["logical_schema_hash"] != LOGICAL_SCHEMA_HASH
+        or raw["feature_schema_hash"] != FEATURE_SCHEMA_HASH
+    ):
+        raise TrainingDataError("training manifest schema or writer mismatch")
     builder_commit = raw["builder_commit"]
     if type(builder_commit) is not str or not _COMMIT.fullmatch(builder_commit):
         raise TrainingDataError("training manifest builder_commit must be a full Git SHA-1")
@@ -1906,73 +3140,244 @@ def read_training_dataset(
             raise TrainingDataError("expected active builder commit must be a full Git SHA-1")
         if builder_commit != expected_builder_commit:
             raise TrainingDataError("training manifest does not match the active builder commit")
-    if type(raw["canonical_training_hash"]) is not str or not _SHA256.fullmatch(raw["canonical_training_hash"]):
-        raise TrainingDataError("training manifest canonical_training_hash is invalid")
     row_counts = _manifest_counts(raw["row_counts"], "row_counts", keys=set(_FAMILY_FILES), allow_zero=True)
-    source_hashes = _hashes(raw["source_hashes"], "training manifest source hashes")
-    file_hashes = raw["file_hashes"]
-    if type(file_hashes) is not dict or set(file_hashes) != set(_FAMILY_FILES.values()):
-        raise TrainingDataError("training manifest file_hashes fields are invalid")
-    if any(type(value) is not str or not _SHA256.fullmatch(value) for value in file_hashes.values()):
-        raise TrainingDataError("training manifest file_hashes values are invalid")
+    ledger_counts = _manifest_counts(raw["ledger_counts"], "ledger_counts", keys=set(_LEDGER_FILES), allow_zero=True)
+    row_groups = _manifest_row_groups(raw["file_row_groups"])
     excluded_counts = _manifest_counts(raw["excluded_counts"], "excluded_counts", allow_zero=False)
     unavailable_counts = _manifest_counts(raw["unavailable_counts"], "unavailable_counts", allow_zero=False)
+    quality_counts = _manifest_counts(raw["label_availability_quality_counts"], "label availability quality counts", allow_zero=False)
+    source_hashes = _hashes(raw["source_hashes"], "training manifest source hashes")
     min_game_date = _date(raw["min_game_date"], "training manifest min_game_date")
     max_game_date = _date(raw["max_game_date"], "training manifest max_game_date")
     if min_game_date > max_game_date:
         raise TrainingDataError("training manifest date range is invalid")
+    provenance = {
+        "builder_commit": builder_commit,
+        "excluded_counts": excluded_counts,
+        "reference_through_2025_hash": raw["reference_through_2025"].get("training_hash") if type(raw["reference_through_2025"]) is dict else None,
+        "logical_schema_hash": LOGICAL_SCHEMA_HASH,
+        "logical_schema_version": TRAINING_LOGICAL_SCHEMA_VERSION,
+    }
+    schemas, schema_hashes, physical_schema_hash = _schema_maps(
+        provenance, writer_identity=writer_identity,
+    )
+    expected_schema_hashes = {
+        ({**_FAMILY_FILES, **_LEDGER_FILES})[name]: digest for name, digest in schema_hashes.items()
+    }
+    if raw["file_schema_hashes"] != expected_schema_hashes or raw["physical_schema_hash"] != physical_schema_hash:
+        raise TrainingDataError("training manifest physical schema fingerprint mismatch")
+    generation = manifest_path.parent
+    family_types = {
+        "starter-appearance": StarterAppearanceRow,
+        "team-game-segment": TeamGameSegmentRow,
+        "reliever-appearance": RelieverAppearanceRow,
+        "bullpen-segment": BullpenSegmentRow,
+    }
     rows: list[TrainingRow] = []
     for family, filename in _FAMILY_FILES.items():
-        path = directory / filename
-        _require_regular_file(path, "training Parquet")
-        if file_hashes[filename] != _file_hash(path):
-            raise TrainingDataError(f"training file hash mismatch: {filename}")
-        table = pq.read_table(path, columns=["natural_key", "row_json"])
-        metadata = table.schema.metadata
-        if type(metadata) is not dict or set(metadata) != {_PARQUET_PROVENANCE_KEY}:
-            raise TrainingDataError("training Parquet provenance metadata is invalid")
-        try:
-            provenance_bytes = metadata[_PARQUET_PROVENANCE_KEY]
-            provenance = json.loads(provenance_bytes.decode("utf-8"), object_pairs_hook=_unique_object)
-        except (UnicodeDecodeError, json.JSONDecodeError, TrainingDataError) as error:
-            raise TrainingDataError("training Parquet provenance metadata is invalid") from error
-        if type(provenance) is not dict or set(provenance) != {"builder_commit", "excluded_counts"}:
-            raise TrainingDataError("training Parquet provenance metadata fields are invalid")
-        if provenance_bytes != _canonical_bytes(provenance):
-            raise TrainingDataError("training Parquet provenance metadata must be canonical")
-        if provenance["builder_commit"] != builder_commit:
-            raise TrainingDataError("training manifest builder_commit does not match Parquet provenance")
-        if provenance["excluded_counts"] != excluded_counts:
-            raise TrainingDataError("training manifest excluded_counts do not match Parquet provenance")
-        if table.num_rows > MAX_ROWS:
-            raise TrainingDataError("training Parquet row count exceeds maximum")
-        if table.num_rows != row_counts[family]:
-            raise TrainingDataError(f"training manifest row_counts mismatch: {family}")
-        for natural_key, text in zip(table["natural_key"].to_pylist(), table["row_json"].to_pylist(), strict=True):
-            value = json.loads(text, object_pairs_hook=_unique_object)
-            row = _row_from_json(value)
-            if row.row_family != family or row.natural_key != natural_key:
-                raise TrainingDataError("training Parquet row identity mismatch")
+        values = _read_parquet_values(
+            generation / filename, schemas[family], row_counts[family], row_groups[filename],
+        )
+        for value in values:
+            row = _row_from_json(_arrow_row_to_json(value))
+            if type(row) is not family_types[family]:
+                raise TrainingDataError("training Parquet row family mismatch")
             rows.append(row)
-    dataset = _dataset_from_rows(rows)
+    source_values = _read_parquet_values(
+        generation / _LEDGER_FILES["source_hash_ledger"], schemas["source_hash_ledger"],
+        ledger_counts["source_hash_ledger"], row_groups[_LEDGER_FILES["source_hash_ledger"]],
+    )
+    evidence_values = _read_parquet_values(
+        generation / _LEDGER_FILES["evidence_ledger"], schemas["evidence_ledger"],
+        ledger_counts["evidence_ledger"], row_groups[_LEDGER_FILES["evidence_ledger"]],
+    )
+    response_values = _read_parquet_values(
+        generation / _LEDGER_FILES["response_evidence_ledger"], schemas["response_evidence_ledger"],
+        ledger_counts["response_evidence_ledger"], row_groups[_LEDGER_FILES["response_evidence_ledger"]],
+    )
+    source_ledger = tuple(SourceHashSet(value["set_hash"], tuple(value["source_hashes"])) for value in source_values)
+    evidence_ledger = tuple(EvidenceNode(**value) for value in evidence_values)
+    response_ledger = tuple(ResponseEvidenceNode(**value) for value in response_values)
+    dataset = _dataset_from_rows(
+        rows, source_hash_ledger=source_ledger, evidence_ledger=evidence_ledger,
+        response_evidence_ledger=response_ledger,
+    )
     if dataset.training_hash != raw["canonical_training_hash"]:
         raise TrainingDataError("canonical training hash mismatch")
-    if dataset.row_counts != row_counts:
-        raise TrainingDataError("training manifest row_counts mismatch")
     dates = [row.game_date for row in dataset.all_rows]
-    if not dates or min(dates) != min_game_date or max(dates) != max_game_date:
-        raise TrainingDataError("training manifest date summaries do not match rows")
-    actual_source_hashes = tuple(sorted({value for row in dataset.all_rows for value in row.source_hashes}))
-    if source_hashes != actual_source_hashes:
-        raise TrainingDataError("training manifest source hashes do not match rows")
-    actual_unavailable = _training_unavailable_counts(dataset)
-    if unavailable_counts != actual_unavailable:
+    if dataset.row_counts != row_counts or not dates or min(dates) != min_game_date or max(dates) != max_game_date:
+        raise TrainingDataError("training manifest row/date summaries do not match rows")
+    actual_sources = tuple(sorted({
+        value for item in dataset.source_hash_ledger for value in item.source_hashes
+    } | {value for row in dataset.all_rows for value in row.source_hashes}))
+    if source_hashes != actual_sources:
+        raise TrainingDataError("training manifest source hashes do not match rows and ledgers")
+    if unavailable_counts != _training_unavailable_counts(dataset):
         raise TrainingDataError("training manifest unavailable_counts do not match rows")
+    if quality_counts != dict(sorted(Counter(row.label_availability_quality for row in dataset.all_rows).items())):
+        raise TrainingDataError("training manifest label availability quality counts do not match rows")
+    if raw["reference_through_2025"] != _reference_season_summary(dataset):
+        raise TrainingDataError("training manifest through-2025 summary does not match rows")
     return TrainingDataset(
         dataset.starter_appearances, dataset.team_game_segments, dataset.reliever_appearances,
-        dataset.bullpen_segments, dataset.training_hash,
-        tuple(sorted(excluded_counts.items())), builder_commit,
+        dataset.bullpen_segments, dataset.training_hash, tuple(sorted(excluded_counts.items())),
+        builder_commit, dataset.source_hash_ledger, dataset.evidence_ledger,
+        dataset.response_evidence_ledger,
     )
+
+
+def read_reference_training_dataset(
+    root: str | os.PathLike[str],
+    *,
+    through_season: int,
+    expected_builder_commit: str | None = None,
+) -> ReferenceTrainingDataset:
+    """Scan projected reference columns without materializing feature histories."""
+    if through_season != 2025:
+        raise TrainingDataError("reference training projection supports through-season 2025 only")
+    directory = Path(root)
+    _require_directory(directory, "training root")
+    generation_id, manifest_hash = _read_training_pointer(directory)
+    manifest_path = _validate_generation_files(directory, generation_id, manifest_hash)
+    raw = _read_json(manifest_path)
+    if manifest_path.read_bytes() != _canonical_bytes(raw) + b"\n":
+        raise TrainingDataError("training manifest must use canonical JSON encoding")
+    builder_commit = raw.get("builder_commit")
+    if type(builder_commit) is not str or not _COMMIT.fullmatch(builder_commit):
+        raise TrainingDataError("training manifest builder_commit must be a full Git SHA-1")
+    if expected_builder_commit is not None and builder_commit != expected_builder_commit:
+        raise TrainingDataError("training manifest does not match the active builder commit")
+    excluded_counts = _manifest_counts(raw.get("excluded_counts"), "excluded_counts", allow_zero=False)
+    summary = raw.get("reference_through_2025")
+    expected_summary_fields = {
+        "through_season", "training_hash", "row_counts", "min_game_date", "max_game_date", "source_hashes",
+    }
+    if type(summary) is not dict or set(summary) != expected_summary_fields or summary["through_season"] != 2025:
+        raise TrainingDataError("training manifest through-2025 summary fields are invalid")
+    if type(summary["training_hash"]) is not str or not _SHA256.fullmatch(summary["training_hash"]):
+        raise TrainingDataError("training manifest through-2025 hash is invalid")
+    summary_counts = _manifest_counts(
+        summary["row_counts"], "through-2025 row_counts", keys=set(_FAMILY_FILES), allow_zero=True,
+    )
+    summary_sources = _hashes(summary["source_hashes"], "through-2025 source hashes")
+    summary_first = _date(summary["min_game_date"], "through-2025 min_game_date")
+    summary_last = _date(summary["max_game_date"], "through-2025 max_game_date")
+    if summary_first.year != 2024 or summary_last.year != 2025 or summary_first > summary_last:
+        raise TrainingDataError("training manifest through-2025 date range is invalid")
+    writer_identity = raw.get("parquet_writer")
+    if type(writer_identity) is not dict or set(writer_identity) != {*_PARQUET_WRITER, "batch_rows"}:
+        raise TrainingDataError("training manifest Parquet writer fields are invalid")
+    if {key: writer_identity[key] for key in _PARQUET_WRITER} != dict(_PARQUET_WRITER):
+        raise TrainingDataError("training manifest Parquet writer version/options mismatch")
+    provenance = {
+        "builder_commit": builder_commit,
+        "excluded_counts": excluded_counts,
+        "reference_through_2025_hash": summary["training_hash"],
+        "logical_schema_hash": LOGICAL_SCHEMA_HASH,
+        "logical_schema_version": TRAINING_LOGICAL_SCHEMA_VERSION,
+    }
+    schemas, schema_hashes, physical_schema_hash = _schema_maps(
+        provenance, writer_identity=writer_identity,
+    )
+    expected_schema_hashes = {
+        ({**_FAMILY_FILES, **_LEDGER_FILES})[name]: digest for name, digest in schema_hashes.items()
+    }
+    if raw.get("file_schema_hashes") != expected_schema_hashes or raw.get("physical_schema_hash") != physical_schema_hash:
+        raise TrainingDataError("training manifest physical schema fingerprint mismatch")
+    full_counts = _manifest_counts(raw.get("row_counts"), "row_counts", keys=set(_FAMILY_FILES), allow_zero=True)
+    row_groups = _manifest_row_groups(raw.get("file_row_groups"))
+    columns = [
+        "game_id", "game_date", "label_available_at", "source_hashes",
+        "feature_schema_hash", "regular_season", "completion_status", "segment_id", "labels",
+    ]
+    actual_counts = Counter()
+    dates: list[date] = []
+    source_values: set[str] = set()
+    team_rows: list[ReferenceTeamStatRow] = []
+    bullpen_rows: list[ReferenceBullpenStatRow] = []
+    generation = manifest_path.parent
+    for family, filename in _FAMILY_FILES.items():
+        path = generation / filename
+        with path.open("rb") as handle:
+            parquet = pq.ParquetFile(handle)
+            if not parquet.schema_arrow.equals(schemas[family], check_metadata=True):
+                raise TrainingDataError("training Parquet physical schema mismatch")
+            if (
+                parquet.metadata.num_rows != full_counts[family]
+                or parquet.num_row_groups > MAX_PARQUET_ROW_GROUPS
+                or parquet.num_row_groups != row_groups[filename]
+            ):
+                raise TrainingDataError("training Parquet physical bounds mismatch")
+            for batch in parquet.iter_batches(batch_size=PARQUET_BATCH_ROWS, columns=columns):
+                for value in _bounded_batch_values(batch):
+                    game_date = value["game_date"]
+                    if game_date.year > through_season:
+                        continue
+                    if game_date.year not in (2024, 2025):
+                        raise TrainingDataError("reference projection contains a non-2024/2025 row")
+                    if value["regular_season"] is not True or value["completion_status"] != "final":
+                        raise TrainingDataError("reference projection contains a nonregular or incomplete row")
+                    label_at = _aware_kst(value["label_available_at"], "label_available_at")
+                    if label_at >= datetime(2026, 1, 1, tzinfo=KST):
+                        raise TrainingDataError("reference projection label is unavailable by cutoff")
+                    hashes = tuple(value["source_hashes"])
+                    _hashes(hashes, "reference projection source hashes")
+                    if value["feature_schema_hash"] != FEATURE_SCHEMA_HASH:
+                        raise TrainingDataError("reference projection feature schema hash mismatch")
+                    actual_counts[family] += 1
+                    dates.append(game_date)
+                    source_values.update(hashes)
+                    if family == "team-game-segment" and value["segment_id"] == "full_game":
+                        labels = _labels_from_json(TeamGameLabels, value["labels"])
+                        _validate_reference_team_labels(labels, hashes)
+                        team_rows.append(ReferenceTeamStatRow(
+                            value["game_id"], game_date, label_at, hashes,
+                            value["feature_schema_hash"], True, "final", "full_game", labels,
+                        ))
+                    elif family == "bullpen-segment":
+                        raw_labels = dict(value["labels"])
+                        raw_labels["role_mixture"] = [
+                            [item["role"], item["count"]] for item in raw_labels["role_mixture"]
+                        ]
+                        labels = _labels_from_json(BullpenLabels, raw_labels)
+                        _validate_reference_bullpen_labels(labels)
+                        bullpen_rows.append(ReferenceBullpenStatRow(
+                            value["game_id"], game_date, label_at, hashes,
+                            value["feature_schema_hash"], True, "final", labels,
+                        ))
+    if {family: actual_counts[family] for family in _FAMILY_FILES} != summary_counts:
+        raise TrainingDataError("training through-2025 projected row counts mismatch")
+    if not dates or min(dates) != summary_first or max(dates) != summary_last:
+        raise TrainingDataError("training through-2025 projected date range mismatch")
+    if tuple(sorted(source_values)) != summary_sources:
+        raise TrainingDataError("training through-2025 projected source hashes mismatch")
+    return ReferenceTrainingDataset(
+        tuple(team_rows), tuple(bullpen_rows), summary["training_hash"],
+        tuple(sorted(summary_counts.items())), summary_sources,
+        summary_first, summary_last, builder_commit,
+    )
+
+
+def _validate_reference_team_labels(labels: TeamGameLabels, source_hashes: tuple[str, ...]) -> None:
+    for name in ("traffic", "hits", "walks", "hit_by_pitch", "extra_base_hits", "home_runs", "gdp", "lob", "runs"):
+        _bounded_int(getattr(labels, name), f"reference team {name}", 0, 1_000_000)
+    if labels.traffic != labels.hits + labels.walks + labels.hit_by_pitch:
+        raise TrainingDataError("reference team traffic labels are incoherent")
+    if labels.home_runs > labels.extra_base_hits or labels.extra_base_hits > labels.hits:
+        raise TrainingDataError("reference team hit labels are incoherent")
+    for item in labels.re_observations:
+        _bounded_int(item.outs, "reference RE outs", 0, 2)
+        _bounded_int(item.base_mask, "reference RE base mask", 0, 7)
+        _bounded_int(item.runs_to_end, "reference RE runs", 0, 100)
+        if not item.source_hashes or any(value not in source_hashes for value in item.source_hashes):
+            raise TrainingDataError("reference RE source hashes are not represented")
+
+
+def _validate_reference_bullpen_labels(labels: BullpenLabels) -> None:
+    outs = _bounded_int(labels.outs, "reference bullpen outs", 0, 1_000_000)
+    if type(labels.innings) is not float or not math.isfinite(labels.innings) or labels.innings != outs / 3.0:
+        raise TrainingDataError("reference bullpen innings are incoherent")
+    _bounded_int(labels.runs, "reference bullpen runs", 0, 1_000_000)
 
 
 def _manifest_counts(
@@ -1995,6 +3400,14 @@ def _manifest_counts(
             raise TrainingDataError(f"training manifest {label} count is invalid")
         result[key] = count
     return result
+
+
+def _manifest_row_groups(value: Any) -> dict[str, int]:
+    expected = set((*_FAMILY_FILES.values(), *_LEDGER_FILES.values()))
+    counts = _manifest_counts(value, "file_row_groups", keys=expected, allow_zero=True)
+    if any(count > MAX_PARQUET_ROW_GROUPS for count in counts.values()):
+        raise TrainingDataError("training manifest file_row_groups count exceeds maximum")
+    return counts
 
 
 def _training_unavailable_counts(dataset: TrainingDataset) -> dict[str, int]:
@@ -2040,17 +3453,8 @@ def _feature_from_json(feature_type: Any, raw: dict[str, Any]) -> Any:
         raise TrainingDataError("training feature fields are invalid")
     values = dict(raw)
     if "prior_evidence" in values:
-        evidence_rows = _json_list(values["prior_evidence"], "prior_evidence", MAX_GAMES)
-        evidence: list[FeatureEvidence] = []
-        for item in evidence_rows:
-            item = _json_object(item, {"game_id", "label_available_at", "source_hashes"}, "prior evidence fields")
-            hashes = _json_list(item["source_hashes"], "prior evidence source_hashes", 100_000)
-            evidence.append(FeatureEvidence(
-                item["game_id"],
-                _timestamp(item["label_available_at"], "evidence timestamp"),
-                tuple(hashes),
-            ))
-        values["prior_evidence"] = tuple(evidence)
+        reference = _json_object(values["prior_evidence"], {"head", "count"}, "prior evidence reference fields")
+        values["prior_evidence"] = EvidenceReference(reference["head"], reference["count"])
     for name in ("pitch_responses", "velocity_responses"):
         if name in values:
             response_rows = _json_list(values[name], name, 1_000)
@@ -2059,9 +3463,12 @@ def _feature_from_json(feature_type: Any, raw: dict[str, Any]) -> Any:
                 item = _json_object(item, {"label", "opportunities", "avg"}, "response fields")
                 responses.append(ResponseFeature(item["label"], item["opportunities"], item["avg"]))
             values[name] = tuple(responses)
-    for name in ("pitch_response_source_hashes", "pitch_response_event_hashes"):
-        if name in values:
-            values[name] = tuple(_json_list(values[name], name, 100_000))
+    if "pitch_response_evidence" in values:
+        reference = _json_object(
+            values["pitch_response_evidence"], {"head", "count"},
+            "pitch response evidence reference fields",
+        )
+        values["pitch_response_evidence"] = ResponseEvidenceReference(reference["head"], reference["count"])
     return feature_type(**values)
 
 
@@ -2276,6 +3683,10 @@ def _read_json(path: Path) -> Any:
 
 
 def _prepare_output_directory(path: Path) -> None:
+    absolute = Path(os.path.abspath(os.fspath(path)))
+    for ancestor in (absolute, *absolute.parents):
+        if ancestor.is_symlink() and (ancestor == absolute or os.access(ancestor.parent, os.W_OK)):
+            raise TrainingDataError("training output ancestry cannot contain a symlink")
     if path.is_symlink():
         raise TrainingDataError("training output root cannot be a symlink")
     if path.exists() and not path.is_dir():

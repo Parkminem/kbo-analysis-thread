@@ -1,10 +1,14 @@
 from dataclasses import FrozenInstanceError, replace
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from analysis_tools.model_v2.cli import build_parser, main as cli_main
 from analysis_tools.model_v2.reference_stats import (
     ReferenceStatsError,
     build_reference_statistics,
@@ -12,8 +16,10 @@ from analysis_tools.model_v2.reference_stats import (
     write_reference_statistics,
 )
 from analysis_tools.model_v2.training_data import (
+    TrainingDataError,
     build_training_rows,
     load_normalized_history,
+    read_reference_training_dataset,
     read_training_dataset,
     write_training_dataset,
 )
@@ -51,6 +57,9 @@ class ReferenceStatisticsTest(unittest.TestCase):
         observation = next(row for row in self.training.team_game_segments if row.labels.re_observations).labels.re_observations[0]
         self.assertEqual(observation.source_hashes, ("sha256:" + "1" * 64,))
         self.assertEqual(artifact.builder_commit, "1" * 40)
+        self.assertEqual(artifact.builder_committed_at, datetime(2026, 7, 14, 12, 0, tzinfo=KST))
+        self.assertRegex(artifact.builder_tree_hash, r"^[0-9a-f]{40}$")
+        self.assertTrue(artifact.builder_blob_hashes)
         self.assertEqual(artifact.methodology.quantile_rule, "linear interpolation at (n-1)*p with p=1/3 and p=2/3")
         with self.assertRaises(FrozenInstanceError):
             artifact.training_hash = "changed"
@@ -59,6 +68,33 @@ class ReferenceStatisticsTest(unittest.TestCase):
         shuffled = self.training.with_rows(tuple(reversed(self.training.all_rows)))
         again = build_reference_statistics(shuffled, builder_commit="1" * 40, generated_at=datetime(2026, 7, 14, 12, 0, tzinfo=KST))
         self.assertEqual(self.reference, again)
+
+    def test_generation_timestamp_is_an_explicit_reproducible_input_separate_from_builder_time(self):
+        generated_at = datetime(2026, 7, 15, 9, 30, tzinfo=KST)
+        committed_at = datetime(2026, 7, 14, 12, 0, tzinfo=KST)
+        kwargs = dict(
+            builder_commit="1" * 40,
+            builder_committed_at=committed_at,
+            builder_tree_hash="2" * 40,
+            builder_blob_hashes=(("analysis_tools/model_v2/reference_stats.py", "3" * 40),),
+            generated_at=generated_at,
+        )
+        first = build_reference_statistics(self.training, **kwargs)
+        second = build_reference_statistics(self.training, **kwargs)
+
+        self.assertEqual(first, second)
+        self.assertEqual(first.generated_at, generated_at)
+        self.assertEqual(first.builder_committed_at, committed_at)
+        self.assertNotEqual(first.generated_at, first.builder_committed_at)
+
+    def test_reference_build_cli_requires_explicit_replace_option_for_refresh(self):
+        args = build_parser().parse_args([
+            "build-reference-stats", "--training-root", "/tmp/training",
+            "--through-season", "2025", "--output", "/tmp/reference.json",
+            "--replace-existing",
+        ])
+
+        self.assertTrue(args.replace_existing)
 
     def test_reference_builder_carries_verified_training_builder_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -73,11 +109,36 @@ class ReferenceStatisticsTest(unittest.TestCase):
                     generated_at=datetime(2026, 7, 14, 12, 0, tzinfo=KST),
                 )
 
+    def test_projected_reference_reader_excludes_2026_without_materializing_full_rows(self):
+        full = build_training_rows(load_normalized_history(FIXTURE), regular_season_only=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "training"
+            write_training_dataset(full, root, builder_commit="1" * 40)
+            with patch(
+                "analysis_tools.model_v2.training_data._row_from_json",
+                side_effect=AssertionError("reference scan must not materialize canonical row objects"),
+            ):
+                projected = read_reference_training_dataset(
+                    root, through_season=2025, expected_builder_commit="1" * 40,
+                )
+            artifact = build_reference_statistics(
+                projected,
+                builder_commit="1" * 40,
+                generated_at=datetime(2026, 7, 14, 12, 0, tzinfo=KST),
+            )
+
+            self.assertEqual(artifact, self.reference)
+            self.assertEqual(projected.training_hash, full.select_through_season(2025).training_hash)
+            self.assertTrue(all(row.game_date.year <= 2025 for row in projected.full_game_rows))
+            with patch("analysis_tools.model_v2.training_data.MAX_PARQUET_BATCH_BYTES", 1):
+                with self.assertRaisesRegex(TrainingDataError, "batch exceeds decoded size"):
+                    read_reference_training_dataset(root, through_season=2025)
+
     def test_builder_rejects_2026_audit_nonregular_incomplete_and_late_label_rows(self):
         all_rows = build_training_rows(load_normalized_history(FIXTURE), regular_season_only=True)
         row_2026 = next(row for row in all_rows.team_game_segments if row.game_date.year == 2026)
         cases = [
-            (self.training.with_rows((*self.training.all_rows, row_2026)), "2026"),
+            (all_rows.with_rows((*self.training.all_rows, row_2026)), "2026"),
             (self.training.with_rows((replace(self.training.team_game_segments[0], regular_season=False), *self.training.all_rows[1:])), "regular-season"),
             (self.training.with_rows((replace(self.training.team_game_segments[0], completion_status="cancelled"), *self.training.all_rows[1:])), "completed"),
             (self.training.with_rows((replace(self.training.team_game_segments[0], label_available_at=datetime(2026, 1, 1, tzinfo=KST)), *self.training.all_rows[1:])), "cutoff"),
@@ -110,6 +171,13 @@ class ReferenceStatisticsTest(unittest.TestCase):
             with self.assertRaisesRegex(ReferenceStatsError, "builder commit"):
                 validate_reference_statistics(path, expected_builder_commit="2" * 40)
 
+            write_reference_statistics(self.reference, path, replace_existing=True)
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw["builder_blob_hashes"][0][1] = "not-a-blob"
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            with self.assertRaisesRegex(ReferenceStatsError, "builder blob"):
+                validate_reference_statistics(path)
+
     def test_validator_rejects_missing_or_duplicate_states_and_impossible_counts(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "reference.json"
@@ -125,6 +193,19 @@ class ReferenceStatisticsTest(unittest.TestCase):
                 with self.subTest(message=message), self.assertRaisesRegex(ReferenceStatsError, message):
                     validate_reference_statistics(path)
                 write_reference_statistics(self.reference, path, replace_existing=True)
+
+    def test_normal_cli_validation_is_self_contained_and_does_not_read_current_builder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reference.json"
+            write_reference_statistics(self.reference, path)
+            output = StringIO()
+            with patch(
+                "analysis_tools.model_v2.cli._builder_revision",
+                side_effect=AssertionError("normal validation must not inspect the checkout"),
+            ), redirect_stdout(output):
+                code = cli_main(["validate-reference-stats", str(path)])
+            self.assertEqual(code, 0)
+            self.assertIn(self.reference.content_hash, output.getvalue())
 
 
 if __name__ == "__main__":

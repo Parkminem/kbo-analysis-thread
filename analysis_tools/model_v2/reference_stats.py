@@ -22,6 +22,7 @@ from analysis_tools.model_v2.training_data import (
     TeamGameSegmentRow,
     TrainingDataError,
     TrainingDataset,
+    ReferenceTrainingDataset,
     validate_training_rows,
 )
 
@@ -31,6 +32,7 @@ ARTIFACT_SCHEMA_VERSION = "1.0"
 REFERENCE_VERSION = "reference-stats-v1"
 MAX_ARTIFACT_BYTES = 2 * 1024 * 1024
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
+_GIT_OBJECT = re.compile(r"^[0-9a-f]{40}$")
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
@@ -69,6 +71,9 @@ class ReferenceStatistics:
     reference_version: str
     generated_at: datetime
     builder_commit: str
+    builder_committed_at: datetime
+    builder_tree_hash: str
+    builder_blob_hashes: tuple[tuple[str, str], ...]
     training_first_date: date
     training_last_date: date
     row_counts: tuple[tuple[str, int], ...]
@@ -97,19 +102,33 @@ _METHODOLOGY = ReferenceMethodology(
 
 
 def build_reference_statistics(
-    training: TrainingDataset,
+    training: TrainingDataset | ReferenceTrainingDataset,
     *,
     builder_commit: str,
     generated_at: datetime,
+    builder_committed_at: datetime | None = None,
+    builder_tree_hash: str | None = None,
+    builder_blob_hashes: tuple[tuple[str, str], ...] | None = None,
 ) -> ReferenceStatistics:
-    if type(training) is not TrainingDataset:
-        raise ReferenceStatsError("reference builder requires a canonical TrainingDataset")
+    if type(training) not in (TrainingDataset, ReferenceTrainingDataset):
+        raise ReferenceStatsError("reference builder requires canonical or projected training data")
     if not _COMMIT.fullmatch(builder_commit):
         raise ReferenceStatsError("builder commit must be a full clean Git revision")
     if training.builder_commit is not None and training.builder_commit != builder_commit:
         raise ReferenceStatsError("training builder commit does not match reference builder commit")
     generated_at = _kst(generated_at, "generated_at")
-    rows = training.all_rows
+    builder_committed_at = _kst(
+        generated_at if builder_committed_at is None else builder_committed_at,
+        "builder_committed_at",
+    )
+    builder_tree_hash = builder_commit if builder_tree_hash is None else builder_tree_hash
+    builder_blob_hashes = builder_blob_hashes or (("analysis_tools/model_v2/reference_stats.py", builder_commit),)
+    _validate_builder_identity(builder_tree_hash, builder_blob_hashes)
+    projected = type(training) is ReferenceTrainingDataset
+    rows = (
+        (*training.full_game_rows, *training.bullpen_rows)
+        if projected else training.all_rows
+    )
     if not rows:
         raise ReferenceStatsError("reference calculation input is empty")
     cutoff = datetime(2026, 1, 1, tzinfo=KST)
@@ -126,18 +145,23 @@ def build_reference_statistics(
             raise ReferenceStatsError("reference input must contain completed rows only")
         if row.label_available_at >= cutoff:
             raise ReferenceStatsError("row label is unavailable by the reference cutoff")
-    try:
-        validate_training_rows(rows)
-    except TrainingDataError as error:
-        raise ReferenceStatsError(f"invalid/leakage training row: {error}") from error
-    canonical_hash = _canonical_training_hash(training)
-    if canonical_hash != training.training_hash:
-        raise ReferenceStatsError("training hash does not match calculation rows")
+    if not projected:
+        try:
+            validate_training_rows(rows)
+        except TrainingDataError as error:
+            raise ReferenceStatsError(f"invalid/leakage training row: {error}") from error
+        canonical_hash = _canonical_training_hash(training)
+        if canonical_hash != training.training_hash:
+            raise ReferenceStatsError("training hash does not match calculation rows")
+    elif not _SHA256.fullmatch(training.training_hash):
+        raise ReferenceStatsError("projected training hash is invalid")
     feature_hashes = {row.feature_schema_hash for row in rows}
     if feature_hashes != {FEATURE_SCHEMA_HASH}:
         raise ReferenceStatsError("feature schema hash mismatch")
 
-    full_game = tuple(row for row in training.team_game_segments if row.segment_id == "full_game")
+    full_game = training.full_game_rows if projected else tuple(
+        row for row in training.team_game_segments if row.segment_id == "full_game"
+    )
     if not full_game:
         raise ReferenceStatsError("full-game team rows are required")
     traffic_values = [float(row.labels.traffic) for row in full_game]
@@ -145,8 +169,9 @@ def build_reference_statistics(
     traffic = TertileCutpoints(_quantile(traffic_values, 1 / 3), _quantile(traffic_values, 2 / 3))
     conversion = TertileCutpoints(_quantile(conversion_values, 1 / 3), _quantile(conversion_values, 2 / 3))
 
-    relief_outs = sum(row.labels.outs for row in training.bullpen_segments)
-    relief_runs = sum(row.labels.runs for row in training.bullpen_segments)
+    bullpen_rows = training.bullpen_rows if projected else training.bullpen_segments
+    relief_outs = sum(row.labels.outs for row in bullpen_rows)
+    relief_runs = sum(row.labels.runs for row in bullpen_rows)
     if relief_outs <= 0:
         raise ReferenceStatsError("positive canonical relief exposure is required")
     relief_rate = relief_runs / (relief_outs / 3.0)
@@ -166,14 +191,20 @@ def build_reference_statistics(
         for outs, mask in sorted(expected_states)
     )
 
-    source_hashes = tuple(sorted({value for row in rows for value in row.source_hashes}))
+    source_hashes = training.source_hashes if projected else tuple(sorted({value for row in rows for value in row.source_hashes}))
     source_digest = canonical_json_hash(list(source_hashes))
-    dates = [row.game_date for row in rows]
+    dates = (
+        [training.training_first_date, training.training_last_date]
+        if projected else [row.game_date for row in rows]
+    )
     base = ReferenceStatistics(
         ARTIFACT_SCHEMA_VERSION,
         REFERENCE_VERSION,
         generated_at,
         builder_commit,
+        builder_committed_at,
+        builder_tree_hash,
+        builder_blob_hashes,
         min(dates),
         max(dates),
         tuple(sorted(training.row_counts.items())),
@@ -306,6 +337,9 @@ def _artifact_from_json(raw: Any) -> ReferenceStatistics:
         _text(raw["reference_version"], "reference_version"),
         _timestamp(raw["generated_at"], "generated_at"),
         _text(raw["builder_commit"], "builder_commit"),
+        _timestamp(raw["builder_committed_at"], "builder_committed_at"),
+        _text(raw["builder_tree_hash"], "builder_tree_hash"),
+        _builder_blob_hashes(raw["builder_blob_hashes"]),
         _date(raw["training_first_date"], "training_first_date"),
         _date(raw["training_last_date"], "training_last_date"),
         row_counts,
@@ -329,8 +363,10 @@ def _validate_artifact(artifact: ReferenceStatistics) -> None:
     if artifact.artifact_schema_version != ARTIFACT_SCHEMA_VERSION or artifact.reference_version != REFERENCE_VERSION:
         raise ReferenceStatsError("reference artifact schema/version mismatch")
     _kst(artifact.generated_at, "generated_at")
+    _kst(artifact.builder_committed_at, "builder_committed_at")
     if not _COMMIT.fullmatch(artifact.builder_commit):
         raise ReferenceStatsError("builder commit is invalid")
+    _validate_builder_identity(artifact.builder_tree_hash, artifact.builder_blob_hashes)
     if artifact.training_first_date.year != 2024 or artifact.training_last_date.year != 2025 or artifact.training_first_date > artifact.training_last_date:
         raise ReferenceStatsError("training range must span actual 2024-2025 dates without 2026")
     if artifact.seasons != (2024, 2025):
@@ -352,6 +388,37 @@ def _validate_artifact(artifact: ReferenceStatistics) -> None:
         raise ReferenceStatsError("reference content hash mismatch")
 
 
+def _builder_blob_hashes(value: Any) -> tuple[tuple[str, str], ...]:
+    if type(value) is not list or not value or len(value) > 32:
+        raise ReferenceStatsError("builder blob hashes must be a nonempty bounded array")
+    result: list[tuple[str, str]] = []
+    for item in value:
+        if type(item) is not list or len(item) != 2:
+            raise ReferenceStatsError("builder blob hash entry is invalid")
+        result.append((_text(item[0], "builder blob path"), _text(item[1], "builder blob hash")))
+    values = tuple(result)
+    _validate_builder_identity("0" * 40, values)
+    return values
+
+
+def _validate_builder_identity(tree_hash: str, blob_hashes: tuple[tuple[str, str], ...]) -> None:
+    if type(tree_hash) is not str or not _GIT_OBJECT.fullmatch(tree_hash):
+        raise ReferenceStatsError("builder tree hash is invalid")
+    if type(blob_hashes) is not tuple or not blob_hashes or len(blob_hashes) > 32:
+        raise ReferenceStatsError("builder blob hashes are invalid")
+    checked: list[tuple[str, str]] = []
+    for path, digest in blob_hashes:
+        if (
+            type(path) is not str or not path or len(path) > 256
+            or path.startswith("/") or ".." in Path(path).parts
+            or type(digest) is not str or not _GIT_OBJECT.fullmatch(digest)
+        ):
+            raise ReferenceStatsError("builder blob hash entry is invalid")
+        checked.append((path, digest))
+    if checked != sorted(set(checked)):
+        raise ReferenceStatsError("builder blob hashes must be unique and sorted")
+
+
 def _validate_ranges(artifact: ReferenceStatistics) -> None:
     for label, cutpoints, maximum in (
         ("traffic", artifact.traffic_cutpoints, 100),
@@ -365,8 +432,7 @@ def _validate_ranges(artifact: ReferenceStatistics) -> None:
 
 
 def _canonical_training_hash(training: TrainingDataset) -> str:
-    rows = tuple(_jsonable(row) for row in training.all_rows)
-    return canonical_json_hash(rows)
+    return training.with_rows(training.all_rows).training_hash
 
 
 def _quantile(values: list[float], probability: float) -> float:

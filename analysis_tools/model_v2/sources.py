@@ -24,6 +24,8 @@ KST = timezone(timedelta(hours=9))
 _SESSION_MIRROR_TOLERANCE = timedelta(seconds=1)
 NAVER_BASE_URL = "https://api-gw.sports.naver.com/schedule/games"
 USER_AGENT = "KBO-Model-Audit/2.0 (cache-fill; contact: local-operator)"
+NORMALIZED_SCHEMA_VERSION = "task6-normalized-envelope-v3"
+NORMALIZER_REVISION = "kbo-model-v2-task7-relay-state-v5"
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_PAYLOAD_BYTES = 4 * 1024 * 1024
@@ -240,6 +242,8 @@ class RelayEvent:
     away_score: int | None = None
     home_score: int | None = None
     outcome: str | None = None
+    relay_block_id: str | None = None
+    option_type: int | None = None
 
 
 @dataclass(frozen=True)
@@ -315,6 +319,8 @@ class RawEnvelope:
     http_metadata: Mapping[str, Any]
     payload_hash: str
     normalized_hash: str | None
+    normalized_schema_version: str | None
+    normalizer_revision: str | None
     payload: Any
     normalized: tuple[Any, ...]
     quality_flags: tuple[str, ...]
@@ -385,6 +391,10 @@ class SourceSnapshotCache:
             raise SourceValidationError("game_date must be a date")
         return self.root / _component(source, "source") / game_date.isoformat() / _component(game_id, "game_id") / f"{_component(kind, 'kind')}.json"
 
+    def normalized_path_for(self, source: str, game_date: date, game_id: str, kind: str) -> Path:
+        path = self.path_for(source, game_date, game_id, kind)
+        return path.with_name(f"{path.stem}.{NORMALIZER_REVISION}.json")
+
     def exists(self, source: str, game_date: date, game_id: str, kind: str) -> bool:
         return self.path_for(source, game_date, game_id, kind).is_file()
 
@@ -414,7 +424,12 @@ class SourceSnapshotCache:
         normalized_rows = [_jsonable(row) for row in rows]
         fetched_at = _kst(self._clock(), "fetched_at")
         payload_hash = "sha256:" + hashlib.sha256(payload_bytes).hexdigest()
-        normalized_hash = canonical_json_hash(normalized_rows)
+        normalized_identity = {
+            "normalized_schema_version": NORMALIZED_SCHEMA_VERSION,
+            "normalizer_revision": NORMALIZER_REVISION,
+            "rows": normalized_rows,
+        }
+        normalized_hash = canonical_json_hash(normalized_identity)
         bounded_http = _bounded_http_metadata(http_metadata)
         envelope = {
             "endpoint": endpoint,
@@ -422,6 +437,8 @@ class SourceSnapshotCache:
             "fetched_at": fetched_at.isoformat(),
             "http_metadata": bounded_http,
             "payload_hash": payload_hash,
+            "normalized_schema_version": NORMALIZED_SCHEMA_VERSION,
+            "normalizer_revision": NORMALIZER_REVISION,
             "normalized_hash": normalized_hash,
             "payload": _jsonable(payload),
             "normalized": normalized_rows,
@@ -431,11 +448,15 @@ class SourceSnapshotCache:
             raise SourceValidationError("complete source envelope exceeds size limit")
         path = self.path_for(source, game_date, game_id, kind)
         if path.exists():
-            return self._existing_snapshot_result(source, game_date, game_id, kind, path, payload_hash, normalized_hash)
+            return self._existing_snapshot_result(
+                source, game_date, game_id, kind, path, payload_hash, normalized_hash, normalized_rows,
+            )
         try:
             _publish_create_once(path, envelope_bytes)
         except FileExistsError:
-            return self._existing_snapshot_result(source, game_date, game_id, kind, path, payload_hash, normalized_hash)
+            return self._existing_snapshot_result(
+                source, game_date, game_id, kind, path, payload_hash, normalized_hash, normalized_rows,
+            )
         return CachedSnapshot(path, payload_hash, normalized_hash, True)
 
     def _existing_snapshot_result(
@@ -447,22 +468,71 @@ class SourceSnapshotCache:
         path: Path,
         payload_hash: str,
         normalized_hash: str,
+        normalized_rows: list[Any],
     ) -> CachedSnapshot:
         existing = self.read(source, game_date, game_id, kind)
         if existing.payload_hash != payload_hash:
             raise FileExistsError(f"snapshot path contains a different payload: {path}")
         if existing.normalized_hash is None:
-            raise FileExistsError(f"snapshot path has unverified legacy normalization: {path}")
+            return self.revise_normalized(source, game_date, game_id, kind, normalized_rows)
         if existing.normalized_hash != normalized_hash:
             raise FileExistsError(f"snapshot path contains different normalized evidence: {path}")
         return CachedSnapshot(path, payload_hash, normalized_hash, False)
+
+    def revise_normalized(
+        self,
+        source: str,
+        game_date: date,
+        game_id: str,
+        kind: str,
+        normalized: Iterable[Any],
+    ) -> CachedSnapshot:
+        """Publish a versioned normalized derivative without modifying retained raw evidence."""
+        base_path = self.path_for(source, game_date, game_id, kind)
+        raw = _read_bounded_json(base_path, MAX_ENVELOPE_BYTES)
+        if type(raw) is not dict or "payload" not in raw or "payload_hash" not in raw:
+            raise SourceCacheError(f"source snapshot has invalid envelope fields: {base_path}")
+        if canonical_json_hash(raw["payload"]) != raw["payload_hash"]:
+            raise SourceCacheError(f"source snapshot payload hash mismatch: {base_path}")
+        rows = [_jsonable(row) for row in tuple(normalized)]
+        if len(rows) > MAX_ROWS:
+            raise SourceValidationError("normalized row count exceeds maximum")
+        identity = {
+            "normalized_schema_version": NORMALIZED_SCHEMA_VERSION,
+            "normalizer_revision": NORMALIZER_REVISION,
+            "rows": rows,
+        }
+        normalized_hash = canonical_json_hash(identity)
+        derivative = {
+            "payload_hash": raw["payload_hash"],
+            **identity,
+            "normalized_hash": normalized_hash,
+        }
+        data = _canonical_bytes(derivative) + b"\n"
+        if len(data) > MAX_ENVELOPE_BYTES:
+            raise SourceValidationError("normalized derivative exceeds size limit")
+        path = self.normalized_path_for(source, game_date, game_id, kind)
+        if path.exists():
+            existing = _read_bounded_json(path, MAX_ENVELOPE_BYTES)
+            if existing != derivative:
+                raise FileExistsError(f"normalized derivative contains different evidence: {path}")
+            return CachedSnapshot(path, raw["payload_hash"], normalized_hash, False)
+        try:
+            _publish_create_once(path, data)
+        except FileExistsError:
+            existing = _read_bounded_json(path, MAX_ENVELOPE_BYTES)
+            if existing != derivative:
+                raise
+            return CachedSnapshot(path, raw["payload_hash"], normalized_hash, False)
+        return CachedSnapshot(path, raw["payload_hash"], normalized_hash, True)
 
     def read(self, source: str, game_date: date, game_id: str, kind: str) -> RawEnvelope:
         path = self.path_for(source, game_date, game_id, kind)
         raw = _read_bounded_json(path, MAX_ENVELOPE_BYTES)
         legacy_fields = {"endpoint", "request_params", "fetched_at", "http_metadata", "payload_hash", "payload", "normalized"}
         verified_fields = legacy_fields | {"normalized_hash"}
-        if type(raw) is not dict or set(raw) not in (legacy_fields, verified_fields):
+        current_fields = verified_fields | {"normalized_schema_version", "normalizer_revision"}
+        if type(raw) is not dict or set(raw) not in (legacy_fields, verified_fields, current_fields):
             raise SourceCacheError(f"source snapshot has invalid envelope fields: {path}")
         if not _SHA256.fullmatch(raw["payload_hash"] if type(raw["payload_hash"]) is str else ""):
             raise SourceCacheError(f"source snapshot has invalid payload hash: {path}")
@@ -475,13 +545,38 @@ class SourceSnapshotCache:
         if type(raw["normalized"]) is not list or len(raw["normalized"]) > MAX_ROWS:
             raise SourceCacheError("source snapshot normalized rows are invalid")
         quality_flags: tuple[str, ...] = ()
-        normalized_hash = raw.get("normalized_hash")
-        if normalized_hash is None:
-            quality_flags = ("legacy_normalized_hash_missing",)
+        normalized_rows = raw["normalized"]
+        normalized_hash: str | None = raw.get("normalized_hash")
+        schema_version = raw.get("normalized_schema_version")
+        normalizer_revision = raw.get("normalizer_revision")
+        derivative_path = self.normalized_path_for(source, game_date, game_id, kind)
+        if derivative_path.exists():
+            derivative = _read_bounded_json(derivative_path, MAX_ENVELOPE_BYTES)
+            expected_derivative_fields = {
+                "payload_hash", "normalized_schema_version", "normalizer_revision", "rows", "normalized_hash",
+            }
+            if type(derivative) is not dict or set(derivative) != expected_derivative_fields:
+                raise SourceCacheError(f"normalized derivative fields are invalid: {derivative_path}")
+            if derivative["payload_hash"] != raw["payload_hash"]:
+                raise SourceCacheError(f"normalized derivative payload hash mismatch: {derivative_path}")
+            normalized_rows = derivative["rows"]
+            normalized_hash = derivative["normalized_hash"]
+            schema_version = derivative["normalized_schema_version"]
+            normalizer_revision = derivative["normalizer_revision"]
+        if schema_version != NORMALIZED_SCHEMA_VERSION or normalizer_revision != NORMALIZER_REVISION:
+            quality_flags = ("incompatible_normalized_semantics",)
+            normalized_hash = None
+            schema_version = None
+            normalizer_revision = None
         else:
+            identity = {
+                "normalized_schema_version": schema_version,
+                "normalizer_revision": normalizer_revision,
+                "rows": normalized_rows,
+            }
             if not _SHA256.fullmatch(normalized_hash if type(normalized_hash) is str else ""):
                 raise SourceCacheError(f"source snapshot has invalid normalized hash: {path}")
-            if canonical_json_hash(raw["normalized"]) != normalized_hash:
+            if canonical_json_hash(identity) != normalized_hash:
                 raise SourceCacheError(f"source snapshot normalized hash mismatch: {path}")
         return RawEnvelope(
             endpoint=_text(raw["endpoint"], "endpoint"),
@@ -490,8 +585,10 @@ class SourceSnapshotCache:
             http_metadata=_freeze_json(raw["http_metadata"]),
             payload_hash=raw["payload_hash"],
             normalized_hash=normalized_hash,
+            normalized_schema_version=schema_version,
+            normalizer_revision=normalizer_revision,
             payload=_freeze_json(raw["payload"]),
-            normalized=tuple(_freeze_json(row) for row in raw["normalized"]),
+            normalized=tuple(_freeze_json(row) for row in normalized_rows),
             quality_flags=quality_flags,
         )
 
@@ -627,7 +724,15 @@ class NaverSourceAdapter:
         snapshots_available = 0
         cache_hits = 0
         if self.cache.exists("naver", game_date, "_daily", "schedule"):
-            schedule = _schedule_from_envelope(self.cache.read("naver", game_date, "_daily", "schedule"))
+            schedule_envelope = self.cache.read("naver", game_date, "_daily", "schedule")
+            if schedule_envelope.normalized_hash is None:
+                revision = self.cache.revise_normalized(
+                    "naver", game_date, "_daily", "schedule",
+                    normalize_schedule(_jsonable(schedule_envelope.payload)),
+                )
+                stored.append(revision)
+                schedule_envelope = self.cache.read("naver", game_date, "_daily", "schedule")
+            schedule = _schedule_from_envelope(schedule_envelope)
             snapshots_available += 1
             cache_hits += 1
         else:
@@ -643,6 +748,13 @@ class NaverSourceAdapter:
             kinds = self.KINDS if game.official_status == "final" else ("lineup", "preview")
             for kind in kinds:
                 if self.cache.exists("naver", game.game_date, game.game_id, kind):
+                    envelope = self.cache.read("naver", game.game_date, game.game_id, kind)
+                    if envelope.normalized_hash is None:
+                        revision = self.cache.revise_normalized(
+                            "naver", game.game_date, game.game_id, kind,
+                            _normalize_cached_naver_payload(kind, _jsonable(envelope.payload), game),
+                        )
+                        stored.append(revision)
                     snapshots_available += 1
                     cache_hits += 1
                     continue
@@ -672,6 +784,13 @@ class NaverSourceAdapter:
             for inning in range(1, final_inning + 1):
                 page_kind = f"relay-inning-{inning:02d}"
                 if self.cache.exists("naver", game.game_date, game.game_id, page_kind):
+                    page_envelope = self.cache.read("naver", game.game_date, game.game_id, page_kind)
+                    if page_envelope.normalized_hash is None:
+                        revision = self.cache.revise_normalized(
+                            "naver", game.game_date, game.game_id, page_kind,
+                            _normalize_cached_naver_payload("relay", _jsonable(page_envelope.payload), game),
+                        )
+                        stored.append(revision)
                     _validate_cached_relay_page(
                         self.cache.read("naver", game.game_date, game.game_id, page_kind),
                         game,
@@ -699,6 +818,18 @@ class NaverSourceAdapter:
                 snapshots_available += 1
                 cache_hits += not snapshot.written
         return CacheFillResult(tuple(stored), snapshots_available, cache_hits)
+
+
+def _normalize_cached_naver_payload(kind: str, payload: Any, game: ScheduleRecord) -> tuple[Any, ...]:
+    if kind == "lineup":
+        return normalize_lineup(payload, game)
+    if kind == "preview":
+        return (normalize_preview(payload, game),)
+    if kind == "record":
+        return (normalize_record(payload, game),)
+    if kind == "relay":
+        return normalize_relay(payload, game) + normalize_relay_pitch_events(payload)
+    raise SourceValidationError("unsupported cached Naver snapshot kind")
 
 
 def _relay_final_inning(payload: Any, game: ScheduleRecord) -> int | None:
@@ -1082,6 +1213,21 @@ def normalize_relay(payload: Any, game: ScheduleRecord) -> tuple[RelayEvent, ...
         result = []
         identity_counts: dict[str, int] = defaultdict(int)
         terminal_outcomes = _consolidated_relay_outcomes(current_rows)
+        block_ids: dict[int, str] = {}
+        for _, relay, option in current_rows:
+            identity = id(relay)
+            if identity in block_ids:
+                continue
+            inning = _positive_int(relay.get("inn"), "inning", maximum=30)
+            half = _current_half(relay.get("homeOrAway"))
+            sequences = [
+                _integer_text(item.get("seqno"), "relay sequence", minimum=0, maximum=1_000_000)
+                for _, candidate_relay, item in current_rows
+                if candidate_relay is relay
+            ]
+            block_ids[identity] = _safe_external_id(
+                f"{inning}-{half}-block-{min(sequences)}", "relay block ID",
+            )
         for source_game_id, relay, option in current_rows:
             inning = _positive_int(relay.get("inn"), "inning", maximum=30)
             half = _current_half(relay.get("homeOrAway"))
@@ -1098,6 +1244,11 @@ def normalize_relay(payload: Any, game: ScheduleRecord) -> tuple[RelayEvent, ...
             event_at = _optional_pitch_timestamp(option.get("ptsPitchId")) if _is_pitch_option(option) else None
             pitcher = _optional_relay_identity(state.get("pitcher"), "relay pitcher ID")
             batter = _optional_relay_identity(state.get("batter"), "relay batter ID")
+            option_type = option.get("type")
+            if option_type is None:
+                option_type = 1 if _is_pitch_option(option) else None
+            else:
+                option_type = _integer_text(option_type, "relay option type", minimum=0, maximum=99)
             result.append(RelayEvent(
                 game.game_id,
                 event_id,
@@ -1113,6 +1264,8 @@ def normalize_relay(payload: Any, game: ScheduleRecord) -> tuple[RelayEvent, ...
                 _optional_integer_text(state.get("awayScore"), "relay away score", minimum=0, maximum=100),
                 _optional_integer_text(state.get("homeScore"), "relay home score", minimum=0, maximum=100),
                 terminal_outcomes.get(id(option)),
+                block_ids[id(relay)],
+                option_type,
             ))
         return tuple(result)
     rows = _nested_list(payload, "result", "events")
@@ -2245,15 +2398,35 @@ def _current_relay_options(payload: Any) -> list[tuple[str, dict[str, Any], dict
     if type(relay_rows) is not list or len(relay_rows) > MAX_ROWS:
         raise SourceValidationError("textRelayData.textRelays must be a bounded list")
     flattened = []
+    closed_halves: set[tuple[int, str]] = set()
+    pitch_ids_by_half: dict[tuple[int, str], set[str]] = defaultdict(set)
     for raw_relay in relay_rows:
         relay = _mapping(raw_relay, "text relay")
+        inning = _positive_int(relay.get("inn"), "inning", maximum=30)
+        half = _current_half(relay.get("homeOrAway"))
+        half_key = (inning, half)
+        if half_key in closed_halves:
+            continue
         options = relay.get("textOptions")
         if type(options) is not list:
             raise SourceValidationError("text relay options must be a list")
-        for raw_option in options:
-            flattened.append((source_game_id, relay, _mapping(raw_option, "text relay option")))
+        normalized_options = [_mapping(raw_option, "text relay option") for raw_option in options]
+        block_pitch_ids = {
+            str(option.get("ptsPitchId"))
+            for option in normalized_options
+            if _is_pitch_option(option) and _optional_pitch_timestamp(option.get("ptsPitchId")) is not None
+        }
+        if block_pitch_ids & pitch_ids_by_half[half_key]:
+            continue
+        pitch_ids_by_half[half_key].update(block_pitch_ids)
+        has_inning_header = False
+        for option in normalized_options:
+            flattened.append((source_game_id, relay, option))
+            has_inning_header = has_inning_header or option.get("type") == 0
             if len(flattened) > MAX_ROWS:
                 raise SourceValidationError("flattened text relay count exceeds maximum")
+        if has_inning_header:
+            closed_halves.add(half_key)
     indexed = tuple(enumerate(flattened))
     return [row for _, row in sorted(indexed, key=lambda item: _relay_option_sort_key(item[1], item[0]))]
 

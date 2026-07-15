@@ -522,6 +522,83 @@ class NaverNormalizerTest(unittest.TestCase):
 
         self.assertEqual([row.source_event_id for row in normalize_relay(payload, self.schedule)], ["1-top-2", "1-bottom-9"])
 
+    def test_relay_selects_newest_complete_cycle_when_page_concatenates_history(self):
+        def state(*, outs, away, batter):
+            return {
+                "out": str(outs), "base1": "0", "base2": "0", "base3": "0",
+                "awayScore": str(away), "homeScore": "0", "pitcher": "fixture-p",
+                "batter": batter,
+            }
+
+        payload = {"result": {"textRelayData": {
+            "gameId": self.schedule.source_game_id,
+            "inn": 9,
+            # Naver returns reverse chronological blocks. The first header closes
+            # the newest complete cycle; the remaining blocks are a stale replay.
+            "textRelays": [
+                {"inn": 9, "homeOrAway": "0", "title": "2번타자 New", "textOptions": [
+                    {"seqno": 22, "type": 13, "text": "New : 중견수 앞 1루타", "currentGameState": state(outs=0, away=2, batter="new-b")},
+                    {"seqno": 21, "type": 1, "text": "1구 타격", "pitchResult": "H", "ptsPitchId": "260513_213000", "speed": "145", "stuff": "직구", "currentGameState": state(outs=0, away=1, batter="new-b")},
+                ]},
+                {"inn": 9, "homeOrAway": "0", "title": "9회초 LG 공격", "textOptions": [
+                    {"seqno": 20, "type": 0, "text": "9회초 LG 공격", "currentGameState": state(outs=0, away=1, batter="new-b")},
+                ]},
+                {"inn": 9, "homeOrAway": "0", "title": "1번타자 Old", "textOptions": [
+                    {"seqno": 12, "type": 13, "text": "Old : 유격수 땅볼 아웃", "currentGameState": state(outs=1, away=1, batter="old-b")},
+                    {"seqno": 11, "type": 1, "text": "1구 타격", "pitchResult": "H", "ptsPitchId": "260513_212000", "speed": "140", "stuff": "직구", "currentGameState": state(outs=0, away=1, batter="old-b")},
+                ]},
+                {"inn": 9, "homeOrAway": "0", "title": "9회초 LG 공격", "textOptions": [
+                    {"seqno": 10, "type": 0, "text": "9회초 LG 공격", "currentGameState": state(outs=0, away=1, batter="old-b")},
+                ]},
+            ],
+        }}}
+
+        relay = normalize_relay(payload, self.schedule)
+        pitches = normalize_relay_pitch_events(payload)
+
+        self.assertEqual([row.source_event_id for row in relay], ["9-top-20", "9-top-21", "9-top-22"])
+        self.assertEqual([row.source_event_id for row in pitches], ["9-top-21"])
+        self.assertEqual([row.batter_id for row in pitches], ["new-b"])
+        self.assertEqual([row.outcome for row in relay], [None, None, "single"])
+
+    def test_relay_prefers_newest_correction_block_that_reuses_official_pitch_ids(self):
+        def state(*, outs, first="0", second="0", batter):
+            return {
+                "out": str(outs), "base1": first, "base2": second, "base3": "0",
+                "awayScore": "4", "homeScore": "10", "pitcher": "fixture-p",
+                "batter": batter,
+            }
+
+        payload = {"result": {"textRelayData": {
+            "gameId": self.schedule.source_game_id,
+            "inn": 8,
+            "textRelays": [
+                {"no": 103, "inn": 8, "homeOrAway": "1", "title": "5번타자 New", "textOptions": [
+                    {"seqno": 522, "type": 8, "text": "5번타자 New", "currentGameState": state(outs=2, first="1", batter="new-b")},
+                    {"seqno": 523, "type": 1, "text": "1구 볼", "pitchResult": "B", "ptsPitchId": "260513_211758", "speed": "145", "stuff": "직구", "currentGameState": state(outs=2, first="1", batter="new-b")},
+                    {"seqno": 524, "type": 13, "text": "New : 볼넷", "currentGameState": state(outs=2, first="1", second="1", batter="new-b")},
+                ]},
+                {"no": 92, "inn": 8, "homeOrAway": "1", "title": "5번타자 Old", "textOptions": [
+                    {"seqno": 511, "type": 8, "text": "5번타자 Old", "currentGameState": state(outs=2, first="1", batter="old-b")},
+                    {"seqno": 512, "type": 1, "text": "1구 볼", "pitchResult": "B", "ptsPitchId": "260513_211758", "speed": "145", "stuff": "직구", "currentGameState": state(outs=2, first="1", batter="old-b")},
+                    {"seqno": 513, "type": 13, "text": "Old : 볼넷", "currentGameState": state(outs=2, first="1", second="1", batter="old-b")},
+                ]},
+                {"no": 91, "inn": 8, "homeOrAway": "1", "title": "4번타자 Prior", "textOptions": [
+                    {"seqno": 500, "type": 13, "text": "Prior : 유격수 땅볼 아웃", "currentGameState": state(outs=2, first="1", batter="prior-b")},
+                ]},
+                {"no": 87, "inn": 8, "homeOrAway": "1", "title": "8회말 한화 공격", "textOptions": [
+                    {"seqno": 490, "type": 0, "text": "8회말 한화 공격", "currentGameState": state(outs=0, batter="prior-b")},
+                ]},
+            ],
+        }}}
+
+        relay = normalize_relay(payload, self.schedule)
+        pitches = normalize_relay_pitch_events(payload)
+
+        self.assertNotIn("old-b", {row.batter_id for row in relay})
+        self.assertEqual([row.batter_id for row in pitches], ["new-b"])
+        self.assertEqual([row.source_event_id for row in relay], ["8-bottom-490", "8-bottom-500", "8-bottom-522", "8-bottom-523", "8-bottom-524"])
+
     def test_relay_terminal_outcomes_use_only_narrow_official_tokens(self):
         state = {"out": "1", "base1": "0", "base2": "0", "base3": "0", "pitcher": "fixture-p", "batter": "fixture-b"}
         texts = ["좌중간 2루타", "우중간 3루타", "좌월 홈런", "볼넷", "몸에 맞는 볼", "유격수 병살타", "ambiguous contact"]
@@ -555,7 +632,8 @@ class NaverNormalizerTest(unittest.TestCase):
             ]},
         ]}}}
 
-        terminals = [row for row in normalize_relay(payload, self.schedule) if row.outcome is not None]
+        rows = normalize_relay(payload, self.schedule)
+        terminals = [row for row in rows if row.outcome is not None]
 
         self.assertEqual(
             [(row.outcome, row.outs, row.bases, row.away_score, row.source_event_id) for row in terminals],
@@ -564,6 +642,12 @@ class NaverNormalizerTest(unittest.TestCase):
                 ("walk", 3, (False, False, False), 1, "2-top-23"),
             ],
         )
+        self.assertEqual([row.option_type for row in rows], [13, 14, 13, 14, 7])
+        self.assertTrue(all(row.relay_block_id for row in rows))
+        self.assertEqual(rows[0].relay_block_id, rows[1].relay_block_id)
+        self.assertEqual(rows[2].relay_block_id, rows[3].relay_block_id)
+        self.assertEqual(rows[3].relay_block_id, rows[4].relay_block_id)
+        self.assertNotEqual(rows[0].relay_block_id, rows[2].relay_block_id)
 
     def test_relay_rejects_multiple_batter_outcomes_in_one_pa_block(self):
         state = {"out": "1", "base1": "0", "base2": "0", "base3": "0", "pitcher": "fixture-p", "batter": "fixture-b"}
@@ -752,6 +836,42 @@ class NaverNormalizerTest(unittest.TestCase):
 
 
 class SourceSnapshotCacheTest(unittest.TestCase):
+    def test_normalized_semantic_revision_is_hashed_and_legacy_raw_can_upgrade_offline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = SourceSnapshotCache(tmp, clock=lambda: datetime(2026, 7, 9, 17, tzinfo=KST))
+            common = dict(
+                source="naver", game_date=date(2026, 7, 9), game_id="_daily", kind="schedule",
+                endpoint="https://example.test/schedule", params={}, http_metadata={"status": 200},
+            )
+            snapshot = cache.store(payload={"stable": True}, normalized=({"value": 1},), **common)
+            envelope = cache.read("naver", date(2026, 7, 9), "_daily", "schedule")
+
+            self.assertEqual(envelope.normalized_schema_version, sources.NORMALIZED_SCHEMA_VERSION)
+            self.assertEqual(envelope.normalizer_revision, sources.NORMALIZER_REVISION)
+            self.assertEqual(envelope.normalized_hash, canonical_json_hash({
+                "normalized_schema_version": sources.NORMALIZED_SCHEMA_VERSION,
+                "normalizer_revision": sources.NORMALIZER_REVISION,
+                "rows": [{"value": 1}],
+            }))
+
+            raw = json.loads(snapshot.path.read_text(encoding="utf-8"))
+            raw.pop("normalized_schema_version")
+            raw.pop("normalizer_revision")
+            raw["normalized_hash"] = canonical_json_hash(raw["normalized"])
+            snapshot.path.write_text(json.dumps(raw), encoding="utf-8")
+            legacy = cache.read("naver", date(2026, 7, 9), "_daily", "schedule")
+            self.assertIsNone(legacy.normalized_hash)
+            self.assertIn("incompatible_normalized_semantics", legacy.quality_flags)
+
+            upgraded = cache.revise_normalized(
+                "naver", date(2026, 7, 9), "_daily", "schedule", ({"value": 2},),
+            )
+            self.assertTrue(upgraded.written)
+            self.assertEqual(snapshot.path.read_text(encoding="utf-8"), json.dumps(raw))
+            migrated = cache.read("naver", date(2026, 7, 9), "_daily", "schedule")
+            self.assertEqual(tuple(dict(row) for row in migrated.normalized), ({"value": 2},))
+            self.assertEqual(migrated.quality_flags, ())
+
     def test_envelope_is_hashed_bounded_immutable_and_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = SourceSnapshotCache(Path(tmp), clock=lambda: datetime(2026, 7, 9, 17, tzinfo=KST))
@@ -780,7 +900,11 @@ class SourceSnapshotCacheTest(unittest.TestCase):
             self.assertTrue(first.written)
             self.assertFalse(second.written)
             self.assertEqual(first.payload_hash, canonical_json_hash(payload))
-            self.assertEqual(first.normalized_hash, canonical_json_hash(normalize_schedule(payload)))
+            self.assertEqual(first.normalized_hash, canonical_json_hash({
+                "normalized_schema_version": sources.NORMALIZED_SCHEMA_VERSION,
+                "normalizer_revision": sources.NORMALIZER_REVISION,
+                "rows": [sources._jsonable(row) for row in normalize_schedule(payload)],
+            }))
             self.assertEqual(second.path.stat().st_mtime_ns, stat.st_mtime_ns)
             envelope = cache.read("naver", date(2026, 7, 9), "_daily", "schedule")
             self.assertEqual(envelope.normalized_hash, first.normalized_hash)
@@ -860,10 +984,12 @@ class SourceSnapshotCacheTest(unittest.TestCase):
                 cache.read("naver", date(2026, 7, 9), "_daily", "schedule")
 
             del raw["normalized_hash"]
+            del raw["normalized_schema_version"]
+            del raw["normalizer_revision"]
             snapshot.path.write_text(json.dumps(raw), encoding="utf-8")
             legacy = cache.read("naver", date(2026, 7, 9), "_daily", "schedule")
             self.assertIsNone(legacy.normalized_hash)
-            self.assertEqual(legacy.quality_flags, ("legacy_normalized_hash_missing",))
+            self.assertEqual(legacy.quality_flags, ("incompatible_normalized_semantics",))
 
     def test_source_disagreement_retains_both_hashes_and_uses_priority(self):
         first = SourceEvidence("box_score", "sha256:" + "1" * 64, "sha256:" + "a" * 64, Path("record.json"), None, 100, True, ())
@@ -910,7 +1036,14 @@ class SourceSnapshotCacheTest(unittest.TestCase):
                 else:
                     self.assertEqual(sorted(snapshot.written for snapshot in snapshots), [False, True])
                 envelope = cache.read("naver", date(2026, 7, 9), "_daily", "schedule")
-                self.assertIn(envelope.normalized_hash, {canonical_json_hash(rows) for rows in normalized_rows})
+                self.assertIn(envelope.normalized_hash, {
+                    canonical_json_hash({
+                        "normalized_schema_version": sources.NORMALIZED_SCHEMA_VERSION,
+                        "normalizer_revision": sources.NORMALIZER_REVISION,
+                        "rows": [sources._jsonable(row) for row in rows],
+                    })
+                    for rows in normalized_rows
+                })
                 self.assertFalse(any(path.name.startswith(".") for path in Path(tmp).rglob("*")))
 
 
