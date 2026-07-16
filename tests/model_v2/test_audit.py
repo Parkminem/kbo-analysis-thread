@@ -413,7 +413,11 @@ class GradeGameTest(unittest.TestCase):
     def test_a_requires_an_explicit_supported_primary_scoring_source(self):
         case = self.cases["wrong_starter_market_win"]
         supported_claims = deepcopy(case["claims"])
-        supported_claims["starter_survival"]["vulnerable_team_id"] = "HOME"
+        supported_claims["starter_survival"] = {
+            "vulnerable_team_id": "HOME",
+            "home": {"expected_outs": 14, "expected_runs": 7},
+            "away": {"expected_outs": 15, "expected_runs": 5},
+        }
         pregame, postgame = self._artifacts(
             "wrong_starter_market_win", claims=supported_claims
         )
@@ -825,8 +829,8 @@ class GradeGameTest(unittest.TestCase):
         claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
         claims["starter_survival"] = {
             "vulnerable_team_id": "HOME",
-            "home": {"expected_outs": 18, "expected_runs": 1},
-            "away": {"expected_outs": 12, "expected_runs": 5},
+            "home": {"expected_outs": 14, "expected_runs": 7},
+            "away": {"expected_outs": 15, "expected_runs": 5},
         }
         pregame, postgame = self._artifacts(
             "wrong_starter_market_win", claims=claims
@@ -837,6 +841,29 @@ class GradeGameTest(unittest.TestCase):
         )[ComponentName.STARTER_SURVIVAL]
 
         self.assertEqual(result.value, 0.5)
+
+    def test_named_risk_does_not_suppress_projected_survivor_inversion(self):
+        claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
+        claims["starter_survival"] = {
+            "vulnerable_team_id": "HOME",
+            "home": {"expected_outs": 18, "expected_runs": 2},
+            "away": {"expected_outs": 18, "expected_runs": 2},
+        }
+        pregame, postgame = self._artifacts(
+            "wrong_starter_market_win", claims=claims
+        )
+
+        result = build_component_results(
+            pregame, postgame, self.reference
+        )[ComponentName.STARTER_SURVIVAL]
+        artifact = grade_game(pregame, postgame, self.reference, self.config)
+
+        self.assertTrue(result.evidence["general_risk_supported"])
+        self.assertTrue(result.evidence["projected_survivor_inverted"])
+        self.assertEqual(result.value, 0.0)
+        self.assertEqual(artifact.script_score, 75.0)
+        self.assertEqual(artifact.script_grade, ScriptGrade.B)
+        self.assertTrue(artifact.evidence.projected_survivor_inverted)
 
     def test_general_starter_risk_uses_relative_weaker_performance(self):
         claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
@@ -1103,6 +1130,36 @@ class GradeGameTest(unittest.TestCase):
                     component.evidence["reason"],
                     "malformed_explicit_scoring_claim",
                 )
+
+    def test_malformed_scoring_claim_is_quarantined_from_sequencing_tags(self):
+        claims = deepcopy(self.cases["traffic_sequence"]["claims"])
+        claims["scoring_environment"]["full_game"] = {
+            "direction": "over",
+            "threshold": "8.5",
+        }
+        pregame, postgame = self._artifacts(
+            "traffic_sequence", claims=claims
+        )
+
+        try:
+            artifact = grade_game(
+                pregame, postgame, self.reference, self.config
+            )
+        except (TypeError, ValueError) as error:
+            self.fail(f"quarantined scoring claim escaped downstream: {error}")
+
+        component = next(
+            item
+            for item in artifact.component_scores
+            if item.name == ComponentName.SCORING_ENVIRONMENT
+        )
+        self.assertFalse(component.scorable)
+        self.assertEqual(
+            component.evidence["reason"],
+            "malformed_explicit_scoring_claim",
+        )
+        self.assertNotIn("traffic_model_supported", artifact.secondary_tags)
+        self.assertNotIn("sequencing_conversion_loss", artifact.secondary_tags)
 
     def test_malformed_legacy_subclaims_are_unscorable_for_all_components(self):
         malformed = (
@@ -1415,7 +1472,11 @@ class GradeGameTest(unittest.TestCase):
 
     def test_primary_cause_keeps_uncertainty_separate_from_variance_tags(self):
         claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
-        claims["starter_survival"]["vulnerable_team_id"] = "HOME"
+        claims["starter_survival"] = {
+            "vulnerable_team_id": "HOME",
+            "home": {"expected_outs": 14, "expected_runs": 7},
+            "away": {"expected_outs": 15, "expected_runs": 5},
+        }
         del claims["primary_scoring_source"]
         pregame, postgame = self._artifacts(
             "wrong_starter_market_win", claims=claims

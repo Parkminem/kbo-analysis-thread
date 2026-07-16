@@ -565,14 +565,11 @@ def _score_starter(claim: Any, pregame, postgame, weights) -> ComponentResult:
         general_risk_supported = _starter_general_risk_supported(
             lines[vulnerable], lines[opponent]
         )
-    projected_survivor_inverted = (
-        not general_risk_supported
-        and _projected_survivor_inverted(
-            claim,
-            lines,
-            home_team_id=home_id,
-            away_team_id=away_id,
-        )
+    projected_survivor_inverted = _projected_survivor_inverted(
+        claim,
+        lines,
+        home_team_id=home_id,
+        away_team_id=away_id,
     )
     projections = []
     projection_evidence = {}
@@ -1208,6 +1205,9 @@ def _selection_matches_threshold(kind, selection, available) -> bool:
 def _sequencing_tags(claims, components, pregame, postgame, reference) -> tuple[str, ...]:
     traffic = components[ComponentName.TRAFFIC_CREATION]
     if traffic.value is None or traffic.value < 0.5:
+        return ()
+    scoring_result = components[ComponentName.SCORING_ENVIRONMENT]
+    if scoring_result.value is None:
         return ()
     scoring = claims.get("scoring_environment")
     if not isinstance(scoring, Mapping) or not isinstance(
