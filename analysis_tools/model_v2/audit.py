@@ -12,6 +12,7 @@ from typing import Any
 from analysis_tools.model_v2.reference_stats import (
     ReferenceStatistics,
     TertileCutpoints,
+    _validate_artifact as _validate_reference_artifact,
 )
 from analysis_tools.model_v2.schemas import (
     AuditArtifact,
@@ -493,6 +494,18 @@ def _score_starter(claim: Any, pregame, postgame, weights) -> ComponentResult:
         home_team_id=home_id,
         away_team_id=away_id,
     )
+    vulnerability_supported = (
+        vulnerable is not None and _starter_collapsed(lines[vulnerable])
+    )
+    projected_survivor_inverted = (
+        not vulnerability_supported
+        and _projected_survivor_inverted(
+            claim,
+            lines,
+            home_team_id=home_id,
+            away_team_id=away_id,
+        )
+    )
     projections = []
     projection_evidence = {}
     for side, team_id in (("home", home_id), ("away", away_id)):
@@ -514,7 +527,7 @@ def _score_starter(claim: Any, pregame, postgame, weights) -> ComponentResult:
             "outs_error": outs_error,
             "runs_error": runs_error,
         }
-    if inverted:
+    if inverted or projected_survivor_inverted:
         value = 0.0
     elif len(projections) == 2:
         value = (
@@ -544,6 +557,7 @@ def _score_starter(claim: Any, pregame, postgame, weights) -> ComponentResult:
             "scorable": True,
             "vulnerable_team_id": vulnerable,
             "starter_collapse_inverted": inverted,
+            "projected_survivor_inverted": projected_survivor_inverted,
             "projections": projection_evidence,
         },
     )
@@ -560,8 +574,15 @@ def _score_scoring_environment(claim, postgame, weights) -> ComponentResult:
     }
     outcomes = {}
     for segment in ("first_five", "full_game"):
-        if isinstance(claim.get(segment), Mapping):
-            outcomes[segment] = _segment_outcome(claim[segment], actuals[segment])
+        if segment not in claim:
+            continue
+        segment_claim = claim[segment]
+        if not isinstance(segment_claim, Mapping):
+            return _unscorable(weight, "malformed_explicit_scoring_claim")
+        try:
+            outcomes[segment] = _segment_outcome(segment_claim, actuals[segment])
+        except (TypeError, ValueError):
+            return _unscorable(weight, "malformed_explicit_scoring_claim")
     if not outcomes:
         return _unscorable(weight, "missing_interval_or_direction_claim")
     matches = sum(outcome[0] for outcome in outcomes.values())
@@ -1406,6 +1427,7 @@ def _validate_game_pair(pregame, postgame, reference) -> None:
         raise ValueError("pregame and postgame team identities must match")
     if type(reference) is not ReferenceStatistics:
         raise TypeError("reference_stats must be an immutable ReferenceStatistics artifact")
+    _validate_reference_artifact(reference)
     if postgame.reference_stats_revision != reference.content_hash:
         raise ValueError("postgame reference revision does not match grading reference")
 
@@ -1519,6 +1541,35 @@ def _damage_label(home_runs, away_runs, claim):
 
 def _starter_collapsed(line) -> bool:
     return line.outs < 15 or line.runs >= 4
+
+
+def _projected_survivor_inverted(
+    claim, lines, *, home_team_id: str, away_team_id: str
+) -> bool:
+    for side, team_id, opponent_id in (
+        ("home", home_team_id, away_team_id),
+        ("away", away_team_id, home_team_id),
+    ):
+        projection = claim.get(side)
+        if not isinstance(projection, Mapping):
+            continue
+        if "expected_outs" not in projection or "expected_runs" not in projection:
+            continue
+        expected_outs = _finite(projection["expected_outs"], "expected outs")
+        expected_runs = _finite(projection["expected_runs"], "expected runs")
+        line = lines.get(team_id)
+        opponent = lines.get(opponent_id)
+        if line is None or opponent is None:
+            continue
+        projected_to_survive = expected_outs >= 15 and expected_runs < 4
+        collapsed_before_five = line.outs < 15 and line.runs >= 4
+        if (
+            projected_to_survive
+            and collapsed_before_five
+            and not _starter_collapsed(opponent)
+        ):
+            return True
+    return False
 
 
 def _component_supported(item: ComponentResult) -> bool:

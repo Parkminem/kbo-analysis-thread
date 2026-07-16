@@ -1202,12 +1202,23 @@ class PostgameArtifact(StrictArtifactModel):
                         "pitcher outs before reliever entry violate "
                         "chronological handoff windows"
                     )
-                completed_outs += sum(
+                same_inning_outs = tuple(
                     line.outs
                     for line in self.reliever_lines
                     if line.team_id == team_id
                     and line.entry_inning == entry_inning
                 )
+                if len(same_inning_outs) > 1:
+                    remaining_inning_outs = 3 - (completed_outs - earliest_outs)
+                    outs_before_last_handoff = (
+                        sum(same_inning_outs) - max(same_inning_outs)
+                    )
+                    if outs_before_last_handoff >= remaining_inning_outs:
+                        raise ValueError(
+                            "same-inning reliever outs cannot fit a feasible "
+                            "chronological handoff"
+                        )
+                completed_outs += sum(same_inning_outs)
 
         charged_runs = {team_id: 0 for team_id in defensive_innings}
         for pitcher in (*self.starter_lines, *self.reliever_lines):
@@ -1229,6 +1240,10 @@ class PostgameArtifact(StrictArtifactModel):
                 raise ValueError(
                     f"{field_name} team identities must be unique and valid"
                 )
+            if field_name == "BaseRuns" and any(
+                metric.value < 0 for metric in metrics
+            ):
+                raise ValueError("BaseRuns values must be nonnegative")
 
     def _validate_score_coherence(self) -> None:
         assert self.final_score is not None

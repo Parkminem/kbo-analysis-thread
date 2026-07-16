@@ -1320,6 +1320,36 @@ class PostgameArtifactTest(unittest.TestCase):
         ):
             PostgameArtifact.model_validate(walkoff)
 
+    def test_same_inning_reliever_outs_require_feasible_handoff_order(self):
+        impossible = minimal_postgame_payload()
+        impossible["reliever_lines"][0]["outs"] = 3
+        impossible["reliever_lines"].append(
+            {
+                "player_id": "KT-RP-02",
+                "team_id": "KT",
+                "role": "RELIEF",
+                "entry_inning": 7,
+                "outs": 6,
+                "pitches": 24,
+                "inherited_runners": 0,
+                "runs": 0,
+            }
+        )
+
+        with self.assertRaisesRegex(
+            ValidationError, "same-inning reliever outs.*feasible chronological"
+        ):
+            PostgameArtifact.model_validate(impossible)
+
+    def test_base_runs_values_must_be_nonnegative(self):
+        payload = minimal_postgame_payload()
+        payload["base_runs"][0]["value"] = -1.0
+
+        with self.assertRaisesRegex(
+            ValidationError, "BaseRuns values must be nonnegative"
+        ):
+            PostgameArtifact.model_validate(payload)
+
     def test_valid_postgame_round_trip_records_reference_revision(self):
         artifact = PostgameArtifact.model_validate(minimal_postgame_payload())
 

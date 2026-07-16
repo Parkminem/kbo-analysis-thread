@@ -1,4 +1,5 @@
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -396,6 +397,19 @@ class GradeGameTest(unittest.TestCase):
         )
         return pregame, postgame
 
+    def test_grade_rejects_reference_with_stale_canonical_content_hash(self):
+        pregame, postgame = self._artifacts("wrong_starter_market_win")
+        tampered = replace(
+            self.reference,
+            traffic_cutpoints=replace(
+                self.reference.traffic_cutpoints,
+                lower=self.reference.traffic_cutpoints.lower + 0.01,
+            ),
+        )
+
+        with self.assertRaisesRegex(ValueError, "reference content hash mismatch"):
+            grade_game(pregame, postgame, tampered, self.config)
+
     def test_a_requires_an_explicit_supported_primary_scoring_source(self):
         case = self.cases["wrong_starter_market_win"]
         supported_claims = deepcopy(case["claims"])
@@ -736,6 +750,23 @@ class GradeGameTest(unittest.TestCase):
 
         self.assertEqual(result.value, 0.5)
 
+    def test_projected_survivor_collapse_overrides_numeric_half_credit(self):
+        claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
+        claims["starter_survival"] = {
+            "home": {"expected_outs": 18, "expected_runs": 2},
+            "away": {"expected_outs": 18, "expected_runs": 2},
+        }
+        pregame, postgame = self._artifacts(
+            "wrong_starter_market_win", claims=claims
+        )
+
+        result = build_component_results(
+            pregame, postgame, self.reference
+        )[ComponentName.STARTER_SURVIVAL]
+
+        self.assertEqual(result.value, 0.0)
+        self.assertTrue(result.evidence["projected_survivor_inverted"])
+
     def test_partial_walkoff_relief_outs_flow_through_real_postgame_and_grade(self):
         self.assertIn("outs", RelieverLine.model_fields)
         case = self.cases["wrong_starter_market_win"]
@@ -932,6 +963,41 @@ class GradeGameTest(unittest.TestCase):
         )[ComponentName.SCORING_ENVIRONMENT]
 
         self.assertEqual(result.value, 0.0)
+
+    def test_malformed_explicit_scoring_claim_is_unscorable(self):
+        malformed_claims = (
+            {"direction": "over"},
+            {"interval": [8.0]},
+            "over",
+        )
+        for malformed in malformed_claims:
+            with self.subTest(malformed=malformed):
+                claims = deepcopy(
+                    self.cases["wrong_starter_market_win"]["claims"]
+                )
+                claims["scoring_environment"]["full_game"] = malformed
+                pregame, postgame = self._artifacts(
+                    "wrong_starter_market_win", claims=claims
+                )
+
+                try:
+                    artifact = grade_game(
+                        pregame, postgame, self.reference, self.config
+                    )
+                except (TypeError, ValueError) as error:
+                    self.fail(f"malformed legacy claim aborted grading: {error}")
+
+                component = next(
+                    item
+                    for item in artifact.component_scores
+                    if item.name == ComponentName.SCORING_ENVIRONMENT
+                )
+                self.assertFalse(component.scorable)
+                self.assertIsNone(component.score)
+                self.assertEqual(
+                    component.evidence["reason"],
+                    "malformed_explicit_scoring_claim",
+                )
 
     def test_28_baserunners_and_three_runs_preserve_traffic_and_tag_conversion_loss(self):
         claims = deepcopy(self.cases["traffic_sequence"]["claims"])
