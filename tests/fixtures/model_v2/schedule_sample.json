@@ -1,0 +1,16 @@
+{
+  "result": {
+    "games": [
+      {
+        "gameId": "20260709LGHH02026",
+        "gameDateTime": "2026-07-09T18:30:00+09:00",
+        "gameStatusCode": "END",
+        "awayTeamCode": "LG",
+        "awayTeamName": "LG Twins",
+        "homeTeamCode": "HH",
+        "homeTeamName": "Hanwha Eagles",
+        "stadium": "Daejeon"
+      }
+    ]
+  }
+}
