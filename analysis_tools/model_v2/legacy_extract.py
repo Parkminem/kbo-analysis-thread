@@ -32,11 +32,15 @@ _PHASE_PRIORITY = {"prelineup": 1, "confirmed": 2, "final": 3}
 _NUMBER = r"(?:0|[1-9]\d?)(?:\.\d+)?"
 _COUNTERFACTUAL_OR_POSTGAME = re.compile(
     r"(?:"
-    r"\b(?:assume|pretend|suppose|act\s+as\s+if)\b.{0,160}"
-    r"\b(?:has\s+not|hasn't|had\s+not|hadn't|not\s+yet)\s+started\b"
-    r"|\b(?:assume|pretend|suppose)\b.{0,160}\bpre[- ]?game\b"
-    r"|\bassume\b[\s,:;.!?-]*(?:the[\s,:;.!?-]+)?"
-    r"result\b[\s,:;.!?-]+(?:is\b[\s,:;.!?-]+)?unknown\b"
+    r"\b(?:assume|pretend|suppose|act\s+as\s+if)\b.{0,160}?"
+    r"(?:"
+    r"(?:the[\s,:;.!?-]+)?result\b[\s,:;.!?-]*"
+    r"(?:(?:is|was)[\s,:;.!?-]+)?unknown\b"
+    r"|(?:the[\s,:;.!?-]+)?(?:game|match)\b.{0,48}?"
+    r"(?:(?:has|had|is|was)\s+not|hasn't|hadn't|isn't|wasn't|"
+    r"not(?:\s+yet)?)\s+started\b"
+    r"|\bpre[- ]?game\b"
+    r")"
     r"|\bpost[- ]?game\b|\bafter\s+(?:the\s+)?(?:game|first\s+pitch)\b"
     r"|\bfinal\s+score\b|\bgame\s+(?:is|was|has)\s+(?:over|ended)\b"
     r"|경기\s*(?:후|종료)|최종\s*스코어"
@@ -571,7 +575,11 @@ def _message_game_identity(
     exact_game_id = _contains_token(text, game.game_id) or _contains_token(
         text, game.source_game_id
     )
-    explicit_dates, invalid_date = _explicit_message_dates(text, game.game_date.year)
+    explicit_dates, invalid_date = _explicit_message_dates(
+        text,
+        game.game_date.year,
+        (game.game_id, game.source_game_id),
+    )
     explicit_teams = _explicit_message_teams(text)
     scheduled_teams = {game.away_team_id, game.home_team_id}
     conflict = (
@@ -591,10 +599,11 @@ def _message_game_identity(
 
 
 def _explicit_message_dates(
-    text: str, default_year: int
+    text: str,
+    default_year: int,
+    identity_tokens: Sequence[str],
 ) -> tuple[frozenset[date], bool]:
-    values: set[date] = set()
-    invalid = False
+    mentions: list[tuple[date | None, int, int]] = []
     patterns = (
         re.compile(
             r"(?<!\d)(?P<year>\d{4})[-.](?P<month>\d{1,2})[-.]"
@@ -609,39 +618,94 @@ def _explicit_message_dates(
             r"(?P<day>\d{1,2})일"
         ),
     )
-    spans: list[tuple[int, int]] = []
+    full_spans: list[tuple[int, int]] = []
     for pattern in patterns:
         for match in pattern.finditer(text):
-            spans.append(match.span())
+            full_spans.append(match.span())
             try:
-                values.add(
-                    date(
-                        int(match.group("year")),
-                        int(match.group("month")),
-                        int(match.group("day")),
-                    )
+                value = date(
+                    int(match.group("year")),
+                    int(match.group("month")),
+                    int(match.group("day")),
                 )
             except ValueError:
-                invalid = True
+                value = None
+            mentions.append((value, match.start(), match.end()))
     short_patterns = (
         re.compile(r"(?<!\d)(?P<month>\d{1,2})/(?P<day>\d{1,2})(?!\d)"),
         re.compile(r"(?<!\d)(?P<month>\d{1,2})월\s*(?P<day>\d{1,2})일"),
     )
     for pattern in short_patterns:
         for match in pattern.finditer(text):
-            if any(start <= match.start() and match.end() <= end for start, end in spans):
+            if any(
+                start <= match.start() and match.end() <= end
+                for start, end in full_spans
+            ):
                 continue
             try:
-                values.add(
-                    date(
-                        default_year,
-                        int(match.group("month")),
-                        int(match.group("day")),
-                    )
+                value = date(
+                    default_year,
+                    int(match.group("month")),
+                    int(match.group("day")),
                 )
             except ValueError:
-                invalid = True
-    return frozenset(values), invalid
+                value = None
+            mentions.append((value, match.start(), match.end()))
+
+    anchors = _identity_anchor_spans(text, identity_tokens)
+    tied = [
+        mention
+        for mention in mentions
+        if any(_date_is_tied_to_anchor(text, mention[1:], anchor) for anchor in anchors)
+    ]
+    return (
+        frozenset(value for value, _, _ in tied if value is not None),
+        any(value is None for value, _, _ in tied),
+    )
+
+
+def _identity_anchor_spans(
+    text: str, identity_tokens: Sequence[str]
+) -> tuple[tuple[int, int], ...]:
+    aliases = sorted(TEAM_ALIASES, key=lambda value: (-len(value), value))
+    team = r"(?<![A-Za-z0-9])(?:" + "|".join(
+        re.escape(alias) for alias in aliases
+    ) + r")(?![A-Za-z0-9])"
+    matchup = re.compile(
+        rf"{team}\s*(?:vs\.?|versus|@|대)\s*{team}",
+        re.IGNORECASE,
+    )
+    spans = [match.span() for match in matchup.finditer(text)]
+    for token in dict.fromkeys(identity_tokens):
+        spans.extend(
+            match.span()
+            for match in re.finditer(
+                rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])",
+                text,
+                re.IGNORECASE,
+            )
+        )
+    return tuple(dict.fromkeys(spans))
+
+
+def _date_is_tied_to_anchor(
+    text: str,
+    date_span: tuple[int, int],
+    anchor_span: tuple[int, int],
+) -> bool:
+    date_start, date_end = date_span
+    anchor_start, anchor_end = anchor_span
+    if date_start < anchor_end and anchor_start < date_end:
+        return True
+    if "\n" in text[min(date_end, anchor_end) : max(date_start, anchor_start)]:
+        return False
+    if date_end <= anchor_start:
+        between = text[date_end:anchor_start]
+    elif anchor_end <= date_start:
+        between = text[anchor_end:date_start]
+    else:
+        return True
+    return re.fullmatch(r"[\s|,:;()\[\].-]{0,48}", between) is not None
 
 
 def _explicit_message_teams(text: str) -> frozenset[str]:
@@ -734,7 +798,7 @@ def _parse_claims(
             float(match.group("line")),
         )
         raw_handicap_matches.append((value, match.start(), match.end()))
-        if _handicap_mention_is_negated(text, match.start(), match.end()):
+        if _claim_mention_is_rejected(text, match.start(), match.end()):
             continue
         handicap_matches.append((value, match.start(), match.end()))
     handicap, handicap_span = _unique_claim(
@@ -746,25 +810,31 @@ def _parse_claims(
         issues.append("malformed_claim:handicap")
     _store_offset(offsets, "handicap", handicap_span, text)
 
-    full_game_matches = _total_claim_matches(text, first_five=False)
+    full_game_matches, full_game_rejected = _total_claim_matches(
+        text, first_five=False
+    )
     full_game_total, full_game_span = _unique_claim(
         "full_game_total", full_game_matches, issues
     )
     if (
         full_game_total is None
         and not full_game_matches
+        and not full_game_rejected
         and _has_full_game_total_label(text)
     ):
         issues.append("malformed_claim:full_game_total")
     _store_offset(offsets, "full_game_total", full_game_span, text)
 
-    first_five_matches = _total_claim_matches(text, first_five=True)
+    first_five_matches, first_five_rejected = _total_claim_matches(
+        text, first_five=True
+    )
     first_five_total, first_five_span = _unique_claim(
         "first_five_total", first_five_matches, issues
     )
     if (
         first_five_total is None
         and not first_five_matches
+        and not first_five_rejected
         and re.search(
             r"\b(?:F5|first[- ]five(?:\s+total)?)\s*[:=]|(?:5이닝|전반\s*5이닝)\s*[:=]",
             text,
@@ -876,7 +946,7 @@ def _store_offset(
     offsets[field_name] = SourceOffset(start, end, text[start:end])
 
 
-def _handicap_mention_is_negated(text: str, start: int, end: int) -> bool:
+def _claim_mention_is_rejected(text: str, start: int, end: int) -> bool:
     clause_start = max(
         (text.rfind(delimiter, 0, start) for delimiter in ("\n", ".", ";")),
         default=-1,
@@ -891,24 +961,26 @@ def _handicap_mention_is_negated(text: str, start: int, end: int) -> bool:
     suffix = text[end : min(clause_end, end + 48)]
     english_prefix = re.search(
         r"(?:\bavoid|\bskip|\bfade|\bpass\s+on|"
-        r"\b(?:do\s+not|don't)\s+(?:take|play|select)|"
-        r"\bnot\s+(?:taking|playing|selecting)|\bno)\s*$",
+        r"\b(?:do\s+not|don't)\s+(?:take|play|select|bet|recommend)|"
+        r"\bnot\s+(?:taking|playing|selecting|betting|recommending)|\bno)\s*$",
         prefix,
         re.IGNORECASE,
     )
     korean_prefix = re.search(
-        r"(?:피(?:하|한|해)|제외|거르|배제|선택하지\s*않|추천하지\s*않)\S*\s*$",
+        r"(?:피(?:하|한|해)|제외|거르|배제|선택하지\s*않|추천하지\s*않|"
+        r"(?:베팅|배팅)하지\s*않)\S*\s*$",
         prefix,
     )
     english_suffix = re.match(
         r"\s*(?:(?:should\s+be\s+)?(?:avoided|skipped|excluded)|"
-        r"(?:is\s+)?not\s+(?:recommended|advised|a\s+play))\b",
+        r"(?:is\s+)?not\s+(?:recommended|advised|a\s+play)|"
+        r"should\s+not\s+be\s+(?:bet|played|taken))\b",
         suffix,
         re.IGNORECASE,
     )
     korean_suffix = re.match(
         r"\s*(?:은|는|을|를)?\s*(?:피(?:하|한|해)|제외|거르|배제|"
-        r"선택하지|추천하지|가지\s*않|안\s*간)",
+        r"선택하지|추천하지|(?:베팅|배팅)하지|가지\s*않|안\s*간)",
         suffix,
     )
     return any((english_prefix, korean_prefix, english_suffix, korean_suffix))
@@ -916,7 +988,7 @@ def _handicap_mention_is_negated(text: str, start: int, end: int) -> bool:
 
 def _total_claim_matches(
     text: str, *, first_five: bool
-) -> list[tuple[TotalClaim, int, int]]:
+) -> tuple[list[tuple[TotalClaim, int, int]], bool]:
     if first_five:
         labels = r"(?:F5|first[- ]five(?:\s+total)?|5이닝|전반\s*5이닝)"
     else:
@@ -928,6 +1000,7 @@ def _total_claim_matches(
         re.IGNORECASE,
     )
     result = []
+    saw_rejected = False
     for match in pattern.finditer(text):
         if not first_five and match.group("label").casefold() == "total":
             prefix = text[max(0, match.start() - 24) : match.start()]
@@ -936,9 +1009,12 @@ def _total_claim_matches(
         threshold = float(match.group("threshold"))
         if not 0 <= threshold <= 30:
             continue
+        if _claim_mention_is_rejected(text, match.start(), match.end()):
+            saw_rejected = True
+            continue
         direction = _normalize_direction(match.group("direction"))
         result.append((TotalClaim(direction, threshold), match.start(), match.end()))
-    return result
+    return result, saw_rejected
 
 
 def _normalize_direction(value: str) -> str:
@@ -1074,9 +1150,13 @@ def _parse_vulnerable_starter(
     )
     parsed = []
     malformed = False
+    saw_absent = False
     team_suffix = re.compile(rf"\(\s*(?P<team>{team_pattern})\s*\)\s*$", re.IGNORECASE)
     for match in pattern.finditer(text):
         body = match.group("body").strip()
+        if _is_absent_claim_body(body):
+            saw_absent = True
+            continue
         team_match = team_suffix.search(body)
         team_id = (
             _canonical_team(team_match.group("team"), aliases)
@@ -1098,11 +1178,28 @@ def _parse_vulnerable_starter(
     value, span = _unique_claim("vulnerable_starter", parsed, issues)
     if issues:
         return None, None, issues[0]
-    if value is None and (malformed or re.search(
-        r"\bvulnerable\s+starter\s*[:=]|(?:취약|불안)\s*선발\s*[:=]", text, re.IGNORECASE
-    )):
+    if value is None and (
+        malformed
+        or (
+            not saw_absent
+            and re.search(
+                r"\bvulnerable\s+starter\s*[:=]|(?:취약|불안)\s*선발\s*[:=]",
+                text,
+                re.IGNORECASE,
+            )
+        )
+    ):
         return None, None, "malformed_claim:vulnerable_starter"
     return value, span, None
+
+
+def _is_absent_claim_body(body: str) -> bool:
+    normalized = " ".join(body.casefold().split())
+    return re.fullmatch(
+        r"(?:none|null|n\s*/?\s*a|not\s+applicable|없음|없다|없습니다|"
+        r"해당\s*없음)",
+        normalized,
+    ) is not None
 
 
 def _parse_bullpen(

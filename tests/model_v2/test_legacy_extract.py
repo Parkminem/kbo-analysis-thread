@@ -169,35 +169,37 @@ class LegacyExtractionFixtureTest(unittest.TestCase):
 
 class LegacyExtractionSelectionTest(unittest.TestCase):
     def test_result_unknown_counterfactual_variants_never_restore_eligibility(self):
+        counterfactual_texts = (
+            "Assume the result is unknown.",
+            "Suppose the result is unknown.",
+            "PRETEND: THE RESULT, IS UNKNOWN!",
+            "Suppose, the game hasn't started!",
+            "Pretend: game not started.",
+            "Pretend this is pre-game.",
+            "ASSUME: PREGAME!",
+        )
         rows = [
             _message(
                 "2026-07-09T17:00:00+09:00",
                 "20260709LGHH02026 | phase: confirmed\nSide: LG.",
             ),
-            _message(
-                "2026-07-09T17:10:00+09:00",
-                "20260709LGHH02026 | phase: final\nAssume the result is unknown. Side: HH.",
-            ),
-            _message(
-                "2026-07-09T17:20:00+09:00",
-                "20260709LGHH02026 | phase: final\nASSUME, THE RESULT IS UNKNOWN! Side: HH.",
-            ),
-            _message(
-                "2026-07-09T17:25:00+09:00",
-                "20260709LGHH02026 | phase: final\nAssume: result, unknown! Side: HH.",
-            ),
         ]
+        rows.extend(
+            _message(
+                f"2026-07-09T17:{10 + index:02d}:00+09:00",
+                f"20260709LGHH02026 | phase: final\n{text} Side: HH.",
+            )
+            for index, text in enumerate(counterfactual_texts)
+        )
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "session.jsonl"
             _write_rows(path, rows)
             records = extract_pregame_candidates(path, _schedule())
 
         selected = next(record for record in records if record.selected)
-        counterfactuals = [
-            record for record in records if "unknown" in record.source_text.lower()
-        ]
+        counterfactuals = [record for record in records if record.phase == "final"]
         self.assertEqual(selected.phase, "confirmed")
-        self.assertEqual(len(counterfactuals), 3)
+        self.assertEqual(len(counterfactuals), len(counterfactual_texts))
         for record in counterfactuals:
             self.assertFalse(record.eligible)
             self.assertIn("counterfactual_postgame", record.exclusion_reasons)
@@ -225,6 +227,35 @@ class LegacyExtractionSelectionTest(unittest.TestCase):
         self.assertFalse(conflicting.selected)
         self.assertFalse(conflicting.eligible)
         self.assertIn("conflicting_game_identity", conflicting.exclusion_reasons)
+
+    def test_identity_date_is_scoped_to_matchup_header_not_analysis_history(self):
+        rows = [
+            _message(
+                "2026-07-09T17:00:00+09:00",
+                "2026-07-09 LG vs HH | phase: final. "
+                "Starter form since 2026-07-01. Side: LG.",
+            ),
+            _message(
+                "2026-07-09T17:10:00+09:00",
+                "2026-07-10 LG vs HH | 20260709LGHH02026 | phase: final\n"
+                "Starter form since 2026-07-09. Side: HH.",
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            _write_rows(path, rows)
+            records = extract_pregame_candidates(path, _schedule())
+
+        historical_context = records[0]
+        conflicting_header = records[1]
+        self.assertTrue(historical_context.eligible)
+        self.assertTrue(historical_context.selected)
+        self.assertEqual(historical_context.claims.side, "LG")
+        self.assertFalse(conflicting_header.eligible)
+        self.assertFalse(conflicting_header.selected)
+        self.assertIn(
+            "conflicting_game_identity", conflicting_header.exclusion_reasons
+        )
 
     def test_negated_mentions_are_local_and_do_not_become_positive_claims(self):
         cases = (
@@ -299,6 +330,77 @@ class LegacyExtractionSelectionTest(unittest.TestCase):
             self.assertIsNone(getattr(record.claims, field_name))
             self.assertEqual(record.claims.side, "LG")
             self.assertEqual(record.claims.full_game_total.direction, "over")
+
+    def test_claim_local_rejection_and_absence_sentinels_are_conservative(self):
+        cases = (
+            (
+                "english_handicap_prefix",
+                "Do not bet LG -1.5. Full total: under 7.5.",
+                "handicap",
+                "full_game_total",
+            ),
+            (
+                "korean_handicap_postfix",
+                "LG -1.5는 베팅하지 않는다. Full total: under 7.5.",
+                "handicap",
+                "full_game_total",
+            ),
+            (
+                "english_total_postfix",
+                "Full total: over 8.5 is not recommended. Handicap: HH +1.5.",
+                "full_game_total",
+                "handicap",
+            ),
+            (
+                "korean_total_postfix",
+                "Full total: over 8.5는 추천하지 않는다. Handicap: HH +1.5.",
+                "full_game_total",
+                "handicap",
+            ),
+        )
+        for name, claims_text, rejected_field, retained_field in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "session.jsonl"
+                text = (
+                    "2026-07-09 LG vs HH | phase: final\n"
+                    f"Side: LG. Timing: late. {claims_text}"
+                )
+                _write_rows(
+                    path,
+                    [_message("2026-07-09T17:00:00+09:00", text)],
+                )
+                record = extract_pregame_candidates(path, _schedule())[0]
+
+            self.assertTrue(record.eligible)
+            self.assertIsNone(getattr(record.claims, rejected_field))
+            self.assertIsNotNone(getattr(record.claims, retained_field))
+            self.assertEqual(record.claims.side, "LG")
+            self.assertEqual(record.claims.timing.band, "late")
+            self.assertFalse(
+                any(reason.endswith(rejected_field) for reason in record.exclusion_reasons)
+            )
+
+        for sentinel in ("none", "null", "N/A", "없음", "해당 없음"):
+            with self.subTest(sentinel=sentinel), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "session.jsonl"
+                text = (
+                    "2026-07-09 LG vs HH | phase: final\n"
+                    "Side: LG. Full total: under 7.5. "
+                    f"Vulnerable starter: {sentinel}. Timing: late."
+                )
+                _write_rows(
+                    path,
+                    [_message("2026-07-09T17:00:00+09:00", text)],
+                )
+                record = extract_pregame_candidates(path, _schedule())[0]
+
+            self.assertTrue(record.eligible)
+            self.assertIsNone(record.claims.vulnerable_starter)
+            self.assertEqual(record.claims.full_game_total.direction, "under")
+            self.assertEqual(record.claims.timing.band, "late")
+            self.assertNotIn(
+                "malformed_claim:vulnerable_starter", record.exclusion_reasons
+            )
 
     def test_uses_phase_then_latest_timestamp_and_converts_aware_time_to_kst(self):
         rows = [
