@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 from typing import Any
 
 from analysis_tools.model_v2.baselines import build_non_market_baseline
+from analysis_tools.model_v2.sources import canonical_json_hash
 
 
 CALIBRATION_EDGES = tuple(index / 10 for index in range(11))
@@ -566,6 +569,644 @@ def _calibration_metric(
     }
 
 
+@dataclass(frozen=True)
+class GateResult:
+    """Auditable result for one mandatory promotion condition."""
+
+    name: str
+    passed: bool
+    observed: float | int | None
+    required: str
+    eligible_n: int
+    evidence: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+_PROMOTION_EPOCH_PINS = (
+    "implementation_commit",
+    "config_hash",
+    "feature_schema_hash",
+    "fitted_artifact_revision",
+    "parameter_hash",
+)
+
+
+def build_shadow_blocks(
+    enrollment_ledger: Iterable[Mapping[str, Any]],
+    *,
+    shadow_start: Mapping[str, Any] | None = None,
+    block_size: int = 30,
+) -> dict[str, Any]:
+    """Validate an append-only ledger and assign verified games to blocks."""
+
+    if block_size <= 0:
+        raise ValueError("block_size must be positive")
+    epoch = dict(shadow_start or {})
+    rows = [dict(row) if isinstance(row, Mapping) else row for row in enrollment_ledger]
+    accepted: list[Mapping[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    epoch_signature: tuple[Any, ...] | None = None
+    for row in rows:
+        if not isinstance(row, Mapping):
+            rejected.append({"game_id": None, "reasons": ["invalid_ledger_row"]})
+            continue
+        game_id = row.get("game_id")
+        reasons = _shadow_row_reasons(row, epoch)
+        if game_id in seen:
+            reasons.append("duplicate_enrollment")
+        if row.get("enrolled") is False:
+            reasons.append("unenrolled")
+        pins = row.get("epoch_pins")
+        current_signature = _epoch_signature(pins)
+        if current_signature and epoch_signature and current_signature != epoch_signature:
+            reasons.append("mixed_epoch")
+        if current_signature and epoch_signature is None:
+            epoch_signature = current_signature
+        if epoch and isinstance(pins, Mapping) and any(
+            pins.get(key) != epoch.get(key) for key in _PROMOTION_EPOCH_PINS
+        ):
+            if "mixed_epoch" not in reasons:
+                reasons.append("mixed_epoch")
+        if reasons:
+            rejected.append({"game_id": game_id, "reasons": sorted(set(reasons))})
+            continue
+        seen.add(str(game_id))
+        accepted.append(row)
+
+    accepted.sort(key=lambda row: (_timestamp(row["scheduled_first_pitch"]), str(row["game_id"])))
+    complete_n = len(accepted) // block_size
+    blocks = []
+    for index in range(complete_n):
+        games = accepted[index * block_size : (index + 1) * block_size]
+        blocks.append({
+            "block_index": index + 1,
+            "games": list(games),
+            "eligible_n": len(games),
+        })
+    trailing = accepted[complete_n * block_size :]
+    return {
+        "eligible_n": len(accepted),
+        "rejected_n": len(rejected),
+        "rejected": rejected,
+        "blocks": blocks,
+        "trailing": list(trailing),
+        "trailing_n": len(trailing),
+        "aggregate": {
+            "candidate_n": len(accepted),
+            "eligible_n": len(accepted),
+            "completed_block_n": len(blocks),
+            "trailing_n": len(trailing),
+        },
+    }
+
+
+def evaluate_promotion(
+    enrollment_ledger: Iterable[Mapping[str, Any]],
+    *,
+    shadow_start: Mapping[str, Any] | None = None,
+    block_size: int = 30,
+    minimum_shadow_games: int = 100,
+    minimum_completed_blocks: int = 3,
+    aggregate_c_rate_improvement_percentage_points: float = 3.0,
+    minimum_improved_first_three_blocks: int = 2,
+    maximum_block_regression_percentage_points: float = 5.0,
+    sensitivity_minimum_represented_games: int = 5,
+    sensitivity_minimum_remaining_games: int = 60,
+    sensitivity_c_rate_margin_percentage_points: float = 1.0,
+    training_row_hashes: Iterable[str] = (),
+    calibration_row_hashes: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Evaluate one prospective epoch and return a deterministic gate report."""
+
+    rows = [dict(row) if isinstance(row, Mapping) else row for row in enrollment_ledger]
+    blocked_hashes = set(training_row_hashes) | set(calibration_row_hashes)
+    for row in rows:
+        if isinstance(row, Mapping) and (
+            row.get("game_id") in blocked_hashes or row.get("row_hash") in blocked_hashes
+        ):
+            row["leakage"] = True
+            row["leakage_reason"] = "enrolled_game_in_fit_rows"
+    block_report = build_shadow_blocks(rows, shadow_start=shadow_start, block_size=block_size)
+    eligible = [game for block in block_report["blocks"] for game in block["games"]]
+    eligible.extend(block_report["trailing"])
+    metrics = _promotion_metrics(eligible)
+    gates: list[GateResult] = []
+    gates.append(GateResult(
+        "minimum eligible games", len(eligible) >= minimum_shadow_games,
+        len(eligible), f">= {minimum_shadow_games}", len(eligible),
+    ))
+    gates.append(GateResult(
+        "minimum completed blocks", len(block_report["blocks"]) >= minimum_completed_blocks,
+        len(block_report["blocks"]), f">= {minimum_completed_blocks}", len(eligible),
+    ))
+    aggregate_improvement = (metrics["v1_c_rate"] - metrics["v2_c_rate"]) * 100
+    gates.append(GateResult(
+        "aggregate C-rate improvement", aggregate_improvement >= aggregate_c_rate_improvement_percentage_points,
+        round(aggregate_improvement, 6), f">= {aggregate_c_rate_improvement_percentage_points} percentage points",
+        metrics["script_eligible_n"],
+    ))
+
+    block_results = [_block_result(block["games"], block["block_index"]) for block in block_report["blocks"]]
+    first_three = block_results[:3]
+    improved_n = sum(result["improvement_percentage_points"] > 0 for result in first_three)
+    worst_regression = max(
+        ((result["v2_c_rate"] - result["v1_c_rate"]) * 100 for result in block_results),
+        default=0.0,
+    )
+    gates.append(GateResult(
+        "first three block stability", improved_n >= minimum_improved_first_three_blocks,
+        improved_n, f">= {minimum_improved_first_three_blocks} improved blocks",
+        sum(result["eligible_n"] for result in first_three),
+        tuple(f"block {result['block_index']}: {result['improvement_percentage_points']:.3f}pp" for result in first_three),
+    ))
+    gates.append(GateResult(
+        "maximum block regression", worst_regression <= maximum_block_regression_percentage_points,
+        round(worst_regression, 6), f"<= {maximum_block_regression_percentage_points} percentage points",
+        sum(result["eligible_n"] for result in block_results),
+        tuple(f"block {result['block_index']}: {result['v2_c_rate'] - result['v1_c_rate']:.3f}pp" for result in block_results),
+    ))
+    gates.extend(_metric_gates(metrics))
+    evidence_failures = _evidence_failure_names(block_report["rejected"])
+    gates.append(GateResult(
+        "odds isolation", "odds_isolation_failure" not in evidence_failures,
+        None if "odds_isolation_failure" not in evidence_failures else 1,
+        "no odds in model features", len(eligible), tuple(sorted(evidence_failures)),
+    ))
+    gates.append(GateResult(
+        "shadow evidence integrity", not evidence_failures,
+        0 if not evidence_failures else len(evidence_failures),
+        "no leakage/identity/snapshot failure", len(eligible), tuple(sorted(evidence_failures)),
+    ))
+    sensitivity = _leave_one_group_out(
+        eligible,
+        minimum_represented_games=sensitivity_minimum_represented_games,
+        minimum_remaining_games=sensitivity_minimum_remaining_games,
+        c_rate_margin_percentage_points=sensitivity_c_rate_margin_percentage_points,
+    )
+    gates.append(GateResult(
+        "leave-one-group-out sensitivity", sensitivity["passed"],
+        sensitivity["checked_n"],
+        f"all groups pass; represented >= {sensitivity_minimum_represented_games}, remaining >= {sensitivity_minimum_remaining_games}",
+        len(eligible), tuple(sensitivity["failures"]),
+    ))
+
+    sample_gate_names = {"minimum eligible games", "minimum completed blocks"}
+    sample_ok = all(gate.passed for gate in gates if gate.name in sample_gate_names)
+    sensitivity_size_deferred = sensitivity["size_deferred"]
+    decision = "PROMOTE" if all(gate.passed for gate in gates) else (
+        "DEFER" if not sample_ok or sensitivity_size_deferred else "REJECT"
+    )
+    return {
+        "decision": decision,
+        "gates": gates,
+        "gates_by_name": {gate.name: gate for gate in gates},
+        "metrics": metrics,
+        "comparators": {
+            "script_grade": "simultaneously_frozen_v1",
+            "starter_ip": "training_only_role_specific_baseline",
+            "starter_runs": "training_only_role_specific_baseline",
+            "team_runs": "predeclared_non_market_baseline",
+            "win_probability": "predeclared_non_market_baseline",
+            "explicit_score": "simultaneously_frozen_v1_shared_numeric_subset",
+        },
+        "blocks": block_results,
+        "trailing": block_report["trailing"],
+        "trailing_n": block_report["trailing_n"],
+        "rejected": block_report["rejected"],
+        "sensitivity": sensitivity,
+    }
+
+
+def write_promotion_reports(report: Mapping[str, Any], output_dir: str | Path) -> dict[str, Path]:
+    """Write machine-readable JSON and a compact Markdown promotion report."""
+
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    machine = output / "promotion.json"
+    markdown = output / "promotion.md"
+    machine.write_text(json.dumps(_promotion_json(report), sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    lines = [
+        "# KBO V2 Promotion",
+        "",
+        f"decision: {report['decision']}",
+        f"eligible_n: {report['metrics']['eligible_n']}",
+        f"trailing aggregate games: {report['trailing_n']}",
+        f"aggregate C-rate: V1 {report['metrics']['v1_c_rate']:.3f}, V2 {report['metrics']['v2_c_rate']:.3f}",
+        "",
+        "## Gates",
+        "",
+        "| gate | passed | observed | required | eligible_n |",
+        "| --- | --- | ---: | --- | ---: |",
+    ]
+    for gate in report["gates"]:
+        lines.append(f"| {gate.name} | {gate.passed} | {gate.observed} | {gate.required} | {gate.eligible_n} |")
+    lines.extend(("", "## Comparators", ""))
+    for metric, comparator in report.get("comparators", {}).items():
+        lines.append(f"- {metric}: {comparator}")
+    lines.extend(("", "## Leave-One-Group-Out", "", "| group | represented_n | remaining_n | passed |", "| --- | ---: | ---: | --- |"))
+    for result in report["sensitivity"]["results"]:
+        lines.append(f"| {result['group']} | {result['represented_n']} | {result['remaining_n']} | {result['passed']} |")
+    markdown.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"json": machine, "markdown": markdown}
+
+
+def _shadow_row_reasons(row: Mapping[str, Any], epoch: Mapping[str, Any]) -> list[str]:
+    reasons: list[str] = []
+    if row.get("schema_version") != "shadow-enrollment.v1":
+        reasons.append("not_enrollment_ledger")
+    if not row.get("game_id"):
+        reasons.append("missing_game_id")
+    postgame = row.get("postgame") if isinstance(row.get("postgame"), Mapping) else {}
+    official_status = row.get("official_status", postgame.get("official_status"))
+    official_revision = row.get("official_postgame_revision", postgame.get("revision"))
+    first_pitch = _timestamp(row.get("scheduled_first_pitch"))
+    if first_pitch is None:
+        reasons.append("invalid_first_pitch")
+    elif epoch:
+        shadow_start = _timestamp(epoch.get("shadow_start"))
+        if shadow_start is None:
+            reasons.append("invalid_shadow_start")
+        elif first_pitch < shadow_start:
+            reasons.append("pre_shadow")
+    exclusion_reasons = row.get("exclusion_reasons", ())
+    if isinstance(exclusion_reasons, (str, bytes)) or not isinstance(exclusion_reasons, Sequence):
+        exclusion_reasons = ()
+    if row.get("diagnostic") or "diagnostic" in exclusion_reasons:
+        reasons.append("diagnostic_set")
+    if row.get("retrospective") or "retrospective" in exclusion_reasons:
+        reasons.append("retrospective_prediction")
+    v2_artifact = row.get("v2_artifact") if isinstance(row.get("v2_artifact"), Mapping) else {}
+    v2_output = row.get("v2") if isinstance(row.get("v2"), Mapping) else {}
+    if row.get("prelineup") or row.get("final_lineup") is False or v2_output.get("final_lineup") is False:
+        reasons.append("prelineup")
+    if row.get("identity_conflict") or row.get("identity_ok") is False or any(
+        token in str(reason).casefold() for reason in exclusion_reasons for token in ("identity", "same_name")
+    ):
+        reasons.append("identity_conflict")
+    if row.get("leakage") or row.get("leakage_reasons"):
+        reasons.append(row.get("leakage_reason", "leakage"))
+    if row.get("snapshot_failure") or row.get("immutable_snapshot_failure") or row.get("snapshot_valid") is False or row.get("snapshot_ok") is False:
+        reasons.append("snapshot_failure")
+    if row.get("canceled") or official_status in {"CANCELED", "CANCELLED", "canceled", "cancelled"}:
+        reasons.append("canceled")
+    if row.get("status") in {"excluded", "EXCLUDED"} or official_status not in {"FINAL", "final"}:
+        reasons.append("non_final_postgame")
+    postgame_revision = row.get("postgame_revision", postgame.get("revision"))
+    if not official_revision:
+        reasons.append("missing_official_postgame")
+    elif postgame_revision != official_revision:
+        reasons.append("official_postgame_mismatch")
+    if epoch:
+        if any(key not in epoch for key in (*_PROMOTION_EPOCH_PINS, "shadow_start", "threshold_snapshot_hash")):
+            reasons.append("invalid_shadow_start")
+        if row.get("shadow_start") != epoch.get("shadow_start"):
+            reasons.append("epoch_start_mismatch")
+        pins = row.get("epoch_pins")
+        if not isinstance(pins, Mapping) or any(pins.get(key) != epoch.get(key) for key in _PROMOTION_EPOCH_PINS):
+            reasons.append("mixed_epoch")
+        if row.get("threshold_snapshot_hash") != epoch.get("threshold_snapshot_hash"):
+            reasons.append("threshold_snapshot_mismatch")
+        for key in ("v1_threshold_snapshot_hash", "v2_threshold_snapshot_hash"):
+            if key in row and row.get(key) != epoch.get("threshold_snapshot_hash"):
+                reasons.append("threshold_snapshot_mismatch")
+        for key in ("v1_store_revision", "v2_store_revision"):
+            if key in row and row.get(key) != epoch.get("artifact_store_revision"):
+                reasons.append("artifact_store_revision_mismatch")
+    for key in ("v1_stored_at", "v2_stored_at", "stored_at"):
+        stored = _timestamp(row.get(key))
+        if row.get(key) is not None and stored is None:
+            reasons.append("invalid_store_timestamp")
+        if first_pitch and stored and stored >= first_pitch:
+            reasons.append("post_first_pitch")
+        if epoch and stored and _timestamp(epoch.get("shadow_start")) and stored < _timestamp(epoch.get("shadow_start")):
+            reasons.append("retrospective_prediction")
+    for label in ("v1_artifact", "v2_artifact"):
+        artifact = row.get(label)
+        if not isinstance(artifact, Mapping):
+            continue
+        artifact_hash = artifact.get("artifact_hash")
+        if artifact_hash is not None and not _is_sha256(artifact_hash):
+            reasons.append("invalid_artifact_hash")
+        if artifact_hash and canonical_json_hash({key: value for key, value in artifact.items() if key != "artifact_hash"}) != artifact_hash:
+            reasons.append("artifact_hash_mismatch")
+        expected_hash = row.get(f"{label}_hash")
+        if expected_hash is not None and not _is_sha256(expected_hash):
+            reasons.append("invalid_artifact_hash")
+        if expected_hash and expected_hash != artifact_hash:
+            reasons.append("artifact_hash_mismatch")
+        store = artifact.get("artifact_store") if isinstance(artifact.get("artifact_store"), Mapping) else artifact
+        if epoch and isinstance(store, Mapping) and store.get("revision") is not None and store.get("revision") != epoch.get("artifact_store_revision"):
+            reasons.append("artifact_store_revision_mismatch")
+        generated = _timestamp(artifact.get("generated_at"))
+        stored = _timestamp(store.get("stored_at"))
+        if first_pitch and ((generated and generated >= first_pitch) or (stored and stored >= first_pitch)):
+            reasons.append("post_first_pitch")
+        artifact_first_pitch = _timestamp(artifact.get("scheduled_first_pitch"))
+        if first_pitch and artifact_first_pitch and artifact_first_pitch != first_pitch:
+            reasons.append("first_pitch_mismatch")
+        if generated and stored and generated > stored:
+            reasons.append("artifact_time_order")
+        if epoch and generated and _timestamp(epoch.get("shadow_start")) and generated < _timestamp(epoch.get("shadow_start")):
+            reasons.append("retrospective_prediction")
+        if epoch and stored and _timestamp(epoch.get("shadow_start")) and stored < _timestamp(epoch.get("shadow_start")):
+            reasons.append("retrospective_prediction")
+        if label == "v2_artifact" and ("status" in artifact or "final_lineup" in artifact):
+            if artifact.get("status") not in {"final", "final-lineup"} or artifact.get("final_lineup") is not True:
+                reasons.append("prelineup")
+        if epoch and label == "v2_artifact":
+            for key in _PROMOTION_EPOCH_PINS:
+                if key in artifact and artifact.get(key) != epoch.get(key):
+                    reasons.append("mixed_epoch")
+            if "threshold_snapshot_hash" in artifact and artifact.get("threshold_snapshot_hash") != epoch.get("threshold_snapshot_hash"):
+                reasons.append("threshold_snapshot_mismatch")
+    for key in ("v1_artifact_hash", "v2_artifact_hash"):
+        if key in row and not _is_sha256(row.get(key)):
+            reasons.append("invalid_artifact_hash")
+    features = row.get("v2", {}).get("features", {}) if isinstance(row.get("v2"), Mapping) else {}
+    if not row.get("odds_isolated", True) or _contains_odds(features):
+        reasons.append("odds_isolation_failure")
+    return reasons
+
+
+def _promotion_metrics(games: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    script_games = [game for game in games if _script_values(game) is not None]
+    v1_c = sum(_script_values(game)[0] for game in script_games)
+    v2_c = sum(_script_values(game)[1] for game in script_games)
+    metrics: dict[str, Any] = {
+        "eligible_n": len(games),
+        "script_eligible_n": len(script_games),
+        "v1_c_rate": v1_c / len(script_games) if script_games else 1.0,
+        "v2_c_rate": v2_c / len(script_games) if script_games else 1.0,
+    }
+    metrics["aggregate_c_rate"] = {
+        "v1": metrics["v1_c_rate"],
+        "v2": metrics["v2_c_rate"],
+        "improvement_percentage_points": (metrics["v1_c_rate"] - metrics["v2_c_rate"]) * 100,
+        "eligible_n": len(script_games),
+    }
+    for name, extractor in (
+        ("starter_ip", _starter_ip_values),
+        ("starter_runs", _starter_runs_values),
+        ("team_runs", _team_runs_values),
+        ("win_probability", _win_probability_values),
+    ):
+        values = [extractor(game) for game in games]
+        pairs = [value for value in values if value is not None]
+        if name == "win_probability":
+            v2_value = _brier([value[0] for value in pairs], [value[1] for value in pairs])
+            baseline_value = _brier([value[2] for value in pairs], [value[1] for value in pairs])
+        else:
+            v2_values = [item for value in pairs for item in value[0]]
+            actual_values = [item for value in pairs for item in value[1]]
+            baseline_values = [item for value in pairs for item in value[2]]
+            v2_value = mean_absolute_error(v2_values, actual_values) if v2_values else None
+            baseline_value = mean_absolute_error(baseline_values, actual_values) if baseline_values else None
+        metrics[f"v2_{name}"] = v2_value
+        metrics[f"baseline_{name}"] = baseline_value
+        metrics[f"{name}_eligible_n"] = len(pairs)
+    score_pairs = [
+        (_score_values(game, "v1"), _score_values(game, "v2"))
+        for game in games
+    ]
+    score_pairs = [pair for pair in score_pairs if pair[0] is not None and pair[1] is not None]
+    metrics["v1_score_mae"] = mean_absolute_error(
+        [value for pair in score_pairs for value in pair[0][0]],
+        [value for pair in score_pairs for value in pair[0][1]],
+    ) if score_pairs else None
+    metrics["v2_score_mae"] = mean_absolute_error(
+        [value for pair in score_pairs for value in pair[1][0]],
+        [value for pair in score_pairs for value in pair[1][1]],
+    ) if score_pairs else None
+    metrics["v1_score_eligible_n"] = len(score_pairs)
+    return metrics
+
+
+def _metric_gates(metrics: Mapping[str, Any]) -> list[GateResult]:
+    gates = []
+    for name, label in (("starter_ip", "starter IP baseline"), ("starter_runs", "starter runs baseline"), ("team_runs", "team-runs baseline"), ("win_probability", "win-probability Brier baseline")):
+        v2_value = metrics[f"v2_{name}"]
+        baseline = metrics[f"baseline_{name}"]
+        passed = v2_value is not None and baseline is not None and v2_value < baseline
+        gates.append(GateResult(label, passed, None if v2_value is None or baseline is None else round(baseline - v2_value, 6), "V2 must be strictly better", metrics[f"{name}_eligible_n"]))
+    v1_score = metrics["v1_score_mae"]
+    v2_score = metrics["v2_score_mae"]
+    gates.append(GateResult("V1 explicit score MAE", v2_score is not None and v1_score is not None and v2_score <= v1_score, None if v1_score is None or v2_score is None else round(v1_score - v2_score, 6), "V2 <= V1 on shared eligible subset", metrics["v1_score_eligible_n"]))
+    return gates
+
+
+def _block_result(games: Sequence[Mapping[str, Any]], index: int) -> dict[str, Any]:
+    metrics = _promotion_metrics(games)
+    return {
+        "block_index": index,
+        "eligible_n": len(games),
+        "v1_c_rate": metrics["v1_c_rate"],
+        "v2_c_rate": metrics["v2_c_rate"],
+        "improvement_percentage_points": (metrics["v1_c_rate"] - metrics["v2_c_rate"]) * 100,
+        "game_ids": [game.get("game_id") for game in games],
+        "metrics": metrics,
+    }
+
+
+def _leave_one_group_out(games: Sequence[Mapping[str, Any]], *, minimum_represented_games: int, minimum_remaining_games: int, c_rate_margin_percentage_points: float) -> dict[str, Any]:
+    groups: list[tuple[str, set[int]]] = []
+    team_values = sorted({str(game.get(field)) for game in games for field in ("home_team", "away_team") if game.get(field) is not None})
+    for value in team_values:
+        indexes = {
+            index for index, game in enumerate(games)
+            if value in {str(game.get("home_team")), str(game.get("away_team"))}
+        }
+        groups.append((f"team:{value}", indexes))
+    for field, prefix in (("park", "park"), ("iso_week", "week")):
+        values = sorted({str(game.get(field)) for game in games}) if field == "park" else sorted({_week_key(game) for game in games})
+        for value in values:
+            indexes = {
+                index for index, game in enumerate(games)
+                if (str(game.get(field)) if field == "park" else _week_key(game)) == value
+            }
+            groups.append((f"{prefix}:{value}", indexes))
+    results = []
+    failures = []
+    size_deferred = False
+    for name, indexes in groups:
+        represented = len(indexes)
+        remaining = len(games) - represented
+        if represented < minimum_represented_games:
+            continue
+        if remaining < minimum_remaining_games:
+            size_deferred = True
+            failures.append(f"{name}: remaining_n={remaining} < {minimum_remaining_games}")
+            results.append({"group": name, "represented_n": represented, "remaining_n": remaining, "passed": False, "reason": "insufficient_remaining"})
+            continue
+        subset = [game for index, game in enumerate(games) if index not in indexes]
+        metrics = _promotion_metrics(subset)
+        c_ok = (metrics["v1_c_rate"] - metrics["v2_c_rate"]) * 100 >= c_rate_margin_percentage_points
+        metric_ok = all(
+            metrics[f"v2_{name}"] is not None and metrics[f"baseline_{name}"] is not None and metrics[f"v2_{name}"] - metrics[f"baseline_{name}"] <= 0
+            for name in ("starter_ip", "starter_runs", "team_runs", "win_probability")
+        )
+        passed = c_ok and metric_ok
+        if not passed:
+            failures.append(name)
+        results.append({"group": name, "represented_n": represented, "remaining_n": remaining, "passed": passed, "c_rate_improvement_percentage_points": round((metrics["v1_c_rate"] - metrics["v2_c_rate"]) * 100, 6), "metric_deltas": {name: round(metrics[f"v2_{name}"] - metrics[f"baseline_{name}"], 6) for name in ("starter_ip", "starter_runs", "team_runs", "win_probability")}})
+    return {"passed": bool(results) and not failures, "checked_n": len(results), "size_deferred": size_deferred, "failures": failures, "results": results}
+
+
+def _script_values(game: Mapping[str, Any]) -> tuple[int, int] | None:
+    v1 = game.get("v1", {})
+    v2 = game.get("v2", {})
+    if not isinstance(v1, Mapping) or not isinstance(v2, Mapping):
+        return None
+    if v1.get("script_grade") not in {"A", "B", "C"} or v2.get("script_grade") not in {"A", "B", "C"}:
+        return None
+    return int(v1["script_grade"] == "C"), int(v2["script_grade"] == "C")
+
+
+def _starter_ip_values(game: Mapping[str, Any]):
+    return _paired_metric(game, "starter_ip", ("home_starter_ip", "away_starter_ip"))
+
+
+def _starter_runs_values(game: Mapping[str, Any]):
+    return _paired_metric(game, "starter_runs", ("home_starter_runs", "away_starter_runs"))
+
+
+def _team_runs_values(game: Mapping[str, Any]):
+    v2 = game.get("v2", {})
+    baseline = game.get("baseline", {})
+    actual = game.get("actual", {})
+    v2_values = _pair(v2.get("team_runs") if isinstance(v2, Mapping) else None, v2, "home_runs", "away_runs")
+    baseline_values = _pair(baseline.get("team_runs") if isinstance(baseline, Mapping) else None, baseline, "home_runs", "away_runs")
+    actual_values = _pair(actual.get("team_runs") if isinstance(actual, Mapping) else None, actual, "home_runs", "away_runs")
+    if not v2_values or not baseline_values or not actual_values:
+        return None
+    return v2_values, actual_values, baseline_values
+
+
+def _paired_metric(game: Mapping[str, Any], key: str, actual_keys: tuple[str, str]):
+    v2 = game.get("v2", {})
+    baseline = game.get("baseline", {})
+    actual = game.get("actual", {})
+    if not all(isinstance(value, Mapping) for value in (v2, baseline, actual)):
+        return None
+    v2_values = _pair(v2.get(key), v2, *actual_keys)
+    baseline_values = _pair(baseline.get(key), baseline, *actual_keys)
+    actual_values = [actual.get(name) for name in actual_keys]
+    if not v2_values or not baseline_values or any(not _number(value) for value in actual_values):
+        return None
+    return v2_values, [float(value) for value in actual_values], baseline_values
+
+
+def _pair(value: Any, fallback: Mapping[str, Any], first: str, second: str) -> list[float] | None:
+    if isinstance(value, Mapping):
+        values = [value.get("home", value.get(first)), value.get("away", value.get(second))]
+    else:
+        values = [fallback.get(first), fallback.get(second)]
+    return [float(item) for item in values] if all(_number(item) for item in values) else None
+
+
+def _win_probability_values(game: Mapping[str, Any]):
+    v2 = game.get("v2", {})
+    baseline = game.get("baseline", {})
+    actual = game.get("actual", {})
+    if not all(isinstance(value, Mapping) for value in (v2, baseline, actual)) or actual.get("winner") not in {"home", "away"}:
+        return None
+    v2_probability = v2.get("home_win_probability")
+    baseline_probability = baseline.get("home_win_probability")
+    if not _number(v2_probability) or not _number(baseline_probability):
+        return None
+    return float(v2_probability), float(actual["winner"] == "home"), float(baseline_probability)
+
+
+def _score_values(game: Mapping[str, Any], model: str):
+    prediction = game.get(model, {})
+    actual = game.get("actual", {})
+    if not isinstance(prediction, Mapping) or not isinstance(actual, Mapping):
+        return None
+    score = prediction.get("explicit_score")
+    if isinstance(score, Mapping):
+        values = [score.get("home"), score.get("away")]
+    elif isinstance(score, Sequence) and not isinstance(score, (str, bytes)):
+        values = list(score)
+    else:
+        return None
+    actual_values = [actual.get("home_runs"), actual.get("away_runs")]
+    if len(values) != 2 or any(not _number(value) for value in (*values, *actual_values)):
+        return None
+    return [float(value) for value in values], [float(value) for value in actual_values]
+
+
+def _brier(predicted: Sequence[float], actual: Sequence[float]) -> float | None:
+    return brier_score(predicted, actual) if predicted else None
+
+
+def _evidence_failure_names(rejected: Sequence[Mapping[str, Any]]) -> set[str]:
+    names = set()
+    for row in rejected:
+        for reason in row.get("reasons", ()):
+            names.add(reason)
+    return names
+
+
+def _epoch_signature(pins: Any) -> tuple[Any, ...] | None:
+    if not isinstance(pins, Mapping) or any(key not in pins for key in _PROMOTION_EPOCH_PINS):
+        return None
+    return tuple(pins[key] for key in _PROMOTION_EPOCH_PINS)
+
+
+def _timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(hours=9):
+        return None
+    return parsed
+
+
+def _is_sha256(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == len("sha256:") + 64
+        and value.startswith("sha256:")
+        and all(character in "0123456789abcdef" for character in value[7:])
+    )
+
+
+def _week_key(game: Mapping[str, Any]) -> str:
+    timestamp = _timestamp(game.get("scheduled_first_pitch"))
+    if timestamp is None:
+        return "invalid"
+    monday = timestamp.date() - timedelta(days=timestamp.weekday())
+    return monday.isoformat()
+
+
+def _contains_odds(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        return any(_is_forbidden_odds_key(key) or _contains_odds(item) for key, item in value.items())
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return any(_contains_odds(item) for item in value)
+    return False
+
+
+def _is_forbidden_odds_key(key: Any) -> bool:
+    compact = "".join(character for character in str(key).casefold() if character.isalnum())
+    return "odds" in compact and not compact.endswith(("oddsratio", "oddsratios", "logodds"))
+
+
+def _promotion_json(value: Any) -> Any:
+    if isinstance(value, GateResult):
+        return value.to_dict()
+    if isinstance(value, Mapping):
+        return {str(key): _promotion_json(item) for key, item in value.items() if key != "gates_by_name"}
+    if isinstance(value, (list, tuple)):
+        return [_promotion_json(item) for item in value]
+    return value
+
+
 __all__ = [
     "CALIBRATION_EDGES",
     "brier_score",
@@ -580,6 +1221,10 @@ __all__ = [
     "mae",
     "metric_result",
     "segment_transfer_error",
+    "GateResult",
+    "build_shadow_blocks",
+    "evaluate_promotion",
+    "write_promotion_reports",
     "evaluate",
 ]
 
