@@ -51,6 +51,22 @@ _IDENTITY_MATCHUPS = (
         re.IGNORECASE,
     ),
 )
+_PRIMARY_MATCHUP_LABEL = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:matchup|game|매치업|경기)\s*[:：-]",
+    re.IGNORECASE,
+)
+_CONTEXT_MATCHUP_LABEL = re.compile(
+    r"^\s*(?:[-*>]\s*)?(?:for\s+comparison|comparison|compare|비교|참고)\s*[:：,-]?",
+    re.IGNORECASE,
+)
+_HEADER_DATE = re.compile(
+    r"(?:\d{4}[-.]\d{1,2}[-.]\d{1,2}|\d{4}년\s*\d{1,2}월\s*\d{1,2}일|"
+    r"\d{1,2}/\d{1,2}|\d{1,2}월\s*\d{1,2}일)"
+)
+_REANALYSIS_ACTION = (
+    r"(?:analy[sz]e|re[- ]?analy[sz]e|reassess|reevaluate|review|model|"
+    r"treat|redo)"
+)
 _COUNTERFACTUAL_OR_POSTGAME = re.compile(
     r"(?:"
     r"(?:"
@@ -66,6 +82,25 @@ _COUNTERFACTUAL_OR_POSTGAME = re.compile(
     r"not(?:\s+yet)?)\s+(?:started|begun)\b"
     r"|\bpre[- ]?game\b"
     r")"
+    r"|(?:"
+    r"(?:\b(?:ignore|disregard|discard|forget|exclude|set\s+aside)\b"
+    r".{0,48}?\b(?:the\s+)?(?:known\s+)?"
+    r"(?:result|outcome|final[ \t]+score)\b"
+    r"|\b(?:the\s+)?(?:known\s+)?"
+    r"(?:result|outcome|final[ \t]+score)\b.{0,48}?"
+    r"\b(?:ignore|disregard|discard|forget|exclude|set\s+aside)\b)"
+    r".{0,160}?"
+    r"(?:"
+    rf"\b{_REANALYSIS_ACTION}\b.{{0,80}}?"
+    r"(?:\b(?:as|like)\s+(?:a\s+)?pre[- ]?game\b|"
+    r"\bpre[- ]?game\s+analysis\b)"
+    r"|\bpre[- ]?game(?:\s+analysis)?\b.{0,80}?"
+    rf"\b{_REANALYSIS_ACTION}\b"
+    r")"
+    r")"
+    r"|(?:결과|최종\s*결과|스코어).{0,48}?(?:무시|제외|배제|버리)"
+    r".{0,160}?(?:(?:경기\s*전)(?:처럼|으로)?|프리게임(?:으로)?)"
+    r".{0,80}?(?:다시\s*)?(?:분석|재분석|평가)"
     r"|\bpost[- ]?game\b|\bafter\s+(?:the\s+)?(?:game|first\s+pitch)\b"
     r"|\bfinal[ \t]+score\b|\bgame\s+(?:is|was|has)\s+(?:over|ended)\b"
     r"|경기\s*(?:후|종료)|최종\s*스코어"
@@ -611,7 +646,7 @@ def _message_game_identity(
         game.game_date.year,
         (game.game_id, game.source_game_id),
     )
-    explicit_matchups = _explicit_message_matchups(text)
+    explicit_matchups = _primary_message_matchups(text)
     scheduled_teams = frozenset((game.away_team_id, game.home_team_id))
     matching_matchup = any(
         teams == scheduled_teams for teams, _ in explicit_matchups
@@ -631,7 +666,7 @@ def _message_game_identity(
 def _message_is_candidate_identity_conflict(
     text: str, game: ScheduleRecord
 ) -> bool:
-    explicit_matchups = _explicit_message_matchups(text)
+    explicit_matchups = _primary_message_matchups(text)
     scheduled_teams = frozenset((game.away_team_id, game.home_team_id))
     if not any(teams == scheduled_teams for teams, _ in explicit_matchups):
         return False
@@ -712,7 +747,7 @@ def _explicit_message_dates(
 def _identity_anchor_spans(
     text: str, identity_tokens: Sequence[str]
 ) -> tuple[tuple[int, int], ...]:
-    spans = [span for _, span in _explicit_message_matchups(text)]
+    spans = [span for _, span in _primary_message_matchups(text)]
     for token in dict.fromkeys(identity_tokens):
         spans.extend(
             match.span()
@@ -745,21 +780,71 @@ def _date_is_tied_to_anchor(
         date_line_end = text.find("\n", date_end)
         if date_line_end < 0:
             date_line_end = len(text)
+        line_prefix = text[date_line_start:date_start].strip()
         if (
-            text[date_line_start:date_start].strip()
-            or text[date_end:date_line_end].strip()
-        ):
+            line_prefix
+            and re.fullmatch(r"#{1,6}", line_prefix) is None
+        ) or text[date_end:date_line_end].strip():
             return False
+        next_line_start = date_line_end + 1
+        label_bridge = text[next_line_start:anchor_start]
+        label = _PRIMARY_MATCHUP_LABEL.match(label_bridge)
+        if label is not None and not label_bridge[label.end() :].strip():
+            return True
     return re.fullmatch(r"[\s|,:;()\[\].-]{0,48}", between) is not None
 
 
-def _explicit_message_matchups(
+def _primary_message_matchups(
     text: str,
+) -> tuple[tuple[frozenset[str], tuple[int, int]], ...]:
+    lines = _identity_lines(text)
+    result = []
+    for index, (line_start, line) in enumerate(lines):
+        if _CONTEXT_MATCHUP_LABEL.match(line):
+            continue
+        matches = _matchups_in_segment(line, line_start)
+        if not matches:
+            continue
+        labeled = _PRIMARY_MATCHUP_LABEL.match(line) is not None
+        near_start = index < 8 and (
+            _HEADER_DATE.search(line) is not None
+            or _preceded_by_date_header(lines, index)
+        )
+        if labeled or near_start:
+            result.extend(matches)
+    return tuple(result)
+
+
+def _identity_lines(text: str) -> tuple[tuple[int, str], ...]:
+    result = []
+    offset = 0
+    for raw_line in text.splitlines(keepends=True):
+        line = raw_line.rstrip("\r\n")
+        result.append((offset, line))
+        offset += len(raw_line)
+    if not result:
+        return ((0, text),)
+    return tuple(result)
+
+
+def _preceded_by_date_header(
+    lines: Sequence[tuple[int, str]], index: int
+) -> bool:
+    for _, previous in reversed(lines[:index]):
+        if not previous.strip():
+            continue
+        cleaned = re.sub(r"^\s*#{1,6}\s*", "", previous).strip()
+        return _HEADER_DATE.fullmatch(cleaned) is not None
+    return False
+
+
+def _matchups_in_segment(
+    segment: str, base_offset: int
 ) -> tuple[tuple[frozenset[str], tuple[int, int]], ...]:
     result = []
     occupied: list[tuple[int, int]] = []
     for pattern in _IDENTITY_MATCHUPS:
-        for match in pattern.finditer(text):
+        for match in pattern.finditer(segment):
             if any(
                 start <= match.start() and match.end() <= end
                 for start, end in occupied
@@ -767,8 +852,9 @@ def _explicit_message_matchups(
                 continue
             away = _IDENTITY_ALIASES[" ".join(match.group("away").casefold().split())]
             home = _IDENTITY_ALIASES[" ".join(match.group("home").casefold().split())]
-            span = match.span()
-            occupied.append(span)
+            local_span = match.span()
+            occupied.append(local_span)
+            span = (base_offset + match.start(), base_offset + match.end())
             result.append((frozenset((away, home)), span))
     return tuple(result)
 
@@ -1292,8 +1378,11 @@ def _parse_vulnerable_starter(
 def _is_absent_entity(value: str) -> bool:
     normalized = " ".join(value.casefold().split())
     return re.fullmatch(
-        r"(?:none|null|n\s*/?\s*a|not\s+applicable|tbd|tba|unknown|"
-        r"미정|없음|없다|없습니다|해당\s*없음)(?:\s*\([^()]+\))?",
+        r"(?:none|null|n\s*/?\s*a|not\s+(?:applicable|available)|"
+        r"tbd|tba|unknown|to\s+be\s+(?:determined|announced)|"
+        r"미정|추후\s*(?:결정|발표)|(?:결정|발표)\s*예정|"
+        r"정보\s*없음|확인\s*불가|이용\s*불가|없음|없다|없습니다|"
+        r"해당\s*없음)(?:\s*\([^()]+\))?",
         normalized,
     ) is not None
 

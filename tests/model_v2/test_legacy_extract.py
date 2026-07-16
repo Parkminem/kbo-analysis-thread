@@ -179,6 +179,12 @@ class LegacyExtractionSelectionTest(unittest.TestCase):
             "Assess as though this were pregame.",
             "Model this matchup as though the outcome were unknown.",
             "Review it as if the game had not begun.",
+            "Ignore the result and analyze this as pregame.",
+            "Disregard the known outcome; reassess this as a pre-game game.",
+            "Ignore the outcome and re-analyze it as pregame.",
+            "Set aside the known outcome and redo the pregame analysis.",
+            "결과를 무시하고 경기 전처럼 분석해.",
+            "최종 결과는 제외하고 프리게임으로 다시 분석해.",
             "Suppose, the game hasn't started!",
             "Pretend: game not started.",
             "Pretend this is pre-game.",
@@ -302,6 +308,59 @@ class LegacyExtractionSelectionTest(unittest.TestCase):
         self.assertFalse(records[0].eligible)
         self.assertFalse(records[0].selected)
         self.assertIn("conflicting_game_identity", records[0].exclusion_reasons)
+
+    def test_primary_identity_headers_ignore_contextual_comparison_matchups(self):
+        cases = (
+            (
+                "markdown_label",
+                "## 2026-07-09\n"
+                "Matchup: LG vs HH | phase: final\n"
+                "For comparison, KT vs SSG had a similar bullpen profile.\n"
+                "Side: LG.",
+            ),
+            (
+                "korean_label",
+                "## 2026-07-09\n"
+                "경기: LG 대 HH | phase: final\n"
+                "비교: KT-v-SSG 불펜 흐름은 달랐다.\n"
+                "Side: LG.",
+            ),
+            (
+                "near_document_start",
+                "2026-07-09 LG-HH 대결 | phase: final\n"
+                "For comparison: KT vs SSG. Side: LG.",
+            ),
+        )
+        for name, text in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "session.jsonl"
+                _write_rows(
+                    path,
+                    [_message("2026-07-09T17:00:00+09:00", text)],
+                )
+                records = extract_pregame_candidates(path, _schedule())
+
+            self.assertEqual(len(records), 1)
+            self.assertTrue(records[0].eligible)
+            self.assertTrue(records[0].selected)
+            self.assertEqual(records[0].claims.side, "LG")
+
+        conflicting = (
+            "## 2026-07-10\n"
+            "Matchup: KT vs SSG | 20260709LGHH02026 | phase: final\n"
+            "For comparison, LG vs HH. Side: LG."
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            _write_rows(
+                path,
+                [_message("2026-07-09T17:00:00+09:00", conflicting)],
+            )
+            record = extract_pregame_candidates(path, _schedule())[0]
+
+        self.assertFalse(record.eligible)
+        self.assertFalse(record.selected)
+        self.assertIn("conflicting_game_identity", record.exclusion_reasons)
 
     def test_negated_mentions_are_local_and_do_not_become_positive_claims(self):
         cases = (
@@ -513,7 +572,23 @@ class LegacyExtractionSelectionTest(unittest.TestCase):
             ),
             ("bullpen", "Bullpen: {placeholder}."),
         )
-        for placeholder in ("TBD", "TBA", "unknown", "미정", "none", "null", "없음"):
+        placeholders = (
+            "TBD",
+            "TBA",
+            "unknown",
+            "to be determined",
+            "to be announced",
+            "not available",
+            "미정",
+            "추후 결정",
+            "추후 발표",
+            "정보 없음",
+            "확인 불가",
+            "none",
+            "null",
+            "없음",
+        )
+        for placeholder in placeholders:
             for field_name, template in cases:
                 with (
                     self.subTest(field=field_name, placeholder=placeholder),
