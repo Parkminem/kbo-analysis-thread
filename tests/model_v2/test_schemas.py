@@ -15,6 +15,7 @@ from analysis_tools.model_v2.schemas import (
     Phase,
     PostgameArtifact,
     PregameArtifact,
+    RelieverLine,
     ScriptGrade,
 )
 
@@ -414,6 +415,7 @@ def minimal_postgame_payload():
                 "team_id": "KT",
                 "role": "CLOSER",
                 "entry_inning": 7,
+                "outs": 9,
                 "pitches": 32,
                 "inherited_runners": 0,
                 "runs": 1,
@@ -423,6 +425,7 @@ def minimal_postgame_payload():
                 "team_id": "LG",
                 "role": "RELIEF",
                 "entry_inning": 6,
+                "outs": 9,
                 "pitches": 47,
                 "inherited_runners": 1,
                 "runs": 2,
@@ -743,6 +746,7 @@ class ArtifactImmutabilityContractTest(unittest.TestCase):
                 "team_id": "KT" if index % 2 == 0 else "LG",
                 "role": "RELIEF",
                 "entry_inning": 6,
+                "outs": 0,
                 "pitches": 0,
                 "inherited_runners": 0,
                 "runs": 0,
@@ -1125,6 +1129,35 @@ class PregameArtifactTest(unittest.TestCase):
 
 
 class PostgameArtifactTest(unittest.TestCase):
+    def test_reliever_outs_are_required_and_validate_exact_team_workloads(self):
+        self.assertIn("outs", RelieverLine.model_fields)
+
+        payload = minimal_postgame_payload()
+        payload["reliever_lines"][0]["outs"] = 9
+        payload["reliever_lines"][1]["outs"] = 9
+        artifact = PostgameArtifact.model_validate(payload)
+        self.assertEqual(tuple(line.outs for line in artifact.reliever_lines), (9, 9))
+
+        missing = deepcopy(payload)
+        del missing["reliever_lines"][0]["outs"]
+        with self.assertRaisesRegex(ValidationError, "outs"):
+            PostgameArtifact.model_validate(missing)
+
+        mismatched = deepcopy(payload)
+        mismatched["reliever_lines"][0]["outs"] = 8
+        with self.assertRaisesRegex(ValidationError, "defensive outs"):
+            PostgameArtifact.model_validate(mismatched)
+
+        walkoff = deepcopy(payload)
+        walkoff["inning_scores"][-1].update(home=1, away=2)
+        walkoff["final_score"] = {"home": 5, "away": 4}
+        walkoff["team_lines"][0]["runs"] = 5
+        walkoff["team_lines"][1]["runs"] = 4
+        walkoff["reliever_lines"][0]["runs"] = 2
+        walkoff["reliever_lines"][1].update(runs=3, outs=10)
+        partial = PostgameArtifact.model_validate(walkoff)
+        self.assertEqual(partial.reliever_lines[1].outs, 10)
+
     def test_valid_postgame_round_trip_records_reference_revision(self):
         artifact = PostgameArtifact.model_validate(minimal_postgame_payload())
 
@@ -1395,7 +1428,7 @@ class PostgameArtifactTest(unittest.TestCase):
         payload["team_lines"][0]["runs"] = 5
         payload["team_lines"][1]["runs"] = 4
         payload["reliever_lines"][0]["runs"] = 2
-        payload["reliever_lines"][1]["runs"] = 3
+        payload["reliever_lines"][1].update(runs=3, outs=10)
 
         walk_off = PostgameArtifact.model_validate(payload)
 

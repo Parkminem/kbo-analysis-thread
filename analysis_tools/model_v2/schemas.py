@@ -844,6 +844,7 @@ class RelieverLine(StrictArtifactModel):
     team_id: StableId
     role: StableId
     entry_inning: int = Field(ge=1, le=30)
+    outs: int = Field(ge=0)
     pitches: int = Field(ge=0)
     inherited_runners: int = Field(ge=0)
     runs: int = Field(ge=0)
@@ -1103,6 +1104,26 @@ class PostgameArtifact(StrictArtifactModel):
             if reliever.entry_inning > defensive_innings[reliever.team_id]:
                 raise ValueError(
                     "reliever entry inning must fit represented defensive innings"
+                )
+
+        pitcher_outs = {team_id: 0 for team_id in defensive_innings}
+        for pitcher in (*self.starter_lines, *self.reliever_lines):
+            pitcher_outs[pitcher.team_id] += pitcher.outs
+        if last_line.home is None:
+            away_outs = ((last_inning - 1) * 3,) * 2
+        elif last_inning >= 9 and self.final_score.home > self.final_score.away:
+            away_outs = ((last_inning - 1) * 3, last_inning * 3 - 1)
+        else:
+            away_outs = (last_inning * 3,) * 2
+        expected_outs = {
+            self.home_team.team_id: (last_inning * 3, last_inning * 3),
+            self.away_team.team_id: away_outs,
+        }
+        for team_id, outs in pitcher_outs.items():
+            lower, upper = expected_outs[team_id]
+            if not lower <= outs <= upper:
+                raise ValueError(
+                    "pitcher outs must match represented defensive outs"
                 )
 
         charged_runs = {team_id: 0 for team_id in defensive_innings}

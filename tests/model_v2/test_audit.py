@@ -2,7 +2,6 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
-from types import SimpleNamespace
 import unittest
 
 import analysis_tools.model_v2.audit as audit_module
@@ -31,6 +30,7 @@ from analysis_tools.model_v2.schemas import (
     ComponentName,
     PostgameArtifact,
     PregameArtifact,
+    RelieverLine,
     ScriptGrade,
 )
 
@@ -179,17 +179,25 @@ def _postgame(actual, reference_revision):
     relievers = []
     for side, team_id in (("home", "HOME"), ("away", "AWAY")):
         source = actual[f"{side}_reliever"]
-        relievers.append(
-            {
-                "player_id": f"{team_id}-RP",
-                "team_id": team_id,
-                "role": "RELIEF",
-                "entry_inning": source["entry_inning"],
-                "pitches": 35,
-                "inherited_runners": 0,
-                "runs": source["runs"],
-            }
-        )
+        line = {
+            "player_id": f"{team_id}-RP",
+            "team_id": team_id,
+            "role": "RELIEF",
+            "entry_inning": source["entry_inning"],
+            "pitches": 35,
+            "inherited_runners": 0,
+            "runs": source["runs"],
+        }
+        if "outs" in source:
+            line["outs"] = source["outs"]
+        relievers.append(line)
+
+    re24 = []
+    if "home_re24" in actual and "away_re24" in actual:
+        re24 = [
+            {"team_id": "HOME", "value": actual["home_re24"]},
+            {"team_id": "AWAY", "value": actual["away_re24"]},
+        ]
 
     return PostgameArtifact.model_validate(
         {
@@ -228,7 +236,7 @@ def _postgame(actual, reference_revision):
                 {"team_id": "HOME", "value": actual["home_base_runs"]},
                 {"team_id": "AWAY", "value": actual["away_base_runs"]},
             ],
-            "re24": [],
+            "re24": re24,
             "exclusion_reasons": [],
             "source_snapshots": [
                 {
@@ -272,6 +280,7 @@ class ScriptScoringTest(unittest.TestCase):
     def test_score_75_without_inversion_is_a(self):
         result = finalize_grade(
             self._components("score_75"),
+            primary_source_supported=True,
             primary_source_inverted=False,
             starter_collapse_inverted=False,
         )
@@ -282,6 +291,7 @@ class ScriptScoringTest(unittest.TestCase):
     def test_score_75_with_primary_inversion_is_b(self):
         result = finalize_grade(
             self._components("score_75"),
+            primary_source_supported=True,
             primary_source_inverted=True,
             starter_collapse_inverted=False,
         )
@@ -293,6 +303,7 @@ class ScriptScoringTest(unittest.TestCase):
         self.assertEqual(
             assign_grade(
                 44.99,
+                primary_source_supported=True,
                 primary_inversion=False,
                 timing_inversion=False,
                 starter_inversion=False,
@@ -315,6 +326,7 @@ class ScriptScoringTest(unittest.TestCase):
             weighted_script_score(components)
         result = finalize_grade(
             components,
+            primary_source_supported=True,
             primary_source_inverted=False,
             starter_collapse_inverted=False,
         )
@@ -384,6 +396,79 @@ class GradeGameTest(unittest.TestCase):
         )
         return pregame, postgame
 
+    def test_a_requires_an_explicit_supported_primary_scoring_source(self):
+        case = self.cases["wrong_starter_market_win"]
+        supported_claims = deepcopy(case["claims"])
+        supported_claims["starter_survival"]["vulnerable_team_id"] = "HOME"
+        pregame, postgame = self._artifacts(
+            "wrong_starter_market_win", claims=supported_claims
+        )
+        supported = grade_game(pregame, postgame, self.reference, self.config)
+        self.assertEqual((supported.script_score, supported.script_grade), (75.0, ScriptGrade.A))
+
+        cases = ("missing", "unsupported")
+        for name in cases:
+            with self.subTest(name=name):
+                claims = deepcopy(supported_claims)
+                if name == "missing":
+                    del claims["primary_scoring_source"]
+                else:
+                    claims["primary_scoring_source"]["segment"] = "unsupported"
+                pregame, postgame = self._artifacts(
+                    "wrong_starter_market_win", claims=claims
+                )
+
+                artifact = grade_game(
+                    pregame, postgame, self.reference, self.config
+                )
+
+                self.assertEqual(artifact.script_score, 75.0)
+                self.assertEqual(artifact.script_grade, ScriptGrade.B)
+
+    def test_partial_traffic_claims_are_half_credit_anchors(self):
+        claims = self.cases["wrong_starter_market_win"]["claims"]
+        cases = (
+            ({"home_class": "neutral"}, 0.5),
+            ({"ordering": "tie"}, 0.5),
+        )
+        for traffic_claim, expected in cases:
+            with self.subTest(traffic_claim=traffic_claim):
+                partial = deepcopy(claims)
+                partial["traffic_creation"] = traffic_claim
+                pregame, postgame = self._artifacts(
+                    "wrong_starter_market_win", claims=partial
+                )
+
+                result = build_component_results(
+                    pregame, postgame, self.reference
+                )[ComponentName.TRAFFIC_CREATION]
+
+                self.assertEqual(result.value, expected)
+
+    def test_partial_conversion_claims_are_half_credit_anchors(self):
+        claims = self.cases["wrong_starter_market_win"]["claims"]
+        cases = (
+            {"home_class": "neutral"},
+            {"primary_damage": "home"},
+            {"home_class": "neutral", "away_class": "neutral"},
+        )
+        for conversion_claim in cases:
+            with self.subTest(conversion_claim=conversion_claim):
+                partial = deepcopy(claims)
+                partial["run_conversion"] = conversion_claim
+                pregame, postgame = self._artifacts(
+                    "wrong_starter_market_win", claims=partial
+                )
+
+                try:
+                    result = build_component_results(
+                        pregame, postgame, self.reference
+                    )[ComponentName.RUN_CONVERSION]
+                except ValueError as error:
+                    self.fail(f"explicit conversion classes raised: {error}")
+
+                self.assertEqual(result.value, 0.5)
+
     def test_legacy_bullpen_timing_bands_are_scorable_without_numeric_innings(self):
         cases = (
             ({"home_entry_inning": "early"}, 0.5),
@@ -420,53 +505,28 @@ class GradeGameTest(unittest.TestCase):
 
         self.assertEqual(result.value, 0.5)
 
-    def test_partial_walkoff_relief_uses_exact_pitcher_outs(self):
-        postgame = SimpleNamespace(
-            home_team=SimpleNamespace(team_id="HOME"),
-            away_team=SimpleNamespace(team_id="AWAY"),
-            final_score=SimpleNamespace(home=1, away=0),
-            inning_scores=tuple(
-                SimpleNamespace(
-                    inning=inning,
-                    home=1 if inning == 9 else 0,
-                    away=0,
-                )
-                for inning in range(1, 10)
-            ),
-            starter_lines=(
-                SimpleNamespace(team_id="HOME", outs=18),
-                SimpleNamespace(team_id="AWAY", outs=18),
-            ),
-            reliever_lines=(
-                SimpleNamespace(team_id="HOME", outs=9, runs=0),
-                SimpleNamespace(team_id="AWAY", outs=1, runs=0),
-            ),
+    def test_partial_walkoff_relief_outs_flow_through_real_postgame_and_grade(self):
+        self.assertIn("outs", RelieverLine.model_fields)
+        case = self.cases["wrong_starter_market_win"]
+        actual = deepcopy(case["actual"])
+        actual["home_runs_by_inning"][7:] = [1, 1]
+        actual["home_reliever"]["outs"] = 15
+        actual["away_reliever"]["outs"] = 7
+        pregame, postgame = self._artifacts(
+            "wrong_starter_market_win", actual=actual
         )
 
         observed = audit_module._observed_relief(postgame, ("HOME", "AWAY"))
+        artifact = grade_game(pregame, postgame, self.reference, self.config)
+        components = {item.name: item for item in artifact.component_scores}
 
-        self.assertEqual(observed["HOME"], (0.0, 3.0))
-        self.assertEqual(observed["AWAY"], (0.0, 1 / 3))
-
-    def test_partial_walkoff_without_relief_outs_does_not_score_effect_as_wrong(self):
-        case = self.cases["wrong_starter_market_win"]
-        claims = deepcopy(case["claims"])
-        claims["bullpen_timing_effect"] = {
-            key: value
-            for key, value in claims["bullpen_timing_effect"].items()
-            if "relief_" in key
-        }
-        actual = deepcopy(case["actual"])
-        actual["home_runs_by_inning"][7:] = [1, 1]
-        pregame, postgame = self._artifacts(
-            "wrong_starter_market_win", claims=claims, actual=actual
+        self.assertIsInstance(postgame, PostgameArtifact)
+        self.assertEqual(observed["HOME"], (0.0, 5.0))
+        self.assertEqual(observed["AWAY"], (3.0, 7 / 3))
+        self.assertEqual(
+            components[ComponentName.BULLPEN_TIMING_EFFECT].score,
+            100.0,
         )
-
-        result = build_component_results(
-            pregame, postgame, self.reference
-        )[ComponentName.BULLPEN_TIMING_EFFECT]
-
-        self.assertIsNone(result.value)
 
     def test_one_team_entry_prediction_cannot_make_full_bullpen_score(self):
         claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
@@ -481,16 +541,97 @@ class GradeGameTest(unittest.TestCase):
 
         self.assertEqual(result.value, 0.5)
 
-    def test_early_hook_without_bullpen_deciding_first_five_is_not_timing_inversion(self):
+    def test_full_total_miss_by_two_overrides_matching_first_five_direction(self):
         claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
-        claims["primary_scoring_source"]["timing"] = "late"
+        claims["scoring_environment"] = {
+            "first_five": {"direction": "under", "threshold": 6.5},
+            "full_game": {"direction": "over", "threshold": 11.0},
+        }
         pregame, postgame = self._artifacts(
             "wrong_starter_market_win", claims=claims
         )
 
+        result = build_component_results(
+            pregame, postgame, self.reference
+        )[ComponentName.SCORING_ENVIRONMENT]
+
+        self.assertEqual(result.value, 0.0)
+
+    def test_late_bullpen_timing_inversion_requires_segment_and_decisive_hook(self):
+        case = self.cases["wrong_starter_market_win"]
+        addition_actual = deepcopy(case["actual"])
+        addition_actual["home_starter"]["runs"] = 1
+        addition_actual["home_reliever"]["runs"] = 3
+
+        for segment, expected in (("offense", False), ("bullpen", True)):
+            with self.subTest(path="addition", segment=segment):
+                claims = deepcopy(case["claims"])
+                claims["primary_scoring_source"].update(
+                    segment=segment, timing="late"
+                )
+                pregame, postgame = self._artifacts(
+                    "wrong_starter_market_win",
+                    claims=claims,
+                    actual=addition_actual,
+                )
+
+                artifact = grade_game(
+                    pregame, postgame, self.reference, self.config
+                )
+
+                self.assertEqual(
+                    "timing_inversion" in artifact.secondary_tags,
+                    expected,
+                )
+
+        suppression_case = self.cases["traffic_sequence"]
+        suppression_claims = deepcopy(suppression_case["claims"])
+        suppression_claims["primary_scoring_source"] = {
+            "team_id": "HOME",
+            "segment": "bullpen",
+            "timing": "late",
+        }
+        suppression_actual = deepcopy(suppression_case["actual"])
+        suppression_actual["home_runs_by_inning"][1] = 1
+        suppression_actual["home_team"]["runs"] = 2
+        suppression_actual["home_starter"]["outs"] = 12
+        suppression_actual["home_reliever"]["entry_inning"] = 5
+        suppression_actual["home_reliever"]["outs"] = 15
+        suppression_actual["away_reliever"]["runs"] = 1
+        pregame, postgame = self._artifacts(
+            "traffic_sequence",
+            claims=suppression_claims,
+            actual=suppression_actual,
+        )
+
         artifact = grade_game(pregame, postgame, self.reference, self.config)
 
-        self.assertNotIn("timing_inversion", artifact.secondary_tags)
+        self.assertIn("timing_inversion", artifact.secondary_tags)
+
+    def test_explicit_underdog_plus_one_half_cover_is_half_credit(self):
+        claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
+        claims["side_margin"] = {
+            "underdog_team_id": "AWAY",
+            "cover": "+1.5",
+        }
+        pregame, postgame = self._artifacts(
+            "wrong_starter_market_win", claims=claims
+        )
+
+        result = build_component_results(
+            pregame, postgame, self.reference
+        )[ComponentName.SIDE_MARGIN]
+
+        self.assertEqual(result.value, 0.5)
+
+        claims["side_margin"]["cover"] = "+2.5"
+        pregame, postgame = self._artifacts(
+            "wrong_starter_market_win", claims=claims
+        )
+        invalid = build_component_results(
+            pregame, postgame, self.reference
+        )[ComponentName.SIDE_MARGIN]
+        self.assertIsNone(invalid.value)
 
     def test_failed_under_path_is_not_tagged_as_sequencing_conversion_loss(self):
         case = self.cases["wrong_starter_market_win"]
@@ -512,7 +653,14 @@ class GradeGameTest(unittest.TestCase):
         self.assertNotIn("sequencing_conversion_loss", artifact.secondary_tags)
 
     def test_28_baserunners_and_three_runs_preserve_traffic_and_tag_conversion_loss(self):
-        pregame, postgame = self._artifacts("traffic_sequence")
+        claims = deepcopy(self.cases["traffic_sequence"]["claims"])
+        claims["scoring_environment"]["full_game"] = {
+            "direction": "over",
+            "threshold": 8.5,
+        }
+        pregame, postgame = self._artifacts(
+            "traffic_sequence", claims=claims
+        )
 
         artifact = grade_game(pregame, postgame, self.reference, self.config)
         components = {item.name: item for item in artifact.component_scores}
@@ -521,6 +669,50 @@ class GradeGameTest(unittest.TestCase):
         self.assertEqual(components[ComponentName.RUN_CONVERSION].score, 50.0)
         self.assertIn("traffic_model_supported", artifact.secondary_tags)
         self.assertIn("sequencing_conversion_loss", artifact.secondary_tags)
+
+    def test_interval_claim_does_not_receive_over_only_sequencing_tags(self):
+        pregame, postgame = self._artifacts("traffic_sequence")
+
+        artifact = grade_game(pregame, postgame, self.reference, self.config)
+
+        self.assertNotIn("traffic_model_supported", artifact.secondary_tags)
+        self.assertNotIn("sequencing_conversion_loss", artifact.secondary_tags)
+
+    def test_re24_can_support_sequencing_tags_without_changing_conversion_score(self):
+        case = self.cases["wrong_starter_market_win"]
+        claims = deepcopy(case["claims"])
+        claims["scoring_environment"]["full_game"] = {
+            "direction": "over",
+            "threshold": 10.0,
+        }
+        actual = deepcopy(case["actual"])
+        actual["home_re24"] = -1.25
+        actual["away_re24"] = -0.25
+        pregame, postgame = self._artifacts(
+            "wrong_starter_market_win", claims=claims, actual=actual
+        )
+
+        artifact = grade_game(pregame, postgame, self.reference, self.config)
+        components = {item.name: item for item in artifact.component_scores}
+
+        self.assertEqual(components[ComponentName.RUN_CONVERSION].score, 100.0)
+        self.assertIn("traffic_model_supported", artifact.secondary_tags)
+        self.assertIn("sequencing_conversion_loss", artifact.secondary_tags)
+
+    def test_noncontract_handicaps_are_omitted_before_market_evaluation(self):
+        selections = (
+            {"kind": "handicap", "team_id": "AWAY", "value": 1.5},
+            {"kind": "handicap", "team_id": "AWAY", "value": 2.5},
+            {"kind": "handicap", "team_id": "HOME", "value": -2.5},
+        )
+        pregame, postgame = self._artifacts(
+            "wrong_starter_market_win", selections=selections
+        )
+
+        artifact = grade_game(pregame, postgame, self.reference, self.config)
+
+        self.assertEqual(len(artifact.market_results), 1)
+        self.assertEqual(artifact.market_results[0].threshold, 1.5)
 
     def test_winning_selection_with_wrong_starter_collapse_is_never_a(self):
         pregame, postgame = self._artifacts("wrong_starter_market_win")

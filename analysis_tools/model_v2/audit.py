@@ -98,6 +98,7 @@ def weighted_script_score(components: Mapping[Any, ComponentResult]) -> float:
 def assign_grade(
     score: float,
     *,
+    primary_source_supported: bool,
     primary_inversion: bool,
     timing_inversion: bool,
     starter_inversion: bool,
@@ -114,7 +115,7 @@ def assign_grade(
         return ScriptGrade.C
     if score < 45:
         return ScriptGrade.C
-    if score >= 75 and not (
+    if score >= 75 and primary_source_supported and not (
         primary_inversion or timing_inversion or starter_inversion
     ):
         return ScriptGrade.A
@@ -124,6 +125,7 @@ def assign_grade(
 def finalize_grade(
     components: Mapping[Any, ComponentResult],
     *,
+    primary_source_supported: bool,
     primary_source_inverted: bool,
     starter_collapse_inverted: bool,
     timing_inverted: bool = False,
@@ -141,6 +143,7 @@ def finalize_grade(
         score,
         assign_grade(
             score,
+            primary_source_supported=primary_source_supported,
             primary_inversion=primary_source_inverted,
             timing_inversion=timing_inverted,
             starter_inversion=starter_collapse_inverted,
@@ -384,6 +387,7 @@ def grade_game(
 
     claims = _audit_claims(pregame)
     starter_inversion = _starter_inversion_from_claims(claims, pregame, postgame)
+    primary_supported = _primary_source_supported(claims, pregame, postgame)
     primary_inversion = _primary_source_inversion(claims, pregame, postgame)
     timing_inversion = _timing_inversion(claims, pregame, postgame)
     side_supported = _component_supported(components[ComponentName.SIDE_MARGIN])
@@ -392,6 +396,7 @@ def grade_game(
     )
     final = finalize_grade(
         components,
+        primary_source_supported=primary_supported,
         primary_source_inverted=primary_inversion,
         starter_collapse_inverted=starter_inversion,
         timing_inverted=timing_inversion,
@@ -521,7 +526,14 @@ def _score_scoring_environment(claim, postgame, weights) -> ComponentResult:
     if not outcomes:
         return _unscorable(weight, "missing_interval_or_direction_claim")
     matches = sum(outcome[0] for outcome in outcomes.values())
-    if len(outcomes) == 2 and matches == 2:
+    full_game_miss = outcomes.get("full_game")
+    if (
+        full_game_miss is not None
+        and not full_game_miss[0]
+        and full_game_miss[1] >= 2
+    ):
+        value = 0.0
+    elif len(outcomes) == 2 and matches == 2:
         value = 1.0
     elif matches >= 1:
         value = 0.5
@@ -545,16 +557,38 @@ def _score_scoring_environment(claim, postgame, weights) -> ComponentResult:
 
 def _score_side_margin(claim, pregame, postgame, weights) -> ComponentResult:
     weight = weights[ComponentName.SIDE_MARGIN]
-    if not isinstance(claim, Mapping) or "winner" not in claim:
+    if not isinstance(claim, Mapping):
         return _unscorable(weight, "missing_explicit_claim")
     home_id, away_id = pregame.home_team.team_id, pregame.away_team.team_id
-    predicted_winner = _winner_value(claim["winner"], home_id, away_id)
+    cover_team = _legacy_underdog_cover_team(claim, home_id, away_id)
+    has_winner = "winner" in claim
+    if not has_winner and cover_team is None:
+        return _unscorable(weight, "missing_explicit_claim")
+    predicted_winner = (
+        _winner_value(claim["winner"], home_id, away_id) if has_winner else None
+    )
     actual_winner = _observed_winner(
         postgame.final_score.home, postgame.final_score.away, home_id, away_id
     )
-    winner_match = predicted_winner == actual_winner
+    winner_match = predicted_winner == actual_winner if has_winner else None
+    cover_match = None
+    if cover_team is not None:
+        selected_runs = (
+            postgame.final_score.home
+            if cover_team == home_id
+            else postgame.final_score.away
+        )
+        opponent_runs = (
+            postgame.final_score.away
+            if cover_team == home_id
+            else postgame.final_score.home
+        )
+        cover_match = selected_runs + 1.5 > opponent_runs
     predicted_margin = claim.get("margin_class")
-    if predicted_margin is None:
+    if not has_winner:
+        value = 0.5 if cover_match else 0.0
+        margin_match = None
+    elif predicted_margin is None:
         value = 0.5 if winner_match else 0.0
         margin_match = None
     else:
@@ -565,6 +599,8 @@ def _score_side_margin(claim, pregame, postgame, weights) -> ComponentResult:
         )
         margin_match = predicted_margin == actual_margin
         value = 1.0 if winner_match and margin_match else 0.5 if winner_match else 0.0
+    if cover_match:
+        value = max(value, 0.5)
     return ComponentResult(
         value,
         weight,
@@ -574,6 +610,8 @@ def _score_side_margin(claim, pregame, postgame, weights) -> ComponentResult:
             "actual_winner": actual_winner,
             "winner_match": winner_match,
             "margin_match": margin_match,
+            "cover_team_id": cover_team,
+            "cover_match": cover_match,
         },
     )
 
@@ -605,21 +643,31 @@ def _score_traffic(claim, pregame, postgame, reference, weights) -> ComponentRes
         actual_classes[side] = classify_tertile(
             actual_values[side], reference.traffic_cutpoints
         )
-    if len(predicted_classes) != 2:
-        return _unscorable(weight, "both_team_traffic_claims_required")
+    predicted_order = claim.get("ordering")
+    if predicted_order is not None and predicted_order not in ("home", "away", "tie"):
+        raise ValueError("traffic ordering must be home, away, or tie")
+    if not predicted_classes and predicted_order is None:
+        return _unscorable(weight, "missing_team_or_ordering_claim")
     class_matches = {
         side: predicted_classes[side] == actual_classes[side]
-        for side in ("home", "away")
+        for side in predicted_classes
     }
-    predicted_order = _ordering(
-        predicted_values.get("home", _class_rank(predicted_classes["home"])),
-        predicted_values.get("away", _class_rank(predicted_classes["away"])),
-    )
+    if predicted_order is None and len(predicted_classes) == 2:
+        predicted_order = _ordering(
+            predicted_values.get("home", _class_rank(predicted_classes["home"])),
+            predicted_values.get("away", _class_rank(predicted_classes["away"])),
+        )
     actual_order = _ordering(actual_values["home"], actual_values["away"])
-    ordering_match = predicted_order == actual_order
-    if all(class_matches.values()) and ordering_match:
+    ordering_match = (
+        predicted_order == actual_order if predicted_order is not None else None
+    )
+    if (
+        len(predicted_classes) == 2
+        and all(class_matches.values())
+        and ordering_match
+    ):
         value = 1.0
-    elif any(class_matches.values()) or ordering_match:
+    elif any(class_matches.values()) or ordering_match is True:
         value = 0.5
     else:
         value = 0.0
@@ -631,6 +679,7 @@ def _score_traffic(claim, pregame, postgame, reference, weights) -> ComponentRes
             "predicted_classes": predicted_classes,
             "actual_classes": actual_classes,
             "actual_traffic": actual_values,
+            "predicted_ordering": predicted_order,
             "ordering_match": ordering_match,
         },
     )
@@ -672,26 +721,38 @@ def _score_conversion(claim, pregame, postgame, reference, weights) -> Component
                 base_runs[team_id] / max(traffic, 1),
                 reference.scoreboard_conversion_cutpoints,
             )
-    if len(predicted_classes) != 2:
-        return _unscorable(weight, "both_team_conversion_claims_required")
-    predicted_damage = _damage_label(
-        predicted_runs.get("home"), predicted_runs.get("away"), claim
-    )
+    predicted_damage = None
+    if "primary_damage" in claim or len(predicted_runs) == 2:
+        predicted_damage = _damage_label(
+            predicted_runs.get("home"), predicted_runs.get("away"), claim
+        )
+    if not predicted_classes and predicted_damage is None:
+        return _unscorable(weight, "missing_team_or_primary_damage_claim")
     actual_damage = _damage_label(actual_runs["home"], actual_runs["away"], {})
-    damage_match = predicted_damage == actual_damage
+    damage_match = (
+        predicted_damage == actual_damage if predicted_damage is not None else None
+    )
     scoreboard_matches = {
         side: predicted_classes[side] == actual_classes[side]
-        for side in ("home", "away")
+        for side in predicted_classes
     }
     base_support = {
         side: side in base_classes
         and base_classes[side] == predicted_classes[side]
         and not scoreboard_matches[side]
-        for side in ("home", "away")
+        for side in predicted_classes
     }
-    if damage_match and all(scoreboard_matches.values()):
+    if (
+        damage_match
+        and len(predicted_classes) == 2
+        and all(scoreboard_matches.values())
+    ):
         value = 1.0
-    elif damage_match or any(scoreboard_matches.values()) or any(base_support.values()):
+    elif (
+        damage_match is True
+        or any(scoreboard_matches.values())
+        or any(base_support.values())
+    ):
         value = 0.5
     else:
         value = 0.0
@@ -828,7 +889,7 @@ def _market_results(pregame, postgame) -> tuple[dict[str, Any], ...]:
             result = _total_result(total, value, direction)
             market_id = f"{kind.replace('_', '-')}-{direction}"
             evidence.update({"direction": direction, "actual_total": total})
-        elif kind == "handicap" and team_id is not None:
+        elif kind == "handicap" and team_id is not None and abs(value) == 1.5:
             selected_runs = final_home if team_id == home_id else final_away
             opponent_runs = final_away if team_id == home_id else final_home
             adjusted = selected_runs - opponent_runs + value
@@ -857,26 +918,76 @@ def _sequencing_tags(claims, components, pregame, postgame, reference) -> tuple[
         scoring.get("full_game"), Mapping
     ):
         return ()
-    base_total = sum(metric.value for metric in postgame.base_runs)
-    if len(postgame.base_runs) != 2:
-        return ()
     actual_total = postgame.final_score.home + postgame.final_score.away
     full_claim = scoring["full_game"]
-    if not _base_runs_support_scoring_path(base_total, actual_total, full_claim):
+    if (
+        full_claim.get("direction") != "over"
+        or full_claim.get("threshold") is None
+    ):
+        return ()
+    threshold = _finite(full_claim["threshold"], "scoring threshold")
+    if actual_total > threshold:
+        return ()
+    base_total = sum(metric.value for metric in postgame.base_runs)
+    base_support = (
+        len(postgame.base_runs) == 2
+        and _base_runs_support_scoring_path(base_total, actual_total, full_claim)
+    )
+    re24_support = (
+        len(postgame.re24) == 2
+        and actual_total - sum(metric.value for metric in postgame.re24) > threshold
+    )
+    if not base_support and not re24_support:
         return ()
     return ("traffic_model_supported", "sequencing_conversion_loss")
 
 
 def _base_runs_support_scoring_path(base_total, actual_total, claim) -> bool:
-    if "interval" in claim:
-        lower, upper = _interval_endpoints(claim["interval"])
-        return actual_total < lower and base_total >= lower
     direction = claim.get("direction")
     threshold = claim.get("threshold")
     if direction != "over" or threshold is None:
         return False
     threshold = _finite(threshold, "scoring threshold")
     return actual_total <= threshold < base_total
+
+
+def _primary_source_supported(claims, pregame, postgame) -> bool:
+    source = claims.get("primary_scoring_source")
+    if not isinstance(source, Mapping):
+        return False
+    home_id, away_id = pregame.home_team.team_id, pregame.away_team.team_id
+    has_team = "team_id" in source
+    predicted_team = _normalize_team_id(source.get("team_id"), home_id, away_id)
+    if has_team and predicted_team is None:
+        return False
+    segment = source.get("segment")
+    if segment not in (None, "offense", "starter", "bullpen"):
+        return False
+    checks = []
+    if has_team:
+        checks.append(
+            predicted_team
+            == _observed_winner(
+                postgame.final_score.home,
+                postgame.final_score.away,
+                home_id,
+                away_id,
+            )
+        )
+    if segment in ("starter", "bullpen"):
+        starter_runs = sum(line.runs for line in postgame.starter_lines)
+        bullpen_runs = sum(line.runs for line in postgame.reliever_lines)
+        observed_segment = (
+            "starter"
+            if starter_runs > bullpen_runs
+            else "bullpen"
+            if bullpen_runs > starter_runs
+            else "balanced"
+        )
+        checks.append(segment == observed_segment)
+    elif segment == "offense" and not has_team:
+        return False
+    return bool(checks) and all(checks)
 
 
 def _primary_source_inversion(claims, pregame, postgame) -> bool:
@@ -908,8 +1019,6 @@ def _primary_source_inversion(claims, pregame, postgame) -> bool:
 def _timing_inversion(claims, pregame, postgame) -> bool:
     source = claims.get("primary_scoring_source")
     if not isinstance(source, Mapping):
-        source = claims.get("timing")
-    if not isinstance(source, Mapping):
         return False
     expected = source.get("timing", source.get("expected"))
     home_id, away_id = pregame.home_team.team_id, pregame.away_team.team_id
@@ -921,6 +1030,8 @@ def _timing_inversion(claims, pregame, postgame) -> bool:
         final = postgame.final_score.home if team_id == home_id else postgame.final_score.away
         return first == 0 and final > 0
     if expected == "late" and team_id is not None:
+        if source.get("segment") != "bullpen":
+            return False
         entries = _observed_bullpen_entries(postgame, (home_id, away_id))
         return _early_hook_decided_first_five(
             postgame, team_id, entries[team_id], home_id=home_id, away_id=away_id
@@ -1052,42 +1163,15 @@ def _observed_bullpen_entries(postgame, team_ids):
 
 def _observed_relief(postgame, team_ids):
     team_ids = tuple(team_ids)
-    max_inning = max(line.inning for line in postgame.inning_scores)
-    last = next(line for line in postgame.inning_scores if line.inning == max_inning)
-    starter_outs = {line.team_id: line.outs for line in postgame.starter_lines}
     relief_runs = {team_id: 0.0 for team_id in team_ids}
-    relief_lines = {team_id: [] for team_id in team_ids}
+    relief_outs = {team_id: 0 for team_id in team_ids}
     for line in postgame.reliever_lines:
         relief_runs[line.team_id] += line.runs
-        relief_lines[line.team_id].append(line)
-    observed = {}
-    for team_id in team_ids:
-        lines = relief_lines[team_id]
-        exact_outs = [getattr(line, "outs", None) for line in lines]
-        if lines and all(type(outs) is int and outs >= 0 for outs in exact_outs):
-            relief_outs = sum(exact_outs)
-        else:
-            defensive_outs = _completed_defensive_outs(
-                postgame, team_id, max_inning=max_inning, last=last
-            )
-            if defensive_outs is None:
-                observed[team_id] = None
-                continue
-            relief_outs = max(0, defensive_outs - starter_outs[team_id])
-        observed[team_id] = (relief_runs[team_id], relief_outs / 3.0)
-    return observed
-
-
-def _completed_defensive_outs(postgame, team_id, *, max_inning, last):
-    if team_id == postgame.home_team.team_id:
-        return max_inning * 3
-    if team_id != postgame.away_team.team_id:
-        raise ValueError("relief team ID must match the postgame teams")
-    if last.home is None:
-        return (max_inning - 1) * 3
-    if max_inning >= 9 and postgame.final_score.home > postgame.final_score.away:
-        return None
-    return max_inning * 3
+        relief_outs[line.team_id] += line.outs
+    return {
+        team_id: (relief_runs[team_id], relief_outs[team_id] / 3.0)
+        for team_id in team_ids
+    }
 
 
 def _early_hook_decided_first_five(
@@ -1109,7 +1193,9 @@ def _early_hook_decided_first_five(
         return False
     deficit = runs_allowed - runs_scored
     bullpen_runs = max(0, runs_allowed - starter.runs)
-    return deficit > 0 and bullpen_runs >= deficit
+    addition_decided_deficit = deficit > 0 and bullpen_runs >= deficit
+    suppression_preserved_lead = deficit < 0 and bullpen_runs == 0
+    return addition_decided_deficit or suppression_preserved_lead
 
 
 def _winner_value(value, home_id, away_id):
@@ -1119,6 +1205,15 @@ def _winner_value(value, home_id, away_id):
     if normalized is None:
         raise ValueError("winner claim must name HOME, AWAY, tie, or a team ID")
     return normalized
+
+
+def _legacy_underdog_cover_team(claim, home_id, away_id):
+    if claim.get("cover") not in (1.5, "+1.5", "plus_1_5"):
+        return None
+    for key in ("underdog_team_id", "underdog", "team_id"):
+        if key in claim:
+            return _normalize_team_id(claim[key], home_id, away_id)
+    return None
 
 
 def _observed_winner(home_runs, away_runs, home_id, away_id):
