@@ -1310,8 +1310,8 @@ class MarketResult(StrictArtifactModel):
 class AuditEvidence(StrictArtifactModel):
     scorable_component_count: int = Field(ge=0, le=MAX_COMPONENT_SCORES)
     scorable_original_weight: int = Field(ge=0, le=100)
-    minimum_scorable_components: Literal[4]
-    minimum_original_weight: Literal[70]
+    minimum_scorable_components: int = Field(ge=1, le=MAX_COMPONENT_SCORES)
+    minimum_original_weight: int = Field(ge=0, le=100)
     sufficient_for_score: bool
     primary_source_supported: bool
     primary_source_inverted: bool

@@ -79,21 +79,30 @@ class FinalGrade:
     exclusion_reason: str | None = None
 
 
-def weighted_script_score(components: Mapping[Any, ComponentResult]) -> float:
+def weighted_script_score(
+    components: Mapping[Any, ComponentResult],
+    *,
+    minimum_components: int = MINIMUM_SCORABLE_COMPONENTS,
+    minimum_original_weight: int = MINIMUM_ORIGINAL_WEIGHT,
+) -> float:
     """Return the 0-100 score after evidence-qualified renormalization."""
 
     if not isinstance(components, Mapping):
         raise TypeError("components must be a mapping")
     if any(type(item) is not ComponentResult for item in components.values()):
         raise TypeError("components must contain ComponentResult values")
+    minimum_components, minimum_original_weight = _validate_evidence_gates(
+        minimum_components, minimum_original_weight
+    )
     scorable = [item for item in components.values() if item.value is not None]
     original_weight = sum(item.weight for item in scorable)
     if (
-        len(scorable) < MINIMUM_SCORABLE_COMPONENTS
-        or original_weight < MINIMUM_ORIGINAL_WEIGHT
+        len(scorable) < minimum_components
+        or original_weight < minimum_original_weight
     ):
         raise InsufficientEvidence(
-            "at least four components and 70 original weight are required"
+            f"at least {minimum_components} components and "
+            f"{minimum_original_weight} original weight are required"
         )
     earned = sum(item.weight * item.value for item in scorable)
     return round(100.0 * earned / original_weight, 2)
@@ -132,6 +141,8 @@ def finalize_grade(
     primary_source_supported: bool,
     primary_source_inverted: bool,
     starter_collapse_inverted: bool,
+    minimum_components: int = MINIMUM_SCORABLE_COMPONENTS,
+    minimum_original_weight: int = MINIMUM_ORIGINAL_WEIGHT,
     timing_inverted: bool = False,
     central_scenario_reversed: bool = False,
     side_supported: bool = True,
@@ -140,7 +151,11 @@ def finalize_grade(
     """Aggregate components and return an exclusion instead of a partial score."""
 
     try:
-        score = weighted_script_score(components)
+        score = weighted_script_score(
+            components,
+            minimum_components=minimum_components,
+            minimum_original_weight=minimum_original_weight,
+        )
     except InsufficientEvidence:
         return FinalGrade(0.0, ScriptGrade.EXCLUDED, "insufficient_evidence")
     return FinalGrade(
@@ -363,6 +378,7 @@ def grade_game(
 
     pregame, postgame = _coerce_artifacts(pregame, postgame)
     _validate_game_pair(pregame, postgame, reference_stats)
+    minimum_components, minimum_original_weight = _evidence_gates(config)
     revisions = {
         "pregame_revision": canonical_json_hash(pregame.model_dump(mode="json")),
         "postgame_revision": canonical_json_hash(postgame.model_dump(mode="json")),
@@ -385,6 +401,8 @@ def grade_game(
             central_scenario_reversed=False,
             side_supported=False,
             scoring_environment_supported=False,
+            minimum_components=minimum_components,
+            minimum_original_weight=minimum_original_weight,
             additional_ineligibility_reasons=pregame_exclusion_reasons,
         )
         return AuditArtifact.model_validate(
@@ -419,6 +437,8 @@ def grade_game(
             central_scenario_reversed=False,
             side_supported=False,
             scoring_environment_supported=False,
+            minimum_components=minimum_components,
+            minimum_original_weight=minimum_original_weight,
             additional_ineligibility_reasons=reasons,
         )
         return AuditArtifact.model_validate(
@@ -463,6 +483,8 @@ def grade_game(
         primary_source_supported=primary_supported,
         primary_source_inverted=primary_inversion,
         starter_collapse_inverted=starter_grade_inversion,
+        minimum_components=minimum_components,
+        minimum_original_weight=minimum_original_weight,
         timing_inverted=timing_inversion,
         central_scenario_reversed=central_reversal,
         side_supported=side_supported,
@@ -490,6 +512,8 @@ def grade_game(
         central_scenario_reversed=central_reversal,
         side_supported=side_supported,
         scoring_environment_supported=scoring_supported,
+        minimum_components=minimum_components,
+        minimum_original_weight=minimum_original_weight,
     )
 
     excluded = final.grade == ScriptGrade.EXCLUDED
@@ -806,10 +830,18 @@ def _score_traffic(claim, pregame, postgame, reference, weights) -> ComponentRes
         side: predicted_classes[side] == actual_classes[side]
         for side in predicted_classes
     }
-    if predicted_order is None and len(predicted_classes) == 2:
+    if predicted_order is None and len(predicted_values) == 2:
         predicted_order = _ordering(
-            predicted_values.get("home", _class_rank(predicted_classes["home"])),
-            predicted_values.get("away", _class_rank(predicted_classes["away"])),
+            predicted_values["home"], predicted_values["away"]
+        )
+    elif (
+        predicted_order is None
+        and not predicted_values
+        and len(predicted_classes) == 2
+    ):
+        predicted_order = _ordering(
+            _class_rank(predicted_classes["home"]),
+            _class_rank(predicted_classes["away"]),
         )
     actual_order = _ordering(actual_values["home"], actual_values["away"])
     ordering_match = (
@@ -1141,6 +1173,7 @@ def _market_results(pregame, postgame) -> tuple[dict[str, Any], ...]:
             or not _selection_matches_threshold(kind, value, available_threshold)
         ):
             continue
+        value = available_threshold
         if kind == "handicap":
             threshold_team = _normalize_team_id(
                 thresholds.full_game_handicap_team_id, home_id, away_id
@@ -1192,14 +1225,14 @@ def _available_market_threshold(kind, thresholds) -> float | None:
 
 
 def _selection_matches_threshold(kind, selection, available) -> bool:
+    selection_value = Decimal(str(selection))
+    available_value = Decimal(str(available))
     if kind == "handicap":
-        selection_value = Decimal(str(selection))
-        available_value = Decimal(str(available))
         return (
             selection_value in (Decimal("-1.5"), Decimal("1.5"))
             and available_value == selection_value
         )
-    return math.isclose(selection, available)
+    return selection_value == available_value
 
 
 def _sequencing_tags(claims, components, pregame, postgame, reference) -> tuple[str, ...]:
@@ -1518,13 +1551,18 @@ def _audit_evidence(
     central_scenario_reversed,
     side_supported,
     scoring_environment_supported,
+    minimum_components,
+    minimum_original_weight,
     additional_ineligibility_reasons=(),
 ):
+    minimum_components, minimum_original_weight = _validate_evidence_gates(
+        minimum_components, minimum_original_weight
+    )
     scorable = [item for item in components.values() if item.value is not None]
     scorable_weight = sum(item.weight for item in scorable)
     sufficient = (
-        len(scorable) >= MINIMUM_SCORABLE_COMPONENTS
-        and scorable_weight >= MINIMUM_ORIGINAL_WEIGHT
+        len(scorable) >= minimum_components
+        and scorable_weight >= minimum_original_weight
     )
     reasons = list(additional_ineligibility_reasons)
     if not sufficient:
@@ -1549,8 +1587,8 @@ def _audit_evidence(
     return {
         "scorable_component_count": len(scorable),
         "scorable_original_weight": scorable_weight,
-        "minimum_scorable_components": MINIMUM_SCORABLE_COMPONENTS,
-        "minimum_original_weight": MINIMUM_ORIGINAL_WEIGHT,
+        "minimum_scorable_components": minimum_components,
+        "minimum_original_weight": minimum_original_weight,
         "sufficient_for_score": sufficient,
         "primary_source_supported": primary_source_supported,
         "primary_source_inverted": primary_source_inverted,
@@ -1635,6 +1673,29 @@ def _component_weights(config) -> dict[ComponentName, int]:
         name: int(getattr(configured, field_name))
         for name, field_name in _CONFIG_WEIGHT_NAMES.items()
     }
+
+
+def _evidence_gates(config) -> tuple[int, int]:
+    if config is None:
+        return MINIMUM_SCORABLE_COMPONENTS, MINIMUM_ORIGINAL_WEIGHT
+    audit = getattr(config, "audit", config)
+    return _validate_evidence_gates(
+        getattr(audit, "minimum_components", MINIMUM_SCORABLE_COMPONENTS),
+        getattr(audit, "minimum_original_weight", MINIMUM_ORIGINAL_WEIGHT),
+    )
+
+
+def _validate_evidence_gates(
+    minimum_components: int, minimum_original_weight: int
+) -> tuple[int, int]:
+    if type(minimum_components) is not int or not 1 <= minimum_components <= 6:
+        raise ValueError("minimum components must be an integer from 1 through 6")
+    if (
+        type(minimum_original_weight) is not int
+        or not 0 <= minimum_original_weight <= 100
+    ):
+        raise ValueError("minimum original weight must be an integer from 0 through 100")
+    return minimum_components, minimum_original_weight
 
 
 def _coerce_artifacts(pregame, postgame):

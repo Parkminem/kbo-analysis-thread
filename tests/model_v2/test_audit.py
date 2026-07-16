@@ -323,7 +323,7 @@ class ScriptScoringTest(unittest.TestCase):
             "traffic": ComponentResult(None, 15),
         }
 
-        with self.assertRaisesRegex(InsufficientEvidence, "four components"):
+        with self.assertRaisesRegex(InsufficientEvidence, "4 components"):
             weighted_script_score(components)
         result = finalize_grade(
             components,
@@ -409,6 +409,30 @@ class GradeGameTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "reference content hash mismatch"):
             grade_game(pregame, postgame, tampered, self.config)
+
+    def test_grade_uses_configured_component_evidence_gates(self):
+        config_payload = self.config.model_dump(mode="python")
+        config_payload["audit"]["minimum_components"] = 6
+        config_payload["audit"]["minimum_original_weight"] = 100
+        strict_config = type(self.config).model_validate(config_payload)
+        claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
+        del claims["traffic_creation"]
+        pregame, postgame = self._artifacts(
+            "wrong_starter_market_win", claims=claims
+        )
+
+        artifact = grade_game(
+            pregame, postgame, self.reference, strict_config
+        )
+
+        self.assertEqual(artifact.script_score, 0.0)
+        self.assertEqual(artifact.script_grade, ScriptGrade.EXCLUDED)
+        self.assertEqual(artifact.exclusion_reasons, ("insufficient_evidence",))
+        self.assertEqual(artifact.evidence.scorable_component_count, 5)
+        self.assertEqual(artifact.evidence.scorable_original_weight, 85)
+        self.assertEqual(artifact.evidence.minimum_scorable_components, 6)
+        self.assertEqual(artifact.evidence.minimum_original_weight, 100)
+        self.assertFalse(artifact.evidence.sufficient_for_score)
 
     def test_a_requires_an_explicit_supported_primary_scoring_source(self):
         case = self.cases["wrong_starter_market_win"]
@@ -733,6 +757,28 @@ class GradeGameTest(unittest.TestCase):
                 )[ComponentName.TRAFFIC_CREATION]
 
                 self.assertEqual(result.value, expected)
+
+    def test_mixed_traffic_representations_do_not_infer_ordering(self):
+        claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
+        claims["traffic_creation"] = {
+            "home_expected": 13,
+            "away_class": "neutral",
+        }
+        pregame, postgame = self._artifacts(
+            "wrong_starter_market_win", claims=claims
+        )
+
+        result = build_component_results(
+            pregame, postgame, self.reference
+        )[ComponentName.TRAFFIC_CREATION]
+
+        self.assertEqual(result.value, 0.5)
+        self.assertEqual(
+            result.evidence["predicted_classes"],
+            {"home": "neutral", "away": "neutral"},
+        )
+        self.assertIsNone(result.evidence["predicted_ordering"])
+        self.assertIsNone(result.evidence["ordering_match"])
 
     def test_partial_conversion_claims_are_half_credit_anchors(self):
         claims = self.cases["wrong_starter_market_win"]["claims"]
@@ -1319,6 +1365,30 @@ class GradeGameTest(unittest.TestCase):
             self.config,
         )
         self.assertEqual(wrong_threshold.market_results, ())
+
+    def test_total_threshold_matching_is_exact(self):
+        case = self.cases["wrong_starter_market_win"]
+        base = _pregame(
+            case["claims"],
+            selections=(
+                {
+                    "kind": "full_total",
+                    "direction": "under",
+                    "value": 9.000000001,
+                },
+            ),
+        )
+        payload = base.model_dump(mode="python")
+        payload["market_thresholds"]["full_game_total"] = 9.0
+        pregame = PregameArtifact.model_validate(payload)
+        postgame = _postgame(case["actual"], self.reference.content_hash)
+
+        artifact = grade_game(
+            pregame, postgame, self.reference, self.config
+        )
+
+        self.assertEqual(postgame.final_score.home + postgame.final_score.away, 9)
+        self.assertEqual(artifact.market_results, ())
 
     def test_duplicate_market_selections_are_deduplicated_or_unscorable(self):
         cases = (
