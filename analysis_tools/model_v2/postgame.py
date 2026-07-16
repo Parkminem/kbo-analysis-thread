@@ -274,17 +274,19 @@ class Task6PostgameSource:
         if self.relay_events is None:
             return None
         previous_state: dict[tuple[int, str], tuple[int | None, int | None]] = {}
-        previous_score: dict[tuple[int, str], int | None] = {}
+        previous_score: dict[tuple[str, str], int | None] = {}
         events = []
         for relay in self.relay_events:
             if relay.game_id != game.game_id:
                 raise PostgameNormalizationError("Task6 relay event game identity does not match schedule")
             team_id = relay.batting_team_id or ""
             key = (relay.inning, relay.half)
+            score_team_id = game.away_team_id if relay.half == "top" else game.home_team_id
+            score_key = (game.game_id, score_team_id)
             before_outs, before_mask = previous_state.get(key, (0, 0))
             after_mask = _relay_base_mask(relay.bases)
             score = relay.away_score if relay.half == "top" else relay.home_score
-            prior_score = previous_score.get(key, 0 if score is not None else None)
+            prior_score = previous_score.get(score_key, 0 if score is not None else None)
             runs = None if score is None or prior_score is None else score - prior_score
             if runs is not None and runs < 0:
                 runs = None
@@ -298,7 +300,7 @@ class Task6PostgameSource:
                 runs_on_play=runs,
             ))
             previous_state[key] = (relay.outs, after_mask)
-            previous_score[key] = score
+            previous_score[score_key] = score
         return PlayByPlayEvidence(
             tuple(events),
             expected_event_count=self.relay_expected_event_count,

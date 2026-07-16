@@ -364,6 +364,39 @@ class NormalizePostgameTest(unittest.TestCase):
         ):
             source.load_boxscore(None)
 
+    def test_task6_adapter_uses_cumulative_team_score_baselines_across_innings(self):
+        schedule = ScheduleRecord(
+            "20260714-LG-KT", "source-game", date(2026, 7, 14), "LG", "KT",
+            "Suwon", timestamp("2026-07-14T18:30:00+09:00"), "final",
+        )
+        relay = (
+            RelayEvent(
+                schedule.game_id, "1-top-1", 1, "top", 0, (False, False, False),
+                "run", "LG", away_score=1, home_score=0,
+            ),
+            RelayEvent(
+                schedule.game_id, "2-top-1", 2, "top", 0, (False, False, False),
+                "hold", "LG", away_score=1, home_score=0,
+            ),
+            RelayEvent(
+                schedule.game_id, "1-bottom-1", 1, "bottom", 0, (False, False, False),
+                "run", "KT", away_score=1, home_score=1,
+            ),
+            RelayEvent(
+                schedule.game_id, "2-bottom-1", 2, "bottom", 0, (False, False, False),
+                "hold", "KT", away_score=1, home_score=1,
+            ),
+        )
+        source = Task6PostgameSource(schedule, None, relay, ())
+
+        evidence = source.load_play_by_play(None, schedule)
+
+        self.assertIsInstance(evidence, PlayByPlayEvidence)
+        self.assertEqual(
+            [event.runs_on_play for event in evidence.events],
+            [1, 0, 1, 0],
+        )
+
     def test_unhashed_or_url_less_official_payload_is_rejected(self):
         snapshot = self.source.source_snapshots(self.boxscore, self.play_by_play)[0]
         for bad in (
