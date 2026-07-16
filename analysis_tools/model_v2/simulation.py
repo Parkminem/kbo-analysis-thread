@@ -1,0 +1,574 @@
+"""Deterministic joint score simulation for the KBO V2 model.
+
+The simulator keeps the first-five graph upstream of late relief.  Each draw
+uses the same starter-duration realization for both products, and the full
+game is constructed by adding the late segment to that draw's first-five
+score.
+"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+from typing import Any
+
+
+PERCENTILES = (10, 25, 50, 75, 90)
+MINIMUM_DRAWS = 10_000
+_MARKET_KEY_PARTS = ("market", "odds", "threshold", "payout", "price")
+_META_KEYS = {
+    "config",
+    "draws",
+    "interval_low",
+    "interval_high",
+    "model_version",
+    "seed",
+}
+
+
+@dataclass(frozen=True)
+class _SideInputs:
+    team_id: str
+    starter: Mapping[str, Any]
+    offense: Mapping[str, Any]
+    bullpen: Mapping[str, Any]
+
+
+class _StableRandom:
+    """Small hash-backed random stream whose sequence is stable across runs."""
+
+    def __init__(self, material: str):
+        self.material = material.encode("utf-8")
+        self.counter = 0
+
+    def uniform(self) -> float:
+        digest = hashlib.sha256(
+            self.material + b":" + str(self.counter).encode("ascii")
+        ).digest()
+        self.counter += 1
+        value = int.from_bytes(digest[:8], "big") / 2**64
+        return max(2**-53, min(1.0 - 2**-53, value))
+
+    def normal(self) -> float:
+        first = self.uniform()
+        second = self.uniform()
+        return math.sqrt(-2.0 * math.log(first)) * math.cos(2.0 * math.pi * second)
+
+    def poisson(self, mean: float) -> int:
+        mean = max(0.0, float(mean))
+        if mean == 0.0:
+            return 0
+        if mean < 30.0:
+            cutoff = math.exp(-mean)
+            product = 1.0
+            count = 0
+            while product > cutoff:
+                product *= self.uniform()
+                count += 1
+            return count - 1
+        return max(0, int(round(mean + math.sqrt(mean) * self.normal())))
+
+
+@dataclass(frozen=True)
+class SimulationResult:
+    """Mapping-compatible immutable simulation artifact."""
+
+    payload: dict[str, Any]
+
+    def __getitem__(self, key: str) -> Any:
+        return self.payload[key]
+
+    def __iter__(self):
+        return iter(self.payload)
+
+    def __len__(self) -> int:
+        return len(self.payload)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.payload
+
+    def keys(self):
+        return self.payload.keys()
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.payload.get(key, default)
+
+    def to_dict(self) -> dict[str, Any]:
+        return json.loads(json.dumps(self.payload))
+
+
+def baseball_input_hash(payload: Mapping[str, Any]) -> str:
+    """Hash baseball-only inputs, excluding all market and run metadata."""
+
+    if not isinstance(payload, Mapping):
+        raise TypeError("simulation payload must be a mapping")
+    source = payload.get("baseball_input", payload)
+    if not isinstance(source, Mapping):
+        raise ValueError("baseball_input must be a mapping")
+    filtered = _without_market_fields(source, root=True)
+    encoded = _canonical_json(filtered).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def simulate_game(payload: Mapping[str, Any]) -> SimulationResult:
+    """Run one reproducible joint first-five/full-game simulation."""
+
+    if not isinstance(payload, Mapping):
+        raise TypeError("simulation payload must be a mapping")
+    game_id = str(payload.get("game_id", "unknown-game"))
+    model_version = str(payload.get("model_version", "unknown-model"))
+    config = payload.get("config", {})
+    if not isinstance(config, Mapping):
+        raise ValueError("config must be a mapping")
+    draws = int(config.get("draws", payload.get("draws", MINIMUM_DRAWS)))
+    if draws < MINIMUM_DRAWS:
+        raise ValueError(f"simulation requires at least {MINIMUM_DRAWS} draws")
+    config_seed = int(config.get("seed", payload.get("seed", 0)))
+    input_hash = baseball_input_hash(payload)
+    seed_material = f"{config_seed}|{game_id}|{model_version}|{input_hash}"
+    joint_seed = stable_seed(config_seed, game_id, model_version, input_hash)
+    baseball = payload.get("baseball_input", payload)
+    if not isinstance(baseball, Mapping):
+        raise ValueError("baseball_input must be a mapping")
+    sides = _side_inputs(baseball)
+    context = _context_inputs(baseball.get("context"))
+
+    # First-five common random numbers depend only on upstream graph inputs.
+    # The late stream uses the complete baseball hash, so both segments remain
+    # a single joint draw without allowing late fields to contaminate the past.
+    first_five_material = _stable_material(
+        config_seed,
+        game_id,
+        model_version,
+        _canonical_json(
+            _without_market_fields(_without_late_bullpen(baseball), root=True)
+        ),
+    )
+    first_home: list[int] = []
+    first_away: list[int] = []
+    full_home: list[int] = []
+    full_away: list[int] = []
+    draw_records: list[tuple[int, int, int, int]] = []
+
+    for index in range(draws):
+        durations = {
+            side: _starter_duration(
+                sides[side].starter,
+                context["uncertainty"],
+                _StableRandom(f"{first_five_material}:duration:{side}:{index}"),
+            )
+            for side in ("home", "away")
+        }
+        first_scores = {}
+        for offense_side in ("home", "away"):
+            pitching_side = "away" if offense_side == "home" else "home"
+            first_scores[offense_side] = _first_five_score(
+                sides[offense_side],
+                sides[pitching_side],
+                durations[pitching_side],
+                context,
+                _StableRandom(f"{first_five_material}:first:{offense_side}:{index}"),
+            )
+        late_scores = {}
+        for offense_side in ("home", "away"):
+            pitching_side = "away" if offense_side == "home" else "home"
+            late_scores[offense_side] = _late_score(
+                sides[offense_side],
+                sides[pitching_side],
+                durations[pitching_side],
+                context,
+                _StableRandom(f"{seed_material}:late:{offense_side}:{index}"),
+            )
+        full_scores = {
+            side: first_scores[side] + late_scores[side]
+            for side in ("home", "away")
+        }
+        first_home.append(first_scores["home"])
+        first_away.append(first_scores["away"])
+        full_home.append(full_scores["home"])
+        full_away.append(full_scores["away"])
+        draw_records.append(
+            (
+                first_scores["home"],
+                first_scores["away"],
+                full_scores["home"],
+                full_scores["away"],
+            )
+        )
+
+    first_five = _segment_summary(first_home, first_away, sides)
+    full_game = _segment_summary(full_home, full_away, sides)
+    winner_summary = _winner_summary(full_home, full_away, sides)
+    margin_summary = _margin_summary(full_home, full_away)
+    score_summary = {
+        "home": _score_summary(full_home),
+        "away": _score_summary(full_away),
+        "full_game_total": _score_summary(
+            [home + away for home, away in zip(full_home, full_away)]
+        ),
+        "first_five_total": _score_summary(
+            [home + away for home, away in zip(first_home, first_away)]
+        ),
+    }
+    score_summary["full_game_total"]["mean"] = _round(
+        score_summary["home"]["mean"] + score_summary["away"]["mean"]
+    )
+    result = {
+        "game_id": game_id,
+        "model_version": model_version,
+        "draw_count": draws,
+        "seed": joint_seed,
+        "seed_material": seed_material,
+        "baseball_input_hash": input_hash,
+        "draw_hash": hashlib.sha256(
+            _canonical_json(draw_records).encode("utf-8")
+        ).hexdigest(),
+        "percentiles": PERCENTILES,
+        "first_five": first_five,
+        "full_game": full_game,
+        "winner_summary": winner_summary,
+        "margin_summary": margin_summary,
+        "score_summary": score_summary,
+        "winner": winner_summary,
+        "margin": margin_summary,
+        "score": score_summary,
+        "starter_sources": {
+            side: {
+                "starter_id": _text(sides[side].starter, "starter_id", "id", default="unknown"),
+                "source": _text(
+                    sides[side].starter,
+                    "source",
+                    "starter_source",
+                    default="unknown",
+                ),
+            }
+            for side in ("home", "away")
+        },
+        "bullpen_entry_bands": {
+            side: _entry_band_summary(
+                sides[side].starter,
+                sides[side].bullpen,
+            )
+            for side in ("home", "away")
+        },
+    }
+    return SimulationResult(result)
+
+
+def run_simulation(payload: Mapping[str, Any]) -> SimulationResult:
+    """Alias used by pipeline callers."""
+
+    return simulate_game(payload)
+
+
+simulate = simulate_game
+
+
+def stable_seed(
+    config_seed: int,
+    game_id: str,
+    model_version: str,
+    baseball_hash: str,
+) -> int:
+    """Return the stable 64-bit seed for one immutable simulation snapshot."""
+
+    material = f"{int(config_seed)}|{game_id}|{model_version}|{baseball_hash}"
+    return int.from_bytes(hashlib.sha256(material.encode("utf-8")).digest()[:8], "big")
+
+
+def _side_inputs(baseball: Mapping[str, Any]) -> dict[str, _SideInputs]:
+    home_team = str(baseball.get("home_team", "HOME"))
+    away_team = str(baseball.get("away_team", "AWAY"))
+    bullpen = baseball.get("bullpen", {})
+    if not isinstance(bullpen, Mapping):
+        bullpen = {}
+    return {
+        "home": _SideInputs(
+            home_team,
+            _mapping(baseball.get("home_starter")),
+            _mapping(baseball.get("home_offense")),
+            _mapping(bullpen.get("home")),
+        ),
+        "away": _SideInputs(
+            away_team,
+            _mapping(baseball.get("away_starter")),
+            _mapping(baseball.get("away_offense")),
+            _mapping(bullpen.get("away")),
+        ),
+    }
+
+
+def _context_inputs(raw: Any) -> dict[str, float]:
+    context = _mapping(raw)
+    return {
+        "traffic_multiplier": _number(
+            context, "traffic_multiplier", "traffic", default=1.0
+        ),
+        "damage_multiplier": _number(
+            context, "damage_multiplier", "damage", "run_multiplier", default=1.0
+        ),
+        "uncertainty": max(0.0, _number(context, "uncertainty", default=0.20)),
+    }
+
+
+def _starter_duration(
+    starter: Mapping[str, Any], context_uncertainty: float, rng: _StableRandom
+) -> float:
+    expected = max(0.0, min(27.0, _number(starter, "expected_outs", "outs", default=15.0)))
+    uncertainty = max(0.0, _number(starter, "uncertainty", default=0.10))
+    sigma = 1.1 + 2.5 * uncertainty + 0.8 * context_uncertainty
+    return max(0.0, min(27.0, expected + sigma * rng.normal()))
+
+
+def _first_five_score(
+    offense_side: _SideInputs,
+    pitching_side: _SideInputs,
+    starter_outs: float,
+    context: Mapping[str, float],
+    rng: _StableRandom,
+) -> int:
+    offense = offense_side.offense
+    starter = pitching_side.starter
+    base = _number(
+        offense,
+        "first_five_runs",
+        "expected_first_five_runs",
+        default=5.0
+        * _number(offense, "traffic_mean", default=0.33)
+        * (0.75 + _number(offense, "damage_mean", default=0.38)),
+    )
+    starter_traffic = _number(starter, "traffic_mean", default=0.33)
+    starter_damage = _number(starter, "damage_mean", default=0.38)
+    starter_pressure = 1.0 + 0.45 * max(0.0, 15.0 - starter_outs) / 15.0
+    traffic_pressure = 1.0 + 0.55 * (starter_traffic - 0.33)
+    damage_pressure = 1.0 + 0.65 * (starter_damage - 0.38)
+    rate = base * context["traffic_multiplier"] * context["damage_multiplier"]
+    rate *= starter_pressure * traffic_pressure * damage_pressure
+    starter_uncertainty = _number(starter, "uncertainty", default=0.10)
+    rate = _mean_preserving_lognormal(
+        rate,
+        0.10 + starter_uncertainty + 2.0 * context["uncertainty"],
+        rng,
+    )
+    bridge = _number(pitching_side.bullpen, "bridge_runs", "bridge_mean", default=0.55)
+    bridge_exposure = max(0.0, min(1.5, (15.0 - starter_outs) / 6.0))
+    bridge_uncertainty = _number(pitching_side.bullpen, "uncertainty", default=0.12)
+    bridge *= bridge_exposure
+    bridge = _mean_preserving_lognormal(
+        bridge,
+        bridge_uncertainty + 1.5 * context["uncertainty"],
+        rng,
+    )
+    return rng.poisson(rate + bridge)
+
+
+def _late_score(
+    offense_side: _SideInputs,
+    pitching_side: _SideInputs,
+    starter_outs: float,
+    context: Mapping[str, float],
+    rng: _StableRandom,
+) -> int:
+    bullpen = pitching_side.bullpen
+    late = _number(bullpen, "late_runs", "late_mean", default=1.0)
+    late_exposure = max(0.0, min(1.75, (27.0 - starter_outs) / 12.0))
+    offense_damage = _number(offense_side.offense, "damage_mean", default=0.38)
+    offense_traffic = _number(offense_side.offense, "traffic_mean", default=0.33)
+    offense_pressure = 1.0 + 0.45 * (offense_damage - 0.38) + 0.25 * (offense_traffic - 0.33)
+    rate = late * late_exposure * offense_pressure * context["traffic_multiplier"]
+    rate *= context["damage_multiplier"]
+    uncertainty = _number(bullpen, "uncertainty", default=0.12)
+    return rng.poisson(
+        _mean_preserving_lognormal(
+            rate,
+            uncertainty + 1.5 * context["uncertainty"],
+            rng,
+        )
+    )
+
+
+def _segment_summary(
+    home: list[int], away: list[int], sides: Mapping[str, _SideInputs]
+) -> dict[str, Any]:
+    home_id = sides["home"].team_id
+    away_id = sides["away"].team_id
+    return {
+        "home_team": home_id,
+        "away_team": away_id,
+        "home": _score_summary(home),
+        "away": _score_summary(away),
+        "total": _score_summary([left + right for left, right in zip(home, away)]),
+        "home_win_probability": _probability(home, away, lambda left, right: left > right),
+        "away_win_probability": _probability(home, away, lambda left, right: left < right),
+        "tie_probability": _probability(home, away, lambda left, right: left == right),
+    }
+
+
+def _winner_summary(
+    home: list[int], away: list[int], sides: Mapping[str, _SideInputs]
+) -> dict[str, Any]:
+    home_probability = _probability(home, away, lambda left, right: left > right)
+    away_probability = _probability(home, away, lambda left, right: left < right)
+    tie_probability = _probability(home, away, lambda left, right: left == right)
+    probabilities = {
+        sides["home"].team_id: home_probability,
+        sides["away"].team_id: away_probability,
+        "tie": tie_probability,
+    }
+    return {
+        "home_team": sides["home"].team_id,
+        "away_team": sides["away"].team_id,
+        "home_win_probability": home_probability,
+        "away_win_probability": away_probability,
+        "tie_probability": tie_probability,
+        "most_likely": max(probabilities, key=probabilities.get),
+    }
+
+
+def _margin_summary(home: list[int], away: list[int]) -> dict[str, Any]:
+    margins = [left - right for left, right in zip(home, away)]
+    median_abs = _percentile([abs(value) for value in margins], 50)
+    return {
+        "mean": _round(sum(margins) / len(margins)),
+        "percentiles": _percentile_map(margins),
+        "home_win_by_2_plus_probability": _probability(home, away, lambda left, right: left - right >= 2),
+        "away_win_by_2_plus_probability": _probability(home, away, lambda left, right: right - left >= 2),
+        "median_absolute_margin": median_abs,
+        "class": "separation" if median_abs >= 3.0 else "close",
+    }
+
+
+def _score_summary(values: list[int]) -> dict[str, Any]:
+    mean = sum(values) / len(values)
+    variance = sum((value - mean) ** 2 for value in values) / len(values)
+    result = {"mean": _round(mean), "stddev": _round(math.sqrt(variance))}
+    result.update(_percentile_map(values))
+    return result
+
+
+def _percentile_map(values: list[int]) -> dict[str, float]:
+    return {f"p{percentile}": _percentile(values, percentile) for percentile in PERCENTILES}
+
+
+def _percentile(values: list[int], percentile: int) -> float:
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * percentile / 100.0
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    if lower == upper:
+        return float(ordered[lower])
+    fraction = position - lower
+    return _round(ordered[lower] + fraction * (ordered[upper] - ordered[lower]))
+
+
+def _probability(
+    left: list[int], right: list[int], predicate: Any
+) -> float:
+    return _round(sum(predicate(one, two) for one, two in zip(left, right)) / len(left))
+
+
+def _entry_band_summary(
+    starter: Mapping[str, Any], bullpen: Mapping[str, Any]
+) -> dict[str, Any]:
+    expected_outs = _number(starter, "expected_outs", "outs", default=15.0)
+    entry_inning = math.floor(expected_outs / 3.0) + 1
+    if expected_outs >= 27.0:
+        most_likely = "none"
+    elif entry_inning <= 5:
+        most_likely = "early"
+    elif entry_inning <= 7:
+        most_likely = "normal"
+    else:
+        most_likely = "late"
+    return {
+        "input": _text(bullpen, "entry_band", "entry", default="unknown"),
+        "most_likely": most_likely,
+        "expected_inning": entry_inning,
+    }
+
+
+def _mean_preserving_lognormal(mean: float, sigma: float, rng: _StableRandom) -> float:
+    if mean <= 0.0:
+        return 0.0
+    sigma = max(0.0, float(sigma))
+    return mean * math.exp(-0.5 * sigma * sigma + sigma * rng.normal())
+
+
+def _without_late_bullpen(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            key: _without_late_bullpen(item)
+            for key, item in value.items()
+            if str(key).lower() not in {"late_runs", "late_mean", "late_quality", "late_relief"}
+        }
+    if isinstance(value, list):
+        return [_without_late_bullpen(item) for item in value]
+    return value
+
+
+def _without_market_fields(value: Any, *, root: bool = False) -> Any:
+    if isinstance(value, Mapping):
+        result = {}
+        for key, item in value.items():
+            normalized = str(key).strip().lower().replace("-", "_")
+            if normalized in _META_KEYS:
+                continue
+            if any(part in normalized for part in _MARKET_KEY_PARTS):
+                continue
+            result[str(key)] = _without_market_fields(item)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_without_market_fields(item) for item in value]
+    return value
+
+
+def _stable_material(seed: int, game_id: str, model_version: str, value: str) -> str:
+    return hashlib.sha256(
+        f"{seed}|{game_id}|{model_version}|{value}".encode("utf-8")
+    ).hexdigest()
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _number(mapping: Mapping[str, Any], *keys: str, default: float) -> float:
+    for key in keys:
+        value = mapping.get(key)
+        if value is not None:
+            try:
+                result = float(value)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(result):
+                return result
+    return float(default)
+
+
+def _text(mapping: Mapping[str, Any], *keys: str, default: str) -> str:
+    for key in keys:
+        value = mapping.get(key)
+        if value is not None and str(value).strip():
+            return str(value)
+    return default
+
+
+def _round(value: float) -> float:
+    return round(float(value), 6)
+
+
+__all__ = [
+    "MINIMUM_DRAWS",
+    "PERCENTILES",
+    "SimulationResult",
+    "baseball_input_hash",
+    "run_simulation",
+    "simulate",
+    "simulate_game",
+    "stable_seed",
+]
