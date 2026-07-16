@@ -102,11 +102,25 @@ _COUNTERFACTUAL_OR_POSTGAME = re.compile(
     r".{0,160}?(?:(?:경기\s*전)(?:처럼|으로)?|프리게임(?:으로)?)"
     r".{0,80}?(?:다시\s*)?(?:분석|재분석|평가)"
     r"|\bpost[- ]?game\b|\bafter\s+(?:the\s+)?(?:game|first\s+pitch)\b"
-    r"|\bfinal[ \t]+score\b|\bgame\s+(?:is|was|has)\s+(?:over|ended)\b"
-    r"|경기\s*(?:후|종료)|최종\s*스코어"
+    r"|\bgame\s+(?:is|was|has)\s+(?:over|ended)\b"
+    r"|경기\s*(?:후|종료)"
     r"|(?:시작하지\s*않|시작\s*전).{0,80}(?:가정|간주)"
     r")",
     re.IGNORECASE | re.DOTALL,
+)
+_FINAL_SCORE_MARKER = re.compile(
+    r"\bfinal[ \t]+(?:score|result)\b|최종\s*(?:스코어|점수|결과)",
+    re.IGNORECASE,
+)
+_SCORE_PROJECTION_CONTEXT = re.compile(
+    r"\b(?:projected|predicted|expected|forecast(?:ed)?|projection|prediction)\b"
+    r"|(?:예상|예측|전망)",
+    re.IGNORECASE,
+)
+_SCORE_ACTUAL_CONTEXT = re.compile(
+    r"\b(?:actual|official|report(?:ed|ing)?|confirmed|recorded|result|outcome)\b"
+    r"|(?:실제|공식|확정|발표|보도|결과)",
+    re.IGNORECASE,
 )
 
 
@@ -289,6 +303,23 @@ class _SessionMessage:
     record_type: str
 
 
+def _contains_counterfactual_or_postgame(text: str) -> bool:
+    if _COUNTERFACTUAL_OR_POSTGAME.search(text):
+        return True
+
+    for marker in _FINAL_SCORE_MARKER.finditer(text):
+        prefix = text[max(0, marker.start() - 96) : marker.start()]
+        suffix = text[marker.end() : marker.end() + 96]
+        clause_prefix = re.split(r"[\n.!?;]", prefix)[-1]
+        clause_suffix = re.split(r"[\n.!?;]", suffix)[0]
+        if _SCORE_ACTUAL_CONTEXT.search(clause_prefix + clause_suffix):
+            return True
+        if _SCORE_PROJECTION_CONTEXT.search(clause_prefix):
+            continue
+        return True
+    return False
+
+
 def extract_pregame_candidates(
     session_path: str | os.PathLike[str],
     schedule: Any,
@@ -329,7 +360,7 @@ def extract_pregame_candidates(
             reasons.append("non_assistant_role")
         if message.created_at >= game.first_pitch:
             reasons.append("post_first_pitch")
-        if _COUNTERFACTUAL_OR_POSTGAME.search(message.text):
+        if _contains_counterfactual_or_postgame(message.text):
             reasons.append("counterfactual_postgame")
         reasons.extend(phase_reasons)
         reasons.extend(claim_reasons)
@@ -1266,7 +1297,10 @@ def _parse_score(
     labels = tuple(
         match
         for match in re.finditer(
-            r"\b(?:projected\s+)?score(?!\s+range)\s*[:=]|예상\s*점수\s*[:=]",
+            r"\b(?:(?:projected|predicted|expected|forecast(?:ed)?)\s+)?"
+            r"(?:final\s+)?score(?!\s+range)\s*[:=]"
+            r"|(?:예상|예측|전망)\s*(?:최종\s*)?(?:스코어|점수)\s*[:=]"
+            r"|최종\s*(?:스코어|점수)\s*[:=]",
             text,
             re.IGNORECASE,
         )

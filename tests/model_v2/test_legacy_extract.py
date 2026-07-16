@@ -168,6 +168,90 @@ class LegacyExtractionFixtureTest(unittest.TestCase):
 
 
 class LegacyExtractionSelectionTest(unittest.TestCase):
+    def test_projected_final_scores_are_valid_pregame_score_claims(self):
+        cases = (
+            ("english_projected", "Projected final score: LG 5, HH 3", 66),
+            ("english_predicted", "Predicted final score: LG 5, HH 3", 66),
+            ("korean_expected", "예상 최종 스코어: LG 5, HH 3", 54),
+            ("korean_predicted", "예측 최종 점수: LG 5, HH 3", 53),
+        )
+        for name, score_text, expected_end in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "session.jsonl"
+                text = (
+                    "20260709LGHH02026 | phase: final\n"
+                    f"{score_text}. Side: LG."
+                )
+                _write_rows(
+                    path,
+                    [_message("2026-07-09T17:00:00+09:00", text)],
+                )
+                record = extract_pregame_candidates(path, _schedule())[0]
+
+            self.assertTrue(record.eligible)
+            self.assertTrue(record.selected)
+            self.assertNotIn(
+                "counterfactual_postgame", record.exclusion_reasons
+            )
+            self.assertEqual(
+                record.claims.score.scores,
+                (("LG", 5), ("HH", 3)),
+            )
+            score_offset = record.claims.offsets["score"]
+            self.assertEqual(
+                (score_offset.start, score_offset.end, score_offset.source_text),
+                (33, expected_end, score_text),
+            )
+
+    def test_actual_final_score_markers_remain_postgame_leakage(self):
+        postgame_markers = (
+            "Final score: LG 5, HH 3.",
+            "Actual final score: LG 5, HH 3.",
+            "Reported final score: LG 5, HH 3.",
+            "Result report: Projected final score: LG 5, HH 3.",
+            "Projected final score reported as LG 5, HH 3.",
+            "Final result: LG 5, HH 3.",
+            "실제 최종 스코어: LG 5, HH 3.",
+            "공식 최종 점수: LG 5, HH 3.",
+            "경기 결과: 예상 최종 스코어 LG 5, HH 3.",
+            "최종 결과: LG 5, HH 3.",
+        )
+        for marker in postgame_markers:
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "session.jsonl"
+                text = (
+                    "20260709LGHH02026 | phase: final\n"
+                    f"{marker} Side: LG."
+                )
+                _write_rows(
+                    path,
+                    [_message("2026-07-09T17:00:00+09:00", text)],
+                )
+                record = extract_pregame_candidates(path, _schedule())[0]
+
+            self.assertFalse(record.eligible)
+            self.assertFalse(record.selected)
+            self.assertIn(
+                "counterfactual_postgame", record.exclusion_reasons
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            text = (
+                "20260709LGHH02026 | phase: final\n"
+                "Projected final score: LG 5, HH 3. Side: LG."
+            )
+            _write_rows(
+                path,
+                [_message("2026-07-09T18:30:00+09:00", text)],
+            )
+            record = extract_pregame_candidates(path, _schedule())[0]
+
+        self.assertFalse(record.eligible)
+        self.assertFalse(record.selected)
+        self.assertIn("post_first_pitch", record.exclusion_reasons)
+        self.assertNotIn("counterfactual_postgame", record.exclusion_reasons)
+
     def test_result_unknown_counterfactual_variants_never_restore_eligibility(self):
         counterfactual_texts = (
             "Assume the result is unknown.",
