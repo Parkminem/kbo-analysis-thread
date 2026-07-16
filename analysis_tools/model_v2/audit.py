@@ -336,9 +336,19 @@ def build_component_results(
     pregame, postgame = _coerce_artifacts(pregame, postgame)
     _validate_game_pair(pregame, postgame, reference_stats)
     weights = _component_weights(config)
-    if postgame.official_status != OfficialStatus.FINAL:
+    hard_postgame_reasons = tuple(
+        reason
+        for reason in postgame.exclusion_reasons
+        if reason != "re24_incomplete"
+    )
+    if postgame.official_status != OfficialStatus.FINAL or hard_postgame_reasons:
+        unavailable_reason = (
+            "non_final_game"
+            if postgame.official_status != OfficialStatus.FINAL
+            else "postgame_excluded"
+        )
         return {
-            name: _unscorable(weight, "non_final_game")
+            name: _unscorable(weight, unavailable_reason)
             for name, weight in weights.items()
         }
 
@@ -424,12 +434,25 @@ def grade_game(
                 "exclusion_reasons": pregame_exclusion_reasons,
             }
         )
+    hard_postgame_reasons = tuple(
+        reason
+        for reason in postgame.exclusion_reasons
+        if reason != "re24_incomplete"
+    )
     components = build_component_results(pregame, postgame, reference_stats, config)
     component_scores = _artifact_components(components)
-    market_results = _market_results(pregame, postgame)
-
-    if postgame.official_status != OfficialStatus.FINAL:
-        reasons = tuple(postgame.exclusion_reasons) or ("non_final",)
+    market_results = (
+        ()
+        if postgame.official_status != OfficialStatus.FINAL
+        or hard_postgame_reasons
+        else _market_results(pregame, postgame)
+    )
+    if postgame.official_status != OfficialStatus.FINAL or hard_postgame_reasons:
+        reasons = (
+            hard_postgame_reasons
+            or tuple(postgame.exclusion_reasons)
+            or ("non_final",)
+        )
         evidence = _audit_evidence(
             components,
             score=0.0,
@@ -1267,7 +1290,8 @@ def _sequencing_tags(claims, components, pregame, postgame, reference) -> tuple[
         and _base_runs_support_scoring_path(base_total, actual_total, full_claim)
     )
     re24_support = (
-        len(postgame.re24) == 2
+        postgame.re24 is not None
+        and len(postgame.re24) == 2
         and actual_total - sum(metric.value for metric in postgame.re24) > threshold
     )
     if not base_support and not re24_support:

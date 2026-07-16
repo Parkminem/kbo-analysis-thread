@@ -967,7 +967,7 @@ class PostgameArtifact(StrictArtifactModel):
         tuple[TeamMetric, ...],
         BeforeValidator(_require_ordered_collection),
         Field(strict=False, max_length=MAX_TEAM_METRICS),
-    ] = ()
+    ] | None = None
     exclusion_reasons: Annotated[
         tuple[StableId, ...],
         BeforeValidator(_require_ordered_collection),
@@ -995,9 +995,21 @@ class PostgameArtifact(StrictArtifactModel):
             raise ValueError("source snapshot revisions must be unique")
         team_ids = {self.home_team.team_id, self.away_team.team_id}
         if self.official_status == OfficialStatus.FINAL:
+            hard_reasons = tuple(
+                reason
+                for reason in self.exclusion_reasons
+                if reason != "re24_incomplete"
+            )
+            if hard_reasons:
+                self._validate_excluded_final_evidence()
+                return self
             self._validate_final_presence()
             self._validate_represented_evidence(team_ids)
             self._validate_final_evidence(team_ids)
+            if self.re24 is None and self.exclusion_reasons != ("re24_incomplete",):
+                raise ValueError("missing RE24 requires re24_incomplete")
+            if self.re24 is not None and self.exclusion_reasons:
+                raise ValueError("complete FINAL postgame cannot contain exclusions")
         else:
             self._validate_nonfinal_evidence()
         return self
@@ -1073,8 +1085,8 @@ class PostgameArtifact(StrictArtifactModel):
             raise ValueError("pitcher cannot appear as both starter and reliever")
 
     def _validate_final_evidence(self, team_ids: set[str]) -> None:
-        if self.exclusion_reasons:
-            raise ValueError("FINAL postgame must not contain exclusion reasons")
+        if self.exclusion_reasons not in ((), ("re24_incomplete",)):
+            raise ValueError("FINAL postgame contains an unsupported quality reason")
 
         if len(self.starter_lines) != 2 or {
             line.team_id for line in self.starter_lines
@@ -1125,11 +1137,32 @@ class PostgameArtifact(StrictArtifactModel):
             or bool(self.reliever_lines)
             or bool(self.team_lines)
             or bool(self.base_runs)
-            or bool(self.re24)
+            or self.re24 is not None
         )
         if completed_game_evidence:
             raise ValueError(
                 "non-final postgame cannot contain completed-game evidence"
+            )
+
+    def _validate_excluded_final_evidence(self) -> None:
+        if not self.source_snapshots or any(
+            snapshot.sha256 is None for snapshot in self.source_snapshots
+        ):
+            raise ValueError("excluded FINAL postgame requires hashed source snapshots")
+        completed_game_evidence = (
+            self.completed_at is not None
+            or self.final_score is not None
+            or self.first_five_score is not None
+            or bool(self.inning_scores)
+            or bool(self.starter_lines)
+            or bool(self.reliever_lines)
+            or bool(self.team_lines)
+            or bool(self.base_runs)
+            or self.re24 is not None
+        )
+        if completed_game_evidence:
+            raise ValueError(
+                "excluded FINAL postgame cannot contain partial completed-game evidence"
             )
 
     def _validate_pitcher_game_coherence(self) -> None:
@@ -1161,7 +1194,7 @@ class PostgameArtifact(StrictArtifactModel):
             pitcher_outs[pitcher.team_id] += pitcher.outs
         if last_line.home is None:
             away_outs = ((last_inning - 1) * 3,) * 2
-        elif last_inning >= 9 and self.final_score.home > self.final_score.away:
+        elif last_inning >= 5 and self.final_score.home > self.final_score.away:
             away_outs = ((last_inning - 1) * 3, last_inning * 3 - 1)
         else:
             away_outs = (last_inning * 3,) * 2
@@ -1247,7 +1280,10 @@ class PostgameArtifact(StrictArtifactModel):
             )
 
     def _validate_metric_teams(self, team_ids: set[str]) -> None:
-        for field_name, metrics in (("BaseRuns", self.base_runs), ("RE24", self.re24)):
+        for field_name, metrics in (
+            ("BaseRuns", self.base_runs),
+            ("RE24", self.re24 or ()),
+        ):
             metric_ids = [metric.team_id for metric in metrics]
             if len(metric_ids) != len(set(metric_ids)) or any(
                 team_id not in team_ids for team_id in metric_ids

@@ -1,0 +1,37 @@
+{
+  "events": [
+    {
+      "event_id": "1-top-1",
+      "batting_team_id": "LG",
+      "before_outs": 0,
+      "before_base_mask": 0,
+      "after_outs": 0,
+      "after_base_mask": 1,
+      "runs_on_play": 0
+    },
+    {
+      "event_id": "4-top-2",
+      "batting_team_id": "LG",
+      "before_outs": 1,
+      "before_base_mask": 1,
+      "after_outs": 2,
+      "after_base_mask": 0,
+      "runs_on_play": 1
+    },
+    {
+      "event_id": "9-bottom-3",
+      "batting_team_id": "KT",
+      "before_outs": 1,
+      "before_base_mask": 4,
+      "after_outs": 2,
+      "after_base_mask": 3,
+      "runs_on_play": 2
+    }
+  ],
+  "snapshot": {
+    "source_name": "naver-relay",
+    "source_url": "https://api-gw.sports.naver.com/schedule/games/20260714LGKT02026/relay",
+    "sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+    "captured_at": "2026-07-14T22:12:30+09:00"
+  }
+}
