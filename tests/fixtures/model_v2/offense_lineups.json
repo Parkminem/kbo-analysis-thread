@@ -1,0 +1,41 @@
+{
+  "league": {
+    "obp": 0.330,
+    "bb_rate": 0.085,
+    "contact_rate": 0.740,
+    "speed": 0.500,
+    "slg": 0.410,
+    "iso": 0.160,
+    "xbh_rate": 0.075,
+    "hr_rate": 0.030,
+    "gdp_rate": 0.045,
+    "cs_rate": 0.055,
+    "runner_out_rate": 0.020,
+    "response": 0.260
+  },
+  "high_traffic_low_damage": [
+    {"slot": 1, "expected_pa": 4.8, "obp": 0.390, "bb_rate": 0.110, "contact_rate": 0.900, "speed": 0.850, "slg": 0.380, "iso": 0.080, "xbh_rate": 0.040, "hr_rate": 0.010, "gdp_rate": 0.100, "cs_rate": 0.090, "runner_out_rate": 0.040, "pitch_responses": [{"label": "fastball", "avg": 0.280, "opportunities": 180}], "velocity_responses": [{"label": "140-149", "avg": 0.270, "opportunities": 170}]},
+    {"slot": 2, "expected_pa": 4.6, "obp": 0.380, "bb_rate": 0.105, "contact_rate": 0.890, "speed": 0.800, "slg": 0.370, "iso": 0.075, "xbh_rate": 0.038, "hr_rate": 0.009, "gdp_rate": 0.095, "cs_rate": 0.085, "runner_out_rate": 0.038, "pitch_responses": [{"label": "fastball", "avg": 0.275, "opportunities": 175}], "velocity_responses": [{"label": "140-149", "avg": 0.265, "opportunities": 165}]},
+    {"slot": 3, "expected_pa": 4.5, "obp": 0.370, "bb_rate": 0.100, "contact_rate": 0.880, "speed": 0.750, "slg": 0.390, "iso": 0.085, "xbh_rate": 0.042, "hr_rate": 0.010, "gdp_rate": 0.090, "cs_rate": 0.080, "runner_out_rate": 0.036, "pitch_responses": [{"label": "fastball", "avg": 0.270, "opportunities": 160}], "velocity_responses": [{"label": "140-149", "avg": 0.260, "opportunities": 155}]},
+    {"slot": 4, "expected_pa": 4.3, "obp": 0.360, "bb_rate": 0.095, "contact_rate": 0.870, "speed": 0.700, "slg": 0.400, "iso": 0.090, "xbh_rate": 0.044, "hr_rate": 0.011, "gdp_rate": 0.085, "cs_rate": 0.075, "runner_out_rate": 0.034, "pitch_responses": [], "velocity_responses": []},
+    {"slot": 5, "expected_pa": 4.1, "obp": 0.350, "bb_rate": 0.090, "contact_rate": 0.860, "speed": 0.650, "slg": 0.395, "iso": 0.085, "xbh_rate": 0.043, "hr_rate": 0.010, "gdp_rate": 0.080, "cs_rate": 0.070, "runner_out_rate": 0.032, "pitch_responses": [], "velocity_responses": []},
+    {"slot": 6, "expected_pa": 4.0, "obp": 0.340, "bb_rate": 0.085, "contact_rate": 0.850, "speed": 0.600, "slg": 0.390, "iso": 0.080, "xbh_rate": 0.040, "hr_rate": 0.010, "gdp_rate": 0.075, "cs_rate": 0.065, "runner_out_rate": 0.030, "pitch_responses": [], "velocity_responses": []},
+    {"slot": 7, "expected_pa": 3.8, "obp": 0.330, "bb_rate": 0.080, "contact_rate": 0.840, "speed": 0.550, "slg": 0.380, "iso": 0.075, "xbh_rate": 0.038, "hr_rate": 0.009, "gdp_rate": 0.070, "cs_rate": 0.060, "runner_out_rate": 0.028, "pitch_responses": [], "velocity_responses": []},
+    {"slot": 8, "expected_pa": 3.6, "obp": 0.320, "bb_rate": 0.075, "contact_rate": 0.830, "speed": 0.500, "slg": 0.370, "iso": 0.070, "xbh_rate": 0.036, "hr_rate": 0.008, "gdp_rate": 0.065, "cs_rate": 0.055, "runner_out_rate": 0.026, "pitch_responses": [], "velocity_responses": []},
+    {"slot": 9, "expected_pa": 3.4, "obp": 0.315, "bb_rate": 0.070, "contact_rate": 0.820, "speed": 0.450, "slg": 0.360, "iso": 0.065, "xbh_rate": 0.034, "hr_rate": 0.007, "gdp_rate": 0.060, "cs_rate": 0.050, "runner_out_rate": 0.024, "pitch_responses": [], "velocity_responses": []}
+  ],
+  "lower_traffic_high_damage": [
+    {"slot": 1, "expected_pa": 4.8, "obp": 0.310, "bb_rate": 0.060, "contact_rate": 0.680, "speed": 0.400, "slg": 0.560, "iso": 0.290, "xbh_rate": 0.140, "hr_rate": 0.075, "gdp_rate": 0.025, "cs_rate": 0.030, "runner_out_rate": 0.010, "pitch_responses": [{"label": "fastball", "avg": 0.340, "opportunities": 220}], "velocity_responses": [{"label": "140-149", "avg": 0.330, "opportunities": 210}]},
+    {"slot": 2, "expected_pa": 4.6, "obp": 0.315, "bb_rate": 0.065, "contact_rate": 0.690, "speed": 0.420, "slg": 0.550, "iso": 0.280, "xbh_rate": 0.135, "hr_rate": 0.070, "gdp_rate": 0.028, "cs_rate": 0.032, "runner_out_rate": 0.011, "pitch_responses": [{"label": "fastball", "avg": 0.335, "opportunities": 215}], "velocity_responses": [{"label": "140-149", "avg": 0.325, "opportunities": 205}]},
+    {"slot": 3, "expected_pa": 4.5, "obp": 0.320, "bb_rate": 0.070, "contact_rate": 0.700, "speed": 0.440, "slg": 0.540, "iso": 0.270, "xbh_rate": 0.130, "hr_rate": 0.068, "gdp_rate": 0.030, "cs_rate": 0.034, "runner_out_rate": 0.012, "pitch_responses": [{"label": "fastball", "avg": 0.330, "opportunities": 210}], "velocity_responses": [{"label": "140-149", "avg": 0.320, "opportunities": 200}]},
+    {"slot": 4, "expected_pa": 4.3, "obp": 0.325, "bb_rate": 0.075, "contact_rate": 0.710, "speed": 0.460, "slg": 0.530, "iso": 0.260, "xbh_rate": 0.125, "hr_rate": 0.065, "gdp_rate": 0.032, "cs_rate": 0.036, "runner_out_rate": 0.013, "pitch_responses": [], "velocity_responses": []},
+    {"slot": 5, "expected_pa": 4.1, "obp": 0.330, "bb_rate": 0.080, "contact_rate": 0.720, "speed": 0.480, "slg": 0.520, "iso": 0.250, "xbh_rate": 0.120, "hr_rate": 0.062, "gdp_rate": 0.034, "cs_rate": 0.038, "runner_out_rate": 0.014, "pitch_responses": [], "velocity_responses": []},
+    {"slot": 6, "expected_pa": 4.0, "obp": 0.335, "bb_rate": 0.085, "contact_rate": 0.730, "speed": 0.500, "slg": 0.510, "iso": 0.240, "xbh_rate": 0.115, "hr_rate": 0.060, "gdp_rate": 0.036, "cs_rate": 0.040, "runner_out_rate": 0.015, "pitch_responses": [], "velocity_responses": []},
+    {"slot": 7, "expected_pa": 3.8, "obp": 0.330, "bb_rate": 0.080, "contact_rate": 0.720, "speed": 0.450, "slg": 0.480, "iso": 0.210, "xbh_rate": 0.100, "hr_rate": 0.050, "gdp_rate": 0.040, "cs_rate": 0.045, "runner_out_rate": 0.016, "pitch_responses": [], "velocity_responses": []},
+    {"slot": 8, "expected_pa": 3.6, "obp": 0.325, "bb_rate": 0.075, "contact_rate": 0.710, "speed": 0.420, "slg": 0.460, "iso": 0.190, "xbh_rate": 0.090, "hr_rate": 0.045, "gdp_rate": 0.044, "cs_rate": 0.050, "runner_out_rate": 0.017, "pitch_responses": [], "velocity_responses": []},
+    {"slot": 9, "expected_pa": 3.4, "obp": 0.320, "bb_rate": 0.070, "contact_rate": 0.700, "speed": 0.390, "slg": 0.440, "iso": 0.170, "xbh_rate": 0.080, "hr_rate": 0.040, "gdp_rate": 0.048, "cs_rate": 0.055, "runner_out_rate": 0.018, "pitch_responses": [], "velocity_responses": []}
+  ],
+  "small_sample_response": [
+    {"slot": 4, "expected_pa": 4.3, "obp": 0.320, "bb_rate": 0.075, "contact_rate": 0.720, "speed": 0.450, "slg": 0.470, "iso": 0.200, "xbh_rate": 0.100, "hr_rate": 0.050, "gdp_rate": 0.040, "cs_rate": 0.045, "runner_out_rate": 0.016, "pitch_responses": [{"label": "sweeper", "avg": 0.600, "opportunities": 5}], "velocity_responses": [{"label": "150+", "avg": 0.600, "opportunities": 6}]}
+  ]
+}
