@@ -1906,6 +1906,29 @@ class SourcePreflight:
         if not session.audit_window_covered:
             global_flags.append("session_window_incomplete")
         exclusions = read_approved_exclusions(approved_exclusions_path, set(terms))
+        extracted_by_game: dict[str, list[Any]] = defaultdict(list)
+        selected_by_game: dict[str, Any] = {}
+        extraction_failure: str | None = None
+        try:
+            # Keep this import local: legacy_extract uses the source schedule types.
+            from analysis_tools.model_v2.legacy_extract import (
+                LegacyExtractionError,
+                extract_pregame_candidates,
+            )
+
+            extracted_records = extract_pregame_candidates(session_path, tuple(games))
+        except LegacyExtractionError as error:
+            extraction_failure = error.reason_code
+            global_flags.append(f"pregame_extraction_failed:{error.reason_code}")
+            extracted_records = ()
+        except OSError:
+            extraction_failure = "session_io"
+            global_flags.append("pregame_extraction_failed:session_io")
+            extracted_records = ()
+        for record in extracted_records:
+            extracted_by_game[record.game_id].append(record)
+            if record.selected and record.eligible and record.generated_at < record.scheduled_first_pitch:
+                selected_by_game[record.game_id] = record
         rows = []
         for game in games:
             audit_candidate = game.official_status == "final"
@@ -1934,7 +1957,19 @@ class SourcePreflight:
                     evidence_contract[kind] = {"selected": None, "evidence": [], "flags": []}
 
             source_status["schedule"] = any(item.available for item in snapshot_evidence["schedule"])
-            messages = tuple(location for location in session.candidate_messages.get(game.game_id, ()) if location.timestamp < game.first_pitch)
+            selected_pregame = selected_by_game.get(game.game_id)
+            selected_locations = ()
+            if selected_pregame is not None:
+                selected_locations = tuple(
+                    location
+                    for location in session.candidate_messages.get(game.game_id, ())
+                    if (
+                        location.line_number == selected_pregame.source_line_number
+                        and location.record_type == selected_pregame.record_type
+                        and location.timestamp == selected_pregame.generated_at
+                    )
+                )
+            messages = selected_locations
             source_status["session"] = bool(messages)
             source_status["lineup"] = bool(merged_by_kind.get("lineup") and merged_by_kind["lineup"].selected.available)
             for kind in ("visual_baseball", "batting_cycle", "bullpen", "defense_catcher", "park_weather", "market"):
@@ -1958,6 +1993,12 @@ class SourcePreflight:
                 flags.append(f"non_audit_candidate:{game.official_status}")
             if session.candidate_messages.get(game.game_id) and not messages:
                 flags.append("candidate_message_not_pregame")
+            if extraction_failure is not None:
+                flags.append(f"pregame_extraction_failed:{extraction_failure}")
+            elif audit_candidate and selected_pregame is None:
+                flags.append("pregame_extraction_no_selected_record")
+            if audit_candidate and selected_pregame is not None and not messages:
+                flags.append("pregame_provenance_missing")
             excluded = audit_candidate and game.game_id in exclusions
             rows.append({
                 "game_id": game.game_id,
@@ -1968,6 +2009,13 @@ class SourcePreflight:
                 "candidate_classification": "final" if audit_candidate else f"non_final:{game.official_status}",
                 "sources": source_status,
                 "source_evidence": evidence_contract,
+                "pregame_evidence": {
+                    "selected": _jsonable(selected_pregame) if selected_pregame is not None else None,
+                    "candidates": [
+                        _jsonable(record)
+                        for record in extracted_by_game.get(game.game_id, ())
+                    ],
+                },
                 "missing_required": missing_required,
                 "missing_optional": missing_optional,
                 "data_quality_flags": sorted(flags),

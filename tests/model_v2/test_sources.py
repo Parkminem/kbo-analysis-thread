@@ -1712,17 +1712,40 @@ class ApprovedExclusionsAndPreflightTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cache = self._cache_complete_game(root / "sources")
+            session = root / "session.jsonl"
+            session_rows = [
+                json.loads(line)
+                for fixture_name in ("session_inventory.jsonl", "session_sample.jsonl")
+                for line in (FIXTURES / fixture_name).read_text(encoding="utf-8").splitlines()
+            ]
+            session.write_text(
+                "".join(json.dumps(row) + "\n" for row in session_rows),
+                encoding="utf-8",
+            )
             exclusions = root / "exclusions.json"
             exclusions.write_text(json.dumps({"schema_version": 1, "reviewed_exclusions": []}), encoding="utf-8")
             before = {p: p.stat().st_mtime_ns for p in (root / "sources").rglob("*") if p.is_file()}
 
             report = SourcePreflight(cache, primary_cache=root / "primary", lineup_root=root / "lineups").run(
-                start=date(2026, 6, 19), end=date(2026, 7, 9), session_path=FIXTURES / "session_inventory.jsonl", approved_exclusions_path=exclusions
+                start=date(2026, 6, 19), end=date(2026, 7, 9), session_path=session, approved_exclusions_path=exclusions
             )
 
             self.assertTrue(report["ready"])
             game = report["games"][0]
             self.assertEqual(game["missing_required"], [])
+            self.assertEqual(game["pregame_evidence"]["selected"]["phase"], "confirmed")
+            self.assertEqual(
+                game["pregame_evidence"]["selected"]["claims"]["side"],
+                "LG",
+            )
+            self.assertRegex(
+                game["pregame_evidence"]["selected"]["source_hash"],
+                r"^sha256:[0-9a-f]{64}$",
+            )
+            self.assertEqual(
+                game["pregame_evidence"]["selected"]["source_line_number"],
+                6,
+            )
             self.assertEqual(
                 game["missing_optional"],
                 ["batting_cycle", "bullpen", "defense_catcher", "lineup", "market", "park_weather", "visual_baseball"],
@@ -1730,6 +1753,50 @@ class ApprovedExclusionsAndPreflightTest(unittest.TestCase):
             self.assertIn("optional_source_missing:market", game["data_quality_flags"])
             after = {p: p.stat().st_mtime_ns for p in (root / "sources").rglob("*") if p.is_file()}
             self.assertEqual(after, before)
+
+    def test_preflight_does_not_accept_inventory_only_session_matches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = self._cache_complete_game(root / "sources")
+            exclusions = root / "exclusions.json"
+            exclusions.write_text(json.dumps({"schema_version": 1, "reviewed_exclusions": []}), encoding="utf-8")
+
+            report = SourcePreflight(cache, primary_cache=root / "primary", lineup_root=root / "lineups").run(
+                start=date(2026, 6, 19), end=date(2026, 7, 9), session_path=FIXTURES / "session_inventory.jsonl", approved_exclusions_path=exclusions
+            )
+
+        game = report["games"][0]
+        self.assertFalse(report["ready"])
+        self.assertIn("timestamped_pregame_claim", game["missing_required"])
+        self.assertIn("pregame_extraction_no_selected_record", game["data_quality_flags"])
+        self.assertIsNone(game["pregame_evidence"]["selected"])
+
+    def test_preflight_fails_closed_when_legacy_extraction_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = self._cache_complete_game(root / "sources")
+            session = root / "session.jsonl"
+            rows = [
+                json.loads(line)
+                for line in (FIXTURES / "session_inventory.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            session.write_text(
+                "".join(json.dumps(row) + "\n" for row in rows)
+                + '{"timestamp":"2026-07-09T17:00:00+09:00",\n',
+                encoding="utf-8",
+            )
+            exclusions = root / "exclusions.json"
+            exclusions.write_text(json.dumps({"schema_version": 1, "reviewed_exclusions": []}), encoding="utf-8")
+
+            report = SourcePreflight(cache, primary_cache=root / "primary", lineup_root=root / "lineups").run(
+                start=date(2026, 6, 19), end=date(2026, 7, 9), session_path=session, approved_exclusions_path=exclusions
+            )
+
+        game = report["games"][0]
+        self.assertFalse(report["ready"])
+        self.assertIn("pregame_extraction_failed:malformed_session_json", report["global_data_quality_flags"])
+        self.assertIn("pregame_extraction_failed:malformed_session_json", game["data_quality_flags"])
+        self.assertIn("timestamped_pregame_claim", game["missing_required"])
 
     def test_preflight_fails_on_partial_session_or_missing_postgame_without_mass_exclusion(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -245,7 +245,11 @@ _CLAIM_FIELDS = (
 
 @dataclass(frozen=True)
 class LegacyClaimSet:
-    """Only claims stated explicitly in one source message."""
+    """Only claims stated explicitly in one source message.
+
+    An offset may also retain the source span of an explicitly ambiguous claim
+    whose value is intentionally absent.
+    """
 
     side: str | None = None
     handicap: HandicapClaim | None = None
@@ -266,7 +270,7 @@ class LegacyClaimSet:
             raise ValueError(f"unknown claim offsets: {sorted(unknown)}")
         for name in _CLAIM_FIELDS:
             present = getattr(self, name) is not None
-            if present != (name in self.offsets):
+            if present and name not in self.offsets:
                 raise ValueError(f"claim and offset presence disagree for {name}")
         object.__setattr__(self, "offsets", MappingProxyType(dict(self.offsets)))
 
@@ -1144,16 +1148,40 @@ def _parse_claims(
     side_label = r"(?:side|pick|winner|selection|사이드|픽|선택)"
     side_pattern = re.compile(
         rf"\b{side_label}\s*[:=]\s*"
-        rf"(?P<team>{team_pattern})",
+        rf"(?P<body>[^\n.;]{{1,120}})",
         re.IGNORECASE,
     )
     for match in side_pattern.finditer(text):
-        team_id = _canonical_team(match.group("team"), aliases)
-        raw_side_matches.append((team_id, match.start(), match.end()))
+        body = match.group("body")
+        body_start = match.start("body")
+        team_mentions = tuple(re.finditer(team_pattern, body, re.IGNORECASE))
+        team_ids = {
+            _canonical_team(team.group(0), aliases) for team in team_mentions
+        }
+        raw_side_matches.append((body, match.start(), match.end()))
         if _claim_mention_is_rejected(text, match.start(), match.end()):
             continue
-        side_matches.append((team_id, match.start(), match.end()))
+        if len(team_ids) == 1:
+            side_matches.append(
+                (next(iter(team_ids)), match.start(), body_start + len(body.rstrip()))
+            )
+        elif len(team_ids) > 1:
+            side_matches.append(
+                (None, match.start(), body_start + len(body.rstrip()))
+            )
     side, side_span = _unique_claim("side", side_matches, issues)
+    if side is None and any(value is None for value, _, _ in side_matches):
+        issues[:] = [issue for issue in issues if issue != "ambiguous_claim:side"]
+        issues.append("ambiguous_claim:side")
+        side_spans = [
+            (start, end)
+            for value, start, end in side_matches
+            if value is None
+        ]
+        side_span = (
+            min(start for start, _ in side_spans),
+            max(end for _, end in side_spans),
+        )
     if (
         side is None
         and not raw_side_matches
@@ -1308,7 +1336,10 @@ def _unique_claim(
         unique.setdefault(value, (start, end))
     if len(unique) > 1:
         issues.append(f"ambiguous_claim:{field_name}")
-        return None, None
+        return None, (
+            min(start for _, start, _ in matches),
+            max(end for _, _, end in matches),
+        )
     if not unique:
         return None, None
     value, span = next(iter(unique.items()))
@@ -1588,14 +1619,22 @@ def _parse_vulnerable_starter(
     malformed = False
     saw_absent = False
     saw_rejected = False
+    ambiguous_spans: list[tuple[int, int]] = []
     team_suffix = re.compile(rf"\(\s*(?P<team>{team_pattern})\s*\)\s*$", re.IGNORECASE)
     for match in pattern.finditer(text):
         body = match.group("body").strip()
+        body_span = (
+            match.start(),
+            match.start("body") + len(match.group("body").rstrip()),
+        )
         if _is_absent_entity(body):
             saw_absent = True
             continue
         if _claim_mention_is_rejected(text, match.start(), match.end()):
             saw_rejected = True
+            continue
+        if re.search(r"\s+(?:or|또는|혹은)\s+|\s*/\s*", body, re.IGNORECASE):
+            ambiguous_spans.append(body_span)
             continue
         team_match = team_suffix.search(body)
         team_id = (
@@ -1615,6 +1654,15 @@ def _parse_vulnerable_starter(
             )
         )
     issues: list[str] = []
+    if ambiguous_spans:
+        return (
+            None,
+            (
+                min(start for start, _ in ambiguous_spans),
+                max(end for _, end in ambiguous_spans),
+            ),
+            "ambiguous_claim:vulnerable_starter",
+        )
     value, span = _unique_claim("vulnerable_starter", parsed, issues)
     if issues:
         return None, None, issues[0]

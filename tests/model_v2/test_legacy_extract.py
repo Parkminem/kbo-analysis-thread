@@ -1051,6 +1051,29 @@ class LegacyExtractionSelectionTest(unittest.TestCase):
         self.assertIsNone(records[0].claims.side)
         self.assertIsNone(records[0].claims.full_game_total)
 
+    def test_ambiguous_side_and_starter_claims_keep_reason_and_source_offsets(self):
+        text = (
+            "2026-07-09 LG vs HH | phase: final\n"
+            "Side: LG or HH. Vulnerable starter: Moon Dong-ju or Ryu Hyun-jin."
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            _write_rows(path, [_message("2026-07-09T17:00:00+09:00", text)])
+            record = extract_pregame_candidates(path, _schedule())[0]
+
+        self.assertFalse(record.eligible)
+        self.assertIsNone(record.claims.side)
+        self.assertIsNone(record.claims.vulnerable_starter)
+        self.assertIn("ambiguous_claim:side", record.exclusion_reasons)
+        self.assertIn(
+            "ambiguous_claim:vulnerable_starter", record.exclusion_reasons
+        )
+        self.assertEqual(record.claims.offsets["side"].text, "Side: LG or HH")
+        self.assertEqual(
+            record.claims.offsets["vulnerable_starter"].text,
+            "Vulnerable starter: Moon Dong-ju or Ryu Hyun-jin",
+        )
+
 
 class LegacyExtractionBoundsTest(unittest.TestCase):
     def test_malformed_json_and_naive_timestamps_fail_closed_with_reason(self):
