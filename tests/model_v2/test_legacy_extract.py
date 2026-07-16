@@ -173,6 +173,12 @@ class LegacyExtractionSelectionTest(unittest.TestCase):
             "Assume the result is unknown.",
             "Suppose the result is unknown.",
             "PRETEND: THE RESULT, IS UNKNOWN!",
+            "Analyze as if the result were unknown.",
+            "Analyse this matchup as though the result was unknown.",
+            "Evaluate the game as if it had not started.",
+            "Assess as though this were pregame.",
+            "Model this matchup as though the outcome were unknown.",
+            "Review it as if the game had not begun.",
             "Suppose, the game hasn't started!",
             "Pretend: game not started.",
             "Pretend this is pre-game.",
@@ -212,7 +218,7 @@ class LegacyExtractionSelectionTest(unittest.TestCase):
             ),
             _message(
                 "2026-07-09T17:30:00+09:00",
-                "2026-07-10 KT vs SK | 20260709LGHH02026 | phase: final\nSide: LG.",
+                "2026-07-10 KT-v-SK | 20260709LGHH02026 | phase: final\nSide: LG.",
             ),
         ]
         with tempfile.TemporaryDirectory() as tmp:
@@ -256,6 +262,46 @@ class LegacyExtractionSelectionTest(unittest.TestCase):
         self.assertIn(
             "conflicting_game_identity", conflicting_header.exclusion_reasons
         )
+
+    def test_identity_uses_matchup_syntax_and_accepts_split_header_date(self):
+        cases = (
+            ("versus", "2026-07-09\nLG vs HH"),
+            ("dash_v", "2026-07-09\nLG-v-HH"),
+            ("korean_infix", "2026-07-09\nLG 대 HH"),
+            ("korean_suffix", "2026-07-09\nLG-HH 대결"),
+        )
+        for name, header in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "session.jsonl"
+                text = (
+                    f"{header} | phase: final\n"
+                    "KT was mentioned only as historical context. Side: LG."
+                )
+                _write_rows(
+                    path,
+                    [_message("2026-07-09T17:00:00+09:00", text)],
+                )
+                records = extract_pregame_candidates(path, _schedule())
+
+            self.assertEqual(len(records), 1)
+            self.assertTrue(records[0].eligible)
+            self.assertTrue(records[0].selected)
+            self.assertEqual(records[0].claims.side, "LG")
+
+    def test_candidate_like_identity_conflict_is_retained_with_reason(self):
+        text = (
+            "2026-07-10\nLG vs HH | phase: final\n"
+            "Side: LG. Full total: under 8.5."
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            _write_rows(path, [_message("2026-07-09T17:00:00+09:00", text)])
+            records = extract_pregame_candidates(path, _schedule())
+
+        self.assertEqual(len(records), 1)
+        self.assertFalse(records[0].eligible)
+        self.assertFalse(records[0].selected)
+        self.assertIn("conflicting_game_identity", records[0].exclusion_reasons)
 
     def test_negated_mentions_are_local_and_do_not_become_positive_claims(self):
         cases = (
@@ -401,6 +447,96 @@ class LegacyExtractionSelectionTest(unittest.TestCase):
             self.assertNotIn(
                 "malformed_claim:vulnerable_starter", record.exclusion_reasons
             )
+
+    def test_common_rejection_guard_applies_to_every_claim_parser(self):
+        cases = (
+            ("side", "Do not pick: LG.", "Handicap: HH +1.5."),
+            (
+                "handicap",
+                "Do not bet LG -1.5.",
+                "Full total: under 7.5.",
+            ),
+            (
+                "full_game_total",
+                "Full total: over 8.5 is not recommended.",
+                "Handicap: HH +1.5.",
+            ),
+            (
+                "first_five_total",
+                "F5: over 4.5 should be avoided.",
+                "Handicap: HH +1.5.",
+            ),
+            (
+                "score",
+                "Do not use projected score: LG 5, HH 3.",
+                "Full total: under 7.5.",
+            ),
+            (
+                "score_range",
+                "Score range: LG 5-7, HH 2-4 is not recommended.",
+                "Full total: under 7.5.",
+            ),
+            (
+                "vulnerable_starter",
+                "Avoid vulnerable starter: Moon Dong-ju (HH).",
+                "Full total: under 7.5.",
+            ),
+            ("bullpen", "Bullpen: not HH.", "Full total: under 7.5."),
+            ("timing", "Do not use Timing: late.", "Handicap: HH +1.5."),
+        )
+        for field_name, rejected_text, retained_text in cases:
+            with self.subTest(field=field_name), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "session.jsonl"
+                text = (
+                    "2026-07-09 LG vs HH | phase: final\n"
+                    f"{rejected_text} {retained_text}"
+                )
+                _write_rows(
+                    path,
+                    [_message("2026-07-09T17:00:00+09:00", text)],
+                )
+                record = extract_pregame_candidates(path, _schedule())[0]
+
+            self.assertTrue(record.eligible)
+            self.assertIsNone(getattr(record.claims, field_name))
+            self.assertNotIn(field_name, record.claims.offsets)
+            self.assertFalse(
+                any(reason.endswith(field_name) for reason in record.exclusion_reasons)
+            )
+
+    def test_named_entity_placeholders_are_absent_not_malformed(self):
+        cases = (
+            ("side", "Side: {placeholder}."),
+            (
+                "vulnerable_starter",
+                "Vulnerable starter: {placeholder}.",
+            ),
+            ("bullpen", "Bullpen: {placeholder}."),
+        )
+        for placeholder in ("TBD", "TBA", "unknown", "미정", "none", "null", "없음"):
+            for field_name, template in cases:
+                with (
+                    self.subTest(field=field_name, placeholder=placeholder),
+                    tempfile.TemporaryDirectory() as tmp,
+                ):
+                    path = Path(tmp) / "session.jsonl"
+                    text = (
+                        "2026-07-09 LG vs HH | phase: final\n"
+                        f"{template.format(placeholder=placeholder)} "
+                        "Full total: under 7.5. Timing: late."
+                    )
+                    _write_rows(
+                        path,
+                        [_message("2026-07-09T17:00:00+09:00", text)],
+                    )
+                    record = extract_pregame_candidates(path, _schedule())[0]
+
+                self.assertTrue(record.eligible)
+                self.assertIsNone(getattr(record.claims, field_name))
+                self.assertNotIn(field_name, record.claims.offsets)
+                self.assertNotIn(
+                    f"malformed_claim:{field_name}", record.exclusion_reasons
+                )
 
     def test_uses_phase_then_latest_timestamp_and_converts_aware_time_to_kst(self):
         rows = [

@@ -30,19 +30,44 @@ MAX_CONTENT_PARTS = 1_000
 
 _PHASE_PRIORITY = {"prelineup": 1, "confirmed": 2, "final": 3}
 _NUMBER = r"(?:0|[1-9]\d?)(?:\.\d+)?"
+_IDENTITY_ALIASES = {
+    " ".join(alias.casefold().split()): team_id
+    for alias, team_id in TEAM_ALIASES.items()
+}
+_IDENTITY_TEAM = r"(?<![A-Za-z0-9])(?:" + "|".join(
+    re.escape(alias)
+    for alias in sorted(TEAM_ALIASES, key=lambda value: (-len(value), value))
+) + r")(?![A-Za-z0-9])"
+_IDENTITY_MATCHUPS = (
+    re.compile(
+        rf"(?P<away>{_IDENTITY_TEAM})\s*"
+        r"(?:vs\.?|versus|@|v\.?|-\s*v\s*-|대|대결)\s*"
+        rf"(?P<home>{_IDENTITY_TEAM})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?P<away>{_IDENTITY_TEAM})\s*[-~]\s*"
+        rf"(?P<home>{_IDENTITY_TEAM})\s*(?:맞?대결)\b",
+        re.IGNORECASE,
+    ),
+)
 _COUNTERFACTUAL_OR_POSTGAME = re.compile(
     r"(?:"
-    r"\b(?:assume|pretend|suppose|act\s+as\s+if)\b.{0,160}?"
     r"(?:"
-    r"(?:the[\s,:;.!?-]+)?result\b[\s,:;.!?-]*"
-    r"(?:(?:is|was)[\s,:;.!?-]+)?unknown\b"
-    r"|(?:the[\s,:;.!?-]+)?(?:game|match)\b.{0,48}?"
+    r"\b(?:assume|pretend|suppose)\b"
+    r"|\bas\s+(?:if|though)\b"
+    r")"
+    r".{0,160}?"
+    r"(?:"
+    r"(?:the[\s,:;.!?-]+)?(?:result|outcome)\b[\s,:;.!?-]*"
+    r"(?:(?:is|was|were|would\s+be)[\s,:;.!?-]+)?unknown\b"
+    r"|(?:(?:(?:the|this)[\s,:;.!?-]+)?(?:game|match)|it)\b.{0,48}?"
     r"(?:(?:has|had|is|was)\s+not|hasn't|hadn't|isn't|wasn't|"
-    r"not(?:\s+yet)?)\s+started\b"
+    r"not(?:\s+yet)?)\s+(?:started|begun)\b"
     r"|\bpre[- ]?game\b"
     r")"
     r"|\bpost[- ]?game\b|\bafter\s+(?:the\s+)?(?:game|first\s+pitch)\b"
-    r"|\bfinal\s+score\b|\bgame\s+(?:is|was|has)\s+(?:over|ended)\b"
+    r"|\bfinal[ \t]+score\b|\bgame\s+(?:is|was|has)\s+(?:over|ended)\b"
     r"|경기\s*(?:후|종료)|최종\s*스코어"
     r"|(?:시작하지\s*않|시작\s*전).{0,80}(?:가정|간주)"
     r")",
@@ -245,7 +270,13 @@ def extract_pregame_candidates(
             for conflict in (identity[1],)
         )
         if not matches:
-            continue
+            matches = tuple(
+                (game, True)
+                for game in games
+                if _message_is_candidate_identity_conflict(message.text, game)
+            )
+            if not matches:
+                continue
         if len(matches) > 1:
             game_ids = ", ".join(sorted(game.game_id for game, _ in matches))
             raise LegacyExtractionError(
@@ -580,22 +611,36 @@ def _message_game_identity(
         game.game_date.year,
         (game.game_id, game.source_game_id),
     )
-    explicit_teams = _explicit_message_teams(text)
-    scheduled_teams = {game.away_team_id, game.home_team_id}
+    explicit_matchups = _explicit_message_matchups(text)
+    scheduled_teams = frozenset((game.away_team_id, game.home_team_id))
+    matching_matchup = any(
+        teams == scheduled_teams for teams, _ in explicit_matchups
+    )
     conflict = (
         invalid_date
         or any(value != game.game_date for value in explicit_dates)
-        or not explicit_teams.issubset(scheduled_teams)
+        or any(teams != scheduled_teams for teams, _ in explicit_matchups)
     )
     if exact_game_id:
         return True, conflict
-    if conflict:
-        return False, False
-    return (
-        game.game_date in explicit_dates
-        and scheduled_teams.issubset(explicit_teams),
-        False,
+    if matching_matchup and game.game_date in explicit_dates:
+        return True, conflict
+    return False, False
+
+
+def _message_is_candidate_identity_conflict(
+    text: str, game: ScheduleRecord
+) -> bool:
+    explicit_matchups = _explicit_message_matchups(text)
+    scheduled_teams = frozenset((game.away_team_id, game.home_team_id))
+    if not any(teams == scheduled_teams for teams, _ in explicit_matchups):
+        return False
+    explicit_dates, invalid_date = _explicit_message_dates(
+        text,
+        game.game_date.year,
+        (game.game_id, game.source_game_id),
     )
+    return invalid_date or bool(explicit_dates) and game.game_date not in explicit_dates
 
 
 def _explicit_message_dates(
@@ -667,15 +712,7 @@ def _explicit_message_dates(
 def _identity_anchor_spans(
     text: str, identity_tokens: Sequence[str]
 ) -> tuple[tuple[int, int], ...]:
-    aliases = sorted(TEAM_ALIASES, key=lambda value: (-len(value), value))
-    team = r"(?<![A-Za-z0-9])(?:" + "|".join(
-        re.escape(alias) for alias in aliases
-    ) + r")(?![A-Za-z0-9])"
-    matchup = re.compile(
-        rf"{team}\s*(?:vs\.?|versus|@|대)\s*{team}",
-        re.IGNORECASE,
-    )
-    spans = [match.span() for match in matchup.finditer(text)]
+    spans = [span for _, span in _explicit_message_matchups(text)]
     for token in dict.fromkeys(identity_tokens):
         spans.extend(
             match.span()
@@ -697,24 +734,43 @@ def _date_is_tied_to_anchor(
     anchor_start, anchor_end = anchor_span
     if date_start < anchor_end and anchor_start < date_end:
         return True
-    if "\n" in text[min(date_end, anchor_end) : max(date_start, anchor_start)]:
-        return False
     if date_end <= anchor_start:
         between = text[date_end:anchor_start]
     elif anchor_end <= date_start:
         between = text[anchor_end:date_start]
     else:
         return True
+    if "\n" in between:
+        date_line_start = text.rfind("\n", 0, date_start) + 1
+        date_line_end = text.find("\n", date_end)
+        if date_line_end < 0:
+            date_line_end = len(text)
+        if (
+            text[date_line_start:date_start].strip()
+            or text[date_end:date_line_end].strip()
+        ):
+            return False
     return re.fullmatch(r"[\s|,:;()\[\].-]{0,48}", between) is not None
 
 
-def _explicit_message_teams(text: str) -> frozenset[str]:
-    teams = {
-        team_id
-        for alias, team_id in TEAM_ALIASES.items()
-        if _contains_token(text, alias)
-    }
-    return frozenset(teams)
+def _explicit_message_matchups(
+    text: str,
+) -> tuple[tuple[frozenset[str], tuple[int, int]], ...]:
+    result = []
+    occupied: list[tuple[int, int]] = []
+    for pattern in _IDENTITY_MATCHUPS:
+        for match in pattern.finditer(text):
+            if any(
+                start <= match.start() and match.end() <= end
+                for start, end in occupied
+            ):
+                continue
+            away = _IDENTITY_ALIASES[" ".join(match.group("away").casefold().split())]
+            home = _IDENTITY_ALIASES[" ".join(match.group("home").casefold().split())]
+            span = match.span()
+            occupied.append(span)
+            result.append((frozenset((away, home)), span))
+    return tuple(result)
 
 
 def _contains_token(text: str, token: str) -> bool:
@@ -770,17 +826,25 @@ def _parse_claims(
     team_pattern, aliases = _team_pattern(game)
 
     side_matches = []
+    raw_side_matches = []
+    side_label = r"(?:side|pick|winner|selection|사이드|픽|선택)"
     side_pattern = re.compile(
-        rf"\b(?:side|pick|winner|selection|사이드|픽|선택)\s*[:=]\s*"
+        rf"\b{side_label}\s*[:=]\s*"
         rf"(?P<team>{team_pattern})",
         re.IGNORECASE,
     )
     for match in side_pattern.finditer(text):
         team_id = _canonical_team(match.group("team"), aliases)
+        raw_side_matches.append((team_id, match.start(), match.end()))
+        if _claim_mention_is_rejected(text, match.start(), match.end()):
+            continue
         side_matches.append((team_id, match.start(), match.end()))
     side, side_span = _unique_claim("side", side_matches, issues)
-    if side is None and not side_matches and re.search(
-        r"\b(?:side|pick|winner|selection|사이드|픽|선택)\s*[:=]", text, re.IGNORECASE
+    if (
+        side is None
+        and not raw_side_matches
+        and not _has_absent_labeled_entity(text, side_label)
+        and re.search(rf"\b{side_label}\s*[:=]", text, re.IGNORECASE)
     ):
         issues.append("malformed_claim:side")
     _store_offset(offsets, "side", side_span, text)
@@ -959,10 +1023,14 @@ def _claim_mention_is_rejected(text: str, start: int, end: int) -> bool:
     clause_end = min(following_delimiters, default=len(text))
     prefix = text[max(clause_start + 1, start - 48) : start]
     suffix = text[end : min(clause_end, end + 48)]
+    mention = text[start:end]
     english_prefix = re.search(
         r"(?:\bavoid|\bskip|\bfade|\bpass\s+on|"
-        r"\b(?:do\s+not|don't)\s+(?:take|play|select|bet|recommend)|"
-        r"\bnot\s+(?:taking|playing|selecting|betting|recommending)|\bno)\s*$",
+        r"\b(?:do\s+not|don't)(?:\s+(?:take|play|select|pick|bet|"
+        r"recommend|use|name|project))?|"
+        r"\b(?:do|does|did|will|would|can|could|is|are|was|were)\s+not|"
+        r"\bnot\s+(?:expected\s+to|taking|playing|selecting|betting|"
+        r"recommending|using)|\bunlikely\s+to|\bnot|\bno)\s*$",
         prefix,
         re.IGNORECASE,
     )
@@ -980,10 +1048,26 @@ def _claim_mention_is_rejected(text: str, start: int, end: int) -> bool:
     )
     korean_suffix = re.match(
         r"\s*(?:은|는|을|를)?\s*(?:피(?:하|한|해)|제외|거르|배제|"
-        r"선택하지|추천하지|(?:베팅|배팅)하지|가지\s*않|안\s*간)",
+        r"선택하지|추천하지|(?:베팅|배팅)하지|가지\s*않|안\s*간|"
+        r"(?:추가|더)?(?:하|되)?지\s*않|아니|없|못)",
         suffix,
     )
-    return any((english_prefix, korean_prefix, english_suffix, korean_suffix))
+    internal_suffix = re.search(
+        r"(?:\b(?:is|are|was|were)\s+not\s+"
+        r"(?:recommended|advised|a\s+play)|"
+        r"(?:은|는|을|를)?\s*(?:추천하지|선택하지|제외|미정))\s*$",
+        mention,
+        re.IGNORECASE,
+    )
+    return any(
+        (
+            english_prefix,
+            korean_prefix,
+            english_suffix,
+            korean_suffix,
+            internal_suffix,
+        )
+    )
 
 
 def _total_claim_matches(
@@ -1054,6 +1138,8 @@ def _parse_score_range(
         re.IGNORECASE,
     )
     for label in labels:
+        if _claim_mention_is_rejected(text, label.start(), label.end()):
+            continue
         line_end = _field_end(text, label.end())
         body = text[label.end() : line_end]
         ranges: dict[str, tuple[int, int]] = {}
@@ -1073,6 +1159,8 @@ def _parse_score_range(
         value = ScoreRangeClaim(
             tuple((team_id, *ranges[team_id]) for team_id in expected)
         )
+        if _claim_mention_is_rejected(text, label.start(), last_end):
+            continue
         parsed.append((value, label.start(), last_end))
     issues: list[str] = []
     value, span = _unique_claim("score_range", parsed, issues)
@@ -1106,6 +1194,8 @@ def _parse_score(
         re.IGNORECASE,
     )
     for label in labels:
+        if _claim_mention_is_rejected(text, label.start(), label.end()):
+            continue
         line_end = _field_end(text, label.end())
         body = text[label.end() : line_end]
         scores: dict[str, int] = {}
@@ -1122,9 +1212,10 @@ def _parse_score(
         if local_malformed or set(scores) != set(expected):
             malformed = True
             continue
-        parsed.append(
-            (ScoreClaim(tuple((team_id, scores[team_id]) for team_id in expected)), label.start(), last_end)
-        )
+        value = ScoreClaim(tuple((team_id, scores[team_id]) for team_id in expected))
+        if _claim_mention_is_rejected(text, label.start(), last_end):
+            continue
+        parsed.append((value, label.start(), last_end))
     issues: list[str] = []
     value, span = _unique_claim("score", parsed, issues)
     if issues:
@@ -1151,11 +1242,15 @@ def _parse_vulnerable_starter(
     parsed = []
     malformed = False
     saw_absent = False
+    saw_rejected = False
     team_suffix = re.compile(rf"\(\s*(?P<team>{team_pattern})\s*\)\s*$", re.IGNORECASE)
     for match in pattern.finditer(text):
         body = match.group("body").strip()
-        if _is_absent_claim_body(body):
+        if _is_absent_entity(body):
             saw_absent = True
+            continue
+        if _claim_mention_is_rejected(text, match.start(), match.end()):
+            saw_rejected = True
             continue
         team_match = team_suffix.search(body)
         team_id = (
@@ -1182,6 +1277,7 @@ def _parse_vulnerable_starter(
         malformed
         or (
             not saw_absent
+            and not saw_rejected
             and re.search(
                 r"\bvulnerable\s+starter\s*[:=]|(?:취약|불안)\s*선발\s*[:=]",
                 text,
@@ -1193,13 +1289,21 @@ def _parse_vulnerable_starter(
     return value, span, None
 
 
-def _is_absent_claim_body(body: str) -> bool:
-    normalized = " ".join(body.casefold().split())
+def _is_absent_entity(value: str) -> bool:
+    normalized = " ".join(value.casefold().split())
     return re.fullmatch(
-        r"(?:none|null|n\s*/?\s*a|not\s+applicable|없음|없다|없습니다|"
-        r"해당\s*없음)",
+        r"(?:none|null|n\s*/?\s*a|not\s+applicable|tbd|tba|unknown|"
+        r"미정|없음|없다|없습니다|해당\s*없음)(?:\s*\([^()]+\))?",
         normalized,
     ) is not None
+
+
+def _has_absent_labeled_entity(text: str, label_pattern: str) -> bool:
+    pattern = re.compile(
+        rf"\b(?:{label_pattern})\s*[:=]\s*(?P<value>[^\n.;]{{1,120}})",
+        re.IGNORECASE,
+    )
+    return any(_is_absent_entity(match.group("value").strip()) for match in pattern.finditer(text))
 
 
 def _parse_bullpen(
@@ -1214,6 +1318,7 @@ def _parse_bullpen(
     parsed = []
     malformed = False
     saw_negated = False
+    saw_absent = False
     add_pattern = re.compile(
         r"\b(?:adds?\s+runs?|allows?\s+runs?|weak|vulnerable)\b|"
         r"실점|취약|불안|무너",
@@ -1225,24 +1330,55 @@ def _parse_bullpen(
     )
     for match in pattern.finditer(text):
         body = match.group("body")
+        if _is_absent_entity(body.strip()):
+            saw_absent = True
+            continue
+        if _claim_mention_is_rejected(text, match.start(), match.end()):
+            saw_negated = True
+            continue
+        body_start = match.start("body")
+        team_mentions = tuple(re.finditer(team_pattern, body, re.IGNORECASE))
+        accepted_teams = tuple(
+            team
+            for team in team_mentions
+            if not _claim_mention_is_rejected(
+                text,
+                body_start + team.start(),
+                body_start + team.end(),
+            )
+        )
         team_ids = {
-            _canonical_team(team.group(0), aliases)
-            for team in re.finditer(team_pattern, body, re.IGNORECASE)
+            _canonical_team(team.group(0), aliases) for team in accepted_teams
         }
         add_mentions = tuple(add_pattern.finditer(body))
         suppress_mentions = tuple(suppress_pattern.finditer(body))
         adds = any(
-            not _effect_mention_is_negated(body, effect)
+            not _claim_mention_is_rejected(
+                text,
+                body_start + effect.start(),
+                body_start + effect.end(),
+            )
             for effect in add_mentions
         )
         suppresses = any(
-            not _effect_mention_is_negated(body, effect)
+            not _claim_mention_is_rejected(
+                text,
+                body_start + effect.start(),
+                body_start + effect.end(),
+            )
             for effect in suppress_mentions
         )
         negated_effect = any(
-            _effect_mention_is_negated(body, effect)
+            _claim_mention_is_rejected(
+                text,
+                body_start + effect.start(),
+                body_start + effect.end(),
+            )
             for effect in (*add_mentions, *suppress_mentions)
         )
+        if team_mentions and not accepted_teams:
+            saw_negated = True
+            continue
         if len(team_ids) != 1 or (adds and suppresses):
             malformed = True
             continue
@@ -1263,38 +1399,11 @@ def _parse_bullpen(
         return None, None, issues[0]
     if value is None and malformed:
         return None, None, "malformed_claim:bullpen"
-    if value is None and not saw_negated and re.search(
+    if value is None and not saw_negated and not saw_absent and re.search(
         r"(?:\bbullpen|불펜)\s*[:=]", text, re.IGNORECASE
     ):
         return None, None, "malformed_claim:bullpen"
     return value, span, None
-
-
-def _effect_mention_is_negated(text: str, match: re.Match[str]) -> bool:
-    prefix = text[max(0, match.start() - 32) : match.start()]
-    suffix = text[match.end() : min(len(text), match.end() + 32)]
-    english_prefix = re.search(
-        r"(?:\b(?:is|are|was|were)\s+not\s+expected\s+to|"
-        r"\bunlikely\s+to|"
-        r"\b(?:do|does|did|will|would|can|could|is|are|was|were)\s+not|"
-        r"\b(?:don't|doesn't|didn't|won't|wouldn't|can't|cannot|never|"
-        r"without|avoid|avoids|avoided))\s*$",
-        prefix,
-        re.IGNORECASE,
-    )
-    english_suffix = re.match(
-        r"\s*(?:is|are|was|were|should\s+be)?\s*not\b|"
-        r"\s*(?:should\s+be\s+)?(?:avoided|excluded)\b",
-        suffix,
-        re.IGNORECASE,
-    )
-    korean_prefix = re.search(r"(?:안|못|비추천|제외|피하|배제)\s*$", prefix)
-    korean_suffix = re.match(
-        r"\s*(?:을|를|은|는|이|가)?\s*(?:(?:추가|더)?(?:하|되)?지\s*않|"
-        r"아니|안|없|못|제외|피(?:하|한|해)|배제)",
-        suffix,
-    )
-    return any((english_prefix, english_suffix, korean_prefix, korean_suffix))
 
 
 def _parse_timing(
@@ -1308,6 +1417,8 @@ def _parse_timing(
         re.IGNORECASE,
     )
     for match in explicit_band.finditer(text):
+        if _claim_mention_is_rejected(text, match.start(), match.end()):
+            continue
         band_matches.append(
             (_normalize_band(match.group("band")), match.start(), match.end())
         )
@@ -1319,8 +1430,12 @@ def _parse_timing(
             re.IGNORECASE,
         ):
             raw = match.group("band") or match.group("band_ko")
+            absolute_start = start + match.start()
+            absolute_end = start + match.end()
+            if _claim_mention_is_rejected(text, absolute_start, absolute_end):
+                continue
             band_matches.append(
-                (_normalize_band(raw), start + match.start(), start + match.end())
+                (_normalize_band(raw), absolute_start, absolute_end)
             )
     innings = []
     inning_pattern = re.compile(
@@ -1329,6 +1444,8 @@ def _parse_timing(
         re.IGNORECASE,
     )
     for match in inning_pattern.finditer(text):
+        if _claim_mention_is_rejected(text, match.start(), match.end()):
+            continue
         raw = match.group("inning") or match.group("inning_ko")
         innings.append((int(raw), match.start(), match.end()))
     band_values = {value for value, _, _ in band_matches}
