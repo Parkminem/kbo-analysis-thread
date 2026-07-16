@@ -1332,7 +1332,8 @@ class AuditEvidence(StrictArtifactModel):
     @model_validator(mode="after")
     def validate_evidence_gate(self):
         expected_sufficient = (
-            self.scorable_component_count >= self.minimum_scorable_components
+            self.scorable_original_weight > 0
+            and self.scorable_component_count >= self.minimum_scorable_components
             and self.scorable_original_weight >= self.minimum_original_weight
         )
         if self.sufficient_for_score != expected_sufficient:

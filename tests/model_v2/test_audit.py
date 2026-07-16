@@ -339,6 +339,23 @@ class ScriptScoringTest(unittest.TestCase):
 
         self.assertEqual(weighted_script_score(components), 90.0)
 
+    def test_zero_scorable_original_weight_is_insufficient_evidence(self):
+        components = {
+            "starter": ComponentResult(1.0, 0),
+            "scoring": ComponentResult(0.5, 0),
+            "side": ComponentResult(1.0, 0),
+            "traffic": ComponentResult(0.0, 0),
+        }
+
+        with self.assertRaisesRegex(
+            InsufficientEvidence, "positive scorable original weight"
+        ):
+            weighted_script_score(
+                components,
+                minimum_components=4,
+                minimum_original_weight=0,
+            )
+
 
 class ExactRubricHelpersTest(unittest.TestCase):
     def test_tertile_boundaries_are_low_inclusive_neutral_and_inclusive_high(self):
@@ -432,6 +449,39 @@ class GradeGameTest(unittest.TestCase):
         self.assertEqual(artifact.evidence.scorable_original_weight, 85)
         self.assertEqual(artifact.evidence.minimum_scorable_components, 6)
         self.assertEqual(artifact.evidence.minimum_original_weight, 100)
+        self.assertFalse(artifact.evidence.sufficient_for_score)
+
+    def test_grade_excludes_zero_scorable_original_weight(self):
+        config_payload = self.config.model_dump(mode="python")
+        config_payload["audit"]["component_weights"] = {
+            "starter_survival": 0,
+            "scoring_environment": 0,
+            "side_margin": 0,
+            "traffic_creation": 0,
+            "run_conversion": 50,
+            "bullpen_timing_effect": 50,
+        }
+        config_payload["audit"]["minimum_components"] = 4
+        config_payload["audit"]["minimum_original_weight"] = 0
+        zero_minimum_config = type(self.config).model_validate(config_payload)
+        claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
+        del claims["run_conversion"]
+        del claims["bullpen_timing_effect"]
+        pregame, postgame = self._artifacts(
+            "wrong_starter_market_win", claims=claims
+        )
+
+        artifact = grade_game(
+            pregame, postgame, self.reference, zero_minimum_config
+        )
+
+        self.assertEqual(artifact.script_score, 0.0)
+        self.assertEqual(artifact.script_grade, ScriptGrade.EXCLUDED)
+        self.assertEqual(artifact.exclusion_reasons, ("insufficient_evidence",))
+        self.assertEqual(artifact.evidence.scorable_component_count, 4)
+        self.assertEqual(artifact.evidence.scorable_original_weight, 0)
+        self.assertEqual(artifact.evidence.minimum_scorable_components, 4)
+        self.assertEqual(artifact.evidence.minimum_original_weight, 0)
         self.assertFalse(artifact.evidence.sufficient_for_score)
 
     def test_a_requires_an_explicit_supported_primary_scoring_source(self):

@@ -96,6 +96,10 @@ def weighted_script_score(
     )
     scorable = [item for item in components.values() if item.value is not None]
     original_weight = sum(item.weight for item in scorable)
+    if original_weight == 0:
+        raise InsufficientEvidence(
+            "positive scorable original weight is required"
+        )
     if (
         len(scorable) < minimum_components
         or original_weight < minimum_original_weight
@@ -1561,7 +1565,8 @@ def _audit_evidence(
     scorable = [item for item in components.values() if item.value is not None]
     scorable_weight = sum(item.weight for item in scorable)
     sufficient = (
-        len(scorable) >= minimum_components
+        scorable_weight > 0
+        and len(scorable) >= minimum_components
         and scorable_weight >= minimum_original_weight
     )
     reasons = list(additional_ineligibility_reasons)
