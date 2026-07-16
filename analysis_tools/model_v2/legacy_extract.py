@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -15,6 +15,7 @@ from typing import Any
 
 from analysis_tools.model_v2.sources import (
     ScheduleRecord,
+    TEAM_ALIASES,
     TEAM_MESSAGE_ALIASES,
     normalize_schedule,
 )
@@ -34,6 +35,8 @@ _COUNTERFACTUAL_OR_POSTGAME = re.compile(
     r"\b(?:assume|pretend|suppose|act\s+as\s+if)\b.{0,160}"
     r"\b(?:has\s+not|hasn't|had\s+not|hadn't|not\s+yet)\s+started\b"
     r"|\b(?:assume|pretend|suppose)\b.{0,160}\bpre[- ]?game\b"
+    r"|\bassume\b[\s,:;.!?-]*(?:the[\s,:;.!?-]+)?"
+    r"result\b[\s,:;.!?-]+(?:is\b[\s,:;.!?-]+)?unknown\b"
     r"|\bpost[- ]?game\b|\bafter\s+(?:the\s+)?(?:game|first\s+pitch)\b"
     r"|\bfinal\s+score\b|\bgame\s+(?:is|was|has)\s+(?:over|ended)\b"
     r"|경기\s*(?:후|종료)|최종\s*스코어"
@@ -231,20 +234,27 @@ def extract_pregame_candidates(
     games = _coerce_schedule(schedule)
     records: list[LegacyPregameRecord] = []
     for message in _stream_session_messages(Path(session_path)):
-        matches = tuple(game for game in games if _message_matches_game(message.text, game))
+        matches = tuple(
+            (game, conflict)
+            for game in games
+            if (identity := _message_game_identity(message.text, game))[0]
+            for conflict in (identity[1],)
+        )
         if not matches:
             continue
         if len(matches) > 1:
-            game_ids = ", ".join(sorted(game.game_id for game in matches))
+            game_ids = ", ".join(sorted(game.game_id for game, _ in matches))
             raise LegacyExtractionError(
                 "ambiguous_game_match",
                 f"message matches multiple scheduled games: {game_ids}",
                 line_number=message.line_number,
             )
-        game = matches[0]
+        game, identity_conflict = matches[0]
         phase, phase_reasons = _parse_phase(message.text)
         claims, claim_reasons = _parse_claims(message.text, game)
         reasons: list[str] = []
+        if identity_conflict:
+            reasons.append("conflicting_game_identity")
         if message.role != "assistant":
             reasons.append("non_assistant_role")
         if message.created_at >= game.first_pitch:
@@ -555,21 +565,92 @@ def _parse_session_timestamp(value: Any, *, line_number: int | None) -> datetime
     return parsed.astimezone(KST)
 
 
-def _message_matches_game(text: str, game: ScheduleRecord) -> bool:
-    if _contains_token(text, game.game_id) or _contains_token(text, game.source_game_id):
-        return True
-    date_terms = (
-        game.game_date.isoformat(),
-        game.game_date.strftime("%Y%m%d"),
-        f"{game.game_date.month}/{game.game_date.day}",
-        f"{game.game_date.month}월 {game.game_date.day}일",
+def _message_game_identity(
+    text: str, game: ScheduleRecord
+) -> tuple[bool, bool]:
+    exact_game_id = _contains_token(text, game.game_id) or _contains_token(
+        text, game.source_game_id
     )
-    if not any(term in text for term in date_terms):
-        return False
-    return all(
-        _text_names_team(text, team_id)
-        for team_id in (game.away_team_id, game.home_team_id)
+    explicit_dates, invalid_date = _explicit_message_dates(text, game.game_date.year)
+    explicit_teams = _explicit_message_teams(text)
+    scheduled_teams = {game.away_team_id, game.home_team_id}
+    conflict = (
+        invalid_date
+        or any(value != game.game_date for value in explicit_dates)
+        or not explicit_teams.issubset(scheduled_teams)
     )
+    if exact_game_id:
+        return True, conflict
+    if conflict:
+        return False, False
+    return (
+        game.game_date in explicit_dates
+        and scheduled_teams.issubset(explicit_teams),
+        False,
+    )
+
+
+def _explicit_message_dates(
+    text: str, default_year: int
+) -> tuple[frozenset[date], bool]:
+    values: set[date] = set()
+    invalid = False
+    patterns = (
+        re.compile(
+            r"(?<!\d)(?P<year>\d{4})[-.](?P<month>\d{1,2})[-.]"
+            r"(?P<day>\d{1,2})(?!\d)"
+        ),
+        re.compile(
+            r"(?<![A-Za-z0-9])(?P<year>\d{4})(?P<month>\d{2})"
+            r"(?P<day>\d{2})(?![A-Za-z0-9])"
+        ),
+        re.compile(
+            r"(?<!\d)(?P<year>\d{4})년\s*(?P<month>\d{1,2})월\s*"
+            r"(?P<day>\d{1,2})일"
+        ),
+    )
+    spans: list[tuple[int, int]] = []
+    for pattern in patterns:
+        for match in pattern.finditer(text):
+            spans.append(match.span())
+            try:
+                values.add(
+                    date(
+                        int(match.group("year")),
+                        int(match.group("month")),
+                        int(match.group("day")),
+                    )
+                )
+            except ValueError:
+                invalid = True
+    short_patterns = (
+        re.compile(r"(?<!\d)(?P<month>\d{1,2})/(?P<day>\d{1,2})(?!\d)"),
+        re.compile(r"(?<!\d)(?P<month>\d{1,2})월\s*(?P<day>\d{1,2})일"),
+    )
+    for pattern in short_patterns:
+        for match in pattern.finditer(text):
+            if any(start <= match.start() and match.end() <= end for start, end in spans):
+                continue
+            try:
+                values.add(
+                    date(
+                        default_year,
+                        int(match.group("month")),
+                        int(match.group("day")),
+                    )
+                )
+            except ValueError:
+                invalid = True
+    return frozenset(values), invalid
+
+
+def _explicit_message_teams(text: str) -> frozenset[str]:
+    teams = {
+        team_id
+        for alias, team_id in TEAM_ALIASES.items()
+        if _contains_token(text, alias)
+    }
+    return frozenset(teams)
 
 
 def _contains_token(text: str, token: str) -> bool:
@@ -578,10 +659,6 @@ def _contains_token(text: str, token: str) -> bool:
         text,
         re.IGNORECASE,
     ) is not None
-
-
-def _text_names_team(text: str, team_id: str) -> bool:
-    return any(_contains_token(text, alias) for alias in _team_aliases(team_id))
 
 
 def _team_aliases(team_id: str) -> tuple[str, ...]:
@@ -645,6 +722,7 @@ def _parse_claims(
     _store_offset(offsets, "side", side_span, text)
 
     handicap_matches = []
+    raw_handicap_matches = []
     handicap_pattern = re.compile(
         rf"(?:\b(?:handicap|run\s*line)\s*[:=]\s*)?"
         rf"(?P<team>{team_pattern})\s*(?P<line>[+-]1\.5)(?!\d)",
@@ -655,11 +733,14 @@ def _parse_claims(
             _canonical_team(match.group("team"), aliases),
             float(match.group("line")),
         )
+        raw_handicap_matches.append((value, match.start(), match.end()))
+        if _handicap_mention_is_negated(text, match.start(), match.end()):
+            continue
         handicap_matches.append((value, match.start(), match.end()))
     handicap, handicap_span = _unique_claim(
         "handicap", handicap_matches, issues
     )
-    if handicap is None and not handicap_matches and re.search(
+    if handicap is None and not raw_handicap_matches and re.search(
         r"\b(?:handicap|run\s*line)\s*[:=]", text, re.IGNORECASE
     ):
         issues.append("malformed_claim:handicap")
@@ -793,6 +874,44 @@ def _store_offset(
         return
     start, end = span
     offsets[field_name] = SourceOffset(start, end, text[start:end])
+
+
+def _handicap_mention_is_negated(text: str, start: int, end: int) -> bool:
+    clause_start = max(
+        (text.rfind(delimiter, 0, start) for delimiter in ("\n", ".", ";")),
+        default=-1,
+    )
+    following_delimiters = [
+        position
+        for delimiter in ("\n", ".", ";")
+        if (position := text.find(delimiter, end)) >= 0
+    ]
+    clause_end = min(following_delimiters, default=len(text))
+    prefix = text[max(clause_start + 1, start - 48) : start]
+    suffix = text[end : min(clause_end, end + 48)]
+    english_prefix = re.search(
+        r"(?:\bavoid|\bskip|\bfade|\bpass\s+on|"
+        r"\b(?:do\s+not|don't)\s+(?:take|play|select)|"
+        r"\bnot\s+(?:taking|playing|selecting)|\bno)\s*$",
+        prefix,
+        re.IGNORECASE,
+    )
+    korean_prefix = re.search(
+        r"(?:피(?:하|한|해)|제외|거르|배제|선택하지\s*않|추천하지\s*않)\S*\s*$",
+        prefix,
+    )
+    english_suffix = re.match(
+        r"\s*(?:(?:should\s+be\s+)?(?:avoided|skipped|excluded)|"
+        r"(?:is\s+)?not\s+(?:recommended|advised|a\s+play))\b",
+        suffix,
+        re.IGNORECASE,
+    )
+    korean_suffix = re.match(
+        r"\s*(?:은|는|을|를)?\s*(?:피(?:하|한|해)|제외|거르|배제|"
+        r"선택하지|추천하지|가지\s*않|안\s*간)",
+        suffix,
+    )
+    return any((english_prefix, korean_prefix, english_suffix, korean_suffix))
 
 
 def _total_claim_matches(
@@ -997,24 +1116,41 @@ def _parse_bullpen(
     )
     parsed = []
     malformed = False
+    saw_negated = False
+    add_pattern = re.compile(
+        r"\b(?:adds?\s+runs?|allows?\s+runs?|weak|vulnerable)\b|"
+        r"실점|취약|불안|무너",
+        re.IGNORECASE,
+    )
+    suppress_pattern = re.compile(
+        r"\b(?:suppresses?|holds?|strong)\b|억제|강함|막아",
+        re.IGNORECASE,
+    )
     for match in pattern.finditer(text):
         body = match.group("body")
         team_ids = {
             _canonical_team(team.group(0), aliases)
             for team in re.finditer(team_pattern, body, re.IGNORECASE)
         }
-        adds = bool(re.search(
-            r"\b(?:adds?\s+runs?|allows?\s+runs?|weak|vulnerable)\b|실점|취약|불안|무너",
-            body,
-            re.IGNORECASE,
-        ))
-        suppresses = bool(re.search(
-            r"\b(?:suppresses?|holds?|strong)\b|억제|강함|막아",
-            body,
-            re.IGNORECASE,
-        ))
+        add_mentions = tuple(add_pattern.finditer(body))
+        suppress_mentions = tuple(suppress_pattern.finditer(body))
+        adds = any(
+            not _effect_mention_is_negated(body, effect)
+            for effect in add_mentions
+        )
+        suppresses = any(
+            not _effect_mention_is_negated(body, effect)
+            for effect in suppress_mentions
+        )
+        negated_effect = any(
+            _effect_mention_is_negated(body, effect)
+            for effect in (*add_mentions, *suppress_mentions)
+        )
         if len(team_ids) != 1 or (adds and suppresses):
             malformed = True
+            continue
+        if negated_effect and not adds and not suppresses:
+            saw_negated = True
             continue
         effect = "adds" if adds else "suppresses" if suppresses else None
         parsed.append(
@@ -1028,9 +1164,40 @@ def _parse_bullpen(
     value, span = _unique_claim("bullpen", parsed, issues)
     if issues:
         return None, None, issues[0]
-    if value is None and (malformed or re.search(r"(?:\bbullpen|불펜)\s*[:=]", text, re.IGNORECASE)):
+    if value is None and malformed:
+        return None, None, "malformed_claim:bullpen"
+    if value is None and not saw_negated and re.search(
+        r"(?:\bbullpen|불펜)\s*[:=]", text, re.IGNORECASE
+    ):
         return None, None, "malformed_claim:bullpen"
     return value, span, None
+
+
+def _effect_mention_is_negated(text: str, match: re.Match[str]) -> bool:
+    prefix = text[max(0, match.start() - 32) : match.start()]
+    suffix = text[match.end() : min(len(text), match.end() + 32)]
+    english_prefix = re.search(
+        r"(?:\b(?:is|are|was|were)\s+not\s+expected\s+to|"
+        r"\bunlikely\s+to|"
+        r"\b(?:do|does|did|will|would|can|could|is|are|was|were)\s+not|"
+        r"\b(?:don't|doesn't|didn't|won't|wouldn't|can't|cannot|never|"
+        r"without|avoid|avoids|avoided))\s*$",
+        prefix,
+        re.IGNORECASE,
+    )
+    english_suffix = re.match(
+        r"\s*(?:is|are|was|were|should\s+be)?\s*not\b|"
+        r"\s*(?:should\s+be\s+)?(?:avoided|excluded)\b",
+        suffix,
+        re.IGNORECASE,
+    )
+    korean_prefix = re.search(r"(?:안|못|비추천|제외|피하|배제)\s*$", prefix)
+    korean_suffix = re.match(
+        r"\s*(?:을|를|은|는|이|가)?\s*(?:(?:추가|더)?(?:하|되)?지\s*않|"
+        r"아니|안|없|못|제외|피(?:하|한|해)|배제)",
+        suffix,
+    )
+    return any((english_prefix, english_suffix, korean_prefix, korean_suffix))
 
 
 def _parse_timing(

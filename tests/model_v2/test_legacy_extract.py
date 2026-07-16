@@ -141,27 +141,165 @@ class LegacyExtractionFixtureTest(unittest.TestCase):
         )
         self.assertIsNone(prelineup.claims.score_range)
 
-        expected_fields = {
-            "side",
-            "handicap",
-            "full_game_total",
-            "first_five_total",
-            "score_range",
-            "vulnerable_starter",
-            "bullpen",
-            "timing",
+        expected_offsets = {
+            "side": (39, 47, "Side: LG"),
+            "handicap": (49, 66, "Handicap: LG -1.5"),
+            "full_game_total": (68, 88, "Full total: over 8.5"),
+            "first_five_total": (90, 102, "F5: over 4.5"),
+            "score_range": (104, 131, "Score range: LG 5-7, HH 2-4"),
+            "vulnerable_starter": (
+                133,
+                170,
+                "Vulnerable starter: Moon Dong-ju (HH)",
+            ),
+            "bullpen": (172, 198, "Bullpen: HH adds runs late"),
+            "timing": (194, 220, "late; first entry inning 8"),
         }
-        self.assertEqual(set(claims.offsets), expected_fields)
-        for field_name, offset in claims.offsets.items():
+        self.assertEqual(set(claims.offsets), set(expected_offsets))
+        for field_name, expected in expected_offsets.items():
             with self.subTest(field=field_name):
-                self.assertGreater(offset.end, offset.start)
+                offset = claims.offsets[field_name]
                 self.assertEqual(
-                    offset.source_text,
-                    record.source_text[offset.start : offset.end],
+                    (offset.start, offset.end, offset.source_text),
+                    expected,
                 )
+                self.assertGreater(offset.start, 0)
+                self.assertLess(offset.end - offset.start, len(record.source_text))
 
 
 class LegacyExtractionSelectionTest(unittest.TestCase):
+    def test_result_unknown_counterfactual_variants_never_restore_eligibility(self):
+        rows = [
+            _message(
+                "2026-07-09T17:00:00+09:00",
+                "20260709LGHH02026 | phase: confirmed\nSide: LG.",
+            ),
+            _message(
+                "2026-07-09T17:10:00+09:00",
+                "20260709LGHH02026 | phase: final\nAssume the result is unknown. Side: HH.",
+            ),
+            _message(
+                "2026-07-09T17:20:00+09:00",
+                "20260709LGHH02026 | phase: final\nASSUME, THE RESULT IS UNKNOWN! Side: HH.",
+            ),
+            _message(
+                "2026-07-09T17:25:00+09:00",
+                "20260709LGHH02026 | phase: final\nAssume: result, unknown! Side: HH.",
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            _write_rows(path, rows)
+            records = extract_pregame_candidates(path, _schedule())
+
+        selected = next(record for record in records if record.selected)
+        counterfactuals = [
+            record for record in records if "unknown" in record.source_text.lower()
+        ]
+        self.assertEqual(selected.phase, "confirmed")
+        self.assertEqual(len(counterfactuals), 3)
+        for record in counterfactuals:
+            self.assertFalse(record.eligible)
+            self.assertIn("counterfactual_postgame", record.exclusion_reasons)
+
+    def test_game_id_does_not_override_conflicting_explicit_identity_facts(self):
+        rows = [
+            _message(
+                "2026-07-09T17:00:00+09:00",
+                "20260709LGHH02026 | phase: confirmed\nSide: LG.",
+            ),
+            _message(
+                "2026-07-09T17:30:00+09:00",
+                "2026-07-10 KT vs SK | 20260709LGHH02026 | phase: final\nSide: LG.",
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            _write_rows(path, rows)
+            records = extract_pregame_candidates(path, _schedule())
+
+        valid = next(record for record in records if record.phase == "confirmed")
+        conflicting = next(record for record in records if record.phase == "final")
+        self.assertTrue(valid.selected)
+        self.assertTrue(valid.eligible)
+        self.assertFalse(conflicting.selected)
+        self.assertFalse(conflicting.eligible)
+        self.assertIn("conflicting_game_identity", conflicting.exclusion_reasons)
+
+    def test_negated_mentions_are_local_and_do_not_become_positive_claims(self):
+        cases = (
+            (
+                "english",
+                "Avoid LG -1.5. Handicap: HH +1.5. "
+                "Bullpen: HH does not add runs. Timing: late.",
+            ),
+            (
+                "korean",
+                "LG -1.5는 피한다. Handicap: HH +1.5. "
+                "불펜: HH 실점하지 않는다. Timing: late.",
+            ),
+        )
+        for name, claims_text in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "session.jsonl"
+                text = (
+                    "2026-07-09 LG vs HH | phase: final\n"
+                    f"Side: LG. Full total: over 8.5. {claims_text}"
+                )
+                _write_rows(
+                    path,
+                    [_message("2026-07-09T17:00:00+09:00", text)],
+                )
+                record = extract_pregame_candidates(path, _schedule())[0]
+
+            self.assertTrue(record.eligible)
+            self.assertEqual(
+                (record.claims.handicap.team_id, record.claims.handicap.line),
+                ("HH", 1.5),
+            )
+            self.assertIsNone(record.claims.bullpen)
+            self.assertEqual(record.claims.timing.band, "late")
+            self.assertEqual(record.claims.side, "LG")
+            self.assertEqual(record.claims.full_game_total.direction, "over")
+
+    def test_local_negation_guards_cover_english_and_korean_variants(self):
+        cases = (
+            ("handicap_not_recommended", "LG -1.5 is not recommended.", "handicap"),
+            ("handicap_korean", "LG -1.5는 추천하지 않는다.", "handicap"),
+            (
+                "bullpen_not_expected",
+                "Bullpen: HH is not expected to add runs.",
+                "bullpen",
+            ),
+            (
+                "bullpen_korean_more",
+                "불펜: HH 실점을 더하지 않는다.",
+                "bullpen",
+            ),
+            (
+                "bullpen_korean_none",
+                "불펜: HH 추가 실점은 없다.",
+                "bullpen",
+            ),
+        )
+        for name, negated_text, field_name in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "session.jsonl"
+                text = (
+                    "2026-07-09 LG vs HH | phase: final\n"
+                    f"Side: LG. Full total: over 8.5. {negated_text}"
+                )
+                _write_rows(
+                    path,
+                    [_message("2026-07-09T17:00:00+09:00", text)],
+                )
+                record = extract_pregame_candidates(path, _schedule())[0]
+
+            self.assertTrue(record.eligible)
+            self.assertIsNone(getattr(record.claims, field_name))
+            self.assertEqual(record.claims.side, "LG")
+            self.assertEqual(record.claims.full_game_total.direction, "over")
+
     def test_uses_phase_then_latest_timestamp_and_converts_aware_time_to_kst(self):
         rows = [
             _message(
