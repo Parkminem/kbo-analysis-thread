@@ -513,18 +513,52 @@ def minimal_audit_payload():
                 "name": "STARTER_SURVIVAL",
                 "score": 90.0,
                 "weight": 25,
-                "evidence": {"home_outs": 18, "away_outs": 15},
+                "scorable": True,
+                "evidence": {
+                    "scorable": True,
+                    "home_outs": 18,
+                    "away_outs": 15,
+                },
             },
             {
                 "name": "SCORING_ENVIRONMENT",
                 "score": 72.0,
                 "weight": 20,
-                "evidence": {"total_runs": 7},
+                "scorable": True,
+                "evidence": {"scorable": True, "total_runs": 7},
+            },
+            {
+                "name": "SIDE_MARGIN",
+                "score": 100.0,
+                "weight": 15,
+                "scorable": True,
+                "evidence": {"scorable": True, "home_margin": 1},
+            },
+            {
+                "name": "TRAFFIC_CREATION",
+                "score": 100.0,
+                "weight": 15,
+                "scorable": True,
+                "evidence": {"scorable": True, "traffic": 13},
+            },
+            {
+                "name": "RUN_CONVERSION",
+                "score": 100.0,
+                "weight": 15,
+                "scorable": True,
+                "evidence": {"scorable": True, "runs": 7},
+            },
+            {
+                "name": "BULLPEN_TIMING_EFFECT",
+                "score": 100.0,
+                "weight": 10,
+                "scorable": True,
+                "evidence": {"scorable": True, "entry_inning": 6},
             },
         ],
         "script_score": 82.0,
         "script_grade": "A",
-        "primary_cause": "STARTER_SURVIVAL",
+        "primary_cause": "starter",
         "secondary_tags": ["LOW_TRAFFIC", "LATE_HOME_RUN"],
         "market_results": [
             {
@@ -534,8 +568,41 @@ def minimal_audit_payload():
                 "evidence": {"home_margin": 1},
             }
         ],
+        "evidence": {
+            "scorable_component_count": 6,
+            "scorable_original_weight": 100,
+            "minimum_scorable_components": 4,
+            "minimum_original_weight": 70,
+            "sufficient_for_score": True,
+            "primary_source_supported": True,
+            "primary_source_inverted": False,
+            "starter_collapse_inverted": False,
+            "timing_inverted": False,
+            "central_scenario_reversed": False,
+            "side_supported": True,
+            "scoring_environment_supported": True,
+            "score_meets_a_threshold": True,
+            "a_eligible": True,
+            "a_ineligibility_reasons": [],
+        },
         "exclusion_reasons": [],
     }
+
+
+def excluded_audit_payload(*reasons):
+    payload = minimal_audit_payload()
+    payload.update(
+        script_score=0,
+        script_grade="EXCLUDED",
+        primary_cause=None,
+        exclusion_reasons=list(reasons),
+    )
+    payload["evidence"].update(
+        score_meets_a_threshold=False,
+        a_eligible=False,
+        a_ineligibility_reasons=["script_score_below_75"],
+    )
+    return payload
 
 
 def minimal_fitted_payload():
@@ -794,7 +861,10 @@ class ArtifactImmutabilityContractTest(unittest.TestCase):
 
         payload = minimal_audit_payload()
         for component in payload["component_scores"]:
-            component["evidence"] = {"values": list(range(8_100))}
+            component["evidence"] = {
+                "scorable": True,
+                "values": list(range(8_100)),
+            }
         with self.assertRaisesRegex(ValidationError, "combined JSON node budget"):
             AuditArtifact.model_validate(payload)
 
@@ -841,7 +911,7 @@ class ArtifactImmutabilityContractTest(unittest.TestCase):
                 AuditArtifact,
                 minimal_audit_payload(),
                 ("primary_cause",),
-                b"STARTER_SURVIVAL",
+                b"starter",
             ),
         )
         for model, payload, path, value in enum_cases:
@@ -914,6 +984,10 @@ class PregameArtifactTest(unittest.TestCase):
             (
                 "threshold container",
                 {"nested": [{"market_thresholds": {"full_game": 1.5}}]},
+            ),
+            (
+                "explicit selections",
+                {"explicit_selections": [{"kind": "full_total", "value": 8.5}]},
             ),
         )
 
@@ -1157,6 +1231,30 @@ class PostgameArtifactTest(unittest.TestCase):
         walkoff["reliever_lines"][1].update(runs=3, outs=10)
         partial = PostgameArtifact.model_validate(walkoff)
         self.assertEqual(partial.reliever_lines[1].outs, 10)
+
+    def test_reliever_outs_must_fit_outs_remaining_after_entry(self):
+        impossible = minimal_postgame_payload()
+        impossible["starter_lines"][0]["outs"] = 12
+        impossible["reliever_lines"][0].update(entry_inning=9, outs=15)
+        with self.assertRaisesRegex(ValidationError, "outs remaining after entry"):
+            PostgameArtifact.model_validate(impossible)
+
+        walkoff = minimal_postgame_payload()
+        walkoff["inning_scores"][-1].update(home=1, away=2)
+        walkoff["final_score"] = {"home": 5, "away": 4}
+        walkoff["team_lines"][0]["runs"] = 5
+        walkoff["team_lines"][1]["runs"] = 4
+        walkoff["reliever_lines"][0]["runs"] = 2
+        walkoff["starter_lines"][1].update(outs=24, batters_faced=29)
+        walkoff["reliever_lines"][1].update(
+            entry_inning=9,
+            outs=1,
+            runs=3,
+        )
+
+        artifact = PostgameArtifact.model_validate(walkoff)
+
+        self.assertEqual(artifact.reliever_lines[1].outs, 1)
 
     def test_valid_postgame_round_trip_records_reference_revision(self):
         artifact = PostgameArtifact.model_validate(minimal_postgame_payload())
@@ -1505,13 +1603,7 @@ class AuditArtifactTest(unittest.TestCase):
         self.assertEqual(artifact.market_results[0].result, "LOSS")
 
     def test_excluded_audit_requires_reason_codes(self):
-        payload = minimal_audit_payload()
-        payload.update(
-            script_score=0,
-            script_grade="EXCLUDED",
-            primary_cause=None,
-            exclusion_reasons=[],
-        )
+        payload = excluded_audit_payload()
 
         with self.assertRaisesRegex(
             ValidationError, "EXCLUDED audit requires exclusion reasons"
@@ -1521,16 +1613,10 @@ class AuditArtifactTest(unittest.TestCase):
     def test_excluded_audit_requires_zero_score_and_no_primary_cause(self):
         for field, value in (
             ("script_score", 1),
-            ("primary_cause", "STARTER_SURVIVAL"),
+            ("primary_cause", "starter"),
         ):
             with self.subTest(field=field):
-                payload = minimal_audit_payload()
-                payload.update(
-                    script_score=0,
-                    script_grade="EXCLUDED",
-                    primary_cause=None,
-                    exclusion_reasons=["INCOMPLETE_DATA"],
-                )
+                payload = excluded_audit_payload("INCOMPLETE_DATA")
                 payload[field] = value
                 with self.assertRaisesRegex(
                     ValidationError, "EXCLUDED audit requires.*primary cause.*score"
@@ -1540,7 +1626,7 @@ class AuditArtifactTest(unittest.TestCase):
     def test_nonexcluded_audit_requires_cause_and_forbids_exclusions(self):
         for primary_cause, exclusion_reasons in (
             (None, []),
-            ("STARTER_SURVIVAL", ["INCOMPLETE_DATA"]),
+            ("starter", ["INCOMPLETE_DATA"]),
         ):
             with self.subTest(
                 primary_cause=primary_cause, exclusion_reasons=exclusion_reasons
@@ -1553,32 +1639,22 @@ class AuditArtifactTest(unittest.TestCase):
 
     def test_duplicate_component_names_are_rejected(self):
         payload = minimal_audit_payload()
-        payload["component_scores"].append(deepcopy(payload["component_scores"][0]))
+        payload["component_scores"][-1] = deepcopy(payload["component_scores"][0])
 
         with self.assertRaisesRegex(ValidationError, "duplicate component names"):
             AuditArtifact.model_validate(payload)
 
-    def test_nonexcluded_audit_requires_components_for_primary_cause(self):
+    def test_audit_requires_all_six_rubric_components(self):
         cases = (
-            ("empty", "STARTER_SURVIVAL", []),
-            (
-                "missing direct family",
-                "SIDE_MARGIN",
-                minimal_audit_payload()["component_scores"],
-            ),
-            (
-                "mixed needs multiple families",
-                "MIXED",
-                [minimal_audit_payload()["component_scores"][0]],
-            ),
+            ("empty", []),
+            ("missing one", minimal_audit_payload()["component_scores"][:-1]),
         )
-        for name, cause, components in cases:
+        for name, components in cases:
             with self.subTest(name=name):
                 payload = minimal_audit_payload()
-                payload["primary_cause"] = cause
                 payload["component_scores"] = deepcopy(components)
                 with self.assertRaisesRegex(
-                    ValidationError, "component.*primary cause|component scores"
+                    ValidationError, "all six rubric components"
                 ):
                     AuditArtifact.model_validate(payload)
 
@@ -1593,13 +1669,7 @@ class AuditArtifactTest(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "duplicate secondary tags"):
             AuditArtifact.model_validate(payload)
 
-        payload = minimal_audit_payload()
-        payload.update(
-            script_score=0,
-            script_grade="EXCLUDED",
-            primary_cause=None,
-            exclusion_reasons=["INCOMPLETE_DATA", "INCOMPLETE_DATA"],
-        )
+        payload = excluded_audit_payload("INCOMPLETE_DATA", "INCOMPLETE_DATA")
         with self.assertRaisesRegex(ValidationError, "duplicate exclusion reasons"):
             AuditArtifact.model_validate(payload)
 

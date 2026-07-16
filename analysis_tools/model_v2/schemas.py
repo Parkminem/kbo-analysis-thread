@@ -382,6 +382,7 @@ _AMBIGUOUS_MARKET_COMPOUNDS = (
     ),
 )
 _PROTECTED_MARKET_COMPACTS = (
+    "explicitselections",
     "moneyline",
     "openingline",
     "closingline",
@@ -573,13 +574,12 @@ class ComponentName(str, Enum):
 
 
 class PrimaryCause(str, Enum):
-    STARTER_SURVIVAL = "STARTER_SURVIVAL"
-    SCORING_ENVIRONMENT = "SCORING_ENVIRONMENT"
-    SIDE_MARGIN = "SIDE_MARGIN"
-    TRAFFIC_CREATION = "TRAFFIC_CREATION"
-    RUN_CONVERSION = "RUN_CONVERSION"
-    BULLPEN_TIMING_EFFECT = "BULLPEN_TIMING_EFFECT"
-    MIXED = "MIXED"
+    STARTER = "starter"
+    OFFENSE = "offense"
+    BULLPEN_DEFENSE = "bullpen_defense"
+    SEGMENT_TRANSLATION = "segment_translation"
+    DATA_UNCERTAINTY = "data_uncertainty"
+    EXTERNAL_VARIANCE = "external_variance"
 
 
 def _enum_parser(enum_type: type[Enum]):
@@ -656,6 +656,22 @@ class MarketThresholds(StrictArtifactModel):
     source_hash: Sha256 | None = None
 
 
+class MarketSelection(StrictArtifactModel):
+    kind: Literal["winner", "full_total", "first_five_total", "handicap"]
+    value: float
+    direction: Literal["over", "under"] | None = None
+    team_id: StableId | None = None
+
+    @model_validator(mode="after")
+    def validate_selection_shape(self):
+        if self.kind in ("full_total", "first_five_total"):
+            if self.direction is None or self.team_id is not None:
+                raise ValueError("total selection requires direction and no team ID")
+        elif self.team_id is None or self.direction is not None:
+            raise ValueError("side selection requires team ID and no direction")
+        return self
+
+
 class PredictionInterval(StrictArtifactModel):
     lower: float
     median: float
@@ -707,6 +723,11 @@ class PregameArtifact(StrictArtifactModel):
     bullpen: FrozenJsonObject
     park_weather: FrozenJsonObject
     market_thresholds: MarketThresholds | None = None
+    market_selections: Annotated[
+        tuple[MarketSelection, ...],
+        BeforeValidator(_require_ordered_collection),
+        Field(strict=False, max_length=MAX_MARKET_RESULTS),
+    ] = ()
     source_snapshots: Annotated[
         tuple[SourceSnapshot, ...],
         BeforeValidator(_require_ordered_collection),
@@ -754,6 +775,12 @@ class PregameArtifact(StrictArtifactModel):
                 "market prices found in baseball features: "
                 f"{sorted(extended_forbidden)}"
             )
+        team_ids = {self.home_team.team_id, self.away_team.team_id, "HOME", "AWAY"}
+        if any(
+            selection.team_id is not None and selection.team_id not in team_ids
+            for selection in self.market_selections
+        ):
+            raise ValueError("market selection team ID must identify a game team")
         _validate_combined_json_budget(
             "PregameArtifact",
             (
@@ -1125,6 +1152,13 @@ class PostgameArtifact(StrictArtifactModel):
                 raise ValueError(
                     "pitcher outs must match represented defensive outs"
                 )
+        for reliever in self.reliever_lines:
+            outs_before_entry = (reliever.entry_inning - 1) * 3
+            outs_remaining = pitcher_outs[reliever.team_id] - outs_before_entry
+            if reliever.outs > max(outs_remaining, 0):
+                raise ValueError(
+                    "reliever outs cannot exceed outs remaining after entry"
+                )
 
         charged_runs = {team_id: 0 for team_id in defensive_innings}
         for pitcher in (*self.starter_lines, *self.reliever_lines):
@@ -1167,9 +1201,22 @@ class PostgameArtifact(StrictArtifactModel):
 
 class ComponentScore(StrictArtifactModel):
     name: ComponentNameValue
-    score: float = Field(ge=0, le=100)
+    score: float | None = Field(default=None, ge=0, le=100)
     weight: int = Field(ge=0, le=100)
+    scorable: bool
     evidence: FrozenJsonObject
+
+    @model_validator(mode="after")
+    def validate_scorable_evidence(self):
+        if self.scorable != (self.score is not None):
+            raise ValueError("component scorable state must match score presence")
+        if self.evidence.get("scorable") is not self.scorable:
+            raise ValueError("component evidence must record its scorable state")
+        if not self.scorable:
+            reason = self.evidence.get("reason")
+            if type(reason) is not str or not reason.strip():
+                raise ValueError("unscorable component evidence requires a reason")
+        return self
 
 
 class MarketResult(StrictArtifactModel):
@@ -1179,14 +1226,55 @@ class MarketResult(StrictArtifactModel):
     evidence: FrozenJsonObject
 
 
-_PRIMARY_CAUSE_COMPONENT = {
-    PrimaryCause.STARTER_SURVIVAL: ComponentName.STARTER_SURVIVAL,
-    PrimaryCause.SCORING_ENVIRONMENT: ComponentName.SCORING_ENVIRONMENT,
-    PrimaryCause.SIDE_MARGIN: ComponentName.SIDE_MARGIN,
-    PrimaryCause.TRAFFIC_CREATION: ComponentName.TRAFFIC_CREATION,
-    PrimaryCause.RUN_CONVERSION: ComponentName.RUN_CONVERSION,
-    PrimaryCause.BULLPEN_TIMING_EFFECT: ComponentName.BULLPEN_TIMING_EFFECT,
-}
+class AuditEvidence(StrictArtifactModel):
+    scorable_component_count: int = Field(ge=0, le=MAX_COMPONENT_SCORES)
+    scorable_original_weight: int = Field(ge=0, le=100)
+    minimum_scorable_components: Literal[4]
+    minimum_original_weight: Literal[70]
+    sufficient_for_score: bool
+    primary_source_supported: bool
+    primary_source_inverted: bool
+    starter_collapse_inverted: bool
+    timing_inverted: bool
+    central_scenario_reversed: bool
+    side_supported: bool
+    scoring_environment_supported: bool
+    score_meets_a_threshold: bool
+    a_eligible: bool
+    a_ineligibility_reasons: Annotated[
+        tuple[StableId, ...],
+        BeforeValidator(_require_ordered_collection),
+        Field(strict=False, max_length=MAX_EXCLUSION_REASONS),
+    ]
+
+    @model_validator(mode="after")
+    def validate_evidence_gate(self):
+        expected_sufficient = (
+            self.scorable_component_count >= self.minimum_scorable_components
+            and self.scorable_original_weight >= self.minimum_original_weight
+        )
+        if self.sufficient_for_score != expected_sufficient:
+            raise ValueError("audit evidence sufficiency does not match its counts")
+        expected_a_eligible = (
+            self.sufficient_for_score
+            and self.score_meets_a_threshold
+            and self.primary_source_supported
+            and not self.primary_source_inverted
+            and not self.starter_collapse_inverted
+            and not self.timing_inverted
+            and not self.central_scenario_reversed
+        )
+        if self.a_eligible != expected_a_eligible:
+            raise ValueError("audit A eligibility does not match its evidence")
+        if self.a_eligible == bool(self.a_ineligibility_reasons):
+            raise ValueError(
+                "A eligibility requires no reasons and ineligibility requires reasons"
+            )
+        if len(self.a_ineligibility_reasons) != len(
+            set(self.a_ineligibility_reasons)
+        ):
+            raise ValueError("duplicate A ineligibility reasons are not allowed")
+        return self
 
 
 class AuditArtifact(StrictArtifactModel):
@@ -1213,6 +1301,7 @@ class AuditArtifact(StrictArtifactModel):
         BeforeValidator(_require_ordered_collection),
         Field(strict=False, max_length=MAX_MARKET_RESULTS),
     ]
+    evidence: AuditEvidence
     exclusion_reasons: Annotated[
         tuple[StableId, ...],
         BeforeValidator(_require_ordered_collection),
@@ -1224,6 +1313,8 @@ class AuditArtifact(StrictArtifactModel):
         component_names = [component.name for component in self.component_scores]
         if len(component_names) != len(set(component_names)):
             raise ValueError("duplicate component names are not allowed")
+        if set(component_names) != set(ComponentName):
+            raise ValueError("audit artifact requires all six rubric components")
         market_ids = [result.market_id for result in self.market_results]
         if len(market_ids) != len(set(market_ids)):
             raise ValueError("duplicate market IDs are not allowed")
@@ -1238,6 +1329,17 @@ class AuditArtifact(StrictArtifactModel):
                 *(result.evidence for result in self.market_results),
             ),
         )
+        scorable = [component for component in self.component_scores if component.scorable]
+        if self.evidence.scorable_component_count != len(scorable):
+            raise ValueError("audit evidence component count does not match scores")
+        if self.evidence.scorable_original_weight != sum(
+            component.weight for component in scorable
+        ):
+            raise ValueError("audit evidence weight does not match component scores")
+        if self.evidence.score_meets_a_threshold != (self.script_score >= 75):
+            raise ValueError("audit evidence score threshold does not match script score")
+        if (self.script_grade == ScriptGrade.A) != self.evidence.a_eligible:
+            raise ValueError("script grade A must match audit evidence eligibility")
         if self.script_grade == ScriptGrade.EXCLUDED:
             if not self.exclusion_reasons:
                 raise ValueError("EXCLUDED audit requires exclusion reasons")
@@ -1251,18 +1353,6 @@ class AuditArtifact(StrictArtifactModel):
         if self.primary_cause is None or self.exclusion_reasons:
             raise ValueError(
                 "non-excluded audit requires a primary cause and no exclusion reasons"
-            )
-        if not self.component_scores:
-            raise ValueError("non-excluded audit requires component scores")
-        if self.primary_cause == PrimaryCause.MIXED:
-            if len(component_names) < 2:
-                raise ValueError(
-                    "component families for MIXED primary cause require multiple "
-                    "entries"
-                )
-        elif _PRIMARY_CAUSE_COMPONENT[self.primary_cause] not in component_names:
-            raise ValueError(
-                "component family corresponding to primary cause is required"
             )
         return self
 
@@ -1319,6 +1409,7 @@ class FittedArtifact(StrictArtifactModel):
 
 __all__ = [
     "AuditArtifact",
+    "AuditEvidence",
     "ComponentName",
     "ComponentScore",
     "DataQualityFlag",
@@ -1326,6 +1417,7 @@ __all__ = [
     "FittedArtifact",
     "InningScore",
     "MarketResult",
+    "MarketSelection",
     "MarketThresholds",
     "OfficialStatus",
     "Phase",

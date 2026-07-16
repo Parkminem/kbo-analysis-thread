@@ -315,7 +315,7 @@ def build_component_results(
     weights = _component_weights(config)
     if postgame.official_status != OfficialStatus.FINAL:
         return {
-            name: ComponentResult(None, weight, {"scorable": False})
+            name: _unscorable(weight, "non_final_game")
             for name, weight in weights.items()
         }
 
@@ -370,6 +370,18 @@ def grade_game(
 
     if postgame.official_status != OfficialStatus.FINAL:
         reasons = tuple(postgame.exclusion_reasons) or ("non_final",)
+        evidence = _audit_evidence(
+            components,
+            score=0.0,
+            primary_source_supported=False,
+            primary_source_inverted=False,
+            starter_collapse_inverted=False,
+            timing_inverted=False,
+            central_scenario_reversed=False,
+            side_supported=False,
+            scoring_environment_supported=False,
+            additional_ineligibility_reasons=reasons,
+        )
         return AuditArtifact.model_validate(
             {
                 "schema_version": "2.0",
@@ -381,6 +393,7 @@ def grade_game(
                 "primary_cause": None,
                 "secondary_tags": [],
                 "market_results": market_results,
+                "evidence": evidence,
                 "exclusion_reasons": reasons,
             }
         )
@@ -394,13 +407,18 @@ def grade_game(
     scoring_supported = _component_supported(
         components[ComponentName.SCORING_ENVIRONMENT]
     )
+    central_reversal = _central_scenario_reversed(
+        claims,
+        starter_inversion=starter_inversion,
+        primary_inversion=primary_inversion,
+    )
     final = finalize_grade(
         components,
         primary_source_supported=primary_supported,
         primary_source_inverted=primary_inversion,
         starter_collapse_inverted=starter_inversion,
         timing_inverted=timing_inversion,
-        central_scenario_reversed=primary_inversion or starter_inversion,
+        central_scenario_reversed=central_reversal,
         side_supported=side_supported,
         scoring_supported=scoring_supported,
     )
@@ -413,6 +431,18 @@ def grade_game(
         tags.append("primary_source_inversion")
     if timing_inversion:
         tags.append("timing_inversion")
+    tags = list(dict.fromkeys(tags))
+    evidence = _audit_evidence(
+        components,
+        score=final.score,
+        primary_source_supported=primary_supported,
+        primary_source_inverted=primary_inversion,
+        starter_collapse_inverted=starter_inversion,
+        timing_inverted=timing_inversion,
+        central_scenario_reversed=central_reversal,
+        side_supported=side_supported,
+        scoring_environment_supported=scoring_supported,
+    )
 
     excluded = final.grade == ScriptGrade.EXCLUDED
     return AuditArtifact.model_validate(
@@ -431,10 +461,13 @@ def grade_game(
                     claims,
                     starter_inversion=starter_inversion,
                     primary_inversion=primary_inversion,
+                    timing_inversion=timing_inversion,
+                    tags=tags,
                 )
             ),
-            "secondary_tags": tuple(dict.fromkeys(tags)),
+            "secondary_tags": tags,
             "market_results": market_results,
+            "evidence": evidence,
             "exclusion_reasons": (
                 (final.exclusion_reason,) if final.exclusion_reason else ()
             ),
@@ -861,30 +894,32 @@ def _score_bullpen(claim, pregame, postgame, reference, weights) -> ComponentRes
 
 
 def _market_results(pregame, postgame) -> tuple[dict[str, Any], ...]:
-    if postgame.official_status != OfficialStatus.FINAL:
+    if (
+        postgame.official_status != OfficialStatus.FINAL
+        or pregame.market_thresholds is None
+    ):
         return ()
-    raw = pregame.features.get("explicit_selections", ())
-    if not isinstance(raw, (tuple, list)):
-        return ()
+    thresholds = pregame.market_thresholds
     home_id, away_id = pregame.home_team.team_id, pregame.away_team.team_id
     final_home, final_away = postgame.final_score.home, postgame.final_score.away
     first_home, first_away = postgame.first_five_score.home, postgame.first_five_score.away
     results = []
-    for index, selection in enumerate(raw):
-        if not isinstance(selection, Mapping):
+    for index, selection in enumerate(pregame.market_selections):
+        kind = selection.kind
+        value = _finite(selection.value, "selection value")
+        direction = selection.direction
+        team_id = _normalize_team_id(selection.team_id, home_id, away_id)
+        available_threshold = _available_market_threshold(kind, thresholds)
+        if available_threshold is None or not _selection_matches_threshold(
+            kind, value, available_threshold
+        ):
             continue
-        kind = selection.get("kind")
-        value = _finite(selection.get("value", 0.0), "selection value")
-        direction = selection.get("direction")
-        team_id = _normalize_team_id(selection.get("team_id"), home_id, away_id)
         result = None
-        evidence: dict[str, Any] = {"kind": kind}
-        if kind == "winner" and team_id is not None:
-            actual = _observed_winner(final_home, final_away, home_id, away_id)
-            result = "PUSH" if actual == "tie" else "WIN" if actual == team_id else "LOSS"
-            market_id = f"winner-{team_id}"
-            evidence.update({"selected_team_id": team_id, "actual_winner": actual})
-        elif kind in ("full_total", "first_five_total") and direction in ("over", "under"):
+        evidence: dict[str, Any] = {
+            "kind": kind,
+            "available_threshold": available_threshold,
+        }
+        if kind in ("full_total", "first_five_total"):
             total = final_home + final_away if kind == "full_total" else first_home + first_away
             result = _total_result(total, value, direction)
             market_id = f"{kind.replace('_', '-')}-{direction}"
@@ -907,6 +942,26 @@ def _market_results(pregame, postgame) -> tuple[dict[str, Any], ...]:
             }
         )
     return tuple(results)
+
+
+def _available_market_threshold(kind, thresholds) -> float | None:
+    field_name = {
+        "full_total": "full_game_total",
+        "first_five_total": "first_five_total",
+        "handicap": "full_game_handicap",
+    }.get(kind)
+    if field_name is None:
+        return None
+    value = getattr(thresholds, field_name)
+    return None if value is None else _finite(value, f"{field_name} threshold")
+
+
+def _selection_matches_threshold(kind, selection, available) -> bool:
+    if kind == "handicap":
+        return math.isclose(abs(selection), 1.5) and math.isclose(
+            abs(selection), abs(available)
+        )
+    return math.isclose(selection, available)
 
 
 def _sequencing_tags(claims, components, pregame, postgame, reference) -> tuple[str, ...]:
@@ -1052,34 +1107,148 @@ def _starter_inversion_from_claims(claims, pregame, postgame) -> bool:
     )
 
 
-def _primary_cause(components, claims, *, starter_inversion, primary_inversion):
+def _central_scenario_reversed(
+    claims,
+    *,
+    starter_inversion: bool,
+    primary_inversion: bool,
+) -> bool:
     if starter_inversion:
-        return PrimaryCause.STARTER_SURVIVAL
+        return True
+    source = claims.get("primary_scoring_source")
+    return (
+        primary_inversion
+        and isinstance(source, Mapping)
+        and source.get("segment") in ("starter", "offense")
+    )
+
+
+def _primary_cause(
+    components,
+    claims,
+    *,
+    starter_inversion,
+    primary_inversion,
+    timing_inversion,
+    tags,
+):
+    if starter_inversion:
+        return PrimaryCause.STARTER
     if primary_inversion:
         source = claims.get("primary_scoring_source", {})
         segment = source.get("segment") if isinstance(source, Mapping) else None
         if segment == "bullpen":
-            return PrimaryCause.BULLPEN_TIMING_EFFECT
+            return PrimaryCause.BULLPEN_DEFENSE
         if segment == "starter":
-            return PrimaryCause.STARTER_SURVIVAL
-        return PrimaryCause.RUN_CONVERSION
-    scorable = {name: item for name, item in components.items() if item.value is not None}
-    minimum = min(item.value for item in scorable.values())
-    worst = [name for name, item in scorable.items() if item.value == minimum]
-    return PrimaryCause(worst[0].value) if len(worst) == 1 else PrimaryCause.MIXED
+            return PrimaryCause.STARTER
+        if segment == "offense":
+            return PrimaryCause.OFFENSE
+        return PrimaryCause.DATA_UNCERTAINTY
+    if timing_inversion:
+        return PrimaryCause.SEGMENT_TRANSLATION
+    if any(item.value is None for item in components.values()):
+        return PrimaryCause.DATA_UNCERTAINTY
+    if "sequencing_conversion_loss" in tags or "external_variance" in tags:
+        return PrimaryCause.EXTERNAL_VARIANCE
+
+    grouped_losses = {
+        PrimaryCause.STARTER: _component_loss(
+            components, (ComponentName.STARTER_SURVIVAL,)
+        ),
+        PrimaryCause.OFFENSE: _component_loss(
+            components,
+            (ComponentName.TRAFFIC_CREATION, ComponentName.RUN_CONVERSION),
+        ),
+        PrimaryCause.BULLPEN_DEFENSE: _component_loss(
+            components, (ComponentName.BULLPEN_TIMING_EFFECT,)
+        ),
+        PrimaryCause.SEGMENT_TRANSLATION: _component_loss(
+            components,
+            (ComponentName.SCORING_ENVIRONMENT, ComponentName.SIDE_MARGIN),
+        ),
+    }
+    largest_loss = max(grouped_losses.values())
+    if largest_loss == 0:
+        return PrimaryCause.EXTERNAL_VARIANCE
+    return next(
+        cause for cause, loss in grouped_losses.items() if loss == largest_loss
+    )
+
+
+def _component_loss(components, names) -> float:
+    return sum(
+        components[name].weight * (1.0 - components[name].value)
+        for name in names
+    )
 
 
 def _artifact_components(components):
     return tuple(
         {
             "name": name,
-            "score": round(item.value * 100, 2),
+            "score": None if item.value is None else round(item.value * 100, 2),
             "weight": item.weight,
+            "scorable": item.value is not None,
             "evidence": _plain(item.evidence),
         }
         for name, item in components.items()
-        if item.value is not None
     )
+
+
+def _audit_evidence(
+    components,
+    *,
+    score,
+    primary_source_supported,
+    primary_source_inverted,
+    starter_collapse_inverted,
+    timing_inverted,
+    central_scenario_reversed,
+    side_supported,
+    scoring_environment_supported,
+    additional_ineligibility_reasons=(),
+):
+    scorable = [item for item in components.values() if item.value is not None]
+    scorable_weight = sum(item.weight for item in scorable)
+    sufficient = (
+        len(scorable) >= MINIMUM_SCORABLE_COMPONENTS
+        and scorable_weight >= MINIMUM_ORIGINAL_WEIGHT
+    )
+    reasons = list(additional_ineligibility_reasons)
+    if not sufficient:
+        reasons.append("insufficient_component_evidence")
+    if score < 75:
+        reasons.append("script_score_below_75")
+    if not primary_source_supported:
+        reasons.append("primary_scoring_source_unscorable")
+    if primary_source_inverted:
+        reasons.append("primary_source_inversion")
+    if starter_collapse_inverted:
+        reasons.append("starter_collapse_inversion")
+    if timing_inverted:
+        reasons.append("timing_inversion")
+    if central_scenario_reversed and not (
+        primary_source_inverted or starter_collapse_inverted
+    ):
+        reasons.append("central_scenario_reversed")
+    reasons = list(dict.fromkeys(reasons))
+    return {
+        "scorable_component_count": len(scorable),
+        "scorable_original_weight": scorable_weight,
+        "minimum_scorable_components": MINIMUM_SCORABLE_COMPONENTS,
+        "minimum_original_weight": MINIMUM_ORIGINAL_WEIGHT,
+        "sufficient_for_score": sufficient,
+        "primary_source_supported": primary_source_supported,
+        "primary_source_inverted": primary_source_inverted,
+        "starter_collapse_inverted": starter_collapse_inverted,
+        "timing_inverted": timing_inverted,
+        "central_scenario_reversed": central_scenario_reversed,
+        "side_supported": side_supported,
+        "scoring_environment_supported": scoring_environment_supported,
+        "score_meets_a_threshold": score >= 75,
+        "a_eligible": not reasons,
+        "a_ineligibility_reasons": reasons,
+    }
 
 
 def _with_v2_structured_defaults(pregame, claims):

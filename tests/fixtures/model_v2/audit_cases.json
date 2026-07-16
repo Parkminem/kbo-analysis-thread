@@ -90,7 +90,7 @@
       "primary_scoring_source": {"team_id": "HOME", "segment": "offense"}
     },
     "selections": [
-      {"kind": "winner", "team_id": "HOME", "value": 0.0}
+      {"kind": "handicap", "team_id": "HOME", "value": 1.5}
     ],
     "actual": {
       "home_runs_by_inning": [1, 1, 0, 0, 0, 1, 0, 2, null],
