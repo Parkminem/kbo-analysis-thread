@@ -1,0 +1,1196 @@
+"""Deterministic game-script grading for immutable KBO V2 artifacts."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+import math
+from statistics import median
+from typing import Any
+
+from analysis_tools.model_v2.reference_stats import (
+    ReferenceStatistics,
+    TertileCutpoints,
+)
+from analysis_tools.model_v2.schemas import (
+    AuditArtifact,
+    ComponentName,
+    OfficialStatus,
+    PostgameArtifact,
+    PregameArtifact,
+    PrimaryCause,
+    ScriptGrade,
+    Segment,
+)
+from analysis_tools.model_v2.sources import canonical_json_hash
+
+
+MINIMUM_SCORABLE_COMPONENTS = 4
+MINIMUM_ORIGINAL_WEIGHT = 70
+
+DEFAULT_COMPONENT_WEIGHTS = {
+    ComponentName.STARTER_SURVIVAL: 25,
+    ComponentName.SCORING_ENVIRONMENT: 20,
+    ComponentName.SIDE_MARGIN: 15,
+    ComponentName.TRAFFIC_CREATION: 15,
+    ComponentName.RUN_CONVERSION: 15,
+    ComponentName.BULLPEN_TIMING_EFFECT: 10,
+}
+
+_CONFIG_WEIGHT_NAMES = {
+    ComponentName.STARTER_SURVIVAL: "starter_survival",
+    ComponentName.SCORING_ENVIRONMENT: "scoring_environment",
+    ComponentName.SIDE_MARGIN: "side_margin",
+    ComponentName.TRAFFIC_CREATION: "traffic_creation",
+    ComponentName.RUN_CONVERSION: "run_conversion",
+    ComponentName.BULLPEN_TIMING_EFFECT: "bullpen_timing_effect",
+}
+
+
+class InsufficientEvidence(ValueError):
+    """The script score cannot be renormalized from the available claims."""
+
+
+@dataclass(frozen=True)
+class ComponentResult:
+    """One rubric component before aggregate renormalization."""
+
+    value: float | None
+    weight: int
+    evidence: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.value is not None and self.value not in (0.0, 0.5, 1.0):
+            raise ValueError("component value must be 0, 0.5, 1, or unscorable")
+        if type(self.weight) is not int or not 0 <= self.weight <= 100:
+            raise ValueError("component weight must be an integer from 0 through 100")
+        if not isinstance(self.evidence, Mapping):
+            raise ValueError("component evidence must be a mapping")
+
+
+@dataclass(frozen=True)
+class FinalGrade:
+    score: float
+    grade: ScriptGrade
+    exclusion_reason: str | None = None
+
+
+def weighted_script_score(components: Mapping[Any, ComponentResult]) -> float:
+    """Return the 0-100 score after evidence-qualified renormalization."""
+
+    if not isinstance(components, Mapping):
+        raise TypeError("components must be a mapping")
+    if any(type(item) is not ComponentResult for item in components.values()):
+        raise TypeError("components must contain ComponentResult values")
+    scorable = [item for item in components.values() if item.value is not None]
+    original_weight = sum(item.weight for item in scorable)
+    if (
+        len(scorable) < MINIMUM_SCORABLE_COMPONENTS
+        or original_weight < MINIMUM_ORIGINAL_WEIGHT
+    ):
+        raise InsufficientEvidence(
+            "at least four components and 70 original weight are required"
+        )
+    earned = sum(item.weight * item.value for item in scorable)
+    return round(100.0 * earned / original_weight, 2)
+
+
+def assign_grade(
+    score: float,
+    *,
+    primary_inversion: bool,
+    timing_inversion: bool,
+    starter_inversion: bool,
+    central_scenario_reversed: bool,
+    side_supported: bool,
+    scoring_supported: bool,
+) -> ScriptGrade:
+    """Apply the exact grade and inversion boundaries from the approved rubric."""
+
+    score = _finite(score, "score")
+    if not 0 <= score <= 100:
+        raise ValueError("score must be from 0 through 100")
+    if central_scenario_reversed and not side_supported and not scoring_supported:
+        return ScriptGrade.C
+    if score < 45:
+        return ScriptGrade.C
+    if score >= 75 and not (
+        primary_inversion or timing_inversion or starter_inversion
+    ):
+        return ScriptGrade.A
+    return ScriptGrade.B
+
+
+def finalize_grade(
+    components: Mapping[Any, ComponentResult],
+    *,
+    primary_source_inverted: bool,
+    starter_collapse_inverted: bool,
+    timing_inverted: bool = False,
+    central_scenario_reversed: bool = False,
+    side_supported: bool = True,
+    scoring_supported: bool = True,
+) -> FinalGrade:
+    """Aggregate components and return an exclusion instead of a partial score."""
+
+    try:
+        score = weighted_script_score(components)
+    except InsufficientEvidence:
+        return FinalGrade(0.0, ScriptGrade.EXCLUDED, "insufficient_evidence")
+    return FinalGrade(
+        score,
+        assign_grade(
+            score,
+            primary_inversion=primary_source_inverted,
+            timing_inversion=timing_inverted,
+            starter_inversion=starter_collapse_inverted,
+            central_scenario_reversed=central_scenario_reversed,
+            side_supported=side_supported,
+            scoring_supported=scoring_supported,
+        ),
+    )
+
+
+def classify_tertile(value: float, cutpoints: TertileCutpoints) -> str:
+    """Classify a value with frozen training-only lower/upper tertiles."""
+
+    value = _finite(value, "tertile value")
+    lower, upper = _cutpoint_values(cutpoints)
+    if value < lower:
+        return "low"
+    if value < upper:
+        return "neutral"
+    return "high"
+
+
+def interval_contains(actual: float, interval: Any) -> bool:
+    """Return whether an integer outcome is inside inclusive interval endpoints."""
+
+    actual = _finite(actual, "actual interval value")
+    lower, upper = _interval_endpoints(interval)
+    return lower <= actual <= upper
+
+
+def margin_class(simulated_margins: Sequence[float]) -> str:
+    """Classify a prediction from the median absolute simulated margin."""
+
+    if not isinstance(simulated_margins, Sequence) or isinstance(
+        simulated_margins, (str, bytes)
+    ):
+        raise TypeError("simulated margins must be a sequence")
+    if not simulated_margins:
+        raise ValueError("simulated margins cannot be empty")
+    values = [abs(_finite(value, "simulated margin")) for value in simulated_margins]
+    return "separation" if median(values) >= 3 else "close"
+
+
+def observed_margin_class(home_runs: int, away_runs: int) -> str:
+    """Classify an observed tie or 1-2 run game as close, otherwise separation."""
+
+    home = _nonnegative_number(home_runs, "home runs")
+    away = _nonnegative_number(away_runs, "away runs")
+    return "separation" if abs(home - away) >= 3 else "close"
+
+
+def baseruns_supports_class(
+    base_runs: float,
+    traffic: float,
+    predicted_class: str,
+    cutpoints: TertileCutpoints,
+) -> bool:
+    """Check BaseRuns conversion without replacing scoreboard conversion."""
+
+    conversion = _nonnegative_number(base_runs, "BaseRuns") / max(
+        _nonnegative_number(traffic, "traffic"), 1.0
+    )
+    return classify_tertile(conversion, cutpoints) == predicted_class
+
+
+def bullpen_entry_matches(
+    predicted_inning: int | None, observed_inning: int | None
+) -> bool:
+    """Match complete games exactly and entry innings within one inning."""
+
+    if predicted_inning is None or observed_inning is None:
+        return predicted_inning is None and observed_inning is None
+    if type(predicted_inning) is not int or type(observed_inning) is not int:
+        raise TypeError("bullpen entry innings must be integers or None")
+    if predicted_inning < 1 or observed_inning < 1:
+        raise ValueError("bullpen entry innings must be positive")
+    return abs(predicted_inning - observed_inning) <= 1
+
+
+def bullpen_effect_class(
+    runs: float,
+    innings: float,
+    *,
+    relief_runs_per_inning: float,
+) -> str:
+    """Classify relief performance against the frozen league neutral rate."""
+
+    runs = _nonnegative_number(runs, "relief runs")
+    innings = _nonnegative_number(innings, "relief innings")
+    baseline = _nonnegative_number(
+        relief_runs_per_inning, "relief runs per inning"
+    ) * innings
+    deviation = runs - baseline
+    if deviation <= -0.5:
+        return "suppresses"
+    if deviation >= 0.5:
+        return "adds"
+    return "neutral"
+
+
+def decisive_bullpen_effect(
+    team_relief: Mapping[str, tuple[float, float]],
+    *,
+    relief_runs_per_inning: float,
+) -> tuple[str, str]:
+    """Return the decisive team/effect when absolute deviations differ by 0.50."""
+
+    if not isinstance(team_relief, Mapping) or len(team_relief) != 2:
+        raise ValueError("decisive bullpen effect requires exactly two teams")
+    baseline_rate = _nonnegative_number(
+        relief_runs_per_inning, "relief runs per inning"
+    )
+    deviations: dict[str, float] = {}
+    effects: dict[str, str] = {}
+    for team_id, values in team_relief.items():
+        if type(team_id) is not str or not team_id:
+            raise ValueError("bullpen team IDs must be nonempty strings")
+        if not isinstance(values, (tuple, list)) or len(values) != 2:
+            raise ValueError("team relief values must contain runs and innings")
+        runs = _nonnegative_number(values[0], "relief runs")
+        innings = _nonnegative_number(values[1], "relief innings")
+        deviations[team_id] = runs - baseline_rate * innings
+        effects[team_id] = bullpen_effect_class(
+            runs, innings, relief_runs_per_inning=baseline_rate
+        )
+    ordered = sorted(deviations, key=lambda team: (-abs(deviations[team]), team))
+    if abs(deviations[ordered[0]]) - abs(deviations[ordered[1]]) < 0.5:
+        return ("balanced", "neutral")
+    decisive = ordered[0]
+    return decisive, effects[decisive]
+
+
+def starter_collapse_inverted(
+    predicted_vulnerable_team_id: str | None,
+    starter_lines: Mapping[str, Any],
+    *,
+    home_team_id: str,
+    away_team_id: str,
+) -> bool:
+    """Apply the exact starter-collapse inversion definition."""
+
+    vulnerable = _normalize_team_id(
+        predicted_vulnerable_team_id, home_team_id, away_team_id
+    )
+    if vulnerable is None:
+        return False
+    opponent = away_team_id if vulnerable == home_team_id else home_team_id
+    if vulnerable not in starter_lines or opponent not in starter_lines:
+        return False
+    predicted_line = starter_lines[vulnerable]
+    opposing_line = starter_lines[opponent]
+    return (
+        predicted_line.outs >= 15
+        and predicted_line.runs <= 2
+        and (opposing_line.outs < 15 or opposing_line.runs >= 4)
+    )
+
+
+def build_component_results(
+    pregame: PregameArtifact,
+    postgame: PostgameArtifact,
+    reference_stats: ReferenceStatistics,
+    config: Any | None = None,
+) -> dict[ComponentName, ComponentResult]:
+    """Build all six components from explicit predictions and postgame facts."""
+
+    pregame, postgame = _coerce_artifacts(pregame, postgame)
+    _validate_game_pair(pregame, postgame, reference_stats)
+    weights = _component_weights(config)
+    if postgame.official_status != OfficialStatus.FINAL:
+        return {
+            name: ComponentResult(None, weight, {"scorable": False})
+            for name, weight in weights.items()
+        }
+
+    claims = _audit_claims(pregame)
+    if "legacy" not in pregame.model_version.casefold():
+        claims = _with_v2_structured_defaults(pregame, claims)
+
+    return {
+        ComponentName.STARTER_SURVIVAL: _score_starter(
+            claims.get("starter_survival"), pregame, postgame, weights
+        ),
+        ComponentName.SCORING_ENVIRONMENT: _score_scoring_environment(
+            claims.get("scoring_environment"), postgame, weights
+        ),
+        ComponentName.SIDE_MARGIN: _score_side_margin(
+            claims.get("side_margin"), pregame, postgame, weights
+        ),
+        ComponentName.TRAFFIC_CREATION: _score_traffic(
+            claims.get("traffic_creation"), pregame, postgame, reference_stats, weights
+        ),
+        ComponentName.RUN_CONVERSION: _score_conversion(
+            claims.get("run_conversion"), pregame, postgame, reference_stats, weights
+        ),
+        ComponentName.BULLPEN_TIMING_EFFECT: _score_bullpen(
+            claims.get("bullpen_timing_effect"),
+            pregame,
+            postgame,
+            reference_stats,
+            weights,
+        ),
+    }
+
+
+def grade_game(
+    pregame: PregameArtifact,
+    postgame: PostgameArtifact,
+    reference_stats: ReferenceStatistics,
+    config: Any,
+) -> AuditArtifact:
+    """Grade one immutable pregame/postgame pair into an AuditArtifact."""
+
+    pregame, postgame = _coerce_artifacts(pregame, postgame)
+    _validate_game_pair(pregame, postgame, reference_stats)
+    components = build_component_results(pregame, postgame, reference_stats, config)
+    component_scores = _artifact_components(components)
+    market_results = _market_results(pregame, postgame)
+    revisions = {
+        "pregame_revision": canonical_json_hash(pregame.model_dump(mode="json")),
+        "postgame_revision": canonical_json_hash(postgame.model_dump(mode="json")),
+        "reference_stats_revision": reference_stats.content_hash,
+    }
+
+    if postgame.official_status != OfficialStatus.FINAL:
+        reasons = tuple(postgame.exclusion_reasons) or ("non_final",)
+        return AuditArtifact.model_validate(
+            {
+                "schema_version": "2.0",
+                "game_id": pregame.game_id,
+                **revisions,
+                "component_scores": component_scores,
+                "script_score": 0.0,
+                "script_grade": ScriptGrade.EXCLUDED,
+                "primary_cause": None,
+                "secondary_tags": [],
+                "market_results": market_results,
+                "exclusion_reasons": reasons,
+            }
+        )
+
+    claims = _audit_claims(pregame)
+    starter_inversion = _starter_inversion_from_claims(claims, pregame, postgame)
+    primary_inversion = _primary_source_inversion(claims, pregame, postgame)
+    timing_inversion = _timing_inversion(claims, pregame, postgame)
+    side_supported = _component_supported(components[ComponentName.SIDE_MARGIN])
+    scoring_supported = _component_supported(
+        components[ComponentName.SCORING_ENVIRONMENT]
+    )
+    final = finalize_grade(
+        components,
+        primary_source_inverted=primary_inversion,
+        starter_collapse_inverted=starter_inversion,
+        timing_inverted=timing_inversion,
+        central_scenario_reversed=primary_inversion or starter_inversion,
+        side_supported=side_supported,
+        scoring_supported=scoring_supported,
+    )
+    tags = list(
+        _sequencing_tags(claims, components, pregame, postgame, reference_stats)
+    )
+    if starter_inversion:
+        tags.append("starter_collapse_inversion")
+    if primary_inversion:
+        tags.append("primary_source_inversion")
+    if timing_inversion:
+        tags.append("timing_inversion")
+
+    excluded = final.grade == ScriptGrade.EXCLUDED
+    return AuditArtifact.model_validate(
+        {
+            "schema_version": "2.0",
+            "game_id": pregame.game_id,
+            **revisions,
+            "component_scores": component_scores,
+            "script_score": final.score,
+            "script_grade": final.grade,
+            "primary_cause": (
+                None
+                if excluded
+                else _primary_cause(
+                    components,
+                    claims,
+                    starter_inversion=starter_inversion,
+                    primary_inversion=primary_inversion,
+                )
+            ),
+            "secondary_tags": tuple(dict.fromkeys(tags)),
+            "market_results": market_results,
+            "exclusion_reasons": (
+                (final.exclusion_reason,) if final.exclusion_reason else ()
+            ),
+        }
+    )
+
+
+def _score_starter(claim: Any, pregame, postgame, weights) -> ComponentResult:
+    name = ComponentName.STARTER_SURVIVAL
+    weight = weights[name]
+    if not isinstance(claim, Mapping):
+        return _unscorable(weight, "missing_explicit_claim")
+    lines = {line.team_id: line for line in postgame.starter_lines}
+    home_id, away_id = pregame.home_team.team_id, pregame.away_team.team_id
+    vulnerable = _normalize_team_id(
+        claim.get("vulnerable_team_id"), home_id, away_id
+    )
+    inverted = starter_collapse_inverted(
+        vulnerable,
+        lines,
+        home_team_id=home_id,
+        away_team_id=away_id,
+    )
+    projections = []
+    projection_evidence = {}
+    for side, team_id in (("home", home_id), ("away", away_id)):
+        predicted = claim.get(side)
+        if not isinstance(predicted, Mapping):
+            continue
+        if "expected_outs" not in predicted or "expected_runs" not in predicted:
+            continue
+        line = lines.get(team_id)
+        if line is None:
+            continue
+        outs_error = abs(_finite(predicted["expected_outs"], "expected outs") - line.outs)
+        runs_error = abs(_finite(predicted["expected_runs"], "expected runs") - line.runs)
+        matched = outs_error <= 3 and runs_error <= 2
+        projections.append(matched)
+        projection_evidence[side] = {
+            "actual_outs": line.outs,
+            "actual_runs": line.runs,
+            "outs_error": outs_error,
+            "runs_error": runs_error,
+        }
+    if inverted:
+        value = 0.0
+    elif len(projections) == 2:
+        value = 1.0 if all(projections) else 0.5 if any(projections) else 0.0
+    elif len(projections) == 1:
+        value = 0.5 if projections[0] else 0.0
+    elif vulnerable is not None:
+        opponent = away_id if vulnerable == home_id else home_id
+        vulnerable_collapsed = _starter_collapsed(lines[vulnerable])
+        opponent_collapsed = _starter_collapsed(lines[opponent])
+        value = (
+            1.0
+            if vulnerable_collapsed and not opponent_collapsed
+            else 0.0
+            if opponent_collapsed and not vulnerable_collapsed
+            else 0.5
+        )
+    else:
+        return _unscorable(weight, "missing_numeric_or_vulnerability_claim")
+    return ComponentResult(
+        value,
+        weight,
+        {
+            "scorable": True,
+            "vulnerable_team_id": vulnerable,
+            "starter_collapse_inverted": inverted,
+            "projections": projection_evidence,
+        },
+    )
+
+
+def _score_scoring_environment(claim, postgame, weights) -> ComponentResult:
+    weight = weights[ComponentName.SCORING_ENVIRONMENT]
+    if not isinstance(claim, Mapping):
+        return _unscorable(weight, "missing_explicit_claim")
+    actuals = {
+        "first_five": postgame.first_five_score.home
+        + postgame.first_five_score.away,
+        "full_game": postgame.final_score.home + postgame.final_score.away,
+    }
+    outcomes = {}
+    for segment in ("first_five", "full_game"):
+        if isinstance(claim.get(segment), Mapping):
+            outcomes[segment] = _segment_outcome(claim[segment], actuals[segment])
+    if not outcomes:
+        return _unscorable(weight, "missing_interval_or_direction_claim")
+    matches = sum(outcome[0] for outcome in outcomes.values())
+    if len(outcomes) == 2 and matches == 2:
+        value = 1.0
+    elif matches >= 1:
+        value = 0.5
+    elif "full_game" in outcomes and outcomes["full_game"][1] <= 1:
+        value = 0.5
+    else:
+        value = 0.0
+    return ComponentResult(
+        value,
+        weight,
+        {
+            "scorable": True,
+            "actual_totals": actuals,
+            "segment_matches": {
+                key: {"matched": matched, "miss_distance": distance}
+                for key, (matched, distance) in outcomes.items()
+            },
+        },
+    )
+
+
+def _score_side_margin(claim, pregame, postgame, weights) -> ComponentResult:
+    weight = weights[ComponentName.SIDE_MARGIN]
+    if not isinstance(claim, Mapping) or "winner" not in claim:
+        return _unscorable(weight, "missing_explicit_claim")
+    home_id, away_id = pregame.home_team.team_id, pregame.away_team.team_id
+    predicted_winner = _winner_value(claim["winner"], home_id, away_id)
+    actual_winner = _observed_winner(
+        postgame.final_score.home, postgame.final_score.away, home_id, away_id
+    )
+    winner_match = predicted_winner == actual_winner
+    predicted_margin = claim.get("margin_class")
+    if predicted_margin is None:
+        value = 0.5 if winner_match else 0.0
+        margin_match = None
+    else:
+        if predicted_margin not in ("close", "separation"):
+            raise ValueError("margin class must be close or separation")
+        actual_margin = observed_margin_class(
+            postgame.final_score.home, postgame.final_score.away
+        )
+        margin_match = predicted_margin == actual_margin
+        value = 1.0 if winner_match and margin_match else 0.5 if winner_match else 0.0
+    return ComponentResult(
+        value,
+        weight,
+        {
+            "scorable": True,
+            "predicted_winner": predicted_winner,
+            "actual_winner": actual_winner,
+            "winner_match": winner_match,
+            "margin_match": margin_match,
+        },
+    )
+
+
+def _score_traffic(claim, pregame, postgame, reference, weights) -> ComponentResult:
+    weight = weights[ComponentName.TRAFFIC_CREATION]
+    if not isinstance(claim, Mapping):
+        return _unscorable(weight, "missing_explicit_claim")
+    team_lines = {line.team_id: line for line in postgame.team_lines}
+    sides = (("home", pregame.home_team.team_id), ("away", pregame.away_team.team_id))
+    predicted_values: dict[str, float] = {}
+    predicted_classes: dict[str, str] = {}
+    actual_values: dict[str, float] = {}
+    actual_classes: dict[str, str] = {}
+    for side, team_id in sides:
+        expected_key = f"{side}_expected"
+        class_key = f"{side}_class"
+        if expected_key in claim:
+            predicted_values[side] = _nonnegative_number(
+                claim[expected_key], f"{side} expected traffic"
+            )
+            predicted_classes[side] = classify_tertile(
+                predicted_values[side], reference.traffic_cutpoints
+            )
+        elif class_key in claim:
+            predicted_classes[side] = _traffic_class(claim[class_key])
+        line = team_lines[team_id]
+        actual_values[side] = line.hits + line.walks + line.hit_by_pitch
+        actual_classes[side] = classify_tertile(
+            actual_values[side], reference.traffic_cutpoints
+        )
+    if len(predicted_classes) != 2:
+        return _unscorable(weight, "both_team_traffic_claims_required")
+    class_matches = {
+        side: predicted_classes[side] == actual_classes[side]
+        for side in ("home", "away")
+    }
+    predicted_order = _ordering(
+        predicted_values.get("home", _class_rank(predicted_classes["home"])),
+        predicted_values.get("away", _class_rank(predicted_classes["away"])),
+    )
+    actual_order = _ordering(actual_values["home"], actual_values["away"])
+    ordering_match = predicted_order == actual_order
+    if all(class_matches.values()) and ordering_match:
+        value = 1.0
+    elif any(class_matches.values()) or ordering_match:
+        value = 0.5
+    else:
+        value = 0.0
+    return ComponentResult(
+        value,
+        weight,
+        {
+            "scorable": True,
+            "predicted_classes": predicted_classes,
+            "actual_classes": actual_classes,
+            "actual_traffic": actual_values,
+            "ordering_match": ordering_match,
+        },
+    )
+
+
+def _score_conversion(claim, pregame, postgame, reference, weights) -> ComponentResult:
+    weight = weights[ComponentName.RUN_CONVERSION]
+    if not isinstance(claim, Mapping):
+        return _unscorable(weight, "missing_explicit_claim")
+    team_lines = {line.team_id: line for line in postgame.team_lines}
+    base_runs = {metric.team_id: metric.value for metric in postgame.base_runs}
+    side_ids = {"home": pregame.home_team.team_id, "away": pregame.away_team.team_id}
+    predicted_runs: dict[str, float] = {}
+    predicted_classes: dict[str, str] = {}
+    actual_runs: dict[str, float] = {}
+    actual_classes: dict[str, str] = {}
+    base_classes: dict[str, str] = {}
+    for side, team_id in side_ids.items():
+        class_key = f"{side}_class"
+        runs_key = f"{side}_expected_runs"
+        traffic_key = f"{side}_expected_traffic"
+        if runs_key in claim and traffic_key in claim:
+            runs = _nonnegative_number(claim[runs_key], runs_key)
+            traffic = _nonnegative_number(claim[traffic_key], traffic_key)
+            predicted_runs[side] = runs
+            predicted_classes[side] = classify_tertile(
+                runs / max(traffic, 1), reference.scoreboard_conversion_cutpoints
+            )
+        elif class_key in claim:
+            predicted_classes[side] = _traffic_class(claim[class_key])
+        line = team_lines[team_id]
+        traffic = line.hits + line.walks + line.hit_by_pitch
+        actual_runs[side] = line.runs
+        actual_classes[side] = classify_tertile(
+            line.runs / max(traffic, 1), reference.scoreboard_conversion_cutpoints
+        )
+        if team_id in base_runs:
+            base_classes[side] = classify_tertile(
+                base_runs[team_id] / max(traffic, 1),
+                reference.scoreboard_conversion_cutpoints,
+            )
+    if len(predicted_classes) != 2:
+        return _unscorable(weight, "both_team_conversion_claims_required")
+    predicted_damage = _damage_label(
+        predicted_runs.get("home"), predicted_runs.get("away"), claim
+    )
+    actual_damage = _damage_label(actual_runs["home"], actual_runs["away"], {})
+    damage_match = predicted_damage == actual_damage
+    scoreboard_matches = {
+        side: predicted_classes[side] == actual_classes[side]
+        for side in ("home", "away")
+    }
+    base_support = {
+        side: side in base_classes
+        and base_classes[side] == predicted_classes[side]
+        and not scoreboard_matches[side]
+        for side in ("home", "away")
+    }
+    if damage_match and all(scoreboard_matches.values()):
+        value = 1.0
+    elif damage_match or any(scoreboard_matches.values()) or any(base_support.values()):
+        value = 0.5
+    else:
+        value = 0.0
+    return ComponentResult(
+        value,
+        weight,
+        {
+            "scorable": True,
+            "predicted_classes": predicted_classes,
+            "scoreboard_classes": actual_classes,
+            "base_runs_classes": base_classes,
+            "base_runs_support": base_support,
+            "predicted_damage": predicted_damage,
+            "actual_damage": actual_damage,
+        },
+    )
+
+
+def _score_bullpen(claim, pregame, postgame, reference, weights) -> ComponentResult:
+    weight = weights[ComponentName.BULLPEN_TIMING_EFFECT]
+    if not isinstance(claim, Mapping):
+        return _unscorable(weight, "missing_explicit_claim")
+    side_ids = {"home": pregame.home_team.team_id, "away": pregame.away_team.team_id}
+    observed_entries = _observed_bullpen_entries(postgame, side_ids.values())
+    predicted_entries: dict[str, int | None] = {}
+    entry_matches = {}
+    for side, team_id in side_ids.items():
+        key = f"{side}_entry_inning"
+        if key in claim:
+            predicted_entries[side] = _optional_inning(claim[key])
+            entry_matches[side] = bullpen_entry_matches(
+                predicted_entries[side], observed_entries[team_id]
+            )
+    timing_available = bool(entry_matches)
+    timing_correct = timing_available and all(entry_matches.values())
+
+    effect_keys = {
+        f"{side}_{suffix}"
+        for side in ("home", "away")
+        for suffix in ("relief_runs", "relief_innings")
+    }
+    effect_available = effect_keys.issubset(claim)
+    predicted_effect = None
+    observed_effect = None
+    effect_correct = False
+    if effect_available:
+        predicted_relief = {
+            team_id: (
+                _nonnegative_number(claim[f"{side}_relief_runs"], "relief runs"),
+                _nonnegative_number(
+                    claim[f"{side}_relief_innings"], "relief innings"
+                ),
+            )
+            for side, team_id in side_ids.items()
+        }
+        predicted_effect = decisive_bullpen_effect(
+            predicted_relief,
+            relief_runs_per_inning=reference.league_relief_runs_per_inning,
+        )
+        observed_effect = decisive_bullpen_effect(
+            _observed_relief(postgame, side_ids.values()),
+            relief_runs_per_inning=reference.league_relief_runs_per_inning,
+        )
+        effect_correct = predicted_effect == observed_effect
+    if not timing_available and not effect_available:
+        return _unscorable(weight, "missing_explicit_timing_or_effect_claim")
+    if timing_available and effect_available:
+        value = 1.0 if timing_correct and effect_correct else 0.5 if timing_correct or effect_correct else 0.0
+    else:
+        value = 0.5 if timing_correct or effect_correct else 0.0
+    return ComponentResult(
+        value,
+        weight,
+        {
+            "scorable": True,
+            "predicted_entries": predicted_entries,
+            "observed_entries": {
+                side: observed_entries[team_id] for side, team_id in side_ids.items()
+            },
+            "entry_matches": entry_matches,
+            "predicted_decisive_effect": predicted_effect,
+            "observed_decisive_effect": observed_effect,
+        },
+    )
+
+
+def _market_results(pregame, postgame) -> tuple[dict[str, Any], ...]:
+    if postgame.official_status != OfficialStatus.FINAL:
+        return ()
+    raw = pregame.features.get("explicit_selections", ())
+    if not isinstance(raw, (tuple, list)):
+        return ()
+    home_id, away_id = pregame.home_team.team_id, pregame.away_team.team_id
+    final_home, final_away = postgame.final_score.home, postgame.final_score.away
+    first_home, first_away = postgame.first_five_score.home, postgame.first_five_score.away
+    results = []
+    for index, selection in enumerate(raw):
+        if not isinstance(selection, Mapping):
+            continue
+        kind = selection.get("kind")
+        value = _finite(selection.get("value", 0.0), "selection value")
+        direction = selection.get("direction")
+        team_id = _normalize_team_id(selection.get("team_id"), home_id, away_id)
+        result = None
+        evidence: dict[str, Any] = {"kind": kind}
+        if kind == "winner" and team_id is not None:
+            actual = _observed_winner(final_home, final_away, home_id, away_id)
+            result = "PUSH" if actual == "tie" else "WIN" if actual == team_id else "LOSS"
+            market_id = f"winner-{team_id}"
+            evidence.update({"selected_team_id": team_id, "actual_winner": actual})
+        elif kind in ("full_total", "first_five_total") and direction in ("over", "under"):
+            total = final_home + final_away if kind == "full_total" else first_home + first_away
+            result = _total_result(total, value, direction)
+            market_id = f"{kind.replace('_', '-')}-{direction}"
+            evidence.update({"direction": direction, "actual_total": total})
+        elif kind == "handicap" and team_id is not None:
+            selected_runs = final_home if team_id == home_id else final_away
+            opponent_runs = final_away if team_id == home_id else final_home
+            adjusted = selected_runs - opponent_runs + value
+            result = "WIN" if adjusted > 0 else "LOSS" if adjusted < 0 else "PUSH"
+            market_id = f"handicap-{team_id}-{index}"
+            evidence.update({"selected_team_id": team_id, "adjusted_margin": adjusted})
+        else:
+            continue
+        results.append(
+            {
+                "market_id": market_id,
+                "threshold": value,
+                "result": result,
+                "evidence": evidence,
+            }
+        )
+    return tuple(results)
+
+
+def _sequencing_tags(claims, components, pregame, postgame, reference) -> tuple[str, ...]:
+    traffic = components[ComponentName.TRAFFIC_CREATION]
+    if traffic.value is None or traffic.value < 0.5:
+        return ()
+    scoring = claims.get("scoring_environment")
+    if not isinstance(scoring, Mapping) or not isinstance(
+        scoring.get("full_game"), Mapping
+    ):
+        return ()
+    base_total = sum(metric.value for metric in postgame.base_runs)
+    if len(postgame.base_runs) != 2:
+        return ()
+    actual_total = postgame.final_score.home + postgame.final_score.away
+    full_claim = scoring["full_game"]
+    if not _base_runs_support_scoring_path(base_total, actual_total, full_claim):
+        return ()
+    return ("traffic_model_supported", "sequencing_conversion_loss")
+
+
+def _base_runs_support_scoring_path(base_total, actual_total, claim) -> bool:
+    if "interval" in claim:
+        lower, upper = _interval_endpoints(claim["interval"])
+        return actual_total < lower and base_total >= lower
+    direction = claim.get("direction")
+    threshold = claim.get("threshold")
+    if direction not in ("over", "under") or threshold is None:
+        return False
+    threshold = _finite(threshold, "scoring threshold")
+    if direction == "over":
+        return actual_total <= threshold < base_total
+    return actual_total >= threshold > base_total
+
+
+def _primary_source_inversion(claims, pregame, postgame) -> bool:
+    source = claims.get("primary_scoring_source")
+    if not isinstance(source, Mapping):
+        return False
+    home_id, away_id = pregame.home_team.team_id, pregame.away_team.team_id
+    predicted_team = _normalize_team_id(source.get("team_id"), home_id, away_id)
+    actual_team = _observed_winner(
+        postgame.final_score.home, postgame.final_score.away, home_id, away_id
+    )
+    total_runs = postgame.final_score.home + postgame.final_score.away
+    if predicted_team is not None and actual_team != "tie" and predicted_team != actual_team:
+        actual_runs = (
+            postgame.final_score.home if actual_team == home_id else postgame.final_score.away
+        )
+        if actual_runs / max(total_runs, 1) >= 0.6:
+            return True
+    predicted_segment = source.get("segment")
+    if predicted_segment not in ("starter", "bullpen"):
+        return False
+    starter_runs = sum(line.runs for line in postgame.starter_lines)
+    bullpen_runs = sum(line.runs for line in postgame.reliever_lines)
+    observed_segment = "starter" if starter_runs >= bullpen_runs else "bullpen"
+    opposite_runs = bullpen_runs if observed_segment == "bullpen" else starter_runs
+    return predicted_segment != observed_segment and opposite_runs / max(total_runs, 1) >= 0.6
+
+
+def _timing_inversion(claims, pregame, postgame) -> bool:
+    source = claims.get("primary_scoring_source")
+    if not isinstance(source, Mapping):
+        source = claims.get("timing")
+    if not isinstance(source, Mapping):
+        return False
+    expected = source.get("timing", source.get("expected"))
+    home_id, away_id = pregame.home_team.team_id, pregame.away_team.team_id
+    team_id = _normalize_team_id(source.get("team_id"), home_id, away_id)
+    if expected == "first_five" and team_id is not None:
+        first = (
+            postgame.first_five_score.home if team_id == home_id else postgame.first_five_score.away
+        )
+        final = postgame.final_score.home if team_id == home_id else postgame.final_score.away
+        return first == 0 and final > 0
+    if expected == "late" and team_id is not None:
+        entries = _observed_bullpen_entries(postgame, (home_id, away_id))
+        return entries[team_id] is not None and entries[team_id] <= 5
+    return False
+
+
+def _starter_inversion_from_claims(claims, pregame, postgame) -> bool:
+    claim = claims.get("starter_survival")
+    if not isinstance(claim, Mapping):
+        return False
+    lines = {line.team_id: line for line in postgame.starter_lines}
+    return starter_collapse_inverted(
+        claim.get("vulnerable_team_id"),
+        lines,
+        home_team_id=pregame.home_team.team_id,
+        away_team_id=pregame.away_team.team_id,
+    )
+
+
+def _primary_cause(components, claims, *, starter_inversion, primary_inversion):
+    if starter_inversion:
+        return PrimaryCause.STARTER_SURVIVAL
+    if primary_inversion:
+        source = claims.get("primary_scoring_source", {})
+        segment = source.get("segment") if isinstance(source, Mapping) else None
+        if segment == "bullpen":
+            return PrimaryCause.BULLPEN_TIMING_EFFECT
+        if segment == "starter":
+            return PrimaryCause.STARTER_SURVIVAL
+        return PrimaryCause.RUN_CONVERSION
+    scorable = {name: item for name, item in components.items() if item.value is not None}
+    minimum = min(item.value for item in scorable.values())
+    worst = [name for name, item in scorable.items() if item.value == minimum]
+    return PrimaryCause(worst[0].value) if len(worst) == 1 else PrimaryCause.MIXED
+
+
+def _artifact_components(components):
+    return tuple(
+        {
+            "name": name,
+            "score": round(item.value * 100, 2),
+            "weight": item.weight,
+            "evidence": _plain(item.evidence),
+        }
+        for name, item in components.items()
+        if item.value is not None
+    )
+
+
+def _with_v2_structured_defaults(pregame, claims):
+    result = dict(claims)
+    if "scoring_environment" not in result:
+        total = pregame.prediction_intervals.total_runs
+        result["scoring_environment"] = {
+            "full_game": {"interval": [total.lower, total.upper]}
+        }
+    if "side_margin" not in result:
+        full = next(
+            item for item in pregame.segment_predictions if item.segment == Segment.FULL_GAME
+        )
+        winner = "tie" if full.home_win_probability == 0.5 else "HOME" if full.home_win_probability > 0.5 else "AWAY"
+        result["side_margin"] = {"winner": winner}
+    return result
+
+
+def _audit_claims(pregame) -> Mapping[str, Any]:
+    claims = pregame.features.get("audit_claims", {})
+    return claims if isinstance(claims, Mapping) else {}
+
+
+def _component_weights(config) -> dict[ComponentName, int]:
+    if config is None:
+        return dict(DEFAULT_COMPONENT_WEIGHTS)
+    audit = getattr(config, "audit", config)
+    configured = getattr(audit, "component_weights", None)
+    if configured is None:
+        return dict(DEFAULT_COMPONENT_WEIGHTS)
+    return {
+        name: int(getattr(configured, field_name))
+        for name, field_name in _CONFIG_WEIGHT_NAMES.items()
+    }
+
+
+def _coerce_artifacts(pregame, postgame):
+    if type(pregame) is not PregameArtifact:
+        pregame = PregameArtifact.model_validate(pregame)
+    if type(postgame) is not PostgameArtifact:
+        postgame = PostgameArtifact.model_validate(postgame)
+    return pregame, postgame
+
+
+def _validate_game_pair(pregame, postgame, reference) -> None:
+    if pregame.game_id != postgame.game_id:
+        raise ValueError("pregame and postgame game IDs must match")
+    if (
+        pregame.home_team.team_id != postgame.home_team.team_id
+        or pregame.away_team.team_id != postgame.away_team.team_id
+    ):
+        raise ValueError("pregame and postgame team identities must match")
+    if type(reference) is not ReferenceStatistics:
+        raise TypeError("reference_stats must be an immutable ReferenceStatistics artifact")
+    if postgame.reference_stats_revision != reference.content_hash:
+        raise ValueError("postgame reference revision does not match grading reference")
+
+
+def _segment_outcome(claim, actual) -> tuple[bool, float]:
+    if "interval" in claim:
+        lower, upper = _interval_endpoints(claim["interval"])
+        if lower <= actual <= upper:
+            return True, 0.0
+        return False, min(abs(actual - lower), abs(actual - upper))
+    direction, threshold = claim.get("direction"), claim.get("threshold")
+    if direction not in ("over", "under") or threshold is None:
+        raise ValueError("scoring claim requires an interval or over/under threshold")
+    threshold = _finite(threshold, "scoring threshold")
+    matched = actual > threshold if direction == "over" else actual < threshold
+    return matched, 0.0 if matched else abs(actual - threshold)
+
+
+def _observed_bullpen_entries(postgame, team_ids):
+    result = {team_id: None for team_id in team_ids}
+    for line in postgame.reliever_lines:
+        current = result[line.team_id]
+        if current is None or line.entry_inning < current:
+            result[line.team_id] = line.entry_inning
+    return result
+
+
+def _observed_relief(postgame, team_ids):
+    max_inning = max(line.inning for line in postgame.inning_scores)
+    last = next(line for line in postgame.inning_scores if line.inning == max_inning)
+    defensive_innings = {
+        postgame.home_team.team_id: float(max_inning),
+        postgame.away_team.team_id: float(max_inning - 1 if last.home is None else max_inning),
+    }
+    starter_outs = {line.team_id: line.outs for line in postgame.starter_lines}
+    relief_runs = {team_id: 0.0 for team_id in team_ids}
+    for line in postgame.reliever_lines:
+        relief_runs[line.team_id] += line.runs
+    return {
+        team_id: (
+            relief_runs[team_id],
+            max(0.0, defensive_innings[team_id] - starter_outs[team_id] / 3.0),
+        )
+        for team_id in team_ids
+    }
+
+
+def _winner_value(value, home_id, away_id):
+    if value == "tie":
+        return "tie"
+    normalized = _normalize_team_id(value, home_id, away_id)
+    if normalized is None:
+        raise ValueError("winner claim must name HOME, AWAY, tie, or a team ID")
+    return normalized
+
+
+def _observed_winner(home_runs, away_runs, home_id, away_id):
+    if home_runs == away_runs:
+        return "tie"
+    return home_id if home_runs > away_runs else away_id
+
+
+def _normalize_team_id(value, home_id, away_id):
+    if value is None:
+        return None
+    if value in (home_id, "HOME", "home"):
+        return home_id
+    if value in (away_id, "AWAY", "away"):
+        return away_id
+    return None
+
+
+def _damage_label(home_runs, away_runs, claim):
+    explicit = claim.get("primary_damage") if isinstance(claim, Mapping) else None
+    if explicit in ("home", "away", "balanced"):
+        return explicit
+    if home_runs is None or away_runs is None:
+        raise ValueError("conversion claim requires expected runs or primary_damage")
+    if home_runs >= away_runs + 0.5:
+        return "home"
+    if away_runs >= home_runs + 0.5:
+        return "away"
+    return "balanced"
+
+
+def _starter_collapsed(line) -> bool:
+    return line.outs < 15 or line.runs >= 4
+
+
+def _component_supported(item: ComponentResult) -> bool:
+    return item.value is not None and item.value > 0
+
+
+def _unscorable(weight, reason):
+    return ComponentResult(None, weight, {"scorable": False, "reason": reason})
+
+
+def _traffic_class(value):
+    if value not in ("low", "neutral", "high"):
+        raise ValueError("traffic/conversion class must be low, neutral, or high")
+    return value
+
+
+def _class_rank(value):
+    return {"low": 0.0, "neutral": 1.0, "high": 2.0}[value]
+
+
+def _ordering(home, away):
+    return "home" if home > away else "away" if away > home else "tie"
+
+
+def _optional_inning(value):
+    if value is None or value == "none":
+        return None
+    if type(value) is not int or value < 1:
+        raise ValueError("predicted bullpen entry must be a positive inning or none")
+    return value
+
+
+def _total_result(actual, threshold, direction):
+    if actual == threshold:
+        return "PUSH"
+    selected_won = actual > threshold if direction == "over" else actual < threshold
+    return "WIN" if selected_won else "LOSS"
+
+
+def _interval_endpoints(interval):
+    if isinstance(interval, Mapping):
+        lower, upper = interval.get("lower"), interval.get("upper")
+    elif hasattr(interval, "lower") and hasattr(interval, "upper"):
+        lower, upper = interval.lower, interval.upper
+    elif isinstance(interval, (tuple, list)) and len(interval) == 2:
+        lower, upper = interval
+    else:
+        raise ValueError("interval must provide lower and upper endpoints")
+    lower = _finite(lower, "interval lower")
+    upper = _finite(upper, "interval upper")
+    if lower > upper:
+        raise ValueError("interval lower endpoint cannot exceed upper endpoint")
+    return lower, upper
+
+
+def _cutpoint_values(cutpoints):
+    if type(cutpoints) is not TertileCutpoints:
+        raise TypeError("cutpoints must be frozen TertileCutpoints")
+    lower = _finite(cutpoints.lower, "lower cutpoint")
+    upper = _finite(cutpoints.upper, "upper cutpoint")
+    if lower > upper:
+        raise ValueError("lower cutpoint cannot exceed upper cutpoint")
+    return lower, upper
+
+
+def _plain(value):
+    if isinstance(value, Mapping):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_plain(item) for item in value]
+    return value
+
+
+def _finite(value, label):
+    if type(value) not in (int, float) or type(value) is bool or not math.isfinite(value):
+        raise ValueError(f"{label} must be a finite number")
+    return float(value)
+
+
+def _nonnegative_number(value, label):
+    number = _finite(value, label)
+    if number < 0:
+        raise ValueError(f"{label} cannot be negative")
+    return number
+
+
+__all__ = [
+    "ComponentResult",
+    "FinalGrade",
+    "InsufficientEvidence",
+    "assign_grade",
+    "baseruns_supports_class",
+    "build_component_results",
+    "bullpen_effect_class",
+    "bullpen_entry_matches",
+    "classify_tertile",
+    "decisive_bullpen_effect",
+    "finalize_grade",
+    "grade_game",
+    "interval_contains",
+    "margin_class",
+    "observed_margin_class",
+    "starter_collapse_inverted",
+    "weighted_script_score",
+]

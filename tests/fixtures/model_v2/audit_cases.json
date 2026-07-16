@@ -1,0 +1,108 @@
+{
+  "aggregate_boundaries": {
+    "score_75": {
+      "starter": {"value": 1.0, "weight": 25},
+      "scoring": {"value": 1.0, "weight": 20},
+      "side_margin": {"value": 1.0, "weight": 15},
+      "traffic": {"value": 1.0, "weight": 15},
+      "conversion": {"value": 0.0, "weight": 15},
+      "bullpen": {"value": 0.0, "weight": 10}
+    },
+    "renormalized_four": {
+      "starter": {"value": 1.0, "weight": 25},
+      "scoring": {"value": 1.0, "weight": 20},
+      "side_margin": {"value": 1.0, "weight": 15},
+      "traffic": {"value": 0.5, "weight": 15},
+      "conversion": {"value": null, "weight": 15},
+      "bullpen": {"value": null, "weight": 10}
+    }
+  },
+  "traffic_sequence": {
+    "claims": {
+      "starter_survival": {
+        "home": {"expected_outs": 15, "expected_runs": 1},
+        "away": {"expected_outs": 15, "expected_runs": 1}
+      },
+      "scoring_environment": {
+        "first_five": {"interval": [2, 4]},
+        "full_game": {"interval": [8, 12]}
+      },
+      "side_margin": {"winner": "AWAY", "margin_class": "close"},
+      "traffic_creation": {"home_expected": 14, "away_expected": 14},
+      "run_conversion": {
+        "home_expected_runs": 7,
+        "away_expected_runs": 7,
+        "home_expected_traffic": 14,
+        "away_expected_traffic": 14
+      },
+      "bullpen_timing_effect": {
+        "home_entry_inning": 6,
+        "away_entry_inning": 6,
+        "home_relief_runs": 1,
+        "home_relief_innings": 4,
+        "away_relief_runs": 0,
+        "away_relief_innings": 3
+      }
+    },
+    "selections": [
+      {"kind": "full_total", "direction": "over", "value": 8.5}
+    ],
+    "actual": {
+      "home_runs_by_inning": [0, 0, 0, 1, 0, 0, 0, 0, 0],
+      "away_runs_by_inning": [1, 0, 0, 0, 0, 0, 0, 1, 0],
+      "home_starter": {"outs": 15, "runs": 1},
+      "away_starter": {"outs": 15, "runs": 1},
+      "home_reliever": {"entry_inning": 6, "runs": 1},
+      "away_reliever": {"entry_inning": 6, "runs": 0},
+      "home_team": {"hits": 10, "walks": 3, "hit_by_pitch": 1, "runs": 1},
+      "away_team": {"hits": 10, "walks": 3, "hit_by_pitch": 1, "runs": 2},
+      "home_base_runs": 7.0,
+      "away_base_runs": 7.0
+    }
+  },
+  "wrong_starter_market_win": {
+    "claims": {
+      "starter_survival": {
+        "vulnerable_team_id": "AWAY",
+        "home": {"expected_outs": 18, "expected_runs": 2},
+        "away": {"expected_outs": 12, "expected_runs": 4}
+      },
+      "scoring_environment": {
+        "first_five": {"interval": [5, 7]},
+        "full_game": {"interval": [8, 10]}
+      },
+      "side_margin": {"winner": "HOME", "margin_class": "close"},
+      "traffic_creation": {"home_expected": 13, "away_expected": 13},
+      "run_conversion": {
+        "home_expected_runs": 5,
+        "away_expected_runs": 4,
+        "home_expected_traffic": 13,
+        "away_expected_traffic": 13
+      },
+      "bullpen_timing_effect": {
+        "home_entry_inning": 5,
+        "away_entry_inning": 7,
+        "home_relief_runs": 0,
+        "home_relief_innings": 5,
+        "away_relief_runs": 3,
+        "away_relief_innings": 2
+      },
+      "primary_scoring_source": {"team_id": "HOME", "segment": "offense"}
+    },
+    "selections": [
+      {"kind": "winner", "team_id": "HOME", "value": 0.0}
+    ],
+    "actual": {
+      "home_runs_by_inning": [1, 1, 0, 0, 0, 1, 0, 2, null],
+      "away_runs_by_inning": [1, 1, 1, 1, 0, 0, 0, 0, 0],
+      "home_starter": {"outs": 12, "runs": 4},
+      "away_starter": {"outs": 18, "runs": 2},
+      "home_reliever": {"entry_inning": 5, "runs": 0},
+      "away_reliever": {"entry_inning": 7, "runs": 3},
+      "home_team": {"hits": 9, "walks": 3, "hit_by_pitch": 1, "runs": 5},
+      "away_team": {"hits": 9, "walks": 3, "hit_by_pitch": 1, "runs": 4},
+      "home_base_runs": 5.0,
+      "away_base_runs": 4.0
+    }
+  }
+}

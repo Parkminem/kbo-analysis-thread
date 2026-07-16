@@ -1,0 +1,10 @@
+{
+  "source_artifact": "data/fitted/reference-stats-v1.json",
+  "traffic_cutpoints": {"lower": 11.0, "upper": 15.0},
+  "scoreboard_conversion_cutpoints": {
+    "lower": 0.2727272727272727,
+    "upper": 0.42857142857142855
+  },
+  "league_relief_runs_per_inning": 0.6308686240021648,
+  "content_hash": "sha256:afbc68d98b4f62c07521ac33a4d5729e155f17260c4eabc90d0373e9e446e359"
+}
