@@ -913,7 +913,14 @@ def _parse_session_timestamp(value: Any, *, line_number: int | None) -> datetime
             "timestamp must include an explicit UTC offset",
             line_number=line_number,
         )
-    return parsed.astimezone(KST)
+    try:
+        return parsed.astimezone(KST)
+    except (OverflowError, ValueError) as error:
+        raise LegacyExtractionError(
+            "invalid_session_timestamp",
+            "timestamp is out of range",
+            line_number=line_number,
+        ) from error
 
 
 def _explicit_message_dates(

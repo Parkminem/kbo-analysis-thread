@@ -1970,7 +1970,7 @@ class SourcePreflight:
                     )
                 )
             messages = selected_locations
-            source_status["session"] = bool(messages)
+            source_status["session"] = selected_pregame is not None
             source_status["lineup"] = bool(merged_by_kind.get("lineup") and merged_by_kind["lineup"].selected.available)
             for kind in ("visual_baseball", "batting_cycle", "bullpen", "defense_catcher", "park_weather", "market"):
                 source_status[kind] = bool(merged_by_kind.get(kind) and merged_by_kind[kind].selected.available)
@@ -1991,14 +1991,12 @@ class SourcePreflight:
             )
             if not audit_candidate:
                 flags.append(f"non_audit_candidate:{game.official_status}")
-            if session.candidate_messages.get(game.game_id) and not messages:
+            if session.candidate_messages.get(game.game_id) and selected_pregame is None:
                 flags.append("candidate_message_not_pregame")
             if extraction_failure is not None:
                 flags.append(f"pregame_extraction_failed:{extraction_failure}")
             elif audit_candidate and selected_pregame is None:
                 flags.append("pregame_extraction_no_selected_record")
-            if audit_candidate and selected_pregame is not None and not messages:
-                flags.append("pregame_provenance_missing")
             excluded = audit_candidate and game.game_id in exclusions
             rows.append({
                 "game_id": game.game_id,

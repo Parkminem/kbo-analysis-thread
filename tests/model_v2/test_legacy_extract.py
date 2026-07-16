@@ -1086,6 +1086,13 @@ class LegacyExtractionBoundsTest(unittest.TestCase):
                 )) + "\n").encode("utf-8"),
                 "invalid_session_timestamp",
             ),
+            (
+                (json.dumps(_message(
+                    "9999-12-31T23:59:59-12:00",
+                    "2026-07-09 LG vs HH | phase: final\\nSide: LG.",
+                )) + "\n").encode("utf-8"),
+                "invalid_session_timestamp",
+            ),
         )
         for payload, reason_code in cases:
             with self.subTest(reason_code=reason_code), tempfile.TemporaryDirectory() as tmp:
