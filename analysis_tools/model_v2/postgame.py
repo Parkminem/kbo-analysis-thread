@@ -163,6 +163,10 @@ class PlayByPlayEvidence:
 
     def __post_init__(self) -> None:
         events = tuple(self.events)
+        if any(type(event) is not PlayEventEvidence for event in events):
+            raise PostgameNormalizationError(
+                "play-by-play events must contain PlayEventEvidence values"
+            )
         object.__setattr__(self, "events", events)
         if self.expected_event_count is not None and (
             type(self.expected_event_count) is not int
@@ -286,7 +290,12 @@ class Task6PostgameSource:
             before_outs, before_mask = previous_state.get(key, (0, 0))
             after_mask = _relay_base_mask(relay.bases)
             score = relay.away_score if relay.half == "top" else relay.home_score
-            prior_score = previous_score.get(score_key, 0 if score is not None else None)
+            if score_key in previous_score:
+                prior_score = previous_score[score_key]
+            else:
+                # A zero baseline is proven only at the start of a game half
+                # in inning one; later relay fragments may start mid-score.
+                prior_score = 0 if relay.inning == 1 and score is not None else None
             runs = None if score is None or prior_score is None else score - prior_score
             if runs is not None and runs < 0:
                 runs = None
@@ -314,33 +323,43 @@ class Task6PostgameSource:
         return self.snapshots
 
     def _relay_outcomes_by_team(self, outcome: str) -> dict[str, int] | None:
-        if self.relay_events is None:
-            return None
-        if any(
-            event.outcome is None or event.batting_team_id is None
-            for event in self.relay_events
+        terminal_events = self._terminal_relay_events()
+        if terminal_events is None or any(
+            event.batting_team_id is None for event in terminal_events
         ):
+            return None
+        teams = {event.batting_team_id for event in terminal_events}
+        expected_teams = {self.schedule.away_team_id, self.schedule.home_team_id}
+        if teams != expected_teams:
             return None
         counts = {
             team_id: 0
             for team_id in (self.schedule.away_team_id, self.schedule.home_team_id)
         }
-        for event in self.relay_events:
+        for event in terminal_events:
             if event.outcome == outcome:
                 assert event.batting_team_id is not None
                 counts[event.batting_team_id] = counts.get(event.batting_team_id, 0) + 1
         return counts
 
     def _pitcher_outcomes(self, player_id: str, outcome: str) -> int | None:
-        if self.relay_events is None or any(
-            event.outcome is None or event.pitcher_id is None
-            for event in self.relay_events
+        terminal_events = self._terminal_relay_events()
+        if terminal_events is None or any(
+            event.pitcher_id is None for event in terminal_events
         ):
             return None
         return sum(
             event.outcome == outcome and event.pitcher_id == player_id
-            for event in self.relay_events
+            for event in terminal_events
         )
+
+    def _terminal_relay_events(self) -> tuple[RelayEvent, ...] | None:
+        if self.relay_events is None:
+            return None
+        terminal_events = tuple(
+            event for event in self.relay_events if event.outcome is not None
+        )
+        return terminal_events or None
 
     def _unavailable_boxscore_fields(self) -> set[str]:
         assert self.record is not None
@@ -473,7 +492,7 @@ class PostgameSource(Protocol):
 
     def load_play_by_play(
         self, payload: object, game: ScheduleRecord
-    ) -> Sequence[PlayEventEvidence] | None:
+    ) -> PlayByPlayEvidence | None:
         ...
 
     def source_snapshots(

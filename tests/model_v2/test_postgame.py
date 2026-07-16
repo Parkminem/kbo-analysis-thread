@@ -3,6 +3,7 @@ from dataclasses import replace
 from datetime import date, datetime
 import json
 from pathlib import Path
+from typing import get_type_hints
 import unittest
 from zoneinfo import ZoneInfo
 
@@ -18,6 +19,7 @@ from analysis_tools.model_v2.postgame import (
     _resolve_baseruns,
     calculate_baseruns,
     calculate_baseruns_terms,
+    _calculate_re24,
     normalize_postgame,
 )
 from analysis_tools.model_v2.reference_stats import validate_reference_statistics
@@ -396,6 +398,80 @@ class NormalizePostgameTest(unittest.TestCase):
             [event.runs_on_play for event in evidence.events],
             [1, 0, 1, 0],
         )
+
+    def test_task6_outcome_aggregation_ignores_nonterminal_relay_rows(self):
+        schedule = ScheduleRecord(
+            "20260714-LG-KT", "source-game", date(2026, 7, 14), "LG", "KT",
+            "Suwon", timestamp("2026-07-14T18:30:00+09:00"), "final",
+        )
+        relay = (
+            RelayEvent(
+                schedule.game_id, "1-top-header", 1, "top", 0,
+                (False, False, False), "LG batter", "LG", "LG-RP",
+            ),
+            RelayEvent(
+                schedule.game_id, "1-top-double", 1, "top", 1,
+                (False, True, False), "double", "LG", "LG-RP", outcome="double",
+            ),
+            RelayEvent(
+                schedule.game_id, "1-bottom-triple", 1, "bottom", 1,
+                (False, False, True), "triple", "KT", "KT-RP", outcome="triple",
+            ),
+        )
+        source = Task6PostgameSource(schedule, None, relay, ())
+
+        self.assertEqual(source._relay_outcomes_by_team("double"), {"LG": 1, "KT": 0})
+        self.assertEqual(source._pitcher_outcomes("LG-RP", "double"), 1)
+
+    def test_task6_outcome_aggregation_requires_terminal_rows_for_both_teams(self):
+        schedule = ScheduleRecord(
+            "20260714-LG-KT", "source-game", date(2026, 7, 14), "LG", "KT",
+            "Suwon", timestamp("2026-07-14T18:30:00+09:00"), "final",
+        )
+        relay = (
+            RelayEvent(
+                schedule.game_id, "1-top-double", 1, "top", 1,
+                (False, True, False), "double", "LG", "LG-RP", outcome="double",
+            ),
+        )
+        source = Task6PostgameSource(schedule, None, relay, ())
+
+        self.assertIsNone(source._relay_outcomes_by_team("double"))
+
+    def test_task6_partial_relay_does_not_infer_runs_from_zero_baseline(self):
+        schedule = ScheduleRecord(
+            "20260714-LG-KT", "source-game", date(2026, 7, 14), "LG", "KT",
+            "Suwon", timestamp("2026-07-14T18:30:00+09:00"), "final",
+        )
+        relay = (
+            RelayEvent(
+                schedule.game_id, "5-top-1", 5, "top", 0,
+                (False, False, False), "hold", "LG", away_score=4, home_score=2,
+            ),
+            RelayEvent(
+                schedule.game_id, "5-top-2", 5, "top", 1,
+                (True, False, False), "single", "LG", away_score=5, home_score=2,
+            ),
+        )
+        source = Task6PostgameSource(
+            schedule, None, relay, (), relay_expected_event_count=2, relay_complete=True,
+        )
+
+        evidence = source.load_play_by_play(None, schedule)
+
+        self.assertIsNotNone(evidence)
+        self.assertIsNone(evidence.events[0].runs_on_play)
+        self.assertEqual(evidence.events[1].runs_on_play, 1)
+        self.assertIsNone(_calculate_re24(evidence, schedule, self.reference))
+
+    def test_play_by_play_evidence_rejects_arbitrary_event_values(self):
+        with self.assertRaisesRegex(PostgameNormalizationError, "PlayEventEvidence"):
+            PlayByPlayEvidence((object(),), expected_event_count=1, complete=True)
+
+    def test_postgame_source_declares_play_by_play_evidence_return_type(self):
+        return_type = get_type_hints(PostgameSource.load_play_by_play)["return"]
+
+        self.assertEqual(return_type, PlayByPlayEvidence | None)
 
     def test_unhashed_or_url_less_official_payload_is_rejected(self):
         snapshot = self.source.source_snapshots(self.boxscore, self.play_by_play)[0]
