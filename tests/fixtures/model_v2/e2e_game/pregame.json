@@ -1,0 +1,40 @@
+{
+  "schema_version": "2.0",
+  "model_version": "kbo-v2.0.0",
+  "game_id": "20260717-LG-DOO",
+  "scheduled_first_pitch": "2026-07-17T18:30:00+09:00",
+  "generated_at": "2026-07-17T17:00:00+09:00",
+  "phase": "FINAL",
+  "immutable": true,
+  "identity_lock": {
+    "game_date": "2026-07-17",
+    "home_team_id": "DOO",
+    "away_team_id": "LG",
+    "home_starter": {"player_id": "e2e-doo-sp-01", "name": "김선발", "team_id": "DOO"},
+    "away_starter": {"player_id": "e2e-lg-sp-01", "name": "이선발", "team_id": "LG"}
+  },
+  "matchup": {"home_team": "두산 베어스", "away_team": "LG 트윈스"},
+  "starters": {
+    "home": {"name": "김선발", "handedness": "우투", "pitch_mix": {"직구": 0.48, "슬라이더": 0.28, "체인지업": 0.16, "커브": 0.08}, "pitch_values": {"직구": {"avg": 0.248, "velocity_avg": 145.2}, "슬라이더": {"avg": 0.214, "velocity_avg": 132.4}}},
+    "away": {"name": "이선발", "handedness": "좌투", "pitch_mix": {"직구": 0.52, "슬라이더": 0.24, "체인지업": 0.18, "커브": 0.06}, "pitch_values": {"직구": {"avg": 0.261, "velocity_avg": 143.8}, "슬라이더": {"avg": 0.229, "velocity_avg": 130.7}}}
+  },
+  "lineups": {
+    "home": [{"slot": 1, "name": "두산 1번", "pitch_avg": 0.282, "velocity_avg": 146.1, "cycle": "장타-출루"}, {"slot": 2, "name": "두산 2번", "pitch_avg": 0.266, "velocity_avg": 144.8, "cycle": "출루-연결"}],
+    "away": [{"slot": 1, "name": "LG 1번", "pitch_avg": 0.291, "velocity_avg": 145.5, "cycle": "연결-장타"}, {"slot": 2, "name": "LG 2번", "pitch_avg": 0.274, "velocity_avg": 143.9, "cycle": "출루-연결"}]
+  },
+  "bullpen": {"home": {"entry_band": "7회 이후", "availability": "정상", "fatigue": 0.18}, "away": {"entry_band": "6회 전후", "availability": "주의", "fatigue": 0.36}},
+  "defense_catcher": {"home": {"defense": "평균 이상", "catcher": "프레이밍 양호"}, "away": {"defense": "평균", "catcher": "도루 억제 보통"}},
+  "park_weather": {"park": "잠실", "roof": "개방", "temperature_c": 28.0, "wind_kph": 9.0, "humidity_pct": 68.0},
+  "features": {"audit_claims": {"starter": {"home": "survive", "away": "survive"}, "scoring_environment": "neutral", "side": "home", "traffic": {"home": "neutral", "away": "neutral"}, "conversion": {"home": "neutral", "away": "neutral"}, "bullpen": {"home": "normal", "away": "early"}}},
+  "config": {"draws": 10000, "seed": 20260717, "interval_low": 0.15, "interval_high": 0.85},
+  "baseball_input": {
+    "home_team": "DOO",
+    "away_team": "LG",
+    "home_starter": {"starter_id": "e2e-doo-sp-01", "source": "confirmed_lineup", "expected_outs": 18.0, "traffic_mean": 0.31, "damage_mean": 0.36, "uncertainty": 0.10},
+    "away_starter": {"starter_id": "e2e-lg-sp-01", "source": "confirmed_lineup", "expected_outs": 17.0, "traffic_mean": 0.34, "damage_mean": 0.39, "uncertainty": 0.11},
+    "home_offense": {"traffic_mean": 0.34, "damage_mean": 0.42, "first_five_runs": 2.45, "uncertainty": 0.08},
+    "away_offense": {"traffic_mean": 0.32, "damage_mean": 0.38, "first_five_runs": 2.20, "uncertainty": 0.09},
+    "bullpen": {"home": {"bridge_runs": 0.52, "late_runs": 0.92, "uncertainty": 0.12, "entry_band": "normal"}, "away": {"bridge_runs": 0.68, "late_runs": 1.14, "uncertainty": 0.14, "entry_band": "early"}},
+    "context": {"traffic_multiplier": 1.0, "damage_multiplier": 1.0, "uncertainty": 0.04}
+  }
+}

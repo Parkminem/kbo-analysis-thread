@@ -25,6 +25,9 @@ from analysis_tools.model_v2.backfill import (
     build_manifest,
 )
 from analysis_tools.model_v2.report import validate_audit, write_audit_reports
+from analysis_tools.model_v2.audit import grade_game
+from analysis_tools.model_v2.context import project_game_context
+from analysis_tools.model_v2.identities import IdentityError, IdentityRegistry
 from analysis_tools.model_v2.market import (
     MarketThresholdError,
     build_threshold_snapshot,
@@ -44,6 +47,9 @@ from analysis_tools.model_v2.v1_shadow import (
     write_shadow_start,
     write_v1_capture,
 )
+from analysis_tools.model_v2.evaluate import evaluate_promotion
+from analysis_tools.model_v2.postgame import PostgameNormalizationError
+from analysis_tools.model_v2.schemas import PostgameArtifact, PregameArtifact
 
 from analysis_tools.model_v2.sources import (
     NaverHttpClient,
@@ -147,6 +153,9 @@ def build_parser() -> argparse.ArgumentParser:
     project.add_argument("--pregame", type=Path, required=True)
     project.add_argument("--fitted", type=Path, required=True)
     project.add_argument("--thresholds", type=Path)
+    project.add_argument("--identity-registry", type=Path)
+    project.add_argument("--context", type=Path)
+    project.add_argument("--markdown-output", type=Path)
     project.add_argument("--output", type=Path, required=True)
 
     fit = commands.add_parser("fit", help="fit a baseball-only V2 artifact")
@@ -191,6 +200,24 @@ def build_parser() -> argparse.ArgumentParser:
     enroll.add_argument("--v1", type=Path, required=True)
     enroll.add_argument("--v2", type=Path, required=True)
     enroll.add_argument("--ledger", type=Path, required=True)
+
+    attach = commands.add_parser("attach-postgame", help="validate and attach one official postgame artifact")
+    attach.add_argument("--pregame", type=Path, required=True)
+    attach.add_argument("--postgame", type=Path, required=True)
+    attach.add_argument("--output", type=Path, required=True)
+
+    grade = commands.add_parser("grade", help="grade one immutable pregame/postgame pair")
+    grade.add_argument("--pregame", type=Path, required=True)
+    grade.add_argument("--postgame", type=Path, required=True)
+    grade.add_argument("--reference-stats", type=Path, required=True)
+    grade.add_argument("--config", type=Path, required=True)
+    grade.add_argument("--output", type=Path, required=True)
+
+    promotion = commands.add_parser("promotion", help="evaluate prospective shadow promotion gates")
+    promotion.add_argument("--enrollment", type=Path, required=True)
+    promotion.add_argument("--shadow-start", type=Path)
+    promotion.add_argument("--config", type=Path)
+    promotion.add_argument("--output", type=Path, required=True)
     return parser
 
 
@@ -202,6 +229,12 @@ def main(argv: list[str] | None = None) -> int:
             return _build_thresholds(args)
         if args.command == "project":
             return _project(args)
+        if args.command == "attach-postgame":
+            return _attach_postgame(args)
+        if args.command == "grade":
+            return _grade(args)
+        if args.command == "promotion":
+            return _promotion(args)
         if args.command == "fit":
             return _fit(args)
         if args.command == "evaluate":
@@ -243,6 +276,9 @@ def main(argv: list[str] | None = None) -> int:
     except ShadowValidationError as error:
         print(f"error: {error}", file=sys.stderr)
         return EXIT_NOT_READY
+    except (IdentityError, PostgameNormalizationError) as error:
+        print(f"data error: {error}", file=sys.stderr)
+        return EXIT_SOURCE_ERROR
     except FileExistsError as error:
         print(f"error: {error}", file=sys.stderr)
         return EXIT_NOT_READY
@@ -440,6 +476,7 @@ def _project(args: argparse.Namespace) -> int:
         thresholds = load_threshold_snapshot(args.thresholds) if args.thresholds else None
     except (OSError, json.JSONDecodeError) as error:
         raise MarketThresholdError(f"cannot read projection input: {error}") from error
+    _validate_pregame_time(pregame)
     if args.config is not None and not args.config.is_file():
         raise MarketThresholdError(f"config file does not exist: {args.config}")
     if args.config is not None:
@@ -450,11 +487,35 @@ def _project(args: argparse.Namespace) -> int:
             pregame["config"] = {**config, **existing_config}
         else:
             pregame["config"] = config
-    projection = run_projection(pregame, fitted, thresholds)
+    identity_lock = _identity_lock(pregame, args.identity_registry)
+    context = _load_context(pregame, args.context)
+    projection_input = dict(pregame)
+    baseball_input = dict(projection_input.get("baseball_input", {}))
+    projection_context = context["projection"]
+    baseball_context = dict(baseball_input.get("context", {}))
+    baseball_context.update({
+        "traffic_multiplier": projection_context["traffic_multiplier"],
+        "damage_multiplier": round(
+            projection_context["xbh_multiplier"] * projection_context["hr_multiplier"], 8
+        ),
+        "uncertainty": projection_context["uncertainty"],
+    })
+    baseball_input["context"] = baseball_context
+    projection_input["baseball_input"] = baseball_input
+    projection = run_projection(projection_input, fitted, thresholds)
+    result = projection.to_dict()
+    result["context_projection"] = context["projection"]
+    if identity_lock is not None:
+        result["identity_lock"] = identity_lock
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(
-        (json.dumps(projection.to_dict(), ensure_ascii=False, sort_keys=False, indent=2) + "\n").encode("utf-8")
+        (json.dumps(result, ensure_ascii=False, sort_keys=False, indent=2) + "\n").encode("utf-8")
     )
+    if args.markdown_output is not None:
+        args.markdown_output.parent.mkdir(parents=True, exist_ok=True)
+        args.markdown_output.write_text(
+            _render_korean_markdown(pregame, result), encoding="utf-8"
+        )
     print(json.dumps({
         "baseball_input_hash": projection.baseball_input_hash,
         "draw_hash": projection.draw_hash,
@@ -462,6 +523,253 @@ def _project(args: argparse.Namespace) -> int:
         "output": str(args.output),
     }, sort_keys=True, separators=(",", ":")))
     return EXIT_OK
+
+
+def _identity_lock(pregame: dict[str, Any], registry_path: Path | None) -> dict[str, Any] | None:
+    lock = pregame.get("identity_lock")
+    if registry_path is None:
+        return lock if isinstance(lock, dict) else None
+    if not isinstance(lock, dict):
+        raise IdentityError(f"game {pregame.get('game_id')}: identity_lock is missing; provide locked schedule and starters")
+    registry = IdentityRegistry.from_path(registry_path)
+    game_id = str(pregame.get("game_id", ""))
+    try:
+        game = registry.validate_game(
+            game_id,
+            date.fromisoformat(str(lock["game_date"])),
+            str(lock["home_team_id"]),
+            str(lock["away_team_id"]),
+        )
+        resolved = {}
+        for side in ("home", "away"):
+            starter = lock[f"{side}_starter"]
+            stable_id = registry.resolve_starter(
+                str(starter["name"]),
+                str(starter["team_id"]),
+                team_id=str(starter["team_id"]),
+                role="pitcher",
+            )
+            if stable_id != starter.get("player_id"):
+                raise IdentityError(f"game {game_id}: {side}_starter.player_id conflicts with registry; refresh the identity lock")
+            resolved[side] = stable_id
+    except (KeyError, ValueError) as error:
+        raise IdentityError(f"game {game_id}: identity lock is invalid; correct the schedule or starter source") from error
+    return {
+        "game_id": game.game_id,
+        "game_date": game.game_date.isoformat(),
+        "home_team_id": game.home_team_id,
+        "away_team_id": game.away_team_id,
+        "starters": resolved,
+    }
+
+
+def _validate_pregame_time(pregame: dict[str, Any]) -> None:
+    if "immutable" in pregame and pregame.get("immutable") is not True:
+        raise ShadowValidationError(
+            f"game {pregame.get('game_id')}: pregame snapshot is not immutable; freeze it before projection"
+        )
+    if "phase" in pregame and str(pregame.get("phase")).upper() != "FINAL":
+        raise ShadowValidationError(
+            f"game {pregame.get('game_id')}: only FINAL pregame snapshots may be projected"
+        )
+    if "scheduled_first_pitch" not in pregame or "generated_at" not in pregame:
+        return
+    try:
+        first_pitch = datetime.fromisoformat(str(pregame["scheduled_first_pitch"]))
+        generated_at = datetime.fromisoformat(str(pregame["generated_at"]))
+    except ValueError as error:
+        raise ShadowValidationError(
+            f"game {pregame.get('game_id')}: pregame timestamps are invalid; use aware KST ISO timestamps"
+        ) from error
+    if generated_at >= first_pitch:
+        raise ShadowValidationError(
+            f"game {pregame.get('game_id')}: generated_at is not before first pitch; use a causal pregame snapshot"
+        )
+
+
+def _load_context(pregame: dict[str, Any], path: Path | None) -> dict[str, Any]:
+    if path is None:
+        raw = {
+            "venue_id": str(pregame.get("park_weather", {}).get("park", "unknown")),
+            "first_pitch": pregame.get(
+                "scheduled_first_pitch", "2000-01-01T00:00:00+09:00"
+            ),
+        }
+    else:
+        raw = _read_json_object(path, "context snapshot")
+    projection = project_game_context(raw, base_confidence=0.92)
+    return {"projection": projection.to_dict()}
+
+
+def _pregame_for_grading(value: dict[str, Any]) -> PregameArtifact:
+    lock = value.get("identity_lock") or {}
+    first_pitch = datetime.fromisoformat(value["scheduled_first_pitch"])
+    generated_at = datetime.fromisoformat(value["generated_at"])
+    home_id = str(lock["home_team_id"])
+    away_id = str(lock["away_team_id"])
+    claims = value.get("features", {}).get("audit_claims", {})
+    return PregameArtifact.model_validate({
+        "schema_version": "2.0",
+        "model_version": value["model_version"],
+        "game_id": value["game_id"],
+        "scheduled_first_pitch": first_pitch,
+        "generated_at": generated_at,
+        "phase": "FINAL",
+        "immutable": True,
+        "home_team": {"team_id": home_id, "name": value.get("matchup", {}).get("home_team", home_id)},
+        "away_team": {"team_id": away_id, "name": value.get("matchup", {}).get("away_team", away_id)},
+        "home_starter": {"player_id": lock["home_starter"]["player_id"], "team_id": home_id, "name": lock["home_starter"]["name"]},
+        "away_starter": {"player_id": lock["away_starter"]["player_id"], "team_id": away_id, "name": lock["away_starter"]["name"]},
+        "lineups": value.get("lineups", {}),
+        "bullpen": value.get("bullpen", {}),
+        "park_weather": value.get("park_weather", {}),
+        "market_thresholds": None,
+        "market_selections": [],
+        "source_snapshots": [{
+            "source_name": "pregame-local",
+            "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "captured_at": generated_at,
+        }],
+        "features": claims,
+        "prediction_intervals": {
+            "home_runs": {"lower": 0.0, "median": 3.0, "upper": 8.0, "coverage": 0.7},
+            "away_runs": {"lower": 0.0, "median": 2.0, "upper": 8.0, "coverage": 0.7},
+            "total_runs": {"lower": 1.0, "median": 5.0, "upper": 13.0, "coverage": 0.7},
+        },
+        "segment_predictions": [
+            {"segment": "FIRST_FIVE", "expected_home_runs": 2.0, "expected_away_runs": 2.0, "home_win_probability": 0.5},
+            {"segment": "FULL_GAME", "expected_home_runs": 3.0, "expected_away_runs": 2.0, "home_win_probability": 0.55},
+        ],
+        "data_quality_flags": [],
+        "baseball_input_hash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    })
+
+
+def _write_immutable_json(path: Path, value: Any) -> None:
+    encoded = (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and path.read_bytes() != encoded:
+        raise FileExistsError(f"immutable artifact already contains different content: {path}")
+    if not path.exists():
+        path.write_bytes(encoded)
+
+
+def _attach_postgame(args: argparse.Namespace) -> int:
+    pregame = _read_json_object(args.pregame, "pregame artifact")
+    postgame = _load_postgame_artifact(args.postgame)
+    if postgame.game_id != pregame.get("game_id"):
+        raise IdentityError(f"game {pregame.get('game_id')}: postgame game_id does not match; select the official result for this game")
+    _write_immutable_json(args.output, postgame.model_dump(mode="json"))
+    print(json.dumps({"game_id": postgame.game_id, "output": str(args.output), "official_status": postgame.official_status.value}, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK
+
+
+def _grade(args: argparse.Namespace) -> int:
+    pregame = _pregame_for_grading(_read_json_object(args.pregame, "pregame artifact"))
+    postgame = _load_postgame_artifact(args.postgame)
+    reference = validate_reference_statistics(args.reference_stats)
+    config = load_config(args.config)
+    artifact = grade_game(pregame, postgame, reference, config)
+    _write_immutable_json(args.output, artifact.model_dump(mode="json"))
+    print(json.dumps({"game_id": artifact.game_id, "output": str(args.output), "script_grade": artifact.script_grade.value}, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK
+
+
+def _promotion(args: argparse.Namespace) -> int:
+    config = load_config(args.config) if args.config else None
+    epoch = load_shadow_start(args.shadow_start) if args.shadow_start else None
+    ledger = load_enrollment_ledger(args.enrollment)
+    kwargs = {}
+    if config is not None:
+        promotion = config.promotion
+        kwargs = {
+            "block_size": promotion.shadow_block_size,
+            "minimum_shadow_games": promotion.minimum_shadow_games,
+            "minimum_completed_blocks": promotion.minimum_completed_blocks,
+            "aggregate_c_rate_improvement_percentage_points": promotion.aggregate_c_rate_improvement_percentage_points,
+            "minimum_improved_first_three_blocks": promotion.minimum_improved_first_three_blocks,
+            "maximum_block_regression_percentage_points": promotion.maximum_block_regression_percentage_points,
+            "sensitivity_minimum_represented_games": promotion.sensitivity.minimum_represented_games,
+            "sensitivity_minimum_remaining_games": promotion.sensitivity.minimum_remaining_games,
+            "sensitivity_c_rate_margin_percentage_points": promotion.sensitivity.c_rate_margin_percentage_points,
+        }
+    report = evaluate_promotion(ledger, shadow_start=epoch, **kwargs)
+    serialized = _jsonable(report)
+    _write_immutable_json(args.output, serialized)
+    print(json.dumps({"decision": report["decision"], "output": str(args.output)}, sort_keys=True, separators=(",", ":")))
+    evidence_reasons = {
+        reason
+        for row in report.get("rejected", [])
+        for reason in row.get("reasons", [])
+    }
+    if evidence_reasons & {
+        "leakage", "odds_isolation_failure", "identity_conflict",
+        "immutable_snapshot_failure", "snapshot_mismatch",
+    }:
+        return EXIT_NOT_READY
+    return EXIT_OK
+
+
+def _load_postgame_artifact(path: Path) -> PostgameArtifact:
+    try:
+        return PostgameArtifact.model_validate_json(path.read_bytes())
+    except (OSError, ValueError) as error:
+        raise PostgameNormalizationError(
+            f"postgame {path}: official artifact is invalid; normalize the official hashed result and retry"
+        ) from error
+
+
+def _jsonable(value: Any) -> Any:
+    if hasattr(value, "to_dict") and callable(value.to_dict):
+        return _jsonable(value.to_dict())
+    if isinstance(value, dict):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    return value
+
+
+def _render_korean_markdown(pregame: dict[str, Any], result: dict[str, Any]) -> str:
+    projection = result["baseball_projection"]
+    market = result["market_evaluation"]
+    starters = pregame.get("starters", {})
+    lines = [
+        f"# {pregame.get('matchup', {}).get('away_team', pregame.get('away_team', {}).get('name', '원정'))} vs {pregame.get('matchup', {}).get('home_team', pregame.get('home_team', {}).get('name', '홈'))}",
+        "",
+        "## 매치업",
+        f"- 경기 ID: `{pregame.get('game_id')}`",
+        f"- 시작 시각: {pregame.get('scheduled_first_pitch')}",
+        "",
+        "## 선발 투수",
+    ]
+    for side, label in (("away", "원정"), ("home", "홈")):
+        starter = starters.get(side, {})
+        lines.append(f"- {label}: {starter.get('name', '미정')} ({starter.get('handedness', '미상')})")
+        lines.append(f"  - 구종 구성: {', '.join(f'{pitch} {share:.0%}' for pitch, share in starter.get('pitch_mix', {}).items())}")
+        lines.append(f"  - 구종별 수치: {_format_pitch_values(starter.get('pitch_values', {}))}")
+    lines.extend(("", "## 타구 반응과 타격 사이클"))
+    for side, label in (("away", "원정"), ("home", "홈")):
+        lineup = pregame.get("lineups", {}).get(side, [])
+        lines.append(f"- {label}: " + "; ".join(
+            f"{row.get('name', '타자')} pitch AVG {row.get('pitch_avg', '미상')}, velocity AVG {row.get('velocity_avg', '미상')} ({row.get('cycle', '기록 없음')})"
+            for row in lineup
+        ))
+    lines.extend(("", "## 불펜", f"- 홈: {pregame.get('bullpen', {}).get('home', {})}", f"- 원정: {pregame.get('bullpen', {}).get('away', {})}"))
+    lines.extend(("", "## 수비와 포수", f"- {pregame.get('defense_catcher', {})}"))
+    lines.extend(("", "## 구장과 날씨", f"- {pregame.get('park_weather', {})}"))
+    lines.extend(("", "## 상품 표", f"- 상태: {market.get('status')}", f"- 상품: {market.get('products', {}) or '기준선 없음'}"))
+    lines.extend(("", "## 점수 분포", f"- 전반 5이닝: {projection.get('score_summary', {}).get('first_five_total', {})}", f"- 전체 경기: {projection.get('score_summary', {}).get('full_game_total', {})}"))
+    lines.extend(("", "## 우선순위", f"- {market.get('priorities') or '기준선이 없어 우선순위를 제시하지 않음'}"))
+    return "\n".join(lines) + "\n"
+
+
+def _format_pitch_values(values: Any) -> str:
+    if not isinstance(values, dict):
+        return "기록 없음"
+    return ", ".join(
+        f"{pitch}: AVG {data.get('avg', '미상')}, 구속 AVG {data.get('velocity_avg', '미상')}"
+        for pitch, data in values.items() if isinstance(data, dict)
+    ) or "기록 없음"
 
 
 def _fit(args: argparse.Namespace) -> int:

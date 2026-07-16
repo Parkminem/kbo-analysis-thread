@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "teams": [
+    {"team_id": "DOO", "name": "Doosan Bears"},
+    {"team_id": "LG", "name": "LG Twins"}
+  ],
+  "players": [
+    {"stable_id": "e2e-doo-sp-01", "name": "김선발", "team_id": "DOO", "role": "pitcher", "aliases": [], "external_ids": {"kbo": "e2e-kbo-doo-sp-01"}},
+    {"stable_id": "e2e-lg-sp-01", "name": "이선발", "team_id": "LG", "role": "pitcher", "aliases": [], "external_ids": {"kbo": "e2e-kbo-lg-sp-01"}}
+  ],
+  "games": [
+    {"game_id": "20260717-LG-DOO", "game_date": "2026-07-17", "home_team_id": "DOO", "away_team_id": "LG"}
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "schema_version": "market-thresholds.v1",
+  "game_id": "20260717-LG-DOO",
+  "thresholds": {
+    "full_game_total": 8.5,
+    "first_five_total": 4.5,
+    "full_game_handicap": {"team_id": "DOO", "line": -1.5}
+  },
+  "moneyline": {"home_odds": 1.72, "away_odds": 2.18, "favorite": "home"},
+  "provenance": {
+    "source_url": "https://www.oddsportal.com/example",
+    "fetched_at": "2026-07-17T12:00:00+09:00",
+    "content_hash": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "schema_version": "2.0",
+  "model_version": "kbo-v2.0.0",
+  "game_id": "20260717-LG-DOO",
+  "home_team": {"team_id": "DOO", "name": "Doosan Bears"},
+  "away_team": {"team_id": "LG", "name": "LG Twins"},
+  "official_status": "FINAL",
+  "completed_at": "2026-07-17T22:10:00+09:00",
+  "final_score": {"home": 5, "away": 4},
+  "first_five_score": {"home": 3, "away": 2},
+  "inning_scores": [
+    {"inning": 1, "home": 1, "away": 0}, {"inning": 2, "home": 0, "away": 1}, {"inning": 3, "home": 2, "away": 0},
+    {"inning": 4, "home": 0, "away": 1}, {"inning": 5, "home": 0, "away": 0}, {"inning": 6, "home": 1, "away": 0},
+    {"inning": 7, "home": 0, "away": 1}, {"inning": 8, "home": 1, "away": 0}, {"inning": 9, "home": 0, "away": 1}
+  ],
+  "starter_lines": [
+    {"player_id": "e2e-doo-sp-01", "team_id": "DOO", "outs": 18, "batters_faced": 27, "pitches": 91, "hits": 7, "doubles": 1, "triples": 0, "home_runs": 1, "walks": 2, "hit_by_pitch": 0, "strikeouts": 5, "runs": 3},
+    {"player_id": "e2e-lg-sp-01", "team_id": "LG", "outs": 17, "batters_faced": 26, "pitches": 92, "hits": 6, "doubles": 1, "triples": 0, "home_runs": 1, "walks": 3, "hit_by_pitch": 0, "strikeouts": 6, "runs": 3}
+  ],
+  "reliever_lines": [
+    {"player_id": "e2e-doo-rp-01", "team_id": "DOO", "role": "SETUP", "entry_inning": 7, "outs": 9, "pitches": 38, "inherited_runners": 0, "runs": 1},
+    {"player_id": "e2e-lg-rp-01", "team_id": "LG", "role": "MIDDLE", "entry_inning": 6, "outs": 9, "pitches": 36, "inherited_runners": 1, "runs": 2}
+  ],
+  "team_lines": [
+    {"team_id": "DOO", "hits": 10, "walks": 3, "hit_by_pitch": 0, "extra_base_hits": 3, "home_runs": 1, "grounded_into_double_plays": 1, "left_on_base": 7, "stolen_bases": 1, "caught_stealing": 0, "errors": 0, "runs": 5},
+    {"team_id": "LG", "hits": 9, "walks": 4, "hit_by_pitch": 1, "extra_base_hits": 2, "home_runs": 1, "grounded_into_double_plays": 2, "left_on_base": 8, "stolen_bases": 0, "caught_stealing": 1, "errors": 1, "runs": 4}
+  ],
+  "base_runs": [{"team_id": "DOO", "value": 4.8}, {"team_id": "LG", "value": 4.1}],
+  "re24": [{"team_id": "DOO", "value": 0.8}, {"team_id": "LG", "value": 0.4}],
+  "exclusion_reasons": [],
+  "source_snapshots": [
+    {"source_name": "official-boxscore", "source_url": "https://example.test/boxscore/20260717-LG-DOO", "sha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "captured_at": "2026-07-17T22:12:00+09:00"},
+    {"source_name": "official-relay", "source_url": "https://example.test/relay/20260717-LG-DOO", "sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222", "captured_at": "2026-07-17T22:13:00+09:00"}
+  ],
+  "reference_stats_revision": "sha256:afbc68d98b4f62c07521ac33a4d5729e155f17260c4eabc90d0373e9e446e359"
+}

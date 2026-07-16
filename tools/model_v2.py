@@ -12,5 +12,30 @@ if str(REPOSITORY_ROOT) not in sys.path:
 from analysis_tools.model_v2.cli import main
 
 
+COMMANDS = (
+    "build-manifest",
+    "cache-sources",
+    "preflight-sources",
+    "build-training-data",
+    "build-reference-stats",
+    "validate-reference-stats",
+    "backfill",
+    "validate-audit",
+    "fit",
+    "build-thresholds",
+    "project",
+    "start-shadow",
+    "capture-v1",
+    "enroll-shadow",
+    "attach-postgame",
+    "grade",
+    "report-audit",
+    "evaluate",
+    "promotion",
+)
+
+__all__ = ["COMMANDS", "main"]
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
