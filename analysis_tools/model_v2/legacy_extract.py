@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
@@ -27,6 +28,9 @@ MAX_SESSION_MESSAGES = 100_000
 MAX_MESSAGE_CHARS = 1_000_000
 MAX_SCHEDULE_GAMES = 10_000
 MAX_CONTENT_PARTS = 1_000
+MAX_RETAINED_CANDIDATES = 25_000
+MAX_RETAINED_SOURCE_BYTES = 64 * 1024 * 1024
+MAX_SCHEDULE_ID_CHARS = 256
 
 _PHASE_PRIORITY = {"prelineup": 1, "confirmed": 2, "final": 3}
 _NUMBER = r"(?:0|[1-9]\d?)(?:\.\d+)?"
@@ -118,7 +122,7 @@ _SCORE_PROJECTION_CONTEXT = re.compile(
     re.IGNORECASE,
 )
 _SCORE_ACTUAL_CONTEXT = re.compile(
-    r"\b(?:actual|official|report(?:ed|ing)?|confirmed|recorded|result|outcome)\b"
+    r"\b(?:actual|official|report(?:ed|ing)?|recorded|result|outcome)\b"
     r"|(?:실제|공식|확정|발표|보도|결과)",
     re.IGNORECASE,
 )
@@ -303,6 +307,122 @@ class _SessionMessage:
     record_type: str
 
 
+@dataclass
+class _IdentityTrieNode:
+    children: dict[str, int] = field(default_factory=dict)
+    game_ids: set[str] | None = None
+
+
+@dataclass(frozen=True)
+class _ScheduleIndex:
+    games_by_id: Mapping[str, ScheduleRecord]
+    games_by_identity: Mapping[tuple[date, frozenset[str]], tuple[str, ...]]
+    games_by_month_day_identity: Mapping[
+        tuple[int, int, frozenset[str]], tuple[str, ...]
+    ]
+    games_by_matchup: Mapping[frozenset[str], tuple[str, ...]]
+    identity_trie: tuple[_IdentityTrieNode, ...]
+
+
+@dataclass(frozen=True)
+class _IdentityDate:
+    value: date | None
+    month: int
+    day: int
+    span: tuple[int, int]
+
+    def matches(self, value: date) -> bool:
+        if self.value is not None:
+            return self.value == value
+        return (self.month, self.day) == (value.month, value.day)
+
+
+@dataclass(frozen=True)
+class _MessageIdentity:
+    game_ids: frozenset[str]
+    dates: tuple[_IdentityDate, ...]
+    invalid_date: bool
+    matchups: tuple[tuple[frozenset[str], tuple[int, int]], ...]
+
+
+def _build_schedule_index(games: Sequence[ScheduleRecord]) -> _ScheduleIndex:
+    games_by_id = {game.game_id: game for game in games}
+    identity_lists: dict[tuple[date, frozenset[str]], list[str]] = {}
+    month_day_lists: dict[tuple[int, int, frozenset[str]], list[str]] = {}
+    matchup_lists: dict[frozenset[str], list[str]] = {}
+    token_games: dict[str, set[str]] = {}
+    for game in games:
+        teams = frozenset((game.away_team_id, game.home_team_id))
+        identity_lists.setdefault((game.game_date, teams), []).append(game.game_id)
+        month_day_lists.setdefault(
+            (game.game_date.month, game.game_date.day, teams), []
+        ).append(game.game_id)
+        matchup_lists.setdefault(teams, []).append(game.game_id)
+        for token in (game.game_id, game.source_game_id):
+            token_games.setdefault(token.casefold(), set()).add(game.game_id)
+
+    trie = [_IdentityTrieNode()]
+    for token, game_ids in token_games.items():
+        node_index = 0
+        for character in token:
+            node = trie[node_index]
+            next_index = node.children.get(character)
+            if next_index is None:
+                next_index = len(trie)
+                node.children[character] = next_index
+                trie.append(_IdentityTrieNode())
+            node_index = next_index
+        terminal = trie[node_index]
+        if terminal.game_ids is None:
+            terminal.game_ids = set()
+        terminal.game_ids.update(game_ids)
+
+    return _ScheduleIndex(
+        games_by_id=MappingProxyType(games_by_id),
+        games_by_identity=MappingProxyType(
+            {key: tuple(value) for key, value in identity_lists.items()}
+        ),
+        games_by_month_day_identity=MappingProxyType(
+            {key: tuple(value) for key, value in month_day_lists.items()}
+        ),
+        games_by_matchup=MappingProxyType(
+            {key: tuple(value) for key, value in matchup_lists.items()}
+        ),
+        identity_trie=tuple(trie),
+    )
+
+
+def _indexed_identity_tokens(
+    text: str, index: _ScheduleIndex
+) -> tuple[tuple[frozenset[str], tuple[int, int]], ...]:
+    matches = []
+    for start, _ in enumerate(text):
+        if start and _is_ascii_alphanumeric(text[start - 1]):
+            continue
+        node_index = 0
+        end = start
+        while end < len(text):
+            for folded_character in text[end].casefold():
+                node_index = index.identity_trie[node_index].children.get(
+                    folded_character, -1
+                )
+                if node_index < 0:
+                    break
+            if node_index < 0:
+                break
+            end += 1
+            node = index.identity_trie[node_index]
+            if node.game_ids and (
+                end == len(text) or not _is_ascii_alphanumeric(text[end])
+            ):
+                matches.append((frozenset(node.game_ids), (start, end)))
+    return tuple(matches)
+
+
+def _is_ascii_alphanumeric(value: str) -> bool:
+    return "0" <= value <= "9" or "a" <= value <= "z" or "A" <= value <= "Z"
+
+
 def _contains_counterfactual_or_postgame(text: str) -> bool:
     if _COUNTERFACTUAL_OR_POSTGAME.search(text):
         return True
@@ -320,6 +440,65 @@ def _contains_counterfactual_or_postgame(text: str) -> bool:
     return False
 
 
+def _parse_message_identity(text: str, index: _ScheduleIndex) -> _MessageIdentity:
+    matchups = _primary_message_matchups(text)
+    tokens = _indexed_identity_tokens(text, index)
+    anchors = tuple(
+        dict.fromkeys(
+            [span for _, span in matchups] + [span for _, span in tokens]
+        )
+    )
+    dates, invalid_date = _explicit_message_dates(text, anchors)
+    return _MessageIdentity(
+        game_ids=frozenset(
+            game_id for game_ids, _ in tokens for game_id in game_ids
+        ),
+        dates=dates,
+        invalid_date=invalid_date,
+        matchups=matchups,
+    )
+
+
+def _identity_candidates(
+    identity: _MessageIdentity, index: _ScheduleIndex
+) -> tuple[tuple[ScheduleRecord, bool], ...]:
+    game_ids = set(identity.game_ids)
+    for teams, _ in identity.matchups:
+        for explicit_date in identity.dates:
+            if explicit_date.value is not None:
+                key = (explicit_date.value, teams)
+                game_ids.update(index.games_by_identity.get(key, ()))
+            else:
+                key = (explicit_date.month, explicit_date.day, teams)
+                game_ids.update(index.games_by_month_day_identity.get(key, ()))
+    if not game_ids and (identity.invalid_date or identity.dates):
+        for teams, _ in identity.matchups:
+            game_ids.update(index.games_by_matchup.get(teams, ()))
+
+    games = sorted(
+        (index.games_by_id[game_id] for game_id in game_ids),
+        key=lambda game: (game.first_pitch, game.game_id),
+    )
+    return tuple((game, _identity_conflicts(identity, game)) for game in games)
+
+
+def _identity_conflicts(identity: _MessageIdentity, game: ScheduleRecord) -> bool:
+    scheduled_teams = frozenset((game.away_team_id, game.home_team_id))
+    return (
+        identity.invalid_date
+        or any(not value.matches(game.game_date) for value in identity.dates)
+        or any(teams != scheduled_teams for teams, _ in identity.matchups)
+    )
+
+
+def _selection_rank(record: LegacyPregameRecord) -> tuple[int, datetime, int]:
+    return (
+        _PHASE_PRIORITY[record.phase],
+        record.generated_at,
+        record.source_line_number,
+    )
+
+
 def extract_pregame_candidates(
     session_path: str | os.PathLike[str],
     schedule: Any,
@@ -327,22 +506,15 @@ def extract_pregame_candidates(
     """Stream a local session and select the best eligible claim per game."""
 
     games = _coerce_schedule(schedule)
+    index = _build_schedule_index(games)
     records: list[LegacyPregameRecord] = []
+    selected_by_game: dict[str, int] = {}
+    retained_source_bytes = 0
     for message in _stream_session_messages(Path(session_path)):
-        matches = tuple(
-            (game, conflict)
-            for game in games
-            if (identity := _message_game_identity(message.text, game))[0]
-            for conflict in (identity[1],)
-        )
+        identity = _parse_message_identity(message.text, index)
+        matches = _identity_candidates(identity, index)
         if not matches:
-            matches = tuple(
-                (game, True)
-                for game in games
-                if _message_is_candidate_identity_conflict(message.text, game)
-            )
-            if not matches:
-                continue
+            continue
         if len(matches) > 1:
             game_ids = ", ".join(sorted(game.game_id for game, _ in matches))
             raise LegacyExtractionError(
@@ -367,44 +539,45 @@ def extract_pregame_candidates(
         if not claims.has_explicit_claims:
             reasons.append("no_explicit_claims")
         reasons = list(dict.fromkeys(reasons))
-        records.append(
-            LegacyPregameRecord(
-                game_id=game.game_id,
-                scheduled_first_pitch=game.first_pitch,
-                generated_at=message.created_at,
-                role=message.role,
-                phase=phase,
-                source_text=message.text,
-                source_hash="sha256:"
-                + hashlib.sha256(message.text.encode("utf-8")).hexdigest(),
-                source_line_number=message.line_number,
-                record_type=message.record_type,
-                claims=claims,
-                eligible=not reasons,
-                selected=False,
-                exclusion_reasons=tuple(reasons),
+        source_bytes = message.text.encode("utf-8")
+        if len(records) >= MAX_RETAINED_CANDIDATES:
+            raise LegacyExtractionError(
+                "candidate_limit_exceeded",
+                f"session contains more than {MAX_RETAINED_CANDIDATES} candidates",
+                line_number=message.line_number,
             )
+        if retained_source_bytes + len(source_bytes) > MAX_RETAINED_SOURCE_BYTES:
+            raise LegacyExtractionError(
+                "retained_source_bytes_exceeded",
+                "candidate source text exceeds the aggregate retained-byte bound",
+                line_number=message.line_number,
+            )
+        record = LegacyPregameRecord(
+            game_id=game.game_id,
+            scheduled_first_pitch=game.first_pitch,
+            generated_at=message.created_at,
+            role=message.role,
+            phase=phase,
+            source_text=message.text,
+            source_hash="sha256:" + hashlib.sha256(source_bytes).hexdigest(),
+            source_line_number=message.line_number,
+            record_type=message.record_type,
+            claims=claims,
+            eligible=not reasons,
+            selected=False,
+            exclusion_reasons=tuple(reasons),
         )
+        record_index = len(records)
+        records.append(record)
+        retained_source_bytes += len(source_bytes)
+        current_index = selected_by_game.get(game.game_id)
+        if record.eligible and (
+            current_index is None
+            or _selection_rank(record) > _selection_rank(records[current_index])
+        ):
+            selected_by_game[game.game_id] = record_index
 
-    selected_indexes: set[int] = set()
-    for game in games:
-        eligible = [
-            (index, record)
-            for index, record in enumerate(records)
-            if record.game_id == game.game_id and record.eligible
-        ]
-        if not eligible:
-            continue
-        selected_indexes.add(
-            max(
-                eligible,
-                key=lambda item: (
-                    _PHASE_PRIORITY[item[1].phase],
-                    item[1].generated_at,
-                    item[1].source_line_number,
-                ),
-            )[0]
-        )
+    selected_indexes = frozenset(selected_by_game.values())
     return [
         replace(record, selected=True) if index in selected_indexes else record
         for index, record in enumerate(records)
@@ -419,7 +592,7 @@ def _coerce_schedule(schedule: Any) -> tuple[ScheduleRecord, ...]:
             rows = schedule["games"]
         else:
             rows = schedule
-    except (TypeError, ValueError) as error:
+    except (AttributeError, OverflowError, TypeError, ValueError) as error:
         raise LegacyExtractionError("invalid_schedule", str(error)) from error
     if isinstance(rows, (str, bytes)) or not isinstance(rows, Sequence):
         raise LegacyExtractionError(
@@ -439,24 +612,7 @@ def _coerce_schedule(schedule: Any) -> tuple[ScheduleRecord, ...]:
             raise LegacyExtractionError(
                 "invalid_schedule", "schedule row has an unsupported type"
             )
-        if (
-            game.first_pitch.tzinfo is None
-            or game.first_pitch.utcoffset() is None
-        ):
-            raise LegacyExtractionError(
-                "invalid_schedule_timestamp",
-                f"{game.game_id} first pitch is not timezone-aware",
-            )
-        first_pitch = game.first_pitch.astimezone(KST)
-        if not game.game_id or not game.away_team_id or not game.home_team_id:
-            raise LegacyExtractionError(
-                "invalid_schedule", "schedule identity fields must not be empty"
-            )
-        if game.away_team_id == game.home_team_id:
-            raise LegacyExtractionError(
-                "invalid_schedule", "scheduled teams must be distinct"
-            )
-        result.append(replace(game, game_date=first_pitch.date(), first_pitch=first_pitch))
+        result.append(_validate_schedule_record(game))
     game_ids = [game.game_id for game in result]
     if len(game_ids) != len(set(game_ids)):
         raise LegacyExtractionError("invalid_schedule", "duplicate stable game ID")
@@ -470,7 +626,7 @@ def _schedule_record_from_mapping(raw: Mapping[str, Any]) -> ScheduleRecord:
             "invalid_schedule", "schedule row identity fields are invalid"
         )
     timestamp = raw.get("scheduled_first_pitch", raw.get("first_pitch"))
-    first_pitch = _parse_session_timestamp(timestamp, line_number=None)
+    first_pitch = _parse_schedule_timestamp(timestamp)
     source_game_id = raw.get("source_game_id", raw["game_id"])
     venue = raw.get("venue")
     official_status = raw.get("official_status", "scheduled")
@@ -490,6 +646,78 @@ def _schedule_record_from_mapping(raw: Mapping[str, Any]) -> ScheduleRecord:
         first_pitch,
         official_status,
     )
+
+
+def _validate_schedule_record(game: ScheduleRecord) -> ScheduleRecord:
+    identity_fields = (
+        game.game_id,
+        game.source_game_id,
+        game.away_team_id,
+        game.home_team_id,
+    )
+    if any(
+        type(value) is not str or not 1 <= len(value) <= MAX_SCHEDULE_ID_CHARS
+        for value in identity_fields
+    ):
+        raise LegacyExtractionError(
+            "invalid_schedule", "schedule identity fields are invalid"
+        )
+    if type(game.game_date) is not date:
+        raise LegacyExtractionError("invalid_schedule", "game date is invalid")
+    if game.venue is not None and type(game.venue) is not str:
+        raise LegacyExtractionError("invalid_schedule", "venue is invalid")
+    if type(game.official_status) is not str or not game.official_status:
+        raise LegacyExtractionError("invalid_schedule", "official status is invalid")
+    if type(game.first_pitch) is not datetime:
+        raise LegacyExtractionError(
+            "invalid_schedule_timestamp", "first pitch must be a datetime"
+        )
+    try:
+        aware = (
+            game.first_pitch.tzinfo is not None
+            and game.first_pitch.utcoffset() is not None
+        )
+        first_pitch = game.first_pitch.astimezone(KST) if aware else None
+    except (OverflowError, TypeError, ValueError) as error:
+        raise LegacyExtractionError(
+            "invalid_schedule_timestamp", "first pitch timestamp is invalid"
+        ) from error
+    if first_pitch is None:
+        raise LegacyExtractionError(
+            "invalid_schedule_timestamp", "first pitch is not timezone-aware"
+        )
+    if game.away_team_id == game.home_team_id:
+        raise LegacyExtractionError(
+            "invalid_schedule", "scheduled teams must be distinct"
+        )
+    return replace(game, game_date=first_pitch.date(), first_pitch=first_pitch)
+
+
+def _parse_schedule_timestamp(value: Any) -> datetime:
+    if type(value) is not str or not 1 <= len(value) <= 64:
+        raise LegacyExtractionError(
+            "invalid_schedule_timestamp",
+            "first pitch must be bounded ISO-8601 text",
+        )
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise LegacyExtractionError(
+            "invalid_schedule_timestamp", "first pitch is not valid ISO-8601"
+        ) from error
+    try:
+        aware = parsed.tzinfo is not None and parsed.utcoffset() is not None
+        first_pitch = parsed.astimezone(KST) if aware else None
+    except (OverflowError, ValueError) as error:
+        raise LegacyExtractionError(
+            "invalid_schedule_timestamp", "first pitch timestamp is invalid"
+        ) from error
+    if first_pitch is None:
+        raise LegacyExtractionError(
+            "invalid_schedule_timestamp",
+            "first pitch must include an explicit UTC offset",
+        )
+    return first_pitch
 
 
 def _stream_session_messages(path: Path) -> Iterator[_SessionMessage]:
@@ -666,55 +894,11 @@ def _parse_session_timestamp(value: Any, *, line_number: int | None) -> datetime
     return parsed.astimezone(KST)
 
 
-def _message_game_identity(
-    text: str, game: ScheduleRecord
-) -> tuple[bool, bool]:
-    exact_game_id = _contains_token(text, game.game_id) or _contains_token(
-        text, game.source_game_id
-    )
-    explicit_dates, invalid_date = _explicit_message_dates(
-        text,
-        game.game_date.year,
-        (game.game_id, game.source_game_id),
-    )
-    explicit_matchups = _primary_message_matchups(text)
-    scheduled_teams = frozenset((game.away_team_id, game.home_team_id))
-    matching_matchup = any(
-        teams == scheduled_teams for teams, _ in explicit_matchups
-    )
-    conflict = (
-        invalid_date
-        or any(value != game.game_date for value in explicit_dates)
-        or any(teams != scheduled_teams for teams, _ in explicit_matchups)
-    )
-    if exact_game_id:
-        return True, conflict
-    if matching_matchup and game.game_date in explicit_dates:
-        return True, conflict
-    return False, False
-
-
-def _message_is_candidate_identity_conflict(
-    text: str, game: ScheduleRecord
-) -> bool:
-    explicit_matchups = _primary_message_matchups(text)
-    scheduled_teams = frozenset((game.away_team_id, game.home_team_id))
-    if not any(teams == scheduled_teams for teams, _ in explicit_matchups):
-        return False
-    explicit_dates, invalid_date = _explicit_message_dates(
-        text,
-        game.game_date.year,
-        (game.game_id, game.source_game_id),
-    )
-    return invalid_date or bool(explicit_dates) and game.game_date not in explicit_dates
-
-
 def _explicit_message_dates(
     text: str,
-    default_year: int,
-    identity_tokens: Sequence[str],
-) -> tuple[frozenset[date], bool]:
-    mentions: list[tuple[date | None, int, int]] = []
+    anchors: Sequence[tuple[int, int]],
+) -> tuple[tuple[_IdentityDate, ...], bool]:
+    mentions: list[tuple[_IdentityDate | None, tuple[int, int]]] = []
     patterns = (
         re.compile(
             r"(?<!\d)(?P<year>\d{4})[-.](?P<month>\d{1,2})[-.]"
@@ -733,62 +917,65 @@ def _explicit_message_dates(
     for pattern in patterns:
         for match in pattern.finditer(text):
             full_spans.append(match.span())
+            month = int(match.group("month"))
+            day = int(match.group("day"))
             try:
                 value = date(
                     int(match.group("year")),
-                    int(match.group("month")),
-                    int(match.group("day")),
+                    month,
+                    day,
                 )
             except ValueError:
-                value = None
-            mentions.append((value, match.start(), match.end()))
+                mention = None
+            else:
+                mention = _IdentityDate(value, month, day, match.span())
+            mentions.append((mention, match.span()))
+    full_spans.sort()
+    full_starts = [start for start, _ in full_spans]
     short_patterns = (
         re.compile(r"(?<!\d)(?P<month>\d{1,2})/(?P<day>\d{1,2})(?!\d)"),
         re.compile(r"(?<!\d)(?P<month>\d{1,2})월\s*(?P<day>\d{1,2})일"),
     )
     for pattern in short_patterns:
         for match in pattern.finditer(text):
-            if any(
-                start <= match.start() and match.end() <= end
-                for start, end in full_spans
+            covered_index = bisect_right(full_starts, match.start()) - 1
+            if (
+                covered_index >= 0
+                and full_spans[covered_index][1] >= match.end()
             ):
                 continue
+            month = int(match.group("month"))
+            day = int(match.group("day"))
             try:
-                value = date(
-                    default_year,
-                    int(match.group("month")),
-                    int(match.group("day")),
-                )
+                date(2000, month, day)
             except ValueError:
-                value = None
-            mentions.append((value, match.start(), match.end()))
+                mention = None
+            else:
+                mention = _IdentityDate(None, month, day, match.span())
+            mentions.append((mention, match.span()))
 
-    anchors = _identity_anchor_spans(text, identity_tokens)
-    tied = [
-        mention
-        for mention in mentions
-        if any(_date_is_tied_to_anchor(text, mention[1:], anchor) for anchor in anchors)
-    ]
-    return (
-        frozenset(value for value, _, _ in tied if value is not None),
-        any(value is None for value, _, _ in tied),
-    )
-
-
-def _identity_anchor_spans(
-    text: str, identity_tokens: Sequence[str]
-) -> tuple[tuple[int, int], ...]:
-    spans = [span for _, span in _primary_message_matchups(text)]
-    for token in dict.fromkeys(identity_tokens):
-        spans.extend(
-            match.span()
-            for match in re.finditer(
-                rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])",
-                text,
-                re.IGNORECASE,
-            )
-        )
-    return tuple(dict.fromkeys(spans))
+    ordered_anchors = tuple(sorted(dict.fromkeys(anchors)))
+    anchor_starts = [start for start, _ in ordered_anchors]
+    tied: list[_IdentityDate] = []
+    invalid = False
+    for mention, span in sorted(mentions, key=lambda item: item[1]):
+        left = bisect_left(anchor_starts, span[0] - 64)
+        if left:
+            left -= 1
+        right = bisect_right(anchor_starts, span[1] + 64)
+        if not any(
+            _date_is_tied_to_anchor(text, span, anchor)
+            for anchor in ordered_anchors[left:right]
+        ):
+            continue
+        if mention is None:
+            invalid = True
+        else:
+            tied.append(mention)
+    unique = {
+        (mention.value, mention.month, mention.day): mention for mention in tied
+    }
+    return tuple(unique.values()), invalid
 
 
 def _date_is_tied_to_anchor(
@@ -830,19 +1017,23 @@ def _primary_message_matchups(
 ) -> tuple[tuple[frozenset[str], tuple[int, int]], ...]:
     lines = _identity_lines(text)
     result = []
+    previous_nonempty_is_date_header = False
     for index, (line_start, line) in enumerate(lines):
         if _CONTEXT_MATCHUP_LABEL.match(line):
+            if line.strip():
+                previous_nonempty_is_date_header = _is_date_header_line(line)
             continue
         matches = _matchups_in_segment(line, line_start)
-        if not matches:
-            continue
-        labeled = _PRIMARY_MATCHUP_LABEL.match(line) is not None
-        near_start = index < 8 and (
-            _HEADER_DATE.search(line) is not None
-            or _preceded_by_date_header(lines, index)
-        )
-        if labeled or near_start:
-            result.extend(matches)
+        if matches:
+            labeled = _PRIMARY_MATCHUP_LABEL.match(line) is not None
+            near_start = index < 8 and (
+                _HEADER_DATE.search(line) is not None
+                or previous_nonempty_is_date_header
+            )
+            if labeled or near_start:
+                result.extend(matches)
+        if line.strip():
+            previous_nonempty_is_date_header = _is_date_header_line(line)
     return tuple(result)
 
 
@@ -858,44 +1049,32 @@ def _identity_lines(text: str) -> tuple[tuple[int, str], ...]:
     return tuple(result)
 
 
-def _preceded_by_date_header(
-    lines: Sequence[tuple[int, str]], index: int
-) -> bool:
-    for _, previous in reversed(lines[:index]):
-        if not previous.strip():
-            continue
-        cleaned = re.sub(r"^\s*#{1,6}\s*", "", previous).strip()
-        return _HEADER_DATE.fullmatch(cleaned) is not None
-    return False
+def _is_date_header_line(line: str) -> bool:
+    cleaned = re.sub(r"^\s*#{1,6}\s*", "", line).strip()
+    return _HEADER_DATE.fullmatch(cleaned) is not None
 
 
 def _matchups_in_segment(
     segment: str, base_offset: int
 ) -> tuple[tuple[frozenset[str], tuple[int, int]], ...]:
-    result = []
-    occupied: list[tuple[int, int]] = []
+    matches = []
     for pattern in _IDENTITY_MATCHUPS:
         for match in pattern.finditer(segment):
-            if any(
-                start <= match.start() and match.end() <= end
-                for start, end in occupied
-            ):
-                continue
             away = _IDENTITY_ALIASES[" ".join(match.group("away").casefold().split())]
             home = _IDENTITY_ALIASES[" ".join(match.group("home").casefold().split())]
             local_span = match.span()
-            occupied.append(local_span)
             span = (base_offset + match.start(), base_offset + match.end())
-            result.append((frozenset((away, home)), span))
+            matches.append((local_span, frozenset((away, home)), span))
+    result = []
+    covered_end = -1
+    for local_span, teams, span in sorted(
+        matches, key=lambda item: (item[0][0], -item[0][1])
+    ):
+        if local_span[1] <= covered_end:
+            continue
+        covered_end = local_span[1]
+        result.append((teams, span))
     return tuple(result)
-
-
-def _contains_token(text: str, token: str) -> bool:
-    return re.search(
-        rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])",
-        text,
-        re.IGNORECASE,
-    ) is not None
 
 
 def _team_aliases(team_id: str) -> tuple[str, ...]:

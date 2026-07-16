@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -170,17 +171,48 @@ class LegacyExtractionFixtureTest(unittest.TestCase):
 class LegacyExtractionSelectionTest(unittest.TestCase):
     def test_projected_final_scores_are_valid_pregame_score_claims(self):
         cases = (
-            ("english_projected", "Projected final score: LG 5, HH 3", 66),
-            ("english_predicted", "Predicted final score: LG 5, HH 3", 66),
-            ("korean_expected", "예상 최종 스코어: LG 5, HH 3", 54),
-            ("korean_predicted", "예측 최종 점수: LG 5, HH 3", 53),
+            (
+                "english_projected",
+                "Projected final score: LG 5, HH 3",
+                "Projected final score: LG 5, HH 3",
+                33,
+                66,
+            ),
+            (
+                "english_predicted",
+                "Predicted final score: LG 5, HH 3",
+                "Predicted final score: LG 5, HH 3",
+                33,
+                66,
+            ),
+            (
+                "korean_expected",
+                "예상 최종 스코어: LG 5, HH 3",
+                "예상 최종 스코어: LG 5, HH 3",
+                33,
+                54,
+            ),
+            (
+                "korean_predicted",
+                "예측 최종 점수: LG 5, HH 3",
+                "예측 최종 점수: LG 5, HH 3",
+                33,
+                53,
+            ),
+            (
+                "confirmed_lineup_context",
+                "Confirmed lineup, projected final score: LG 5, HH 3",
+                "projected final score: LG 5, HH 3",
+                51,
+                84,
+            ),
         )
-        for name, score_text, expected_end in cases:
+        for name, message_text, score_text, expected_start, expected_end in cases:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "session.jsonl"
                 text = (
                     "20260709LGHH02026 | phase: final\n"
-                    f"{score_text}. Side: LG."
+                    f"{message_text}. Side: LG."
                 )
                 _write_rows(
                     path,
@@ -200,7 +232,7 @@ class LegacyExtractionSelectionTest(unittest.TestCase):
             score_offset = record.claims.offsets["score"]
             self.assertEqual(
                 (score_offset.start, score_offset.end, score_offset.source_text),
-                (33, expected_end, score_text),
+                (expected_start, expected_end, score_text),
             )
 
     def test_actual_final_score_markers_remain_postgame_leakage(self):
@@ -323,6 +355,33 @@ class LegacyExtractionSelectionTest(unittest.TestCase):
         self.assertFalse(conflicting.selected)
         self.assertFalse(conflicting.eligible)
         self.assertIn("conflicting_game_identity", conflicting.exclusion_reasons)
+
+    def test_conflicting_game_id_and_other_scheduled_header_are_ambiguous(self):
+        schedule = (
+            {
+                "game_id": "20260709-LG-HH-G1",
+                "away_team_id": "LG",
+                "home_team_id": "HH",
+                "first_pitch": "2026-07-09T18:30:00+09:00",
+            },
+            {
+                "game_id": "20260709-KT-SSG-G1",
+                "away_team_id": "KT",
+                "home_team_id": "SSG",
+                "first_pitch": "2026-07-09T18:30:00+09:00",
+            },
+        )
+        text = (
+            "2026-07-09 KT vs SSG | 20260709-LG-HH-G1 | phase: final\n"
+            "Side: LG."
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            _write_rows(path, [_message("2026-07-09T17:00:00+09:00", text)])
+            with self.assertRaises(LegacyExtractionError) as raised:
+                extract_pregame_candidates(path, schedule)
+
+        self.assertEqual(raised.exception.reason_code, "ambiguous_game_match")
 
     def test_identity_date_is_scoped_to_matchup_header_not_analysis_history(self):
         rows = [
@@ -725,6 +784,65 @@ class LegacyExtractionSelectionTest(unittest.TestCase):
             datetime(2026, 7, 9, 17, 5, tzinfo=KST),
         )
 
+    def test_repeated_identity_headers_use_bounded_local_anchor_checks(self):
+        repetitions = 40
+        headers = "\n".join(
+            "## 2026-07-09\nMatchup: LG vs HH" for _ in range(repetitions)
+        )
+        text = f"{headers}\nphase: final\nSide: LG."
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            _write_rows(path, [_message("2026-07-09T17:00:00+09:00", text)])
+            with patch.object(
+                legacy_extract,
+                "_date_is_tied_to_anchor",
+                wraps=legacy_extract._date_is_tied_to_anchor,
+            ) as tied:
+                records = extract_pregame_candidates(path, _schedule())
+
+        self.assertEqual(len(records), 1)
+        self.assertLessEqual(tied.call_count, repetitions * 6)
+
+    def test_message_identity_is_parsed_once_against_an_indexed_schedule(self):
+        game_count = 64
+        first_pitch = datetime(2026, 1, 1, 18, 30, tzinfo=KST)
+        schedule = []
+        for index in range(game_count):
+            game_time = first_pitch + timedelta(days=index)
+            schedule.append(
+                {
+                    "game_id": f"{game_time:%Y%m%d}-LG-HH-G{index + 1}",
+                    "away_team_id": "LG",
+                    "home_team_id": "HH",
+                    "first_pitch": game_time.isoformat(),
+                }
+            )
+        text = (
+            "2026-01-01 LG vs HH | 20260101-LG-HH-G1 | phase: final\n"
+            "Side: LG."
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            _write_rows(path, [_message("2026-01-01T17:00:00+09:00", text)])
+            with (
+                patch.object(
+                    legacy_extract,
+                    "_primary_message_matchups",
+                    wraps=legacy_extract._primary_message_matchups,
+                ) as matchups,
+                patch.object(
+                    legacy_extract,
+                    "_explicit_message_dates",
+                    wraps=legacy_extract._explicit_message_dates,
+                ) as dates,
+            ):
+                records = extract_pregame_candidates(path, schedule)
+
+        self.assertEqual(len(records), 1)
+        self.assertTrue(records[0].selected)
+        self.assertEqual(matchups.call_count, 1)
+        self.assertEqual(dates.call_count, 1)
+
     def test_counterfactual_before_first_pitch_never_restores_eligibility(self):
         rows = [
             _message(
@@ -812,6 +930,62 @@ class LegacyExtractionBoundsTest(unittest.TestCase):
             self.assertEqual(
                 raised.exception.reason_code, "session_message_limit_exceeded"
             )
+
+    def test_aggregate_candidate_and_retained_source_bounds_fail_closed(self):
+        text = "2026-07-09 LG vs HH | phase: final\nSide: LG."
+        rows = [
+            _message("2026-07-09T17:00:00+09:00", text),
+            _message("2026-07-09T17:01:00+09:00", text),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            _write_rows(path, rows)
+            with patch.object(
+                legacy_extract, "MAX_RETAINED_CANDIDATES", 1
+            ):
+                with self.assertRaises(LegacyExtractionError) as raised:
+                    extract_pregame_candidates(path, _schedule())
+            self.assertEqual(raised.exception.reason_code, "candidate_limit_exceeded")
+            self.assertEqual(raised.exception.line_number, 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            _write_rows(path, rows[:1])
+            with patch.object(
+                legacy_extract,
+                "MAX_RETAINED_SOURCE_BYTES",
+                len(text.encode("utf-8")) - 1,
+            ):
+                with self.assertRaises(LegacyExtractionError) as raised:
+                    extract_pregame_candidates(path, _schedule())
+            self.assertEqual(
+                raised.exception.reason_code, "retained_source_bytes_exceeded"
+            )
+            self.assertEqual(raised.exception.line_number, 1)
+
+    def test_schedule_timestamp_and_record_types_have_schedule_reason_codes(self):
+        mapping = {
+            "game_id": "20260709-LG-HH",
+            "away_team_id": "LG",
+            "home_team_id": "HH",
+            "first_pitch": 123,
+        }
+        malformed_records = (
+            ([mapping], "invalid_schedule_timestamp"),
+            (
+                [replace(_schedule()[0], first_pitch="bad")],
+                "invalid_schedule_timestamp",
+            ),
+            ([replace(_schedule()[0], away_team_id=123)], "invalid_schedule"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            path.write_text("", encoding="utf-8")
+            for schedule, reason_code in malformed_records:
+                with self.subTest(reason_code=reason_code):
+                    with self.assertRaises(LegacyExtractionError) as raised:
+                        extract_pregame_candidates(path, schedule)
+                    self.assertEqual(raised.exception.reason_code, reason_code)
 
 
 if __name__ == "__main__":
