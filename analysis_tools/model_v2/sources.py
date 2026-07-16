@@ -91,11 +91,21 @@ NAVER_SOURCE_PRIORITY = MappingProxyType({
     "lineup": 80,
 })
 
-TEAM_MESSAGE_ALIASES = MappingProxyType({
+_LEGACY_TEAM_MESSAGE_ALIASES = {
     "HH": ("HH", "한화"), "LG": ("LG",), "KIA": ("KIA",),
     "KT": ("KT",), "SSG": ("SSG",), "NC": ("NC",),
     "LT": ("LT", "롯데"), "OB": ("OB", "두산"),
     "SS": ("SS", "삼성"), "WO": ("WO", "키움"),
+}
+TEAM_MESSAGE_ALIASES = MappingProxyType({
+    team_id: tuple(dict.fromkeys(
+        alias
+        for alias in (
+            *(alias for alias, canonical_team_id in TEAM_ALIASES.items() if canonical_team_id == team_id),
+            *_LEGACY_TEAM_MESSAGE_ALIASES.get(team_id, ()),
+        )
+    ))
+    for team_id in dict.fromkeys(TEAM_ALIASES.values())
 })
 
 

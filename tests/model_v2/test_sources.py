@@ -1371,6 +1371,12 @@ class LocalCacheAdapterTest(unittest.TestCase):
 
 
 class SessionInventoryTest(unittest.TestCase):
+    def test_message_aliases_cover_canonical_team_aliases_and_preserve_legacy_aliases(self):
+        for alias, team_id in sources.TEAM_ALIASES.items():
+            with self.subTest(alias=alias):
+                self.assertIn(alias, sources.TEAM_MESSAGE_ALIASES[team_id])
+        self.assertIn("한화", sources.TEAM_MESSAGE_ALIASES["HH"])
+
     def test_doubleheader_candidate_messages_require_slot_specific_evidence(self):
         games = normalize_schedule({"result": {"games": [
             {"gameId": "20250517KTLG12025", "gameDateTime": "2025-05-17T14:00:00+09:00", "gameStatusCode": "END", "awayTeamCode": "KT", "homeTeamCode": "LG"},
@@ -1810,7 +1816,7 @@ class ApprovedExclusionsAndPreflightTest(unittest.TestCase):
             exclusions = root / "exclusions.json"
             rows = [
                 {"timestamp": "2026-06-18T23:59:00+09:00", "type": "message", "role": "assistant", "content": "start"},
-                {"timestamp": "2026-07-09T17:45:12+09:00", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "2026-07-09 Hanwha Eagles vs LG Twins | phase: confirmed\nSide: Hanwha Eagles."}]}},
+                {"timestamp": "2026-07-09T17:45:12+09:00", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "2026-07-09 LG TWINS vs HANWHA EAGLES | phase: confirmed\nSide: Hanwha Eagles."}]}},
                 {"timestamp": "2026-07-10T00:01:00+09:00", "type": "message", "role": "assistant", "content": "end"},
             ]
             session.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
@@ -1825,6 +1831,8 @@ class ApprovedExclusionsAndPreflightTest(unittest.TestCase):
         self.assertTrue(game["sources"]["session"])
         self.assertEqual(game["pregame_evidence"]["selected"]["source_line_number"], 2)
         self.assertEqual(game["pregame_evidence"]["selected"]["claims"]["side"], "HH")
+        self.assertEqual(game["pregame_message_locations"][0]["line_number"], 2)
+        self.assertEqual(game["pregame_message_locations"][0]["record_type"], "response_item")
         self.assertNotIn("timestamped_pregame_claim", game["missing_required"])
 
     def test_preflight_does_not_accept_inventory_only_session_matches(self):
