@@ -659,17 +659,32 @@ class MarketThresholds(StrictArtifactModel):
 
 class MarketSelection(StrictArtifactModel):
     kind: Literal["winner", "full_total", "first_five_total", "handicap"]
-    value: float
+    value: float | None = None
     direction: Literal["over", "under"] | None = None
     team_id: StableId | None = None
 
     @model_validator(mode="after")
     def validate_selection_shape(self):
         if self.kind in ("full_total", "first_five_total"):
-            if self.direction is None or self.team_id is not None:
+            if (
+                self.value is None
+                or self.direction is None
+                or self.team_id is not None
+            ):
                 raise ValueError("total selection requires direction and no team ID")
-        elif self.team_id is None or self.direction is not None:
-            raise ValueError("side selection requires team ID and no direction")
+        elif self.kind == "handicap":
+            if self.value is None or self.team_id is None or self.direction is not None:
+                raise ValueError(
+                    "handicap selection requires a value, team ID, and no direction"
+                )
+        elif (
+            self.value is not None
+            or self.team_id is None
+            or self.direction is not None
+        ):
+            raise ValueError(
+                "winner selection requires a team ID and no numeric threshold"
+            )
         return self
 
 
@@ -1287,7 +1302,7 @@ class ComponentScore(StrictArtifactModel):
 
 class MarketResult(StrictArtifactModel):
     market_id: StableId
-    threshold: float
+    threshold: float | None = None
     result: StableId
     evidence: FrozenJsonObject
 
@@ -1301,6 +1316,7 @@ class AuditEvidence(StrictArtifactModel):
     primary_source_supported: bool
     primary_source_inverted: bool
     starter_collapse_inverted: bool
+    projected_survivor_inverted: bool = False
     timing_inverted: bool
     central_scenario_reversed: bool
     side_supported: bool
@@ -1327,6 +1343,7 @@ class AuditEvidence(StrictArtifactModel):
             and self.primary_source_supported
             and not self.primary_source_inverted
             and not self.starter_collapse_inverted
+            and not self.projected_survivor_inverted
             and not self.timing_inverted
             and not self.central_scenario_reversed
         )

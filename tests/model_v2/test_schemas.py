@@ -965,6 +965,17 @@ class PregameArtifactTest(unittest.TestCase):
         ):
             PregameArtifact.model_validate(payload)
 
+    def test_winner_market_selection_requires_no_numeric_threshold(self):
+        payload = minimal_pregame_payload()
+        payload["market_thresholds"] = None
+        payload["market_selections"] = [{"kind": "winner", "team_id": "KT"}]
+        try:
+            artifact = PregameArtifact.model_validate(payload)
+        except ValidationError as error:
+            self.fail(f"threshold-free winner selection was rejected: {error}")
+
+        self.assertIsNone(artifact.market_selections[0].value)
+
     def test_market_odds_are_rejected_from_features(self):
         payload = minimal_pregame_payload()
         payload["features"]["home_odds"] = 1.55
@@ -1746,6 +1757,20 @@ class AuditArtifactTest(unittest.TestCase):
         artifact = AuditArtifact.model_validate(payload)
 
         self.assertEqual(artifact.script_score, 77.5)
+        self.assertEqual(artifact.script_grade, ScriptGrade.B)
+
+    def test_projected_survivor_inversion_is_an_explicit_a_grade_gate(self):
+        payload = minimal_audit_payload()
+        payload["script_grade"] = "B"
+        payload["evidence"].update(
+            projected_survivor_inverted=True,
+            a_eligible=False,
+            a_ineligibility_reasons=["projected_survivor_inversion"],
+        )
+
+        artifact = AuditArtifact.model_validate(payload)
+
+        self.assertTrue(artifact.evidence.projected_survivor_inverted)
         self.assertEqual(artifact.script_grade, ScriptGrade.B)
 
     def test_excluded_audit_requires_reason_codes(self):

@@ -442,6 +442,94 @@ class GradeGameTest(unittest.TestCase):
                 self.assertEqual(artifact.script_score, 87.5)
                 self.assertEqual(artifact.script_grade, ScriptGrade.B)
 
+    def test_projected_survivor_inversion_blocks_an_a_grade(self):
+        claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
+        claims["starter_survival"] = {
+            "home": {"expected_outs": 18, "expected_runs": 2},
+            "away": {"expected_outs": 18, "expected_runs": 2},
+        }
+        pregame, postgame = self._artifacts(
+            "wrong_starter_market_win", claims=claims
+        )
+
+        artifact = grade_game(pregame, postgame, self.reference, self.config)
+
+        self.assertEqual(artifact.script_score, 75.0)
+        self.assertEqual(artifact.script_grade, ScriptGrade.B)
+        self.assertTrue(artifact.evidence.projected_survivor_inverted)
+        self.assertIn(
+            "projected_survivor_inversion",
+            artifact.evidence.a_ineligibility_reasons,
+        )
+
+    def test_ineligible_pregame_is_excluded_before_component_or_market_scoring(self):
+        case = self.cases["wrong_starter_market_win"]
+        base = _pregame(case["claims"], case["selections"])
+        cases = (
+            (
+                "post first pitch",
+                base.scheduled_first_pitch,
+                [{"source_name": "legacy-session"}],
+                {"pregame_leakage", "insufficient_pregame_evidence"},
+            ),
+            (
+                "unhashed prelineup",
+                base.generated_at,
+                [
+                    {
+                        "source_name": "legacy-session",
+                        "captured_at": base.generated_at,
+                    }
+                ],
+                {"insufficient_pregame_evidence"},
+            ),
+        )
+        postgame = _postgame(case["actual"], self.reference.content_hash)
+        for name, generated_at, snapshots, expected_reasons in cases:
+            with self.subTest(name=name):
+                payload = base.model_dump(mode="python")
+                payload.update(
+                    phase="PRELINEUP",
+                    generated_at=generated_at,
+                    source_snapshots=snapshots,
+                )
+                pregame = PregameArtifact.model_validate(payload)
+
+                artifact = grade_game(
+                    pregame, postgame, self.reference, self.config
+                )
+
+                self.assertEqual(artifact.script_grade, ScriptGrade.EXCLUDED)
+                self.assertEqual(artifact.script_score, 0.0)
+                self.assertTrue(
+                    expected_reasons.issubset(set(artifact.exclusion_reasons))
+                )
+                self.assertEqual(artifact.market_results, ())
+                self.assertTrue(
+                    all(not component.scorable for component in artifact.component_scores)
+                )
+
+    def test_frozen_v1_versions_never_infer_absent_component_claims(self):
+        claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
+        del claims["scoring_environment"]
+        del claims["side_margin"]
+        for model_version in ("v1-frozen", "legacy-v1"):
+            with self.subTest(model_version=model_version):
+                pregame = _pregame(claims, model_version=model_version)
+                postgame = _postgame(
+                    self.cases["wrong_starter_market_win"]["actual"],
+                    self.reference.content_hash,
+                )
+
+                components = build_component_results(
+                    pregame, postgame, self.reference
+                )
+
+                self.assertIsNone(
+                    components[ComponentName.SCORING_ENVIRONMENT].value
+                )
+                self.assertIsNone(components[ComponentName.SIDE_MARGIN].value)
+
     def test_bullpen_only_primary_inversion_at_65_is_b(self):
         case = self.cases["wrong_starter_market_win"]
         claims = deepcopy(case["claims"])
@@ -750,6 +838,23 @@ class GradeGameTest(unittest.TestCase):
 
         self.assertEqual(result.value, 0.5)
 
+    def test_general_starter_risk_uses_relative_weaker_performance(self):
+        claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
+        claims["starter_survival"] = {"vulnerable_team_id": "HOME"}
+        actual = deepcopy(self.cases["wrong_starter_market_win"]["actual"])
+        actual["home_starter"].update(outs=15, runs=3)
+        actual["home_reliever"].update(entry_inning=6, outs=12, runs=1)
+        pregame, postgame = self._artifacts(
+            "wrong_starter_market_win", claims=claims, actual=actual
+        )
+
+        result = build_component_results(
+            pregame, postgame, self.reference
+        )[ComponentName.STARTER_SURVIVAL]
+
+        self.assertEqual(result.value, 0.5)
+        self.assertTrue(result.evidence["general_risk_supported"])
+
     def test_projected_survivor_collapse_overrides_numeric_half_credit(self):
         claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
         claims["starter_survival"] = {
@@ -999,6 +1104,67 @@ class GradeGameTest(unittest.TestCase):
                     "malformed_explicit_scoring_claim",
                 )
 
+    def test_malformed_legacy_subclaims_are_unscorable_for_all_components(self):
+        malformed = (
+            (
+                ComponentName.STARTER_SURVIVAL,
+                "starter_survival",
+                {"home": {"expected_outs": "six", "expected_runs": 2}},
+            ),
+            (
+                ComponentName.SCORING_ENVIRONMENT,
+                "scoring_environment",
+                {"full_game": {"direction": "over"}},
+            ),
+            (
+                ComponentName.SIDE_MARGIN,
+                "side_margin",
+                {"winner": "NOT-A-TEAM"},
+            ),
+            (
+                ComponentName.TRAFFIC_CREATION,
+                "traffic_creation",
+                {"home_class": "medium"},
+            ),
+            (
+                ComponentName.RUN_CONVERSION,
+                "run_conversion",
+                {"primary_damage": "HOME"},
+            ),
+            (
+                ComponentName.BULLPEN_TIMING_EFFECT,
+                "bullpen_timing_effect",
+                {"home_entry_inning": "sixth"},
+            ),
+        )
+        for component_name, claim_name, bad_claim in malformed:
+            with self.subTest(component=component_name):
+                claims = deepcopy(
+                    self.cases["wrong_starter_market_win"]["claims"]
+                )
+                claims[claim_name] = bad_claim
+                pregame, postgame = self._artifacts(
+                    "wrong_starter_market_win", claims=claims
+                )
+
+                try:
+                    artifact = grade_game(
+                        pregame, postgame, self.reference, self.config
+                    )
+                except (TypeError, ValueError) as error:
+                    self.fail(f"malformed legacy claim aborted grading: {error}")
+
+                component = next(
+                    item
+                    for item in artifact.component_scores
+                    if item.name == component_name
+                )
+                self.assertFalse(component.scorable)
+                self.assertIsNone(component.score)
+                self.assertTrue(
+                    component.evidence["reason"].startswith("malformed_explicit")
+                )
+
     def test_28_baserunners_and_three_runs_preserve_traffic_and_tag_conversion_loss(self):
         claims = deepcopy(self.cases["traffic_sequence"]["claims"])
         claims["scoring_environment"]["full_game"] = {
@@ -1097,6 +1263,82 @@ class GradeGameTest(unittest.TestCase):
         )
         self.assertEqual(wrong_threshold.market_results, ())
 
+    def test_duplicate_market_selections_are_deduplicated_or_unscorable(self):
+        cases = (
+            (
+                "exact total",
+                (
+                    {"kind": "full_total", "direction": "over", "value": 8.5},
+                    {"kind": "full_total", "direction": "over", "value": 8.5},
+                ),
+                "WIN",
+            ),
+            (
+                "conflicting total",
+                (
+                    {"kind": "full_total", "direction": "over", "value": 8.5},
+                    {"kind": "full_total", "direction": "under", "value": 8.5},
+                ),
+                "UNSCORABLE",
+            ),
+            (
+                "exact handicap",
+                (
+                    {"kind": "handicap", "team_id": "HOME", "value": 1.5},
+                    {"kind": "handicap", "team_id": "HOME", "value": 1.5},
+                ),
+                "WIN",
+            ),
+            (
+                "conflicting handicap",
+                (
+                    {"kind": "handicap", "team_id": "HOME", "value": 1.5},
+                    {"kind": "handicap", "team_id": "HOME", "value": -1.5},
+                ),
+                "UNSCORABLE",
+            ),
+        )
+        for name, selections, expected_result in cases:
+            with self.subTest(name=name):
+                pregame, postgame = self._artifacts(
+                    "wrong_starter_market_win", selections=selections
+                )
+
+                artifact = grade_game(
+                    pregame, postgame, self.reference, self.config
+                )
+
+                self.assertEqual(len(artifact.market_results), 1)
+                self.assertEqual(
+                    artifact.market_results[0].result, expected_result
+                )
+                if expected_result == "UNSCORABLE":
+                    self.assertEqual(
+                        artifact.market_results[0].evidence["reason"],
+                        "conflicting_duplicate_selections",
+                    )
+
+    def test_winner_selection_is_scored_without_a_numeric_threshold(self):
+        case = self.cases["wrong_starter_market_win"]
+        base = _pregame(case["claims"])
+        payload = base.model_dump(mode="python")
+        payload["market_thresholds"] = None
+        payload["market_selections"] = [{"kind": "winner", "team_id": "HOME"}]
+        try:
+            pregame = PregameArtifact.model_validate(payload)
+        except ValueError as error:
+            self.fail(f"threshold-free winner selection was rejected: {error}")
+        postgame = _postgame(case["actual"], self.reference.content_hash)
+
+        artifact = grade_game(pregame, postgame, self.reference, self.config)
+
+        self.assertEqual(len(artifact.market_results), 1)
+        self.assertEqual(artifact.market_results[0].threshold, None)
+        self.assertEqual(artifact.market_results[0].result, "WIN")
+        self.assertEqual(
+            artifact.market_results[0].evidence["selected_team_id"], "HOME"
+        )
+
     def test_handicap_threshold_requires_exact_sign_and_team_orientation(self):
         case = self.cases["wrong_starter_market_win"]
         postgame = _postgame(case["actual"], self.reference.content_hash)
@@ -1170,6 +1412,37 @@ class GradeGameTest(unittest.TestCase):
                     ),
                     baseline_scores,
                 )
+
+    def test_primary_cause_keeps_uncertainty_separate_from_variance_tags(self):
+        claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
+        claims["starter_survival"]["vulnerable_team_id"] = "HOME"
+        del claims["primary_scoring_source"]
+        pregame, postgame = self._artifacts(
+            "wrong_starter_market_win", claims=claims
+        )
+
+        uncertain = grade_game(pregame, postgame, self.reference, self.config)
+
+        self.assertEqual(uncertain.script_score, 87.5)
+        self.assertEqual(uncertain.primary_cause, PrimaryCause.DATA_UNCERTAINTY)
+
+        baseline_pregame, baseline_postgame = self._artifacts("traffic_sequence")
+        baseline = grade_game(
+            baseline_pregame, baseline_postgame, self.reference, self.config
+        )
+        actual = deepcopy(self.cases["traffic_sequence"]["actual"])
+        actual["home_team"]["errors"] = 3
+        tagged_pregame, tagged_postgame = self._artifacts(
+            "traffic_sequence", actual=actual
+        )
+
+        tagged = grade_game(
+            tagged_pregame, tagged_postgame, self.reference, self.config
+        )
+
+        self.assertIn("external_variance", tagged.secondary_tags)
+        self.assertEqual(tagged.script_score, baseline.script_score)
+        self.assertEqual(tagged.primary_cause, baseline.primary_cause)
 
     def test_winning_selection_with_wrong_starter_collapse_is_never_a(self):
         pregame, postgame = self._artifacts("wrong_starter_market_win")
