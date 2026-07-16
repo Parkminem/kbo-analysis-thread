@@ -1184,6 +1184,30 @@ class PostgameArtifact(StrictArtifactModel):
                         "cumulative reliever outs cannot exceed outs remaining "
                         "after entry"
                     )
+        starters = {line.team_id: line for line in self.starter_lines}
+        for team_id in defensive_innings:
+            completed_outs = starters[team_id].outs
+            entry_innings = sorted(
+                {
+                    line.entry_inning
+                    for line in self.reliever_lines
+                    if line.team_id == team_id
+                }
+            )
+            for entry_inning in entry_innings:
+                earliest_outs = (entry_inning - 1) * 3
+                latest_outs = entry_inning * 3 - 1
+                if not earliest_outs <= completed_outs <= latest_outs:
+                    raise ValueError(
+                        "pitcher outs before reliever entry violate "
+                        "chronological handoff windows"
+                    )
+                completed_outs += sum(
+                    line.outs
+                    for line in self.reliever_lines
+                    if line.team_id == team_id
+                    and line.entry_inning == entry_inning
+                )
 
         charged_runs = {team_id: 0 for team_id in defensive_innings}
         for pitcher in (*self.starter_lines, *self.reliever_lines):
@@ -1233,6 +1257,8 @@ class ComponentScore(StrictArtifactModel):
 
     @model_validator(mode="after")
     def validate_scorable_evidence(self):
+        if self.score not in (None, 0.0, 50.0, 100.0):
+            raise ValueError("component score must be 0, 50, or 100")
         if self.scorable != (self.score is not None):
             raise ValueError("component scorable state must match score presence")
         if self.evidence.get("scorable") is not self.scorable:
@@ -1379,6 +1405,31 @@ class AuditArtifact(StrictArtifactModel):
             raise ValueError(
                 "non-excluded audit requires a primary cause and no exclusion reasons"
             )
+        if not self.evidence.sufficient_for_score:
+            raise ValueError("non-excluded audit requires sufficient component evidence")
+        expected_score = round(
+            sum(component.weight * component.score for component in scorable)
+            / self.evidence.scorable_original_weight,
+            2,
+        )
+        if self.script_score != expected_score:
+            raise ValueError(
+                "script score does not match renormalized weighted component scores"
+            )
+        central_failure = (
+            self.evidence.central_scenario_reversed
+            and not self.evidence.side_supported
+            and not self.evidence.scoring_environment_supported
+        )
+        expected_grade = (
+            ScriptGrade.C
+            if self.script_score < 45 or central_failure
+            else ScriptGrade.A
+            if self.evidence.a_eligible
+            else ScriptGrade.B
+        )
+        if self.script_grade != expected_grade:
+            raise ValueError("script grade does not match score and evidence")
         return self
 
 

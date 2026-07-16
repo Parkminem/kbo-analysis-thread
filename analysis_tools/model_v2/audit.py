@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
 import math
 from statistics import median
 from typing import Any
@@ -516,9 +517,21 @@ def _score_starter(claim: Any, pregame, postgame, weights) -> ComponentResult:
     if inverted:
         value = 0.0
     elif len(projections) == 2:
-        value = 1.0 if all(projections) else 0.5 if any(projections) else 0.0
+        value = (
+            1.0
+            if all(projections)
+            else 0.5
+            if any(projections)
+            or (vulnerable is not None and _starter_collapsed(lines[vulnerable]))
+            else 0.0
+        )
     elif len(projections) == 1:
-        value = 0.5 if projections[0] else 0.0
+        value = (
+            0.5
+            if projections[0]
+            or (vulnerable is not None and _starter_collapsed(lines[vulnerable]))
+            else 0.0
+        )
     elif vulnerable is not None:
         vulnerable_collapsed = _starter_collapsed(lines[vulnerable])
         value = 0.5 if vulnerable_collapsed else 0.0
@@ -553,7 +566,19 @@ def _score_scoring_environment(claim, postgame, weights) -> ComponentResult:
         return _unscorable(weight, "missing_interval_or_direction_claim")
     matches = sum(outcome[0] for outcome in outcomes.values())
     full_game_miss = outcomes.get("full_game")
-    if (
+    both_threshold_directions_wrong = (
+        len(outcomes) == 2
+        and matches == 0
+        and all(
+            "interval" not in claim[segment]
+            and claim[segment].get("direction") in ("over", "under")
+            and claim[segment].get("threshold") is not None
+            for segment in outcomes
+        )
+    )
+    if both_threshold_directions_wrong:
+        value = 0.0
+    elif (
         full_game_miss is not None
         and not full_game_miss[0]
         and full_game_miss[1] >= 2
@@ -967,10 +992,11 @@ def _available_market_threshold(kind, thresholds) -> float | None:
 
 def _selection_matches_threshold(kind, selection, available) -> bool:
     if kind == "handicap":
+        selection_value = Decimal(str(selection))
+        available_value = Decimal(str(available))
         return (
-            math.isclose(abs(selection), 1.5)
-            and math.isclose(abs(available), 1.5)
-            and math.isclose(selection, available)
+            selection_value in (Decimal("-1.5"), Decimal("1.5"))
+            and available_value == selection_value
         )
     return math.isclose(selection, available)
 
@@ -1045,6 +1071,10 @@ def _primary_source_supported(claims, pregame, postgame) -> bool:
     segment = source.get("segment")
     if segment not in (None, "offense", "starter", "bullpen"):
         return False
+    if predicted_team is not None and _opposite_team_dominates(
+        predicted_team, postgame, home_id, away_id
+    ):
+        return False
     if segment in ("starter", "bullpen"):
         if predicted_team is None:
             return False
@@ -1078,6 +1108,10 @@ def _primary_source_inversion(claims, pregame, postgame) -> bool:
         return False
     home_id, away_id = pregame.home_team.team_id, pregame.away_team.team_id
     predicted_team = _normalize_team_id(source.get("team_id"), home_id, away_id)
+    if predicted_team is not None and _opposite_team_dominates(
+        predicted_team, postgame, home_id, away_id
+    ):
+        return True
     predicted_segment = source.get("segment")
     if predicted_segment in ("starter", "bullpen"):
         if predicted_team is None:
@@ -1095,16 +1129,6 @@ def _primary_source_inversion(claims, pregame, postgame) -> bool:
             predicted_segment != observed_segment
             and opposite_runs / max(scoring_runs, 1) >= 0.6
         )
-    actual_team = _observed_winner(
-        postgame.final_score.home, postgame.final_score.away, home_id, away_id
-    )
-    total_runs = postgame.final_score.home + postgame.final_score.away
-    if predicted_team is not None and actual_team != "tie" and predicted_team != actual_team:
-        actual_runs = (
-            postgame.final_score.home if actual_team == home_id else postgame.final_score.away
-        )
-        if actual_runs / max(total_runs, 1) >= 0.6:
-            return True
     return False
 
 
@@ -1142,6 +1166,21 @@ def _opponent_team_id(team_id, home_id, away_id):
     if team_id == away_id:
         return home_id
     raise ValueError("team ID must identify a game team")
+
+
+def _opposite_team_dominates(predicted_team, postgame, home_id, away_id):
+    predicted_runs = (
+        postgame.final_score.home
+        if predicted_team == home_id
+        else postgame.final_score.away
+    )
+    opposite_runs = (
+        postgame.final_score.away
+        if predicted_team == home_id
+        else postgame.final_score.home
+    )
+    total_runs = predicted_runs + opposite_runs
+    return opposite_runs / max(total_runs, 1) >= 0.6
 
 
 def _pitching_source_runs(postgame, defensive_team_id):

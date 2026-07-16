@@ -512,7 +512,7 @@ def minimal_audit_payload():
         "component_scores": [
             {
                 "name": "STARTER_SURVIVAL",
-                "score": 90.0,
+                "score": 50.0,
                 "weight": 25,
                 "scorable": True,
                 "evidence": {
@@ -523,7 +523,7 @@ def minimal_audit_payload():
             },
             {
                 "name": "SCORING_ENVIRONMENT",
-                "score": 72.0,
+                "score": 50.0,
                 "weight": 20,
                 "scorable": True,
                 "evidence": {"scorable": True, "total_runs": 7},
@@ -557,7 +557,7 @@ def minimal_audit_payload():
                 "evidence": {"scorable": True, "entry_inning": 6},
             },
         ],
-        "script_score": 82.0,
+        "script_score": 77.5,
         "script_grade": "A",
         "primary_cause": "starter",
         "secondary_tags": ["LOW_TRAFFIC", "LATE_HOME_RUN"],
@@ -1289,6 +1289,37 @@ class PostgameArtifactTest(unittest.TestCase):
             3,
         )
 
+    def test_reliever_outs_cannot_cross_a_later_entry_handoff(self):
+        walkoff = minimal_postgame_payload()
+        walkoff["inning_scores"][-1].update(home=1, away=2)
+        walkoff["final_score"] = {"home": 5, "away": 4}
+        walkoff["team_lines"][0]["runs"] = 5
+        walkoff["team_lines"][1]["runs"] = 4
+        walkoff["reliever_lines"][0]["runs"] = 2
+        walkoff["starter_lines"][1]["outs"] = 12
+        walkoff["reliever_lines"][1].update(
+            entry_inning=5,
+            outs=13,
+            runs=3,
+        )
+        walkoff["reliever_lines"].append(
+            {
+                "player_id": "LG-RP-02",
+                "team_id": "LG",
+                "role": "RELIEF",
+                "entry_inning": 6,
+                "outs": 0,
+                "pitches": 5,
+                "inherited_runners": 0,
+                "runs": 0,
+            }
+        )
+
+        with self.assertRaisesRegex(
+            ValidationError, "pitcher outs before reliever entry.*chronological"
+        ):
+            PostgameArtifact.model_validate(walkoff)
+
     def test_valid_postgame_round_trip_records_reference_revision(self):
         artifact = PostgameArtifact.model_validate(minimal_postgame_payload())
 
@@ -1634,6 +1665,58 @@ class AuditArtifactTest(unittest.TestCase):
         self.assertEqual(artifact.reference_stats_revision, HASH_D)
         self.assertEqual(artifact.script_grade, ScriptGrade.A)
         self.assertEqual(artifact.market_results[0].result, "LOSS")
+
+    def test_component_scores_use_only_rubric_anchors(self):
+        for score in (25.0, 49.99, 75.0):
+            with self.subTest(score=score):
+                payload = minimal_audit_payload()
+                payload["component_scores"][0]["score"] = score
+                with self.assertRaisesRegex(
+                    ValidationError, "component score must be 0, 50, or 100"
+                ):
+                    AuditArtifact.model_validate(payload)
+
+    def test_audit_score_is_coherent_with_weighted_components(self):
+        score_mismatch = minimal_audit_payload()
+        score_mismatch["script_score"] = 78.0
+        with self.assertRaisesRegex(
+            ValidationError, "script score.*weighted component scores"
+        ):
+            AuditArtifact.model_validate(score_mismatch)
+
+    def test_audit_grade_is_coherent_with_score_and_evidence(self):
+        below_c_boundary = minimal_audit_payload()
+        for component in below_c_boundary["component_scores"]:
+            component.update(score=0.0, weight=0)
+        below_c_boundary["component_scores"][0]["weight"] = 56
+        below_c_boundary["component_scores"][1].update(score=100.0, weight=44)
+        below_c_boundary.update(script_score=44.0, script_grade="B")
+        below_c_boundary["evidence"].update(
+            scorable_component_count=6,
+            scorable_original_weight=100,
+            score_meets_a_threshold=False,
+            a_eligible=False,
+            a_ineligibility_reasons=["script_score_below_75"],
+        )
+        with self.assertRaisesRegex(
+            ValidationError, "script grade does not match score and evidence"
+        ):
+            AuditArtifact.model_validate(below_c_boundary)
+
+    def test_high_score_b_with_explicit_inversion_remains_valid(self):
+        payload = minimal_audit_payload()
+        payload["script_grade"] = "B"
+        payload["secondary_tags"].append("primary_source_inversion")
+        payload["evidence"].update(
+            primary_source_inverted=True,
+            a_eligible=False,
+            a_ineligibility_reasons=["primary_source_inversion"],
+        )
+
+        artifact = AuditArtifact.model_validate(payload)
+
+        self.assertEqual(artifact.script_score, 77.5)
+        self.assertEqual(artifact.script_grade, ScriptGrade.B)
 
     def test_excluded_audit_requires_reason_codes(self):
         payload = excluded_audit_payload()
