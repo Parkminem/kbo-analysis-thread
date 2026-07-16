@@ -716,16 +716,28 @@ def _score_bullpen(claim, pregame, postgame, reference, weights) -> ComponentRes
         return _unscorable(weight, "missing_explicit_claim")
     side_ids = {"home": pregame.home_team.team_id, "away": pregame.away_team.team_id}
     observed_entries = _observed_bullpen_entries(postgame, side_ids.values())
-    predicted_entries: dict[str, int | None] = {}
-    entry_matches = {}
+    predicted_entries: dict[str, int | str | None] = {}
+    entry_matches: dict[str, bool] = {}
     for side, team_id in side_ids.items():
         key = f"{side}_entry_inning"
         if key in claim:
-            predicted_entries[side] = _optional_inning(claim[key])
-            entry_matches[side] = bullpen_entry_matches(
+            predicted_entries[side] = _bullpen_timing_value(claim[key])
+            entry_matches[side] = _bullpen_timing_matches(
                 predicted_entries[side], observed_entries[team_id]
             )
+    legacy_timing = claim.get("timing", claim.get("entry_timing"))
+    legacy_timing_team = _legacy_claim_team(
+        claim, side_ids, keys=("timing_team_id", "team_id", "side")
+    )
+    if legacy_timing is not None and legacy_timing_team is not None:
+        side = "home" if legacy_timing_team == side_ids["home"] else "away"
+        if side not in predicted_entries:
+            predicted_entries[side] = _bullpen_timing_value(legacy_timing)
+            entry_matches[side] = _bullpen_timing_matches(
+                predicted_entries[side], observed_entries[legacy_timing_team]
+            )
     timing_available = bool(entry_matches)
+    full_timing_vector = set(entry_matches) == {"home", "away"}
     timing_correct = timing_available and all(entry_matches.values())
 
     effect_keys = {
@@ -733,11 +745,11 @@ def _score_bullpen(claim, pregame, postgame, reference, weights) -> ComponentRes
         for side in ("home", "away")
         for suffix in ("relief_runs", "relief_innings")
     }
-    effect_available = effect_keys.issubset(claim)
+    numeric_effect_available = effect_keys.issubset(claim)
     predicted_effect = None
     observed_effect = None
     effect_correct = False
-    if effect_available:
+    if numeric_effect_available:
         predicted_relief = {
             team_id: (
                 _nonnegative_number(claim[f"{side}_relief_runs"], "relief runs"),
@@ -751,17 +763,25 @@ def _score_bullpen(claim, pregame, postgame, reference, weights) -> ComponentRes
             predicted_relief,
             relief_runs_per_inning=reference.league_relief_runs_per_inning,
         )
-        observed_effect = decisive_bullpen_effect(
-            _observed_relief(postgame, side_ids.values()),
-            relief_runs_per_inning=reference.league_relief_runs_per_inning,
-        )
-        effect_correct = predicted_effect == observed_effect
-    if not timing_available and not effect_available:
-        return _unscorable(weight, "missing_explicit_timing_or_effect_claim")
-    if timing_available and effect_available:
-        value = 1.0 if timing_correct and effect_correct else 0.5 if timing_correct or effect_correct else 0.0
     else:
-        value = 0.5 if timing_correct or effect_correct else 0.0
+        predicted_effect = _legacy_bullpen_effect(claim, side_ids)
+    effect_claimed = predicted_effect is not None
+    effect_available = False
+    if effect_claimed:
+        observed_relief = _observed_relief(postgame, side_ids.values())
+        if all(value is not None for value in observed_relief.values()):
+            observed_effect = decisive_bullpen_effect(
+                observed_relief,
+                relief_runs_per_inning=reference.league_relief_runs_per_inning,
+            )
+            effect_available = True
+            effect_correct = predicted_effect == observed_effect
+    if not timing_available and not effect_available:
+        if effect_claimed:
+            return _unscorable(weight, "missing_exact_relief_outs")
+        return _unscorable(weight, "missing_explicit_timing_or_effect_claim")
+    full_match = full_timing_vector and timing_correct and effect_correct
+    value = 1.0 if full_match else 0.5 if timing_correct or effect_correct else 0.0
     return ComponentResult(
         value,
         weight,
@@ -772,6 +792,7 @@ def _score_bullpen(claim, pregame, postgame, reference, weights) -> ComponentRes
                 side: observed_entries[team_id] for side, team_id in side_ids.items()
             },
             "entry_matches": entry_matches,
+            "full_timing_vector": full_timing_vector,
             "predicted_decisive_effect": predicted_effect,
             "observed_decisive_effect": observed_effect,
         },
@@ -852,12 +873,10 @@ def _base_runs_support_scoring_path(base_total, actual_total, claim) -> bool:
         return actual_total < lower and base_total >= lower
     direction = claim.get("direction")
     threshold = claim.get("threshold")
-    if direction not in ("over", "under") or threshold is None:
+    if direction != "over" or threshold is None:
         return False
     threshold = _finite(threshold, "scoring threshold")
-    if direction == "over":
-        return actual_total <= threshold < base_total
-    return actual_total >= threshold > base_total
+    return actual_total <= threshold < base_total
 
 
 def _primary_source_inversion(claims, pregame, postgame) -> bool:
@@ -903,7 +922,9 @@ def _timing_inversion(claims, pregame, postgame) -> bool:
         return first == 0 and final > 0
     if expected == "late" and team_id is not None:
         entries = _observed_bullpen_entries(postgame, (home_id, away_id))
-        return entries[team_id] is not None and entries[team_id] <= 5
+        return _early_hook_decided_first_five(
+            postgame, team_id, entries[team_id], home_id=home_id, away_id=away_id
+        )
     return False
 
 
@@ -1030,23 +1051,65 @@ def _observed_bullpen_entries(postgame, team_ids):
 
 
 def _observed_relief(postgame, team_ids):
+    team_ids = tuple(team_ids)
     max_inning = max(line.inning for line in postgame.inning_scores)
     last = next(line for line in postgame.inning_scores if line.inning == max_inning)
-    defensive_innings = {
-        postgame.home_team.team_id: float(max_inning),
-        postgame.away_team.team_id: float(max_inning - 1 if last.home is None else max_inning),
-    }
     starter_outs = {line.team_id: line.outs for line in postgame.starter_lines}
     relief_runs = {team_id: 0.0 for team_id in team_ids}
+    relief_lines = {team_id: [] for team_id in team_ids}
     for line in postgame.reliever_lines:
         relief_runs[line.team_id] += line.runs
-    return {
-        team_id: (
-            relief_runs[team_id],
-            max(0.0, defensive_innings[team_id] - starter_outs[team_id] / 3.0),
-        )
-        for team_id in team_ids
-    }
+        relief_lines[line.team_id].append(line)
+    observed = {}
+    for team_id in team_ids:
+        lines = relief_lines[team_id]
+        exact_outs = [getattr(line, "outs", None) for line in lines]
+        if lines and all(type(outs) is int and outs >= 0 for outs in exact_outs):
+            relief_outs = sum(exact_outs)
+        else:
+            defensive_outs = _completed_defensive_outs(
+                postgame, team_id, max_inning=max_inning, last=last
+            )
+            if defensive_outs is None:
+                observed[team_id] = None
+                continue
+            relief_outs = max(0, defensive_outs - starter_outs[team_id])
+        observed[team_id] = (relief_runs[team_id], relief_outs / 3.0)
+    return observed
+
+
+def _completed_defensive_outs(postgame, team_id, *, max_inning, last):
+    if team_id == postgame.home_team.team_id:
+        return max_inning * 3
+    if team_id != postgame.away_team.team_id:
+        raise ValueError("relief team ID must match the postgame teams")
+    if last.home is None:
+        return (max_inning - 1) * 3
+    if max_inning >= 9 and postgame.final_score.home > postgame.final_score.away:
+        return None
+    return max_inning * 3
+
+
+def _early_hook_decided_first_five(
+    postgame, team_id, entry_inning, *, home_id, away_id
+):
+    if entry_inning is None or entry_inning > 5:
+        return False
+    starters = {line.team_id: line for line in postgame.starter_lines}
+    starter = starters.get(team_id)
+    if starter is None:
+        return False
+    if team_id == home_id:
+        runs_allowed = postgame.first_five_score.away
+        runs_scored = postgame.first_five_score.home
+    elif team_id == away_id:
+        runs_allowed = postgame.first_five_score.home
+        runs_scored = postgame.first_five_score.away
+    else:
+        return False
+    deficit = runs_allowed - runs_scored
+    bullpen_runs = max(0, runs_allowed - starter.runs)
+    return deficit > 0 and bullpen_runs >= deficit
 
 
 def _winner_value(value, home_id, away_id):
@@ -1113,12 +1176,47 @@ def _ordering(home, away):
     return "home" if home > away else "away" if away > home else "tie"
 
 
-def _optional_inning(value):
+def _bullpen_timing_value(value):
+    if value in ("early", "normal", "late"):
+        return value
     if value is None or value == "none":
         return None
     if type(value) is not int or value < 1:
-        raise ValueError("predicted bullpen entry must be a positive inning or none")
+        raise ValueError(
+            "predicted bullpen entry must be early, normal, late, a positive inning, or none"
+        )
     return value
+
+
+def _bullpen_timing_matches(predicted, observed):
+    if predicted == "early":
+        return observed is not None and 1 <= observed <= 5
+    if predicted == "normal":
+        return observed is not None and 6 <= observed <= 7
+    if predicted == "late":
+        return observed is not None and 8 <= observed <= 9
+    return bullpen_entry_matches(predicted, observed)
+
+
+def _legacy_claim_team(claim, side_ids, *, keys):
+    for key in keys:
+        if key in claim:
+            return _normalize_team_id(
+                claim[key], side_ids["home"], side_ids["away"]
+            )
+    return None
+
+
+def _legacy_bullpen_effect(claim, side_ids):
+    team_id = _legacy_claim_team(
+        claim, side_ids, keys=("effect_team_id", "team_id", "side")
+    )
+    direction = claim.get(
+        "effect", claim.get("effect_direction", claim.get("direction"))
+    )
+    if team_id is None or direction not in ("suppresses", "adds"):
+        return None
+    return team_id, direction
 
 
 def _total_result(actual, threshold, direction):

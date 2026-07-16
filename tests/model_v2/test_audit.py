@@ -2,8 +2,10 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 
+import analysis_tools.model_v2.audit as audit_module
 from analysis_tools.model_v2.audit import (
     ComponentResult,
     InsufficientEvidence,
@@ -370,14 +372,144 @@ class GradeGameTest(unittest.TestCase):
         cls.reference = _reference_stats()
         cls.config = load_config(ROOT / "config" / "model_v2.yaml")
 
-    def _artifacts(self, name, *, claims=None, selections=None):
+    def _artifacts(self, name, *, claims=None, selections=None, actual=None):
         case = self.cases[name]
         pregame = _pregame(
             case["claims"] if claims is None else claims,
             case["selections"] if selections is None else selections,
         )
-        postgame = _postgame(case["actual"], self.reference.content_hash)
+        postgame = _postgame(
+            case["actual"] if actual is None else actual,
+            self.reference.content_hash,
+        )
         return pregame, postgame
+
+    def test_legacy_bullpen_timing_bands_are_scorable_without_numeric_innings(self):
+        cases = (
+            ({"home_entry_inning": "early"}, 0.5),
+            ({"away_entry_inning": "normal"}, 0.5),
+            ({"away_entry_inning": "late"}, 0.0),
+        )
+        for bullpen_claim, expected in cases:
+            with self.subTest(bullpen_claim=bullpen_claim):
+                claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
+                claims["bullpen_timing_effect"] = bullpen_claim
+                pregame, postgame = self._artifacts(
+                    "wrong_starter_market_win", claims=claims
+                )
+
+                result = build_component_results(
+                    pregame, postgame, self.reference
+                )[ComponentName.BULLPEN_TIMING_EFFECT]
+
+                self.assertEqual(result.value, expected)
+
+    def test_legacy_named_bullpen_effect_is_scorable_without_numeric_projection(self):
+        claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
+        claims["bullpen_timing_effect"] = {
+            "team_id": "HOME",
+            "effect": "suppresses",
+        }
+        pregame, postgame = self._artifacts(
+            "wrong_starter_market_win", claims=claims
+        )
+
+        result = build_component_results(
+            pregame, postgame, self.reference
+        )[ComponentName.BULLPEN_TIMING_EFFECT]
+
+        self.assertEqual(result.value, 0.5)
+
+    def test_partial_walkoff_relief_uses_exact_pitcher_outs(self):
+        postgame = SimpleNamespace(
+            home_team=SimpleNamespace(team_id="HOME"),
+            away_team=SimpleNamespace(team_id="AWAY"),
+            final_score=SimpleNamespace(home=1, away=0),
+            inning_scores=tuple(
+                SimpleNamespace(
+                    inning=inning,
+                    home=1 if inning == 9 else 0,
+                    away=0,
+                )
+                for inning in range(1, 10)
+            ),
+            starter_lines=(
+                SimpleNamespace(team_id="HOME", outs=18),
+                SimpleNamespace(team_id="AWAY", outs=18),
+            ),
+            reliever_lines=(
+                SimpleNamespace(team_id="HOME", outs=9, runs=0),
+                SimpleNamespace(team_id="AWAY", outs=1, runs=0),
+            ),
+        )
+
+        observed = audit_module._observed_relief(postgame, ("HOME", "AWAY"))
+
+        self.assertEqual(observed["HOME"], (0.0, 3.0))
+        self.assertEqual(observed["AWAY"], (0.0, 1 / 3))
+
+    def test_partial_walkoff_without_relief_outs_does_not_score_effect_as_wrong(self):
+        case = self.cases["wrong_starter_market_win"]
+        claims = deepcopy(case["claims"])
+        claims["bullpen_timing_effect"] = {
+            key: value
+            for key, value in claims["bullpen_timing_effect"].items()
+            if "relief_" in key
+        }
+        actual = deepcopy(case["actual"])
+        actual["home_runs_by_inning"][7:] = [1, 1]
+        pregame, postgame = self._artifacts(
+            "wrong_starter_market_win", claims=claims, actual=actual
+        )
+
+        result = build_component_results(
+            pregame, postgame, self.reference
+        )[ComponentName.BULLPEN_TIMING_EFFECT]
+
+        self.assertIsNone(result.value)
+
+    def test_one_team_entry_prediction_cannot_make_full_bullpen_score(self):
+        claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
+        del claims["bullpen_timing_effect"]["away_entry_inning"]
+        pregame, postgame = self._artifacts(
+            "wrong_starter_market_win", claims=claims
+        )
+
+        result = build_component_results(
+            pregame, postgame, self.reference
+        )[ComponentName.BULLPEN_TIMING_EFFECT]
+
+        self.assertEqual(result.value, 0.5)
+
+    def test_early_hook_without_bullpen_deciding_first_five_is_not_timing_inversion(self):
+        claims = deepcopy(self.cases["wrong_starter_market_win"]["claims"])
+        claims["primary_scoring_source"]["timing"] = "late"
+        pregame, postgame = self._artifacts(
+            "wrong_starter_market_win", claims=claims
+        )
+
+        artifact = grade_game(pregame, postgame, self.reference, self.config)
+
+        self.assertNotIn("timing_inversion", artifact.secondary_tags)
+
+    def test_failed_under_path_is_not_tagged_as_sequencing_conversion_loss(self):
+        case = self.cases["wrong_starter_market_win"]
+        claims = deepcopy(case["claims"])
+        claims["scoring_environment"]["full_game"] = {
+            "direction": "under",
+            "threshold": 4.5,
+        }
+        actual = deepcopy(case["actual"])
+        actual["home_base_runs"] = 2.0
+        actual["away_base_runs"] = 2.0
+        pregame, postgame = self._artifacts(
+            "wrong_starter_market_win", claims=claims, actual=actual
+        )
+
+        artifact = grade_game(pregame, postgame, self.reference, self.config)
+
+        self.assertNotIn("traffic_model_supported", artifact.secondary_tags)
+        self.assertNotIn("sequencing_conversion_loss", artifact.secondary_tags)
 
     def test_28_baserunners_and_three_runs_preserve_traffic_and_tag_conversion_loss(self):
         pregame, postgame = self._artifacts("traffic_sequence")
