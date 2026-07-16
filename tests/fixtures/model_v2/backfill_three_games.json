@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "audit_window": {
+    "start": "2026-07-09",
+    "end": "2026-07-09"
+  },
+  "games": [
+    {
+      "game_id": "20260709-AWAY-HOME",
+      "game_date": "2026-07-09",
+      "away_team_id": "AWAY",
+      "home_team_id": "HOME",
+      "venue": "Fixture Park",
+      "scheduled_first_pitch": "2026-07-09T18:30:00+09:00",
+      "official_status": "FINAL",
+      "source_snapshot_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "game_id": "20260709-AWAY2-HOME2",
+      "game_date": "2026-07-09",
+      "away_team_id": "AWAY2",
+      "home_team_id": "HOME2",
+      "venue": "Fixture Park",
+      "scheduled_first_pitch": "2026-07-09T18:35:00+09:00",
+      "official_status": "FINAL",
+      "source_snapshot_hash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "game_id": "20260709-AWAY3-HOME3",
+      "game_date": "2026-07-09",
+      "away_team_id": "AWAY3",
+      "home_team_id": "HOME3",
+      "venue": "Fixture Park",
+      "scheduled_first_pitch": "2026-07-09T18:40:00+09:00",
+      "official_status": "CANCELLED",
+      "source_snapshot_hash": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    }
+  ]
+}

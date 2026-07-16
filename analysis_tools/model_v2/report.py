@@ -1,0 +1,262 @@
+"""Machine-readable, human-readable, and independent audit validation reports."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import csv
+import io
+import json
+from pathlib import Path
+from typing import Any
+
+from analysis_tools.model_v2.backfill import BackfillError, BackfillSummary, load_manifest
+from analysis_tools.model_v2.schemas import AuditArtifact, PostgameArtifact, PregameArtifact
+from analysis_tools.model_v2.sources import canonical_json_hash
+
+
+@dataclass(frozen=True)
+class ReportPaths:
+    summary_json: Path
+    summary_markdown: Path
+    games_csv: Path
+    causes_csv: Path
+
+
+def write_audit_reports(
+    summary: BackfillSummary | Mapping[str, Any],
+    output_dir: str | Path,
+) -> ReportPaths:
+    """Write all four Task 11 reports from hash/path-only backfill data."""
+
+    data = summary.to_dict() if isinstance(summary, BackfillSummary) else dict(summary)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    summary_json = output_dir / "audit-summary.json"
+    summary_markdown = output_dir / "audit-summary.md"
+    games_csv = output_dir / "audit-games.csv"
+    causes_csv = output_dir / "audit-causes.csv"
+    summary_json.write_text(
+        json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    summary_markdown.write_text(_markdown(data), encoding="utf-8")
+    _write_csv(games_csv, _games_rows(data))
+    _write_csv(causes_csv, _cause_rows(data))
+    return ReportPaths(summary_json, summary_markdown, games_csv, causes_csv)
+
+
+def audit_consistency_errors(
+    records: Sequence[tuple[PregameArtifact, PostgameArtifact, AuditArtifact]],
+) -> tuple[str, ...]:
+    """Compare identical evidence signatures without invoking the grader."""
+
+    groups: dict[str, list[tuple[PregameArtifact, PostgameArtifact, AuditArtifact]]] = {}
+    for record in records:
+        pregame, postgame, audit = record
+        signature = _evidence_signature(pregame, postgame)
+        groups.setdefault(canonical_json_hash(signature), []).append(record)
+    errors: list[str] = []
+    fields = (
+        "component_scores",
+        "script_grade",
+        "primary_cause",
+        "secondary_tags",
+    )
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        baseline = group[0][2]
+        for _, _, current in group[1:]:
+            for field in fields:
+                expected = _audit_field(baseline, field)
+                actual = _audit_field(current, field)
+                if expected != actual:
+                    errors.append(
+                        f"consistency discrepancy: {baseline.game_id} vs {current.game_id} "
+                        f"at {field}: {expected!r} != {actual!r}"
+                    )
+    return tuple(errors)
+
+
+def validate_audit(
+    manifest: str | Path,
+    artifact_root: str | Path,
+    *,
+    expected_count: int = 73,
+) -> tuple[str, ...]:
+    """Validate manifest coverage, canonical audit artifacts, and consistency."""
+
+    candidates = load_manifest(manifest, expected_count=expected_count)
+    root = Path(artifact_root)
+    records: list[tuple[PregameArtifact, PostgameArtifact, AuditArtifact]] = []
+    errors: list[str] = []
+    for candidate in candidates:
+        audit_path = root / "audits" / candidate.game_date.isoformat() / f"{candidate.game_id}.json"
+        if not audit_path.is_file():
+            errors.append(f"missing audit artifact: {candidate.game_id}")
+            continue
+        try:
+            audit = AuditArtifact.model_validate_json(audit_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            errors.append(f"invalid audit artifact {candidate.game_id}: {error}")
+            continue
+        if audit.game_id != candidate.game_id:
+            errors.append(f"audit game ID mismatch: {candidate.game_id}")
+            continue
+        pregame_path = root / "pregame" / candidate.game_date.isoformat() / f"{candidate.game_id}.json"
+        postgame_path = root / "postgame" / candidate.game_date.isoformat() / f"{candidate.game_id}.json"
+        if pregame_path.is_file() and postgame_path.is_file():
+            try:
+                pregame = PregameArtifact.model_validate_json(pregame_path.read_text(encoding="utf-8"))
+                postgame = PostgameArtifact.model_validate_json(postgame_path.read_text(encoding="utf-8"))
+                records.append((pregame, postgame, audit))
+            except (OSError, ValueError) as error:
+                errors.append(f"invalid paired artifacts {candidate.game_id}: {error}")
+    errors.extend(audit_consistency_errors(records))
+    return tuple(errors)
+
+
+def _evidence_signature(pregame: PregameArtifact, postgame: PostgameArtifact) -> dict[str, Any]:
+    claims = pregame.features.get("audit_claims", {})
+    explicit = claims if isinstance(claims, Mapping) else {}
+    final = postgame.final_score
+    first_five = postgame.first_five_score
+    return {
+        "explicit_claim_categories": {
+            key: _normalize_json(explicit[key])
+            for key in sorted(explicit)
+            if explicit[key] is not None
+        },
+        "scorer_eligibility": {
+            "phase": pregame.phase.value,
+            "generated_before_first_pitch": pregame.generated_at < pregame.scheduled_first_pitch,
+            "hashed_pregame_source": any(snapshot.sha256 is not None for snapshot in pregame.source_snapshots),
+        },
+        "postgame_outcome_bands": {
+            "margin": _margin_band(final.home - final.away) if final is not None else "missing",
+            "total": _total_band(final.home + final.away) if final is not None else "missing",
+            "first_five_margin": _margin_band(first_five.home - first_five.away) if first_five is not None else "missing",
+            "starter_runs": _band_pair(
+                (line.team_id, line.runs) for line in postgame.starter_lines
+            ),
+            "reliever_runs": _band_pair(
+                (line.team_id, line.runs) for line in postgame.reliever_lines
+            ),
+        },
+        "evidence_quality_flags": {
+            "pregame": tuple(sorted(flag.code for flag in pregame.data_quality_flags)),
+            "postgame": tuple(sorted(postgame.exclusion_reasons)),
+        },
+    }
+
+
+def _audit_field(audit: AuditArtifact, field: str) -> Any:
+    if field == "component_scores":
+        return tuple(
+            (component.name.value, component.score, component.weight, component.scorable)
+            for component in audit.component_scores
+        )
+    if field == "script_grade":
+        return audit.script_grade.value
+    if field == "primary_cause":
+        return None if audit.primary_cause is None else audit.primary_cause.value
+    return tuple(audit.secondary_tags)
+
+
+def _markdown(data: Mapping[str, Any]) -> str:
+    grades = data.get("grade_counts", {})
+    unscorable = data.get("unscorable_components", {})
+    lines = [
+        "# KBO Model V2 Audit Summary",
+        "",
+        f"candidate games: {data.get('candidate_games', 0)}",
+        f"scored games: {data.get('scored_games', 0)}",
+        f"excluded games: {data.get('excluded_games', 0)}",
+        f"A games: {grades.get('A', 0)}",
+        f"B games: {grades.get('B', 0)}",
+        f"C games: {grades.get('C', 0)}",
+        "",
+        "## Unscorable Components",
+        "",
+    ]
+    lines.extend(f"- {name}: {count}" for name, count in sorted(unscorable.items()))
+    lines.extend(("", "## Games", "", "| game_id | status | grade | score | exclusions |", "| --- | --- | --- | ---: | --- |"))
+    for game in data.get("games", ()):
+        lines.append(
+            f"| {game['game_id']} | {game['status']} | {game.get('script_grade') or '-'} "
+            f"| {game.get('script_score') if game.get('script_score') is not None else '-'} "
+            f"| {', '.join(game.get('exclusion_reasons', ())) or '-'} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _games_rows(data: Mapping[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "game_id": game["game_id"],
+            "status": game["status"],
+            "script_grade": game.get("script_grade"),
+            "script_score": game.get("script_score"),
+            "primary_cause": game.get("primary_cause"),
+            "secondary_tags": "|".join(game.get("secondary_tags", ())),
+            "exclusion_reasons": "|".join(game.get("exclusion_reasons", ())),
+            "pregame_revision": game.get("pregame_revision"),
+            "postgame_revision": game.get("postgame_revision"),
+            "audit_revision": game.get("audit_revision"),
+        }
+        for game in data.get("games", ())
+    ]
+
+
+def _cause_rows(data: Mapping[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "game_id": game["game_id"],
+            "primary_cause": game.get("primary_cause"),
+            "secondary_tags": "|".join(game.get("secondary_tags", ())),
+            "script_grade": game.get("script_grade"),
+            "script_score": game.get("script_score"),
+        }
+        for game in data.get("games", ())
+        if game.get("status") == "SCORED"
+    ]
+
+
+def _write_csv(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
+    fields = list(rows[0]) if rows else ["game_id"]
+    buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(buffer, fieldnames=fields, lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    path.write_text(buffer.getvalue(), encoding="utf-8")
+
+
+def _band_pair(rows):
+    return tuple(sorted((team_id, _total_band(runs)) for team_id, runs in rows))
+
+
+def _margin_band(margin: int) -> str:
+    return "close" if abs(margin) < 3 else "separation"
+
+
+def _total_band(total: int) -> str:
+    return "low" if total < 7 else "neutral" if total <= 10 else "high"
+
+
+def _normalize_json(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(key): _normalize_json(value[key]) for key in sorted(value, key=str)}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_json(item) for item in value]
+    if hasattr(value, "value"):
+        return value.value
+    return value
+
+
+__all__ = [
+    "ReportPaths",
+    "audit_consistency_errors",
+    "validate_audit",
+    "write_audit_reports",
+]

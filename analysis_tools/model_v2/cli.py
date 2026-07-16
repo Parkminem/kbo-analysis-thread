@@ -17,6 +17,12 @@ from analysis_tools.model_v2.reference_stats import (
     validate_reference_statistics,
     write_reference_statistics,
 )
+from analysis_tools.model_v2.backfill import (
+    BackfillError,
+    backfill_audit,
+    build_manifest,
+)
+from analysis_tools.model_v2.report import validate_audit, write_audit_reports
 
 from analysis_tools.model_v2.sources import (
     NaverHttpClient,
@@ -82,6 +88,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     validate_training.add_argument("path", type=Path)
     validate_training.add_argument("--expected-builder-commit")
+
+    manifest = commands.add_parser("build-manifest", help="build the locked audit candidate manifest")
+    _date_arguments(manifest)
+    manifest.add_argument("--source-cache", type=Path, required=True)
+    manifest.add_argument("--expected-count", type=int, default=73)
+    manifest.add_argument("--output", type=Path, required=True)
+
+    backfill = commands.add_parser("backfill", help="backfill immutable audit artifacts")
+    backfill.add_argument("--config", type=Path, required=True)
+    backfill.add_argument("--manifest", type=Path, required=True)
+    backfill.add_argument("--session", type=Path, required=True)
+    backfill.add_argument("--source-inventory", type=Path, required=True)
+    backfill.add_argument("--source-cache", type=Path, required=True)
+    backfill.add_argument("--reference-stats", type=Path, required=True)
+    backfill.add_argument("--artifact-root", type=Path, required=True)
+    backfill.add_argument("--summary-output", type=Path, default=Path("reports/model_v2/backfill-summary.json"))
+
+    report = commands.add_parser("report-audit", help="write audit summary and CSV reports")
+    report.add_argument("--summary", type=Path, required=True)
+    report.add_argument("--output-root", type=Path, default=Path("reports/model_v2"))
+
+    validate_audit_parser = commands.add_parser("validate-audit", help="validate audit artifacts and consistency")
+    validate_audit_parser.add_argument("--manifest", type=Path, required=True)
+    validate_audit_parser.add_argument("--artifact-root", type=Path, required=True)
+    validate_audit_parser.add_argument("--expected-count", type=int, default=73)
     return parser
 
 
@@ -102,6 +133,14 @@ def main(argv: list[str] | None = None) -> int:
             return _build_reference_stats(args)
         if args.command == "validate-training-data":
             return _validate_training_data(args)
+        if args.command == "build-manifest":
+            return _build_manifest(args)
+        if args.command == "backfill":
+            return _backfill(args)
+        if args.command == "report-audit":
+            return _report_audit(args)
+        if args.command == "validate-audit":
+            return _validate_audit(args)
         return _validate_reference_stats(args)
     except SourceValidationError as error:
         print(f"error: {error}", file=sys.stderr)
@@ -109,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
     except SourceError as error:
         print(f"source error: {error}", file=sys.stderr)
         return EXIT_SOURCE_ERROR
-    except (TrainingDataError, ReferenceStatsError, OSError, ValueError) as error:
+    except (BackfillError, TrainingDataError, ReferenceStatsError, OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return EXIT_USAGE
 
@@ -211,6 +250,69 @@ def _build_training_data(args: argparse.Namespace, start: date, end: date) -> in
         "row_counts": dataset.row_counts,
         "training_hash": dataset.training_hash,
     }, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK
+
+
+def _build_manifest(args: argparse.Namespace) -> int:
+    start = _iso_date(args.start, "start")
+    end = _iso_date(args.end, "end")
+    _validate_range(start, end)
+    games = build_manifest(
+        args.source_cache,
+        start=start,
+        end=end,
+        expected_count=args.expected_count,
+        output=args.output,
+    )
+    print(json.dumps({"candidate_games": len(games), "output": str(args.output)}, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK
+
+
+def _backfill(args: argparse.Namespace) -> int:
+    if args.session is not None:
+        _require_file(args.session, "session")
+    _require_file(args.source_inventory, "source inventory")
+    if args.source_cache is not None:
+        _require_directory(args.source_cache, "source cache")
+    summary = backfill_audit(
+        args.config,
+        args.manifest,
+        source_inventory=args.source_inventory,
+        reference_stats=args.reference_stats,
+        artifact_root=args.artifact_root,
+        session=args.session,
+        source_cache=args.source_cache,
+    )
+    args.summary_output.parent.mkdir(parents=True, exist_ok=True)
+    args.summary_output.write_text(
+        json.dumps(summary.to_dict(), ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(json.dumps(summary.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK
+
+
+def _report_audit(args: argparse.Namespace) -> int:
+    try:
+        summary = json.loads(args.summary.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise BackfillError(f"cannot read backfill summary: {args.summary}") from error
+    paths = write_audit_reports(summary, args.output_root)
+    print(json.dumps({"summary": str(paths.summary_json), "games": str(paths.games_csv)}, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK
+
+
+def _validate_audit(args: argparse.Namespace) -> int:
+    errors = validate_audit(
+        args.manifest,
+        args.artifact_root,
+        expected_count=args.expected_count,
+    )
+    if errors:
+        for error in errors:
+            print(error, file=sys.stderr)
+        return EXIT_NOT_READY
+    print(json.dumps({"candidate_games": args.expected_count, "valid": True}, sort_keys=True, separators=(",", ":")))
     return EXIT_OK
 
 
