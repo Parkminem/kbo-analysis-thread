@@ -10,6 +10,10 @@ audit:
     bullpen_timing_effect: 10
   minimum_components: 4
   minimum_original_weight: 70
+  external_variance_thresholds:
+    game_errors: 2
+    reliever_runs: 3
+    reliever_inherited_runners: 2
 simulation:
   draws: 10000
   seed: 20260714

@@ -648,6 +648,7 @@ class SourceSnapshot(StrictArtifactModel):
 
 class MarketThresholds(StrictArtifactModel):
     full_game_handicap: float | None = None
+    full_game_handicap_team_id: StableId | None = None
     full_game_total: float | None = Field(default=None, ge=0)
     first_five_handicap: float | None = None
     first_five_total: float | None = Field(default=None, ge=0)
@@ -776,6 +777,13 @@ class PregameArtifact(StrictArtifactModel):
                 f"{sorted(extended_forbidden)}"
             )
         team_ids = {self.home_team.team_id, self.away_team.team_id, "HOME", "AWAY"}
+        threshold_team = (
+            self.market_thresholds.full_game_handicap_team_id
+            if self.market_thresholds is not None
+            else None
+        )
+        if threshold_team is not None and threshold_team not in team_ids:
+            raise ValueError("market threshold team ID must identify a game team")
         if any(
             selection.team_id is not None and selection.team_id not in team_ids
             for selection in self.market_selections
@@ -1159,6 +1167,23 @@ class PostgameArtifact(StrictArtifactModel):
                 raise ValueError(
                     "reliever outs cannot exceed outs remaining after entry"
                 )
+        for team_id in defensive_innings:
+            team_relievers = tuple(
+                line for line in self.reliever_lines if line.team_id == team_id
+            )
+            for entry_inning in {line.entry_inning for line in team_relievers}:
+                cumulative_outs = sum(
+                    line.outs
+                    for line in team_relievers
+                    if line.entry_inning >= entry_inning
+                )
+                outs_before_entry = (entry_inning - 1) * 3
+                outs_remaining = pitcher_outs[team_id] - outs_before_entry
+                if cumulative_outs > max(outs_remaining, 0):
+                    raise ValueError(
+                        "cumulative reliever outs cannot exceed outs remaining "
+                        "after entry"
+                    )
 
         charged_runs = {team_id: 0 for team_id in defensive_innings}
         for pitcher in (*self.starter_lines, *self.reliever_lines):

@@ -293,6 +293,7 @@ def minimal_pregame_payload():
         },
         "market_thresholds": {
             "full_game_handicap": 1.5,
+            "full_game_handicap_team_id": "KT",
             "full_game_total": 8.5,
             "source_name": "market-consensus",
             "source_url": "https://example.test/market",
@@ -1255,6 +1256,38 @@ class PostgameArtifactTest(unittest.TestCase):
         artifact = PostgameArtifact.model_validate(walkoff)
 
         self.assertEqual(artifact.reliever_lines[1].outs, 1)
+
+    def test_reliever_outs_are_cumulatively_feasible_after_entry(self):
+        impossible = minimal_postgame_payload()
+        impossible["starter_lines"][0]["outs"] = 23
+        impossible["reliever_lines"][0].update(entry_inning=9, outs=2)
+        impossible["reliever_lines"].append(
+            {
+                "player_id": "KT-RP-02",
+                "team_id": "KT",
+                "role": "RELIEF",
+                "entry_inning": 9,
+                "outs": 2,
+                "pitches": 8,
+                "inherited_runners": 0,
+                "runs": 0,
+            }
+        )
+        with self.assertRaisesRegex(
+            ValidationError, "cumulative reliever outs.*after entry"
+        ):
+            PostgameArtifact.model_validate(impossible)
+
+        legal = deepcopy(impossible)
+        legal["starter_lines"][0]["outs"] = 24
+        legal["reliever_lines"][0]["outs"] = 1
+
+        artifact = PostgameArtifact.model_validate(legal)
+
+        self.assertEqual(
+            sum(line.outs for line in artifact.reliever_lines if line.team_id == "KT"),
+            3,
+        )
 
     def test_valid_postgame_round_trip_records_reference_revision(self):
         artifact = PostgameArtifact.model_validate(minimal_postgame_payload())

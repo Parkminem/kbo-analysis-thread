@@ -58,11 +58,18 @@ class AuditWeights(StrictModel):
         return self.model_dump().keys()
 
 
+class ExternalVarianceThresholds(StrictModel):
+    game_errors: int = Field(ge=0)
+    reliever_runs: int = Field(ge=0)
+    reliever_inherited_runners: int = Field(ge=0)
+
+
 class AuditConfig(StrictModel):
     expected_candidates: int = Field(gt=0)
     component_weights: AuditWeights
     minimum_components: int = Field(ge=1, le=6)
     minimum_original_weight: int = Field(ge=0, le=100)
+    external_variance_thresholds: ExternalVarianceThresholds
 
 
 class SimulationConfig(StrictModel):

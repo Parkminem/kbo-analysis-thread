@@ -32,6 +32,14 @@ class ModelConfigTest(unittest.TestCase):
         )
         self.assertEqual(config.audit.minimum_components, 4)
         self.assertEqual(config.audit.minimum_original_weight, 70)
+        self.assertEqual(
+            config.audit.external_variance_thresholds.model_dump(),
+            {
+                "game_errors": 2,
+                "reliever_runs": 3,
+                "reliever_inherited_runners": 2,
+            },
+        )
         self.assertEqual(config.simulation.draws, 10_000)
         self.assertEqual(config.simulation.seed, 20_260_714)
         self.assertEqual(config.simulation.interval_low, 0.15)
@@ -130,6 +138,22 @@ class ModelConfigTest(unittest.TestCase):
             ),
             ("audit minimum components", ("audit", "minimum_components")),
             ("audit original weight", ("audit", "minimum_original_weight")),
+            (
+                "audit error variance threshold",
+                ("audit", "external_variance_thresholds", "game_errors"),
+            ),
+            (
+                "audit reliever-run variance threshold",
+                ("audit", "external_variance_thresholds", "reliever_runs"),
+            ),
+            (
+                "audit inherited-runner variance threshold",
+                (
+                    "audit",
+                    "external_variance_thresholds",
+                    "reliever_inherited_runners",
+                ),
+            ),
             ("simulation draws", ("simulation", "draws")),
             ("simulation seed", ("simulation", "seed")),
             ("simulation low interval", ("simulation", "interval_low")),
@@ -209,6 +233,18 @@ class ModelConfigTest(unittest.TestCase):
             with self.subTest(name=name):
                 config_data = self.repository_config_data()
                 change(config_data)
+                with self.assertRaises(ValidationError):
+                    ModelConfig.model_validate(config_data)
+
+    def test_external_variance_thresholds_are_nonnegative(self):
+        for field in (
+            "game_errors",
+            "reliever_runs",
+            "reliever_inherited_runners",
+        ):
+            with self.subTest(field=field):
+                config_data = self.repository_config_data()
+                config_data["audit"]["external_variance_thresholds"][field] = -1
                 with self.assertRaises(ValidationError):
                     ModelConfig.model_validate(config_data)
 

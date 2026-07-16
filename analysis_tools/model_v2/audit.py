@@ -431,6 +431,7 @@ def grade_game(
         tags.append("primary_source_inversion")
     if timing_inversion:
         tags.append("timing_inversion")
+    tags.extend(_external_variance_tags(postgame, config))
     tags = list(dict.fromkeys(tags))
     evidence = _audit_evidence(
         components,
@@ -519,16 +520,8 @@ def _score_starter(claim: Any, pregame, postgame, weights) -> ComponentResult:
     elif len(projections) == 1:
         value = 0.5 if projections[0] else 0.0
     elif vulnerable is not None:
-        opponent = away_id if vulnerable == home_id else home_id
         vulnerable_collapsed = _starter_collapsed(lines[vulnerable])
-        opponent_collapsed = _starter_collapsed(lines[opponent])
-        value = (
-            1.0
-            if vulnerable_collapsed and not opponent_collapsed
-            else 0.0
-            if opponent_collapsed and not vulnerable_collapsed
-            else 0.5
-        )
+        value = 0.5 if vulnerable_collapsed else 0.0
     else:
         return _unscorable(weight, "missing_numeric_or_vulnerability_claim")
     return ComponentResult(
@@ -875,7 +868,16 @@ def _score_bullpen(claim, pregame, postgame, reference, weights) -> ComponentRes
             return _unscorable(weight, "missing_exact_relief_outs")
         return _unscorable(weight, "missing_explicit_timing_or_effect_claim")
     full_match = full_timing_vector and timing_correct and effect_correct
-    value = 1.0 if full_match else 0.5 if timing_correct or effect_correct else 0.0
+    effect_inverted = effect_available and not effect_correct
+    value = (
+        0.0
+        if effect_inverted
+        else 1.0
+        if full_match
+        else 0.5
+        if timing_correct or effect_correct
+        else 0.0
+    )
     return ComponentResult(
         value,
         weight,
@@ -889,6 +891,7 @@ def _score_bullpen(claim, pregame, postgame, reference, weights) -> ComponentRes
             "full_timing_vector": full_timing_vector,
             "predicted_decisive_effect": predicted_effect,
             "observed_decisive_effect": observed_effect,
+            "decisive_effect_inverted": effect_inverted,
         },
     )
 
@@ -914,6 +917,12 @@ def _market_results(pregame, postgame) -> tuple[dict[str, Any], ...]:
             kind, value, available_threshold
         ):
             continue
+        if kind == "handicap":
+            threshold_team = _normalize_team_id(
+                thresholds.full_game_handicap_team_id, home_id, away_id
+            )
+            if threshold_team is None or threshold_team != team_id:
+                continue
         result = None
         evidence: dict[str, Any] = {
             "kind": kind,
@@ -958,8 +967,10 @@ def _available_market_threshold(kind, thresholds) -> float | None:
 
 def _selection_matches_threshold(kind, selection, available) -> bool:
     if kind == "handicap":
-        return math.isclose(abs(selection), 1.5) and math.isclose(
-            abs(selection), abs(available)
+        return (
+            math.isclose(abs(selection), 1.5)
+            and math.isclose(abs(available), 1.5)
+            and math.isclose(selection, available)
         )
     return math.isclose(selection, available)
 
@@ -997,6 +1008,22 @@ def _sequencing_tags(claims, components, pregame, postgame, reference) -> tuple[
     return ("traffic_model_supported", "sequencing_conversion_loss")
 
 
+def _external_variance_tags(postgame, config) -> tuple[str, ...]:
+    audit_config = getattr(config, "audit", config)
+    thresholds = getattr(audit_config, "external_variance_thresholds", None)
+    if thresholds is None:
+        return ()
+    game_errors = sum(line.errors for line in postgame.team_lines)
+    unusual_reliever_event = any(
+        line.runs > thresholds.reliever_runs
+        or line.inherited_runners > thresholds.reliever_inherited_runners
+        for line in postgame.reliever_lines
+    )
+    if game_errors > thresholds.game_errors or unusual_reliever_event:
+        return ("external_variance",)
+    return ()
+
+
 def _base_runs_support_scoring_path(base_total, actual_total, claim) -> bool:
     direction = claim.get("direction")
     threshold = claim.get("threshold")
@@ -1018,20 +1045,13 @@ def _primary_source_supported(claims, pregame, postgame) -> bool:
     segment = source.get("segment")
     if segment not in (None, "offense", "starter", "bullpen"):
         return False
-    checks = []
-    if has_team:
-        checks.append(
-            predicted_team
-            == _observed_winner(
-                postgame.final_score.home,
-                postgame.final_score.away,
-                home_id,
-                away_id,
-            )
-        )
     if segment in ("starter", "bullpen"):
-        starter_runs = sum(line.runs for line in postgame.starter_lines)
-        bullpen_runs = sum(line.runs for line in postgame.reliever_lines)
+        if predicted_team is None:
+            return False
+        defensive_team = _opponent_team_id(predicted_team, home_id, away_id)
+        starter_runs, bullpen_runs = _pitching_source_runs(
+            postgame, defensive_team
+        )
         observed_segment = (
             "starter"
             if starter_runs > bullpen_runs
@@ -1039,10 +1059,17 @@ def _primary_source_supported(claims, pregame, postgame) -> bool:
             if bullpen_runs > starter_runs
             else "balanced"
         )
-        checks.append(segment == observed_segment)
+        return segment == observed_segment
     elif segment == "offense" and not has_team:
         return False
-    return bool(checks) and all(checks)
+    if not has_team:
+        return False
+    return predicted_team == _observed_winner(
+        postgame.final_score.home,
+        postgame.final_score.away,
+        home_id,
+        away_id,
+    )
 
 
 def _primary_source_inversion(claims, pregame, postgame) -> bool:
@@ -1051,6 +1078,23 @@ def _primary_source_inversion(claims, pregame, postgame) -> bool:
         return False
     home_id, away_id = pregame.home_team.team_id, pregame.away_team.team_id
     predicted_team = _normalize_team_id(source.get("team_id"), home_id, away_id)
+    predicted_segment = source.get("segment")
+    if predicted_segment in ("starter", "bullpen"):
+        if predicted_team is None:
+            return False
+        defensive_team = _opponent_team_id(predicted_team, home_id, away_id)
+        starter_runs, bullpen_runs = _pitching_source_runs(
+            postgame, defensive_team
+        )
+        scoring_runs = starter_runs + bullpen_runs
+        observed_segment = "starter" if starter_runs >= bullpen_runs else "bullpen"
+        opposite_runs = (
+            bullpen_runs if observed_segment == "bullpen" else starter_runs
+        )
+        return (
+            predicted_segment != observed_segment
+            and opposite_runs / max(scoring_runs, 1) >= 0.6
+        )
     actual_team = _observed_winner(
         postgame.final_score.home, postgame.final_score.away, home_id, away_id
     )
@@ -1061,14 +1105,7 @@ def _primary_source_inversion(claims, pregame, postgame) -> bool:
         )
         if actual_runs / max(total_runs, 1) >= 0.6:
             return True
-    predicted_segment = source.get("segment")
-    if predicted_segment not in ("starter", "bullpen"):
-        return False
-    starter_runs = sum(line.runs for line in postgame.starter_lines)
-    bullpen_runs = sum(line.runs for line in postgame.reliever_lines)
-    observed_segment = "starter" if starter_runs >= bullpen_runs else "bullpen"
-    opposite_runs = bullpen_runs if observed_segment == "bullpen" else starter_runs
-    return predicted_segment != observed_segment and opposite_runs / max(total_runs, 1) >= 0.6
+    return False
 
 
 def _timing_inversion(claims, pregame, postgame) -> bool:
@@ -1087,11 +1124,38 @@ def _timing_inversion(claims, pregame, postgame) -> bool:
     if expected == "late" and team_id is not None:
         if source.get("segment") != "bullpen":
             return False
+        defensive_team = _opponent_team_id(team_id, home_id, away_id)
         entries = _observed_bullpen_entries(postgame, (home_id, away_id))
         return _early_hook_decided_first_five(
-            postgame, team_id, entries[team_id], home_id=home_id, away_id=away_id
+            postgame,
+            defensive_team,
+            entries[defensive_team],
+            home_id=home_id,
+            away_id=away_id,
         )
     return False
+
+
+def _opponent_team_id(team_id, home_id, away_id):
+    if team_id == home_id:
+        return away_id
+    if team_id == away_id:
+        return home_id
+    raise ValueError("team ID must identify a game team")
+
+
+def _pitching_source_runs(postgame, defensive_team_id):
+    starter_runs = sum(
+        line.runs
+        for line in postgame.starter_lines
+        if line.team_id == defensive_team_id
+    )
+    bullpen_runs = sum(
+        line.runs
+        for line in postgame.reliever_lines
+        if line.team_id == defensive_team_id
+    )
+    return starter_runs, bullpen_runs
 
 
 def _starter_inversion_from_claims(claims, pregame, postgame) -> bool:
