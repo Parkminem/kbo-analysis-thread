@@ -31,6 +31,7 @@ MAX_CONTENT_PARTS = 1_000
 MAX_RETAINED_CANDIDATES = 25_000
 MAX_RETAINED_SOURCE_BYTES = 64 * 1024 * 1024
 MAX_SCHEDULE_ID_CHARS = 256
+MAX_SCHEDULE_IDENTITY_CHARS = 2 * 1024 * 1024
 
 _PHASE_PRIORITY = {"prelineup": 1, "confirmed": 2, "final": 3}
 _NUMBER = r"(?:0|[1-9]\d?)(?:\.\d+)?"
@@ -66,6 +67,21 @@ _CONTEXT_MATCHUP_LABEL = re.compile(
 _HEADER_DATE = re.compile(
     r"(?:\d{4}[-.]\d{1,2}[-.]\d{1,2}|\d{4}년\s*\d{1,2}월\s*\d{1,2}일|"
     r"\d{1,2}/\d{1,2}|\d{1,2}월\s*\d{1,2}일)"
+)
+_SCHEDULE_ID_TOKEN = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9._:-]{0,254}[A-Za-z0-9])?"
+)
+_GENERIC_ID_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"(?P<token>[A-Za-z0-9](?:[A-Za-z0-9._:-]{0,254}[A-Za-z0-9])?)"
+    r"(?![A-Za-z0-9])"
+)
+_LABELED_ID_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"(?:game|source(?:[\s_-]+game)?)[\s_-]*id\s*[:=]\s*"
+    r"(?P<token>[A-Za-z0-9](?:[A-Za-z0-9._:-]{0,254}[A-Za-z0-9])?)"
+    r"(?![A-Za-z0-9])",
+    re.IGNORECASE,
 )
 _REANALYSIS_ACTION = (
     r"(?:analy[sz]e|re[- ]?analy[sz]e|reassess|reevaluate|review|model|"
@@ -123,7 +139,7 @@ _SCORE_PROJECTION_CONTEXT = re.compile(
 )
 _SCORE_ACTUAL_CONTEXT = re.compile(
     r"\b(?:actual|official|report(?:ed|ing)?|recorded|result|outcome)\b"
-    r"|(?:실제|공식|확정|발표|보도|결과)",
+    r"|(?:실제|공식|발표|보도|결과)",
     re.IGNORECASE,
 )
 
@@ -307,12 +323,6 @@ class _SessionMessage:
     record_type: str
 
 
-@dataclass
-class _IdentityTrieNode:
-    children: dict[str, int] = field(default_factory=dict)
-    game_ids: set[str] | None = None
-
-
 @dataclass(frozen=True)
 class _ScheduleIndex:
     games_by_id: Mapping[str, ScheduleRecord]
@@ -321,7 +331,7 @@ class _ScheduleIndex:
         tuple[int, int, frozenset[str]], tuple[str, ...]
     ]
     games_by_matchup: Mapping[frozenset[str], tuple[str, ...]]
-    identity_trie: tuple[_IdentityTrieNode, ...]
+    game_ids_by_token: Mapping[str, tuple[str, ...]]
 
 
 @dataclass(frozen=True)
@@ -342,7 +352,7 @@ class _MessageIdentity:
     game_ids: frozenset[str]
     dates: tuple[_IdentityDate, ...]
     invalid_date: bool
-    matchups: tuple[tuple[frozenset[str], tuple[int, int]], ...]
+    matchups: tuple[frozenset[str], ...]
 
 
 def _build_schedule_index(games: Sequence[ScheduleRecord]) -> _ScheduleIndex:
@@ -351,6 +361,7 @@ def _build_schedule_index(games: Sequence[ScheduleRecord]) -> _ScheduleIndex:
     month_day_lists: dict[tuple[int, int, frozenset[str]], list[str]] = {}
     matchup_lists: dict[frozenset[str], list[str]] = {}
     token_games: dict[str, set[str]] = {}
+    identity_characters = 0
     for game in games:
         teams = frozenset((game.away_team_id, game.home_team_id))
         identity_lists.setdefault((game.game_date, teams), []).append(game.game_id)
@@ -359,23 +370,13 @@ def _build_schedule_index(games: Sequence[ScheduleRecord]) -> _ScheduleIndex:
         ).append(game.game_id)
         matchup_lists.setdefault(teams, []).append(game.game_id)
         for token in (game.game_id, game.source_game_id):
+            identity_characters += len(token)
+            if identity_characters > MAX_SCHEDULE_IDENTITY_CHARS:
+                raise LegacyExtractionError(
+                    "schedule_identity_limit_exceeded",
+                    "schedule identity text exceeds the aggregate character bound",
+                )
             token_games.setdefault(token.casefold(), set()).add(game.game_id)
-
-    trie = [_IdentityTrieNode()]
-    for token, game_ids in token_games.items():
-        node_index = 0
-        for character in token:
-            node = trie[node_index]
-            next_index = node.children.get(character)
-            if next_index is None:
-                next_index = len(trie)
-                node.children[character] = next_index
-                trie.append(_IdentityTrieNode())
-            node_index = next_index
-        terminal = trie[node_index]
-        if terminal.game_ids is None:
-            terminal.game_ids = set()
-        terminal.game_ids.update(game_ids)
 
     return _ScheduleIndex(
         games_by_id=MappingProxyType(games_by_id),
@@ -388,39 +389,28 @@ def _build_schedule_index(games: Sequence[ScheduleRecord]) -> _ScheduleIndex:
         games_by_matchup=MappingProxyType(
             {key: tuple(value) for key, value in matchup_lists.items()}
         ),
-        identity_trie=tuple(trie),
+        game_ids_by_token=MappingProxyType(
+            {
+                token: tuple(sorted(game_ids))
+                for token, game_ids in token_games.items()
+            }
+        ),
     )
 
 
 def _indexed_identity_tokens(
     text: str, index: _ScheduleIndex
 ) -> tuple[tuple[frozenset[str], tuple[int, int]], ...]:
-    matches = []
-    for start, _ in enumerate(text):
-        if start and _is_ascii_alphanumeric(text[start - 1]):
-            continue
-        node_index = 0
-        end = start
-        while end < len(text):
-            for folded_character in text[end].casefold():
-                node_index = index.identity_trie[node_index].children.get(
-                    folded_character, -1
-                )
-                if node_index < 0:
-                    break
-            if node_index < 0:
-                break
-            end += 1
-            node = index.identity_trie[node_index]
-            if node.game_ids and (
-                end == len(text) or not _is_ascii_alphanumeric(text[end])
-            ):
-                matches.append((frozenset(node.game_ids), (start, end)))
-    return tuple(matches)
-
-
-def _is_ascii_alphanumeric(value: str) -> bool:
-    return "0" <= value <= "9" or "a" <= value <= "z" or "A" <= value <= "Z"
+    matches = {}
+    for pattern in (_LABELED_ID_TOKEN, _GENERIC_ID_TOKEN):
+        for match in pattern.finditer(text):
+            token_match = match.group("token")
+            game_ids = index.game_ids_by_token.get(token_match.casefold())
+            if game_ids is None:
+                continue
+            value = (frozenset(game_ids), match.span("token"))
+            matches[value] = value
+    return tuple(sorted(matches.values(), key=lambda value: value[1]))
 
 
 def _contains_counterfactual_or_postgame(text: str) -> bool:
@@ -441,11 +431,11 @@ def _contains_counterfactual_or_postgame(text: str) -> bool:
 
 
 def _parse_message_identity(text: str, index: _ScheduleIndex) -> _MessageIdentity:
-    matchups = _primary_message_matchups(text)
+    matchup_mentions = _primary_message_matchups(text)
     tokens = _indexed_identity_tokens(text, index)
     anchors = tuple(
         dict.fromkeys(
-            [span for _, span in matchups] + [span for _, span in tokens]
+            [span for _, span in matchup_mentions] + [span for _, span in tokens]
         )
     )
     dates, invalid_date = _explicit_message_dates(text, anchors)
@@ -455,7 +445,7 @@ def _parse_message_identity(text: str, index: _ScheduleIndex) -> _MessageIdentit
         ),
         dates=dates,
         invalid_date=invalid_date,
-        matchups=matchups,
+        matchups=tuple(dict.fromkeys(teams for teams, _ in matchup_mentions)),
     )
 
 
@@ -463,7 +453,7 @@ def _identity_candidates(
     identity: _MessageIdentity, index: _ScheduleIndex
 ) -> tuple[tuple[ScheduleRecord, bool], ...]:
     game_ids = set(identity.game_ids)
-    for teams, _ in identity.matchups:
+    for teams in identity.matchups:
         for explicit_date in identity.dates:
             if explicit_date.value is not None:
                 key = (explicit_date.value, teams)
@@ -472,7 +462,7 @@ def _identity_candidates(
                 key = (explicit_date.month, explicit_date.day, teams)
                 game_ids.update(index.games_by_month_day_identity.get(key, ()))
     if not game_ids and (identity.invalid_date or identity.dates):
-        for teams, _ in identity.matchups:
+        for teams in identity.matchups:
             game_ids.update(index.games_by_matchup.get(teams, ()))
 
     games = sorted(
@@ -487,7 +477,7 @@ def _identity_conflicts(identity: _MessageIdentity, game: ScheduleRecord) -> boo
     return (
         identity.invalid_date
         or any(not value.matches(game.game_date) for value in identity.dates)
-        or any(teams != scheduled_teams for teams, _ in identity.matchups)
+        or any(teams != scheduled_teams for teams in identity.matchups)
     )
 
 
@@ -649,18 +639,23 @@ def _schedule_record_from_mapping(raw: Mapping[str, Any]) -> ScheduleRecord:
 
 
 def _validate_schedule_record(game: ScheduleRecord) -> ScheduleRecord:
-    identity_fields = (
-        game.game_id,
-        game.source_game_id,
-        game.away_team_id,
-        game.home_team_id,
-    )
+    identity_fields = (game.game_id, game.source_game_id)
     if any(
-        type(value) is not str or not 1 <= len(value) <= MAX_SCHEDULE_ID_CHARS
+        type(value) is not str
+        or not 1 <= len(value) <= MAX_SCHEDULE_ID_CHARS
+        or _SCHEDULE_ID_TOKEN.fullmatch(value) is None
         for value in identity_fields
     ):
         raise LegacyExtractionError(
             "invalid_schedule", "schedule identity fields are invalid"
+        )
+    team_fields = (game.away_team_id, game.home_team_id)
+    if any(
+        type(value) is not str or not 1 <= len(value) <= MAX_SCHEDULE_ID_CHARS
+        for value in team_fields
+    ):
+        raise LegacyExtractionError(
+            "invalid_schedule", "schedule team fields are invalid"
         )
     if type(game.game_date) is not date:
         raise LegacyExtractionError("invalid_schedule", "game date is invalid")

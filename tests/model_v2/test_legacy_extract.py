@@ -59,6 +59,16 @@ def _write_rows(path, rows):
     )
 
 
+class _CountingLookup(dict):
+    def __init__(self, values):
+        super().__init__(values)
+        self.get_calls = 0
+
+    def get(self, key, default=None):
+        self.get_calls += 1
+        return super().get(key, default)
+
+
 class LegacyExtractionFixtureTest(unittest.TestCase):
     def setUp(self):
         self.records = extract_pregame_candidates(
@@ -205,6 +215,13 @@ class LegacyExtractionSelectionTest(unittest.TestCase):
                 "projected final score: LG 5, HH 3",
                 51,
                 84,
+            ),
+            (
+                "korean_confirmed_lineup_context",
+                "라인업 확정, 예상 최종 점수: LG 5, HH 3",
+                "예상 최종 점수: LG 5, HH 3",
+                41,
+                61,
             ),
         )
         for name, message_text, score_text, expected_start, expected_end in cases:
@@ -843,6 +860,70 @@ class LegacyExtractionSelectionTest(unittest.TestCase):
         self.assertEqual(matchups.call_count, 1)
         self.assertEqual(dates.call_count, 1)
 
+    def test_schedule_id_index_is_a_compact_flat_lookup(self):
+        first_pitch = datetime(2026, 1, 1, 18, 30, tzinfo=KST)
+        schedule = []
+        for index in range(1_000):
+            suffix = "X" * 180
+            schedule.append(
+                {
+                    "game_id": f"G{index:04d}-{suffix}",
+                    "source_game_id": f"S{index:04d}-{suffix}",
+                    "away_team_id": "LG",
+                    "home_team_id": "HH",
+                    "first_pitch": (
+                        first_pitch + timedelta(days=index)
+                    ).isoformat(),
+                }
+            )
+
+        games = legacy_extract._coerce_schedule(schedule)
+        index = legacy_extract._build_schedule_index(games)
+
+        self.assertTrue(hasattr(index, "game_ids_by_token"))
+        self.assertEqual(len(index.game_ids_by_token), 2_000)
+        self.assertEqual(
+            sum(len(game_ids) for game_ids in index.game_ids_by_token.values()),
+            2_000,
+        )
+        self.assertFalse(hasattr(index, "identity_trie"))
+
+    def test_duplicate_identity_facts_are_deduplicated_before_candidate_join(self):
+        def measure(repetitions):
+            headers = "\n".join(
+                "## 2026-07-09\nMatchup: LG vs HH"
+                for _ in range(repetitions)
+            )
+            text = f"{headers}\nphase: final\nSide: LG."
+            index = legacy_extract._build_schedule_index(_schedule())
+            identity_lookup = _CountingLookup(index.games_by_identity)
+            measured_index = replace(
+                index,
+                games_by_identity=identity_lookup,
+            )
+            with patch.object(
+                legacy_extract,
+                "_date_is_tied_to_anchor",
+                wraps=legacy_extract._date_is_tied_to_anchor,
+            ) as tied:
+                identity = legacy_extract._parse_message_identity(
+                    text, measured_index
+                )
+                candidates = legacy_extract._identity_candidates(
+                    identity, measured_index
+                )
+            return identity, candidates, identity_lookup.get_calls, tied.call_count
+
+        small = measure(4_000)
+        large = measure(8_000)
+        for identity, candidates, lookup_calls, _ in (small, large):
+            self.assertEqual(len(identity.matchups), 1)
+            self.assertEqual(len(identity.dates), 1)
+            self.assertEqual(len(candidates), 1)
+            self.assertEqual(lookup_calls, 1)
+        self.assertGreater(small[3], 0)
+        self.assertLessEqual(large[3], small[3] * 2 + 16)
+
     def test_counterfactual_before_first_pitch_never_restores_eligibility(self):
         rows = [
             _message(
@@ -986,6 +1067,22 @@ class LegacyExtractionBoundsTest(unittest.TestCase):
                     with self.assertRaises(LegacyExtractionError) as raised:
                         extract_pregame_candidates(path, schedule)
                     self.assertEqual(raised.exception.reason_code, reason_code)
+
+    def test_aggregate_schedule_identity_character_bound_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            path.write_text("", encoding="utf-8")
+            with patch.object(
+                legacy_extract,
+                "MAX_SCHEDULE_IDENTITY_CHARS",
+                1,
+            ):
+                with self.assertRaises(LegacyExtractionError) as raised:
+                    extract_pregame_candidates(path, _schedule())
+
+        self.assertEqual(
+            raised.exception.reason_code, "schedule_identity_limit_exceeded"
+        )
 
 
 if __name__ == "__main__":
