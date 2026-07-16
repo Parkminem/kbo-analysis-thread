@@ -9,6 +9,11 @@ from analysis_tools.market_lines import (
     parse_oddsportal_asian_handicap_rows,
     parse_oddsportal_home_away_rows,
 )
+from analysis_tools.model_v2.market import (
+    build_threshold_snapshot,
+    load_threshold_snapshot,
+    write_threshold_snapshot,
+)
 
 
 class MarketLinesTest(unittest.TestCase):
@@ -154,6 +159,67 @@ Asian Handicap +2.5
             self.assertTrue(path.exists())
             self.assertEqual(cache.load("2026-06-25"), payload)
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), payload)
+
+    def test_threshold_snapshot_keeps_only_exact_handicap_and_fills_missing_total_manually(self):
+        market_snapshot = {
+            "metadata": {
+                "fetched_at": "2026-07-17T17:40:00+09:00",
+                "oddsportal_page": "https://www.oddsportal.com/kbo/",
+            },
+            "games": {
+                "LG:DOO": {
+                    "home": "LG",
+                    "away": "DOO",
+                    "betman": {
+                        "full_game_total": {"line": 8.5, "under_odds": 1.80, "over_odds": 1.92}
+                    },
+                    "oddsportal": {
+                        "moneyline": {"home_odds": 1.72, "away_odds": 2.18},
+                        "asian_handicap_1_5": {
+                            "-2.5": {"line": -2.5},
+                            "-1.5": {"line": -1.5, "home_odds": 2.30, "away_odds": 1.60},
+                            "+1.5": {"line": 1.5, "home_odds": 1.50, "away_odds": 2.60},
+                        },
+                    },
+                }
+            },
+        }
+
+        snapshot = build_threshold_snapshot(
+            market_snapshot,
+            game_id="LG:DOO",
+            manual_totocan={"first_five_total": 4.5},
+        )
+
+        self.assertEqual(
+            snapshot["thresholds"],
+            {
+                "full_game_total": 8.5,
+                "first_five_total": 4.5,
+                "full_game_handicap": {"team_id": "LG", "line": -1.5},
+            },
+        )
+        self.assertIn("prices", snapshot["provenance"])
+        self.assertIn("content_hash", snapshot["provenance"])
+        self.assertIn("moneyline", snapshot["provenance"])
+        self.assertNotIn("moneyline", snapshot)
+
+    def test_threshold_snapshot_write_is_immutable_and_content_addressed(self):
+        payload = {
+            "schema_version": "market-thresholds.v1",
+            "game_id": "LG:DOO",
+            "thresholds": {"full_game_total": 8.5},
+            "provenance": {"fetched_at": "2026-07-17T17:40:00+09:00"},
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "market-thresholds.json"
+            write_threshold_snapshot(path, payload)
+            same = load_threshold_snapshot(path)
+            self.assertEqual(same["thresholds"], payload["thresholds"])
+            self.assertIn("snapshot_hash", same["provenance"])
+            with self.assertRaises(FileExistsError):
+                write_threshold_snapshot(path, {**payload, "thresholds": {"full_game_total": 9.5}})
 
 
 if __name__ == "__main__":

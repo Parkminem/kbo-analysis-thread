@@ -1,0 +1,21 @@
+{
+  "schema_version": "2.0",
+  "model_version": "kbo-v2.0.0",
+  "generated_at": "2026-07-17T16:00:00+09:00",
+  "fitted_at": "2026-07-17T15:45:00+09:00",
+  "training_started_at": "2024-03-01T00:00:00+09:00",
+  "training_ended_at": "2026-06-18T23:59:00+09:00",
+  "feature_schema_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "parameter_hash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "training_data_hash": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "source_hashes": [
+    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  ],
+  "reference_stats_revision": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "parameters": {
+    "starter": {"intercept": 0.12, "coefficients": [0.4, -0.2]},
+    "bullpen": {"half_life_days": 14}
+  },
+  "metrics": {"mae": 1.31, "folds": [1.29, 1.33]}
+}

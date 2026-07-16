@@ -23,6 +23,14 @@ from analysis_tools.model_v2.backfill import (
     build_manifest,
 )
 from analysis_tools.model_v2.report import validate_audit, write_audit_reports
+from analysis_tools.model_v2.market import (
+    MarketThresholdError,
+    build_threshold_snapshot,
+    load_threshold_snapshot,
+    run_projection,
+    write_threshold_snapshot,
+)
+from analysis_tools.model_v2.config import load_config
 
 from analysis_tools.model_v2.sources import (
     NaverHttpClient,
@@ -113,6 +121,20 @@ def build_parser() -> argparse.ArgumentParser:
     validate_audit_parser.add_argument("--manifest", type=Path, required=True)
     validate_audit_parser.add_argument("--artifact-root", type=Path, required=True)
     validate_audit_parser.add_argument("--expected-count", type=int, default=73)
+
+    thresholds = commands.add_parser("build-thresholds", help="freeze threshold-only market products")
+    thresholds.add_argument("--date", required=True)
+    thresholds.add_argument("--market-cache", type=Path, required=True)
+    thresholds.add_argument("--output", type=Path, required=True)
+    thresholds.add_argument("--game-id")
+    thresholds.add_argument("--totocan", type=Path)
+
+    project = commands.add_parser("project", help="write a baseball projection and optional market evaluation")
+    project.add_argument("--config", type=Path)
+    project.add_argument("--pregame", type=Path, required=True)
+    project.add_argument("--fitted", type=Path, required=True)
+    project.add_argument("--thresholds", type=Path)
+    project.add_argument("--output", type=Path, required=True)
     return parser
 
 
@@ -120,6 +142,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
+        if args.command == "build-thresholds":
+            return _build_thresholds(args)
+        if args.command == "project":
+            return _project(args)
         if args.command in {"cache-sources", "preflight-sources", "build-training-data"}:
             start = _iso_date(args.start, "start")
             end = _iso_date(args.end, "end")
@@ -143,6 +169,9 @@ def main(argv: list[str] | None = None) -> int:
             return _validate_audit(args)
         return _validate_reference_stats(args)
     except SourceValidationError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return EXIT_USAGE
+    except MarketThresholdError as error:
         print(f"error: {error}", file=sys.stderr)
         return EXIT_USAGE
     except SourceError as error:
@@ -313,6 +342,53 @@ def _validate_audit(args: argparse.Namespace) -> int:
             print(error, file=sys.stderr)
         return EXIT_NOT_READY
     print(json.dumps({"candidate_games": args.expected_count, "valid": True}, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK
+
+
+def _build_thresholds(args: argparse.Namespace) -> int:
+    try:
+        market_snapshot = json.loads(args.market_cache.read_text(encoding="utf-8"))
+        manual = json.loads(args.totocan.read_text(encoding="utf-8")) if args.totocan else None
+    except (OSError, json.JSONDecodeError) as error:
+        raise MarketThresholdError(f"cannot read market threshold input: {error}") from error
+    payload = build_threshold_snapshot(
+        market_snapshot,
+        game_id=args.game_id,
+        manual_totocan=manual,
+    )
+    path = write_threshold_snapshot(args.output, payload)
+    print(json.dumps({"game_id": payload["game_id"], "output": str(path), "thresholds": payload["thresholds"]}, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK
+
+
+def _project(args: argparse.Namespace) -> int:
+    try:
+        pregame = json.loads(args.pregame.read_text(encoding="utf-8"))
+        fitted = json.loads(args.fitted.read_text(encoding="utf-8"))
+        thresholds = load_threshold_snapshot(args.thresholds) if args.thresholds else None
+    except (OSError, json.JSONDecodeError) as error:
+        raise MarketThresholdError(f"cannot read projection input: {error}") from error
+    if args.config is not None and not args.config.is_file():
+        raise MarketThresholdError(f"config file does not exist: {args.config}")
+    if args.config is not None:
+        config = load_config(args.config).simulation.model_dump()
+        pregame = dict(pregame)
+        existing_config = pregame.get("config")
+        if isinstance(existing_config, dict):
+            pregame["config"] = {**config, **existing_config}
+        else:
+            pregame["config"] = config
+    projection = run_projection(pregame, fitted, thresholds)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_bytes(
+        (json.dumps(projection.to_dict(), ensure_ascii=False, sort_keys=False, indent=2) + "\n").encode("utf-8")
+    )
+    print(json.dumps({
+        "baseball_input_hash": projection.baseball_input_hash,
+        "draw_hash": projection.draw_hash,
+        "market_status": projection.market_evaluation["status"],
+        "output": str(args.output),
+    }, sort_keys=True, separators=(",", ":")))
     return EXIT_OK
 
 

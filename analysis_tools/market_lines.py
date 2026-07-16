@@ -67,6 +67,18 @@ class MarketLinesCache:
         age = datetime.now().astimezone() - datetime.fromtimestamp(path.stat().st_mtime).astimezone()
         return age <= timedelta(minutes=ttl_minutes)
 
+    def save_thresholds(self, game_date: str, payload: dict[str, Any]) -> Path:
+        """Persist a final threshold snapshot without changing legacy line-cache writes."""
+
+        from analysis_tools.model_v2.market import write_threshold_snapshot
+
+        return write_threshold_snapshot(self.root / f"{game_date}.thresholds.json", payload)
+
+    def load_thresholds(self, game_date: str) -> dict[str, Any]:
+        from analysis_tools.model_v2.market import load_threshold_snapshot
+
+        return load_threshold_snapshot(self.root / f"{game_date}.thresholds.json")
+
 
 def extract_betman_kbo_markets(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     games: dict[str, dict[str, Any]] = {}
@@ -453,6 +465,12 @@ def build_parser() -> argparse.ArgumentParser:
     show = subparsers.add_parser("show", help="print cached market lines")
     show.add_argument("--date", required=True)
 
+    thresholds = subparsers.add_parser("build-thresholds", help="freeze exact threshold products from a cached line snapshot")
+    thresholds.add_argument("--date", required=True)
+    thresholds.add_argument("--game-id")
+    thresholds.add_argument("--output", type=Path)
+    thresholds.add_argument("--totocan", type=Path)
+
     return parser
 
 
@@ -484,6 +502,24 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "show":
         print(json.dumps(cache.load(args.date), ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "build-thresholds":
+        from analysis_tools.model_v2.market import build_threshold_snapshot, write_threshold_snapshot
+
+        try:
+            market_snapshot = cache.load(args.date)
+            manual = json.loads(args.totocan.read_text(encoding="utf-8")) if args.totocan else None
+            payload = build_threshold_snapshot(
+                market_snapshot,
+                game_id=args.game_id,
+                manual_totocan=manual,
+            )
+            output = args.output or cache.root / f"{args.date}.thresholds.json"
+            path = write_threshold_snapshot(output, payload)
+        except (OSError, json.JSONDecodeError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps({"output": str(path), "thresholds": payload["thresholds"]}, ensure_ascii=False, sort_keys=True))
         return 0
 
     parser.error(f"unknown command: {args.command}")
