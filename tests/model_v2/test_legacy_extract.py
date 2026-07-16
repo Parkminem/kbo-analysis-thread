@@ -69,6 +69,30 @@ class _CountingLookup(dict):
         return super().get(key, default)
 
 
+class _CountingText(str):
+    def __new__(cls, value):
+        instance = super().__new__(cls, value)
+        instance.inspected_characters = 0
+        return instance
+
+    def find(self, sub, start=0, end=None):
+        stop = len(self) if end is None else end
+        self.inspected_characters += max(0, stop - start)
+        return -1
+
+    def rfind(self, sub, start=0, end=None):
+        stop = len(self) if end is None else end
+        self.inspected_characters += max(0, stop - start)
+        return -1
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start, stop, step = key.indices(len(self))
+            self.inspected_characters += len(range(start, stop, step))
+            return ""
+        return super().__getitem__(key)
+
+
 class LegacyExtractionFixtureTest(unittest.TestCase):
     def setUp(self):
         self.records = extract_pregame_candidates(
@@ -300,6 +324,71 @@ class LegacyExtractionSelectionTest(unittest.TestCase):
         self.assertFalse(record.selected)
         self.assertIn("post_first_pitch", record.exclusion_reasons)
         self.assertNotIn("counterfactual_postgame", record.exclusion_reasons)
+
+    def test_multiline_score_claims_keep_exact_bounded_offsets(self):
+        score_text = "Projected score:\nLG 5\nHH 3"
+        range_text = "Score range:\nLG 5-7\nHH 2-4"
+        text = (
+            "20260709LGHH02026 | phase: final\n"
+            f"{score_text}\n{range_text}\nSide: LG."
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            _write_rows(path, [_message("2026-07-09T17:00:00+09:00", text)])
+            record = extract_pregame_candidates(path, _schedule())[0]
+
+        self.assertTrue(record.eligible)
+        self.assertTrue(record.selected)
+        self.assertEqual(record.claims.score.scores, (("LG", 5), ("HH", 3)))
+        self.assertEqual(
+            record.claims.score_range.ranges,
+            (("LG", 5, 7), ("HH", 2, 4)),
+        )
+        self.assertEqual(
+            (
+                record.claims.offsets["score"].start,
+                record.claims.offsets["score"].end,
+                record.claims.offsets["score"].source_text,
+            ),
+            (33, 59, score_text),
+        )
+        self.assertEqual(
+            (
+                record.claims.offsets["score_range"].start,
+                record.claims.offsets["score_range"].end,
+                record.claims.offsets["score_range"].source_text,
+            ),
+            (60, 86, range_text),
+        )
+
+    def test_repeated_score_labels_have_linear_bounded_body_work(self):
+        game = _schedule()[0]
+        team_pattern, aliases = legacy_extract._team_pattern(game)
+        sizes = (28 * 1024, 56 * 1024, 112 * 1024)
+        cases = (
+            (
+                "score",
+                "Score: LG 5 HH 3 ",
+                legacy_extract._parse_score,
+            ),
+            (
+                "score_range",
+                "Score range: LG 5-7 HH 2-4 ",
+                legacy_extract._parse_score_range,
+            ),
+        )
+        for name, unit, parser in cases:
+            with self.subTest(field=name):
+                counts = []
+                for size in sizes:
+                    payload = (unit * (size // len(unit) + 1))[:size]
+                    text = _CountingText(payload)
+                    parser(text, game, team_pattern, aliases)
+                    counts.append(text.inspected_characters)
+
+                self.assertLessEqual(counts[1], counts[0] * 2.2 + 256)
+                self.assertLessEqual(counts[2], counts[1] * 2.2 + 256)
+                self.assertLessEqual(counts[2], sizes[2] * 32)
 
     def test_result_unknown_counterfactual_variants_never_restore_eligibility(self):
         counterfactual_texts = (

@@ -32,6 +32,7 @@ MAX_RETAINED_CANDIDATES = 25_000
 MAX_RETAINED_SOURCE_BYTES = 64 * 1024 * 1024
 MAX_SCHEDULE_ID_CHARS = 256
 MAX_SCHEDULE_IDENTITY_CHARS = 2 * 1024 * 1024
+MAX_SCORE_FIELD_BODY_CHARS = 512
 
 _PHASE_PRIORITY = {"prelineup": 1, "confirmed": 2, "final": 3}
 _NUMBER = r"(?:0|[1-9]\d?)(?:\.\d+)?"
@@ -82,6 +83,20 @@ _LABELED_ID_TOKEN = re.compile(
     r"(?P<token>[A-Za-z0-9](?:[A-Za-z0-9._:-]{0,254}[A-Za-z0-9])?)"
     r"(?![A-Za-z0-9])",
     re.IGNORECASE,
+)
+_SCORE_RANGE_LABEL_TEXT = r"(?:\bscore\s+range\s*[:=]|점수\s*범위\s*[:=])"
+_SCORE_LABEL_TEXT = (
+    r"(?:\b(?:(?:projected|predicted|expected|forecast(?:ed)?)\s+)?"
+    r"(?:final\s+)?score(?!\s+range)\s*[:=]"
+    r"|(?:예상|예측|전망)\s*(?:최종\s*)?(?:스코어|점수)\s*[:=]"
+    r"|최종\s*(?:스코어|점수)\s*[:=])"
+)
+_SCORE_FIELD_LABEL = re.compile(
+    rf"(?P<score_range>{_SCORE_RANGE_LABEL_TEXT})|(?P<score>{_SCORE_LABEL_TEXT})",
+    re.IGNORECASE,
+)
+_SCORE_FIELD_DELIMITER = re.compile(
+    r"[.;]|\n[ \t]*\n|\n[ \t]*(?=[^\n:]{1,40}\s*[:=])"
 )
 _REANALYSIS_ACTION = (
     r"(?:analy[sz]e|re[- ]?analy[sz]e|reassess|reevaluate|review|model|"
@@ -353,6 +368,14 @@ class _MessageIdentity:
     dates: tuple[_IdentityDate, ...]
     invalid_date: bool
     matchups: tuple[frozenset[str], ...]
+
+
+@dataclass(frozen=True)
+class _ScoreFieldMention:
+    kind: str
+    label_start: int
+    label_end: int
+    body_end: int
 
 
 def _build_schedule_index(games: Sequence[ScheduleRecord]) -> _ScheduleIndex:
@@ -1199,13 +1222,16 @@ def _parse_claims(
         issues.append("malformed_claim:first_five_total")
     _store_offset(offsets, "first_five_total", first_five_span, text)
 
-    score, score_span, score_issue = _parse_score(text, game, team_pattern, aliases)
+    score_fields = _score_field_mentions(text)
+    score, score_span, score_issue = _parse_score(
+        text, game, team_pattern, aliases, score_fields
+    )
     if score_issue is not None:
         issues.append(score_issue)
     _store_offset(offsets, "score", score_span, text)
 
     score_range, range_span, range_issue = _parse_score_range(
-        text, game, team_pattern, aliases
+        text, game, team_pattern, aliases, score_fields
     )
     if range_issue is not None:
         issues.append(range_issue)
@@ -1302,18 +1328,23 @@ def _store_offset(
 
 
 def _claim_mention_is_rejected(text: str, start: int, end: int) -> bool:
+    prefix_start = max(0, start - 48)
     clause_start = max(
-        (text.rfind(delimiter, 0, start) for delimiter in ("\n", ".", ";")),
+        (
+            text.rfind(delimiter, prefix_start, start)
+            for delimiter in ("\n", ".", ";")
+        ),
         default=-1,
     )
+    suffix_end = min(len(text), end + 48)
     following_delimiters = [
         position
         for delimiter in ("\n", ".", ";")
-        if (position := text.find(delimiter, end)) >= 0
+        if (position := text.find(delimiter, end, suffix_end)) >= 0
     ]
-    clause_end = min(following_delimiters, default=len(text))
-    prefix = text[max(clause_start + 1, start - 48) : start]
-    suffix = text[end : min(clause_end, end + 48)]
+    clause_end = min(following_delimiters, default=suffix_end)
+    prefix = text[max(clause_start + 1, prefix_start) : start]
+    suffix = text[end:clause_end]
     mention = text[start:end]
     english_prefix = re.search(
         r"(?:\bavoid|\bskip|\bfade|\bpass\s+on|"
@@ -1411,14 +1442,40 @@ def _has_full_game_total_label(text: str) -> bool:
     return False
 
 
+def _score_field_mentions(text: str) -> tuple[_ScoreFieldMention, ...]:
+    labels = tuple(_SCORE_FIELD_LABEL.finditer(text))
+    result = []
+    for index, label in enumerate(labels):
+        next_label_start = (
+            labels[index + 1].start() if index + 1 < len(labels) else len(text)
+        )
+        body_limit = min(
+            next_label_start,
+            label.end() + MAX_SCORE_FIELD_BODY_CHARS,
+        )
+        delimiter = _SCORE_FIELD_DELIMITER.search(text, label.end(), body_limit)
+        body_end = delimiter.start() if delimiter is not None else body_limit
+        result.append(
+            _ScoreFieldMention(
+                kind=label.lastgroup,
+                label_start=label.start(),
+                label_end=label.end(),
+                body_end=body_end,
+            )
+        )
+    return tuple(result)
+
+
 def _parse_score_range(
     text: str,
     game: ScheduleRecord,
     team_pattern: str,
     aliases: Mapping[str, str],
+    fields: Sequence[_ScoreFieldMention] | None = None,
 ) -> tuple[ScoreRangeClaim | None, tuple[int, int] | None, str | None]:
+    available_fields = fields if fields is not None else _score_field_mentions(text)
     labels = tuple(
-        re.finditer(r"\bscore\s+range\s*[:=]|점수\s*범위\s*[:=]", text, re.IGNORECASE)
+        field for field in available_fields if field.kind == "score_range"
     )
     if not labels:
         return None, None, None
@@ -1429,12 +1486,13 @@ def _parse_score_range(
         re.IGNORECASE,
     )
     for label in labels:
-        if _claim_mention_is_rejected(text, label.start(), label.end()):
+        if _claim_mention_is_rejected(
+            text, label.label_start, label.label_end
+        ):
             continue
-        line_end = _field_end(text, label.end())
-        body = text[label.end() : line_end]
+        body = text[label.label_end : label.body_end]
         ranges: dict[str, tuple[int, int]] = {}
-        last_end = label.end()
+        last_end = label.label_end
         local_malformed = False
         for match in team_value_pattern.finditer(body):
             team_id = _canonical_team(match.group("team"), aliases)
@@ -1442,7 +1500,7 @@ def _parse_score_range(
             if value[0] > value[1] or (team_id in ranges and ranges[team_id] != value):
                 local_malformed = True
             ranges[team_id] = value
-            last_end = label.end() + match.end()
+            last_end = label.label_end + match.end()
         expected = (game.away_team_id, game.home_team_id)
         if local_malformed or set(ranges) != set(expected):
             malformed = True
@@ -1450,9 +1508,9 @@ def _parse_score_range(
         value = ScoreRangeClaim(
             tuple((team_id, *ranges[team_id]) for team_id in expected)
         )
-        if _claim_mention_is_rejected(text, label.start(), last_end):
+        if _claim_mention_is_rejected(text, label.label_start, last_end):
             continue
-        parsed.append((value, label.start(), last_end))
+        parsed.append((value, label.label_start, last_end))
     issues: list[str] = []
     value, span = _unique_claim("score_range", parsed, issues)
     if issues:
@@ -1467,18 +1525,10 @@ def _parse_score(
     game: ScheduleRecord,
     team_pattern: str,
     aliases: Mapping[str, str],
+    fields: Sequence[_ScoreFieldMention] | None = None,
 ) -> tuple[ScoreClaim | None, tuple[int, int] | None, str | None]:
-    labels = tuple(
-        match
-        for match in re.finditer(
-            r"\b(?:(?:projected|predicted|expected|forecast(?:ed)?)\s+)?"
-            r"(?:final\s+)?score(?!\s+range)\s*[:=]"
-            r"|(?:예상|예측|전망)\s*(?:최종\s*)?(?:스코어|점수)\s*[:=]"
-            r"|최종\s*(?:스코어|점수)\s*[:=]",
-            text,
-            re.IGNORECASE,
-        )
-    )
+    available_fields = fields if fields is not None else _score_field_mentions(text)
+    labels = tuple(field for field in available_fields if field.kind == "score")
     if not labels:
         return None, None, None
     parsed = []
@@ -1488,12 +1538,13 @@ def _parse_score(
         re.IGNORECASE,
     )
     for label in labels:
-        if _claim_mention_is_rejected(text, label.start(), label.end()):
+        if _claim_mention_is_rejected(
+            text, label.label_start, label.label_end
+        ):
             continue
-        line_end = _field_end(text, label.end())
-        body = text[label.end() : line_end]
+        body = text[label.label_end : label.body_end]
         scores: dict[str, int] = {}
-        last_end = label.end()
+        last_end = label.label_end
         local_malformed = False
         for match in team_value_pattern.finditer(body):
             team_id = _canonical_team(match.group("team"), aliases)
@@ -1501,15 +1552,15 @@ def _parse_score(
             if team_id in scores and scores[team_id] != runs:
                 local_malformed = True
             scores[team_id] = runs
-            last_end = label.end() + match.end()
+            last_end = label.label_end + match.end()
         expected = (game.away_team_id, game.home_team_id)
         if local_malformed or set(scores) != set(expected):
             malformed = True
             continue
         value = ScoreClaim(tuple((team_id, scores[team_id]) for team_id in expected))
-        if _claim_mention_is_rejected(text, label.start(), last_end):
+        if _claim_mention_is_rejected(text, label.label_start, last_end):
             continue
-        parsed.append((value, label.start(), last_end))
+        parsed.append((value, label.label_start, last_end))
     issues: list[str] = []
     value, span = _unique_claim("score", parsed, issues)
     if issues:
@@ -1774,11 +1825,6 @@ def _normalize_band(value: str) -> str:
         "정상": "normal",
         "후반": "late",
     }[normalized]
-
-
-def _field_end(text: str, start: int) -> int:
-    candidates = [index for token in ("\n", ".", ";") if (index := text.find(token, start)) >= 0]
-    return min(candidates) if candidates else len(text)
 
 
 __all__ = [
