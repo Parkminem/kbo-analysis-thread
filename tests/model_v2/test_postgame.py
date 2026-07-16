@@ -9,9 +9,11 @@ from zoneinfo import ZoneInfo
 from analysis_tools.model_v2.postgame import (
     BoxscoreEvidence,
     PitcherEvidence,
+    PlayByPlayEvidence,
     PlayEventEvidence,
     PostgameNormalizationError,
     PostgameSource,
+    Task6PostgameSource,
     TeamBattingLine,
     _resolve_baseruns,
     calculate_baseruns,
@@ -22,6 +24,7 @@ from analysis_tools.model_v2.reference_stats import validate_reference_statistic
 from analysis_tools.model_v2.schemas import OfficialStatus, SourceSnapshot
 from analysis_tools.model_v2.sources import (
     PitcherAppearance,
+    RelayEvent,
     RecordRecord,
     ScheduleRecord,
     TeamBattingLine as SourceTeamBattingLine,
@@ -119,7 +122,11 @@ class FixturePostgameSource:
     def load_play_by_play(self, payload, game):
         if payload is None:
             return None
-        return tuple(PlayEventEvidence(**row) for row in payload["events"])
+        return PlayByPlayEvidence(
+            tuple(PlayEventEvidence(**row) for row in payload["events"]),
+            expected_event_count=payload.get("expected_event_count"),
+            complete=payload.get("complete", False),
+        )
 
     def source_snapshots(self, boxscore, play_by_play):
         if self.snapshot_overrides is not None:
@@ -283,6 +290,80 @@ class NormalizePostgameTest(unittest.TestCase):
                 self.assertEqual(artifact.exclusion_reasons, ("re24_incomplete",))
                 self.assertEqual(artifact.final_score.home, 6)
 
+    def test_truncated_play_by_play_coverage_omits_all_re24(self):
+        self.play_by_play["events"].pop()
+
+        artifact = self.normalize()
+
+        self.assertIsNone(artifact.re24)
+        self.assertEqual(artifact.exclusion_reasons, ("re24_incomplete",))
+
+    def test_normalizer_accepts_legal_unplayed_home_half(self):
+        self.boxscore["team_batting"][1]["inning_runs"][7] = 2
+        self.boxscore["team_batting"][1]["inning_runs"][8] = None
+        self.boxscore["pitchers"][2]["outs"] = 3
+
+        artifact = self.normalize()
+
+        self.assertEqual((artifact.final_score.home, artifact.final_score.away), (6, 5))
+        self.assertIsNone(artifact.inning_scores[-1].home)
+
+    def test_normalizer_rejects_more_than_one_unplayed_home_inning(self):
+        self.boxscore["team_batting"][0]["runs"] = 3
+        self.boxscore["team_batting"][0]["inning_runs"] = [1, 0, 1, 0, 1, 0, 0, 0, 0]
+        self.boxscore["team_batting"][1]["runs"] = 4
+        self.boxscore["team_batting"][1]["inning_runs"] = [0, 2, 0, 1, 0, 0, None, 1, None]
+
+        artifact = self.normalize()
+
+        self.assertEqual(artifact.exclusion_reasons, ("incomplete_inning_scores",))
+
+    def test_task6_adapter_maps_relay_state_and_reports_unavailable_boxscore_fields(self):
+        schedule = ScheduleRecord(
+            "20260714-LG-KT", "source-game", date(2026, 7, 14), "LG", "KT",
+            "Suwon", timestamp("2026-07-14T18:30:00+09:00"), "final",
+        )
+        record = RecordRecord(
+            schedule.game_id,
+            (
+                SourceTeamBattingLine("LG", 0, 0, None, 0, None, None, None, None, None, ()),
+                SourceTeamBattingLine("KT", 0, 0, None, 0, None, None, None, None, None, ()),
+            ),
+            (
+                PitcherAppearance("LG", "LG-SP", "LG Starter", True, 0, 0),
+                PitcherAppearance("KT", "KT-SP", "KT Starter", True, 0, 0),
+            ),
+            completion_status="final",
+        )
+        relay = (
+            RelayEvent(
+                schedule.game_id, "1-top-1", 1, "top", 0, (False, False, False),
+                "pitch", "LG", away_score=0, home_score=0,
+            ),
+            RelayEvent(
+                schedule.game_id, "1-top-2", 1, "top", 1, (True, False, False),
+                "single", "LG", away_score=1, home_score=0, outcome="single",
+            ),
+        )
+        source = Task6PostgameSource(
+            schedule,
+            record,
+            relay,
+            self.source.source_snapshots(self.boxscore, self.play_by_play),
+            relay_expected_event_count=2,
+            relay_complete=True,
+        )
+
+        evidence = source.load_play_by_play(None, schedule)
+        self.assertIsInstance(evidence, PlayByPlayEvidence)
+        self.assertEqual(evidence.events[-1].before_outs, 0)
+        self.assertEqual(evidence.events[-1].runs_on_play, 1)
+        with self.assertRaisesRegex(
+            PostgameNormalizationError,
+            "doubles|triples|hit_by_pitch|gdp|lob|inning|pitcher",
+        ):
+            source.load_boxscore(None)
+
     def test_unhashed_or_url_less_official_payload_is_rejected(self):
         snapshot = self.source.source_snapshots(self.boxscore, self.play_by_play)[0]
         for bad in (
@@ -300,6 +381,11 @@ class NormalizePostgameTest(unittest.TestCase):
             ),
         )
         with self.assertRaisesRegex(PostgameNormalizationError, "predate completed_at"):
+            self.normalize()
+
+        self.boxscore["schedule"]["official_status"] = "cancelled"
+        self.source.snapshot_overrides = ()
+        with self.assertRaisesRegex(PostgameNormalizationError, "hashed.*URL"):
             self.normalize()
 
     def test_nonfinal_official_statuses_are_explicit_exclusions_without_partial_scores(self):

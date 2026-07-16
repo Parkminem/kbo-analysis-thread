@@ -1405,6 +1405,31 @@ class PostgameArtifactTest(unittest.TestCase):
                 ):
                     PostgameArtifact.model_validate(payload)
 
+    def test_nonfinal_requires_nonempty_hashed_source_snapshots(self):
+        for snapshots in ([], [{"source_name": "kbo-official"}]):
+            with self.subTest(snapshots=snapshots):
+                payload = minimal_nonfinal_postgame_payload()
+                payload["source_snapshots"] = snapshots
+                with self.assertRaisesRegex(
+                    ValidationError, "non-final postgame requires hashed source snapshots"
+                ):
+                    PostgameArtifact.model_validate(payload)
+
+    def test_re24_requires_exactly_two_metrics_and_consistent_reason(self):
+        cases = (
+            ((), [], "RE24 cannot be empty"),
+            ([{"team_id": "KT", "value": 1.0}], [], "RE24 requires exactly two team metrics"),
+            ([{"team_id": "KT", "value": 1.0}], ["re24_incomplete"], "RE24 requires exactly two team metrics"),
+            ([{"team_id": "KT", "value": 1.0}, {"team_id": "LG", "value": 1.0}], ["re24_incomplete"], "RE24 completeness reason must match"),
+        )
+        for re24, reasons, message in cases:
+            with self.subTest(re24=re24, reasons=reasons):
+                payload = minimal_postgame_payload()
+                payload["re24"] = re24
+                payload["exclusion_reasons"] = reasons
+                with self.assertRaisesRegex(ValidationError, message):
+                    PostgameArtifact.model_validate(payload)
+
     def test_final_pitcher_stat_lines_are_structurally_coherent(self):
         cases = (
             ("extra-base hits", {"hits": 2, "doubles": 1, "triples": 1, "home_runs": 1}),

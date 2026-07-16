@@ -193,7 +193,7 @@ def _postgame(actual, reference_revision):
             line["outs"] = source["outs"]
         relievers.append(line)
 
-    re24 = []
+    re24 = None
     if "home_re24" in actual and "away_re24" in actual:
         re24 = [
             {"team_id": "HOME", "value": actual["home_re24"]},
@@ -238,7 +238,7 @@ def _postgame(actual, reference_revision):
                 {"team_id": "AWAY", "value": actual["away_base_runs"]},
             ],
             "re24": re24,
-            "exclusion_reasons": [],
+            "exclusion_reasons": ["re24_incomplete"] if re24 is None else [],
             "source_snapshots": [
                 {
                     "source_name": "official-box",
@@ -261,7 +261,13 @@ def _cancelled_postgame(reference_revision):
             "away_team": {"team_id": "AWAY", "name": "Away"},
             "official_status": "CANCELLED",
             "exclusion_reasons": ["cancelled"],
-            "source_snapshots": [],
+            "source_snapshots": [
+                {
+                    "source_name": "official-box",
+                    "sha256": HASH_C,
+                    "captured_at": datetime(2026, 7, 9, 22, 5, tzinfo=KST),
+                }
+            ],
             "reference_stats_revision": reference_revision,
         }
     )

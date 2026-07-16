@@ -13,7 +13,11 @@ from analysis_tools.model_v2.reference_stats import (
     _validate_artifact as _validate_reference_artifact,
 )
 from analysis_tools.model_v2.schemas import PostgameArtifact, SourceSnapshot
-from analysis_tools.model_v2.sources import RecordRecord, ScheduleRecord
+from analysis_tools.model_v2.sources import (
+    RecordRecord,
+    RelayEvent,
+    ScheduleRecord,
+)
 
 
 KST_OFFSET = timedelta(hours=9)
@@ -150,6 +154,302 @@ class PlayEventEvidence:
 
 
 @dataclass(frozen=True)
+class PlayByPlayEvidence:
+    """Source-neutral play-by-play evidence with an explicit coverage bound."""
+
+    events: tuple[PlayEventEvidence, ...]
+    expected_event_count: int | None
+    complete: bool
+
+    def __post_init__(self) -> None:
+        events = tuple(self.events)
+        object.__setattr__(self, "events", events)
+        if self.expected_event_count is not None and (
+            type(self.expected_event_count) is not int
+            or self.expected_event_count < 0
+        ):
+            raise PostgameNormalizationError(
+                "play-by-play expected_event_count must be a nonnegative integer"
+            )
+        if type(self.complete) is not bool:
+            raise PostgameNormalizationError("play-by-play complete must be boolean")
+        if (
+            self.expected_event_count is not None
+            and len(events) > self.expected_event_count
+        ):
+            raise PostgameNormalizationError(
+                "play-by-play event count cannot exceed expected_event_count"
+            )
+
+
+@dataclass(frozen=True)
+class Task6PostgameSource:
+    """Public adapter for cached Task 6 records, relay events, and snapshots.
+
+    Construct this with normalized Task 6 values and pass ``None`` for both
+    payload arguments to :func:`normalize_postgame`. The adapter never fills
+    missing official box-score fields with defaults; final normalization raises
+    an explicit unavailable-field error instead.
+    """
+
+    schedule: ScheduleRecord
+    record: RecordRecord | None
+    relay_events: tuple[RelayEvent, ...] | None
+    snapshots: tuple[SourceSnapshot, ...]
+    completed_at: datetime | None = None
+    model_version: str = "kbo-v2.0.0"
+    home_team_name: str | None = None
+    away_team_name: str | None = None
+    relay_expected_event_count: int | None = None
+    relay_complete: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.schedule) is not ScheduleRecord:
+            raise PostgameNormalizationError("Task6 adapter requires a ScheduleRecord")
+        if self.record is not None and type(self.record) is not RecordRecord:
+            raise PostgameNormalizationError("Task6 adapter requires a RecordRecord")
+        if self.record is not None and self.record.game_id != self.schedule.game_id:
+            raise PostgameNormalizationError("Task6 schedule and record game identity must match")
+        if self.relay_events is not None:
+            relay_events = tuple(self.relay_events)
+            if any(type(event) is not RelayEvent for event in relay_events):
+                raise PostgameNormalizationError("Task6 adapter requires RelayEvent values")
+            object.__setattr__(self, "relay_events", relay_events)
+        snapshots = tuple(self.snapshots)
+        object.__setattr__(self, "snapshots", snapshots)
+        if self.relay_expected_event_count is not None and (
+            type(self.relay_expected_event_count) is not int
+            or self.relay_expected_event_count < 0
+        ):
+            raise PostgameNormalizationError(
+                "relay_expected_event_count must be a nonnegative integer"
+            )
+        if type(self.relay_complete) is not bool:
+            raise PostgameNormalizationError("relay_complete must be boolean")
+
+    def load_boxscore(self, payload: object) -> BoxscoreEvidence:
+        del payload
+        status, status_reason = _official_status(self.schedule.official_status)
+        if status_reason is not None:
+            return BoxscoreEvidence(
+                model_version=self.model_version,
+                schedule=self.schedule,
+                record=self.record,
+                completed_at=None,
+                home_team_name=self.home_team_name,
+                away_team_name=self.away_team_name,
+                batting_lines=(),
+                pitcher_lines=(),
+            )
+        if self.record is None:
+            raise PostgameNormalizationError(
+                "Task6 postgame unavailable fields: record"
+            )
+        missing = self._unavailable_boxscore_fields()
+        if missing:
+            raise PostgameNormalizationError(
+                "Task6 postgame unavailable fields: " + ", ".join(sorted(missing))
+            )
+        batting_lines = tuple(self._batting_line(row) for row in self.record.team_batting)
+        pitcher_lines = tuple(
+            self._pitcher_line(row) for row in self.record.pitcher_appearances
+        )
+        return BoxscoreEvidence(
+            model_version=self.model_version,
+            schedule=self.schedule,
+            record=self.record,
+            completed_at=self.completed_at,
+            home_team_name=self.home_team_name,
+            away_team_name=self.away_team_name,
+            batting_lines=batting_lines,
+            pitcher_lines=pitcher_lines,
+        )
+
+    def load_play_by_play(
+        self, payload: object, game: ScheduleRecord
+    ) -> PlayByPlayEvidence | None:
+        del payload
+        if type(game) is not ScheduleRecord or game.game_id != self.schedule.game_id:
+            raise PostgameNormalizationError("Task6 relay game identity does not match schedule")
+        if self.relay_events is None:
+            return None
+        previous_state: dict[tuple[int, str], tuple[int | None, int | None]] = {}
+        previous_score: dict[tuple[int, str], int | None] = {}
+        events = []
+        for relay in self.relay_events:
+            if relay.game_id != game.game_id:
+                raise PostgameNormalizationError("Task6 relay event game identity does not match schedule")
+            team_id = relay.batting_team_id or ""
+            key = (relay.inning, relay.half)
+            before_outs, before_mask = previous_state.get(key, (0, 0))
+            after_mask = _relay_base_mask(relay.bases)
+            score = relay.away_score if relay.half == "top" else relay.home_score
+            prior_score = previous_score.get(key, 0 if score is not None else None)
+            runs = None if score is None or prior_score is None else score - prior_score
+            if runs is not None and runs < 0:
+                runs = None
+            events.append(PlayEventEvidence(
+                event_id=relay.source_event_id,
+                batting_team_id=team_id,
+                before_outs=before_outs,
+                before_base_mask=before_mask,
+                after_outs=relay.outs,
+                after_base_mask=after_mask,
+                runs_on_play=runs,
+            ))
+            previous_state[key] = (relay.outs, after_mask)
+            previous_score[key] = score
+        return PlayByPlayEvidence(
+            tuple(events),
+            expected_event_count=self.relay_expected_event_count,
+            complete=self.relay_complete,
+        )
+
+    def source_snapshots(
+        self, boxscore: object, play_by_play: object
+    ) -> Sequence[SourceSnapshot]:
+        del boxscore, play_by_play
+        return self.snapshots
+
+    def _relay_outcomes_by_team(self, outcome: str) -> dict[str, int] | None:
+        if self.relay_events is None:
+            return None
+        if any(
+            event.outcome is None or event.batting_team_id is None
+            for event in self.relay_events
+        ):
+            return None
+        counts = {
+            team_id: 0
+            for team_id in (self.schedule.away_team_id, self.schedule.home_team_id)
+        }
+        for event in self.relay_events:
+            if event.outcome == outcome:
+                assert event.batting_team_id is not None
+                counts[event.batting_team_id] = counts.get(event.batting_team_id, 0) + 1
+        return counts
+
+    def _pitcher_outcomes(self, player_id: str, outcome: str) -> int | None:
+        if self.relay_events is None or any(
+            event.outcome is None or event.pitcher_id is None
+            for event in self.relay_events
+        ):
+            return None
+        return sum(
+            event.outcome == outcome and event.pitcher_id == player_id
+            for event in self.relay_events
+        )
+
+    def _unavailable_boxscore_fields(self) -> set[str]:
+        assert self.record is not None
+        missing: set[str] = set()
+        doubles = self._relay_outcomes_by_team("double")
+        triples = self._relay_outcomes_by_team("triple")
+        for row in self.record.team_batting:
+            prefix = f"{row.team_id}.batting"
+            declared = set(row.unavailable_fields) | set(self.record.unavailable_fields)
+            if row.walks is None or "walks" in declared:
+                missing.add(f"{prefix}.walks")
+            if row.hit_by_pitch is None or "hit_by_pitch" in declared:
+                missing.add(f"{prefix}.hit_by_pitch")
+            if row.gdp is None or "gdp" in declared:
+                missing.add(f"{prefix}.gdp")
+            if row.lob is None or "lob" in declared:
+                missing.add(f"{prefix}.lob")
+            if not row.inning_runs or "inning_runs" in declared:
+                missing.add(f"{prefix}.inning_runs")
+            if doubles is None or row.team_id not in doubles:
+                missing.add(f"{prefix}.doubles")
+            if triples is None or row.team_id not in triples:
+                missing.add(f"{prefix}.triples")
+            for field in ("ibb", "sb", "cs", "errors", "at_bats"):
+                if getattr(row, field, None) is None:
+                    missing.add(f"{prefix}.{field}")
+        for row in self.record.pitcher_appearances:
+            prefix = f"{row.source_player_id}.pitcher"
+            declared = set(row.unavailable_fields) | set(self.record.unavailable_fields)
+            for field in (
+                "batters_faced", "pitches", "hits", "walks", "hit_by_pitch",
+                "home_runs", "strikeouts",
+            ):
+                if getattr(row, field) is None or field in declared:
+                    missing.add(f"{prefix}.{field}")
+            if self._pitcher_outcomes(row.source_player_id, "double") is None:
+                missing.add(f"{prefix}.doubles")
+            if self._pitcher_outcomes(row.source_player_id, "triple") is None:
+                missing.add(f"{prefix}.triples")
+            if not row.starter and not any(
+                event.pitcher_id == row.source_player_id
+                for event in self.relay_events or ()
+            ):
+                missing.add(f"{prefix}.entry_inning")
+            if getattr(row, "inherited_runners", None) is None:
+                missing.add(f"{prefix}.inherited_runners")
+        return missing
+
+    def _batting_line(self, row: object) -> TeamBattingLine:
+        from analysis_tools.model_v2.sources import TeamBattingLine as Task6BattingLine
+        assert isinstance(row, Task6BattingLine)
+        doubles = self._relay_outcomes_by_team("double") or {}
+        triples = self._relay_outcomes_by_team("triple") or {}
+        return TeamBattingLine(
+            ab=_required_task6_value(row, "at_bats"),
+            h=row.hits,
+            doubles=doubles[row.team_id],
+            triples=triples[row.team_id],
+            hr=row.home_runs,
+            bb=row.walks,
+            hbp=row.hit_by_pitch,
+            ibb=_required_task6_value(row, "ibb"),
+            sb=_required_task6_value(row, "sb"),
+            cs=_required_task6_value(row, "cs"),
+            gdp=row.gdp,
+            runs=row.runs,
+            team_id=row.team_id,
+            lob=row.lob,
+            errors=_required_task6_value(row, "errors"),
+            inning_runs=row.inning_runs,
+        )
+
+    def _pitcher_line(self, row: object) -> PitcherEvidence:
+        from analysis_tools.model_v2.sources import PitcherAppearance as Task6PitcherAppearance
+        assert isinstance(row, Task6PitcherAppearance)
+        doubles = self._pitcher_outcomes(row.source_player_id, "double")
+        triples = self._pitcher_outcomes(row.source_player_id, "triple")
+        if doubles is None or triples is None:
+            raise PostgameNormalizationError(
+                f"Task6 postgame unavailable fields: {row.source_player_id}.pitcher.hit_types"
+            )
+        entry_inning = min(
+            (event.inning for event in self.relay_events or ()
+             if event.pitcher_id == row.source_player_id),
+            default=None,
+        )
+        if entry_inning is None:
+            entry_inning = _required_task6_value(row, "entry_inning")
+        return PitcherEvidence(
+            team_id=row.team_id,
+            player_id=row.source_player_id,
+            player_name=row.player_name,
+            starter=row.starter,
+            outs=row.outs,
+            batters_faced=row.batters_faced,
+            pitches=row.pitches,
+            hits=row.hits,
+            doubles=doubles,
+            triples=triples,
+            home_runs=row.home_runs,
+            walks=row.walks,
+            hit_by_pitch=row.hit_by_pitch,
+            strikeouts=row.strikeouts,
+            runs=row.runs,
+            role="STARTER" if row.starter else "RELIEF",
+            entry_inning=entry_inning,
+            inherited_runners=_required_task6_value(row, "inherited_runners"),
+        )
+
+
+@dataclass(frozen=True)
 class BaseRunsTerms:
     total_bases: int
     a: float
@@ -225,7 +525,11 @@ def normalize_postgame(
     source: PostgameSource,
     reference_stats: ReferenceStatistics,
 ) -> PostgameArtifact:
-    """Build an immutable artifact from official, already-cached evidence."""
+    """Build an immutable artifact from official, already-cached evidence.
+
+    A cached Task 6 feed uses ``Task6PostgameSource`` with ``None`` payload
+    arguments; other source implementations may retain their own payload keys.
+    """
     if not isinstance(source, PostgameSource):
         raise TypeError("source must implement PostgameSource")
     reference = _validated_reference(reference_stats)
@@ -356,9 +660,42 @@ def _incomplete_final_reason(evidence: BoxscoreEvidence) -> str | None:
     lengths = {len(row.inning_runs) for row in batting.values()}
     if len(lengths) != 1 or next(iter(lengths)) < 5:
         return "incomplete_inning_scores"
-    if any(value is None for row in batting.values() for value in row.inning_runs):
+    missing_home = [
+        row for row in batting.values()
+        if any(value is None for value in row.inning_runs)
+    ]
+    if any(
+        value is None
+        for row in batting.values()
+        for value in row.inning_runs
+        if row.team_id != evidence.schedule.home_team_id
+    ):
         return "incomplete_inning_scores"
-    if any(sum(row.inning_runs) != row.runs for row in batting.values()):
+    if len(missing_home) > 1:
+        return "incomplete_inning_scores"
+    if missing_home:
+        row = missing_home[0]
+        last_inning = len(row.inning_runs)
+        if sum(value is None for value in row.inning_runs) != 1:
+            return "incomplete_inning_scores"
+        known_home = sum(
+            value for value in row.inning_runs if value is not None
+        )
+        away = batting[evidence.schedule.away_team_id]
+        known_away = sum(value for value in away.inning_runs if value is not None)
+        if not (
+            row.team_id == evidence.schedule.home_team_id
+            and row.inning_runs[-1] is None
+            and last_inning >= 9
+            and row.runs > away.runs
+            and known_home == row.runs
+            and known_away == away.runs
+        ):
+            return "incomplete_inning_scores"
+    if any(
+        sum(value for value in row.inning_runs if value is not None) != row.runs
+        for row in batting.values()
+    ):
         return "incoherent_inning_scores"
     source_batting = {row.team_id: row for row in evidence.record.team_batting}
     for team, row in batting.items():
@@ -465,13 +802,19 @@ def _completed_payload(evidence: BoxscoreEvidence) -> dict[str, object]:
 
 
 def _calculate_re24(
-    events: Sequence[PlayEventEvidence] | None,
+    evidence: PlayByPlayEvidence | None,
     schedule: ScheduleRecord,
     reference: ReferenceStatistics,
 ) -> list[dict[str, object]] | None:
-    if events is None:
+    if type(evidence) is not PlayByPlayEvidence:
         return None
-    rows = tuple(events)
+    if (
+        not evidence.complete
+        or evidence.expected_event_count is None
+        or len(evidence.events) != evidence.expected_event_count
+    ):
+        return None
+    rows = evidence.events
     teams = {schedule.home_team_id, schedule.away_team_id}
     if not rows or any(type(row) is not PlayEventEvidence for row in rows):
         return None
@@ -503,9 +846,27 @@ def _calculate_re24(
     ]
 
 
+def _relay_base_mask(
+    bases: tuple[bool | None, bool | None, bool | None]
+) -> int | None:
+    if any(value is None for value in bases):
+        return None
+    return sum(1 << index for index, occupied in enumerate(bases) if occupied)
+
+
+def _required_task6_value(row: object, field: str) -> int:
+    value = row.get(field) if isinstance(row, dict) else getattr(row, field, None)
+    if type(value) is not int or value < 0:
+        raise PostgameNormalizationError(
+            f"Task6 postgame unavailable fields: {field}"
+        )
+    return value
+
+
 __all__ = [
     "BaseRunsTerms", "BoxscoreEvidence", "PitcherEvidence",
-    "PlayEventEvidence", "PostgameNormalizationError", "PostgameSource",
+    "PlayByPlayEvidence", "PlayEventEvidence", "PostgameNormalizationError",
+    "PostgameSource", "Task6PostgameSource",
     "TeamBattingLine", "calculate_baseruns", "calculate_baseruns_terms",
     "normalize_postgame",
 ]

@@ -1,4 +1,6 @@
 {
+  "expected_event_count": 3,
+  "complete": true,
   "events": [
     {
       "event_id": "1-top-1",

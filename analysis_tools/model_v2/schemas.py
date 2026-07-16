@@ -994,6 +994,7 @@ class PostgameArtifact(StrictArtifactModel):
         if len(snapshot_revisions) != len(set(snapshot_revisions)):
             raise ValueError("source snapshot revisions must be unique")
         team_ids = {self.home_team.team_id, self.away_team.team_id}
+        self._validate_re24_contract(team_ids)
         if self.official_status == OfficialStatus.FINAL:
             hard_reasons = tuple(
                 reason
@@ -1028,6 +1029,19 @@ class PostgameArtifact(StrictArtifactModel):
             snapshot.sha256 is None for snapshot in self.source_snapshots
         ):
             raise ValueError("FINAL postgame requires hashed source snapshots")
+
+    def _validate_re24_contract(self, team_ids: set[str]) -> None:
+        if self.re24 is None:
+            return
+        if not self.re24:
+            raise ValueError("RE24 cannot be empty")
+        if len(self.re24) != 2:
+            raise ValueError("RE24 requires exactly two team metrics")
+        metric_ids = {metric.team_id for metric in self.re24}
+        if metric_ids != team_ids:
+            raise ValueError("RE24 requires exactly one metric per team")
+        if "re24_incomplete" in self.exclusion_reasons:
+            raise ValueError("RE24 completeness reason must match present RE24")
 
     def _validate_represented_evidence(self, team_ids: set[str]) -> None:
         all_lines = (*self.starter_lines, *self.reliever_lines, *self.team_lines)
@@ -1127,6 +1141,10 @@ class PostgameArtifact(StrictArtifactModel):
             )
 
     def _validate_nonfinal_evidence(self) -> None:
+        if not self.source_snapshots or any(
+            snapshot.sha256 is None for snapshot in self.source_snapshots
+        ):
+            raise ValueError("non-final postgame requires hashed source snapshots")
         if not self.exclusion_reasons:
             raise ValueError("non-final postgame requires exclusion reasons")
         completed_game_evidence = (
