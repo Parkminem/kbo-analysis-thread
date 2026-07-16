@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from typing import Any
 
 from analysis_tools.model_v2.reference_stats import (
     ReferenceStatsError,
@@ -31,6 +32,8 @@ from analysis_tools.model_v2.market import (
     write_threshold_snapshot,
 )
 from analysis_tools.model_v2.config import load_config
+from analysis_tools.model_v2.evaluate import evaluate_games, load_evaluation_games
+from analysis_tools.model_v2.fit import fit_model, load_training_rows, serialize_fitted_artifact
 
 from analysis_tools.model_v2.sources import (
     NaverHttpClient,
@@ -135,6 +138,21 @@ def build_parser() -> argparse.ArgumentParser:
     project.add_argument("--fitted", type=Path, required=True)
     project.add_argument("--thresholds", type=Path)
     project.add_argument("--output", type=Path, required=True)
+
+    fit = commands.add_parser("fit", help="fit a baseball-only V2 artifact")
+    fit.add_argument("--config", type=Path, required=True)
+    fit.add_argument("--training-root", type=Path, required=True)
+    fit.add_argument("--training-through-season", type=int, required=True)
+    fit.add_argument("--validation-start", required=True)
+    fit.add_argument("--validation-end", required=True)
+    fit.add_argument("--output", type=Path, required=True)
+
+    evaluation = commands.add_parser("evaluate", help="evaluate V2 and eligible V1 fields")
+    evaluation.add_argument("--predictions", type=Path, required=True)
+    evaluation.add_argument("--postgame", type=Path, required=True)
+    evaluation.add_argument("--v1", type=Path, required=True)
+    evaluation.add_argument("--enrollment", type=Path, required=True)
+    evaluation.add_argument("--output", type=Path, required=True)
     return parser
 
 
@@ -146,6 +164,10 @@ def main(argv: list[str] | None = None) -> int:
             return _build_thresholds(args)
         if args.command == "project":
             return _project(args)
+        if args.command == "fit":
+            return _fit(args)
+        if args.command == "evaluate":
+            return _evaluate(args)
         if args.command in {"cache-sources", "preflight-sources", "build-training-data"}:
             start = _iso_date(args.start, "start")
             end = _iso_date(args.end, "end")
@@ -390,6 +412,121 @@ def _project(args: argparse.Namespace) -> int:
         "output": str(args.output),
     }, sort_keys=True, separators=(",", ":")))
     return EXIT_OK
+
+
+def _fit(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    rows = load_training_rows(_training_rows_path(args.training_root))
+    training_end = date(args.training_through_season, 12, 31)
+    validation_start = _iso_date(args.validation_start, "validation-start")
+    validation_end = _iso_date(args.validation_end, "validation-end")
+    if validation_start > validation_end:
+        raise TrainingDataError("validation-start must not be after validation-end")
+    training_rows = tuple(row for row in rows if row.game_date <= training_end)
+    if not training_rows:
+        raise TrainingDataError("training root contains no rows through the requested season")
+    now = datetime.now(timezone(timedelta(hours=9)))
+    artifact = fit_model(
+        training_rows,
+        known_source_hashes={source_hash for row in training_rows for source_hash in row.source_hashes},
+        fitted_at=now,
+        generated_at=now,
+        seed=config.simulation.seed,
+    )
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_bytes(serialize_fitted_artifact(artifact))
+    print(json.dumps({
+        "output": str(args.output),
+        "training_start": artifact.training_started_at.isoformat(),
+        "training_end": artifact.training_ended_at.isoformat(),
+        "validation_start": validation_start.isoformat(),
+        "validation_end": validation_end.isoformat(),
+        "training_data_hash": artifact.training_data_hash,
+        "source_hashes": list(artifact.source_hashes),
+    }, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK
+
+
+def _evaluate(args: argparse.Namespace) -> int:
+    _load_evaluation_input(args.enrollment)
+    games = _merge_evaluation_inputs(args.predictions, args.postgame, args.v1)
+    report = evaluate_games(games)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(
+        json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(json.dumps({
+        "candidate_n": report["denominators"]["candidate_n"],
+        "scored_n": report["denominators"]["scored_n"],
+        "excluded_n": report["denominators"]["excluded_n"],
+        "output": str(args.output),
+    }, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK
+
+
+def _training_rows_path(root: Path) -> Path:
+    if root.is_file():
+        return root
+    if root.is_dir():
+        candidates = sorted(root.rglob("*.jsonl"))
+        if candidates:
+            return candidates[0]
+    raise TrainingDataError(f"training root does not contain a JSONL dataset: {root}")
+
+
+def _merge_evaluation_inputs(*paths: Path) -> list[dict[str, Any]]:
+    loaded = [_load_evaluation_input(path) for path in paths]
+    same_ids = loaded[0] and all(
+        len(values) == len(loaded[0])
+        and [item.get("game_id") for item in values] == [item.get("game_id") for item in loaded[0]]
+        for values in loaded[1:]
+    )
+    if same_ids:
+        return [
+            _merge_record(values)
+            for values in zip(*loaded)
+        ]
+    by_id: dict[str, dict[str, Any]] = {}
+    for values in loaded:
+        for value in values:
+            game_id = str(value.get("game_id", len(by_id)))
+            by_id.setdefault(game_id, {}).update(value)
+    return list(by_id.values())
+
+
+def _load_evaluation_input(path: Path) -> list[dict[str, Any]]:
+    if path.is_dir():
+        values: list[dict[str, Any]] = []
+        for candidate in sorted(path.rglob("*.jsonl")):
+            values.extend(load_evaluation_games(candidate))
+        for candidate in sorted(path.rglob("*.json")):
+            values.extend(_load_evaluation_input(candidate))
+        return values
+    if path.suffix == ".jsonl":
+        return load_evaluation_games(path)
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise TrainingDataError(f"cannot read evaluation input: {path}") from error
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    if isinstance(value, dict) and isinstance(value.get("games"), list):
+        return [item for item in value["games"] if isinstance(item, dict)]
+    if isinstance(value, dict):
+        return [value]
+    raise TrainingDataError(f"evaluation input must contain objects: {path}")
+
+
+def _merge_record(values: tuple[dict[str, Any], ...]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for value in values:
+        for key, item in value.items():
+            if isinstance(item, dict) and isinstance(result.get(key), dict):
+                result[key] = {**result[key], **item}
+            else:
+                result[key] = item
+    return result
 
 
 def _build_reference_stats(args: argparse.Namespace) -> int:

@@ -1,0 +1,103 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+
+from analysis_tools.model_v2.cli import build_parser, main
+from analysis_tools.model_v2.evaluate import (
+    brier_score,
+    evaluate_games,
+    mean_absolute_error,
+)
+
+
+FIXTURE = Path(__file__).parents[1] / "fixtures" / "model_v2" / "evaluation_games.jsonl"
+
+
+class MetricPrimitiveTest(unittest.TestCase):
+    def test_mae_and_brier_are_hand_computable(self):
+        self.assertAlmostEqual(mean_absolute_error([4.0, 2.0], [5, 0]), 1.5)
+        self.assertAlmostEqual(brier_score([0.8, 0.3], [1, 0]), 0.065)
+
+
+class EvaluationContractTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with FIXTURE.open(encoding="utf-8") as handle:
+            cls.games = [json.loads(line) for line in handle if line.strip()]
+
+    def test_metrics_have_values_denominators_and_reasons(self):
+        report = evaluate_games(self.games)
+
+        metric = report["metrics"]["v2_run_mae"]
+        self.assertEqual(set(metric), {"value", "eligible_n", "excluded_n", "reasons"})
+        self.assertEqual(metric["eligible_n"], 4)
+        self.assertEqual(report["denominators"], {"candidate_n": 3, "scored_n": 2, "excluded_n": 1})
+        self.assertIn("missing_pregame", metric["reasons"])
+        self.assertIn("baseline_run_mae", report["metrics"])
+        self.assertIn("baseline_win_brier", report["metrics"])
+        calibration = report["calibration"]["v2_win"]
+        self.assertEqual(set(calibration), {"value", "eligible_n", "excluded_n", "reasons"})
+        self.assertEqual(calibration["eligible_n"], 2)
+
+    def test_v1_only_enters_metrics_for_fields_it_emitted(self):
+        report = evaluate_games(self.games)
+
+        self.assertEqual(report["metrics"]["v1_score_mae"]["eligible_n"], 1)
+        self.assertEqual(report["metrics"]["v1_win_brier"]["eligible_n"], 1)
+        self.assertEqual(report["metrics"]["v1_uo_brier"]["eligible_n"], 1)
+        self.assertEqual(report["metrics"]["v1_score_mae"]["excluded_n"], 2)
+
+    def test_script_grade_market_hit_and_transfer_are_separate(self):
+        report = evaluate_games(self.games)
+
+        self.assertEqual(report["script_distribution"], {"A": 1, "C": 1})
+        self.assertEqual(report["market_results"]["total"]["hit"], 1)
+        self.assertEqual(report["market_results"]["total"]["eligible_n"], 2)
+        self.assertIn("correct_total_wrong_source", report["metrics"])
+        self.assertIn("first_five_full_game_transfer_mae", report["metrics"])
+
+    def test_fit_and_evaluate_commands_are_registered(self):
+        fit_args = build_parser().parse_args([
+            "fit",
+            "--config", "config/model_v2.yaml",
+            "--training-root", "data/training",
+            "--training-through-season", "2025",
+            "--validation-start", "2026-01-01",
+            "--validation-end", "2026-06-18",
+            "--output", "data/fitted/v2-initial.json",
+        ])
+        evaluate_args = build_parser().parse_args([
+            "evaluate",
+            "--predictions", str(FIXTURE),
+            "--postgame", str(FIXTURE),
+            "--v1", str(FIXTURE),
+            "--enrollment", str(FIXTURE),
+            "--output", "reports/model_v2/evaluation.json",
+        ])
+
+        self.assertEqual(fit_args.command, "fit")
+        self.assertEqual(evaluate_args.command, "evaluate")
+
+    def test_evaluate_command_writes_denominator_aware_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "evaluation.json"
+            stdout = StringIO()
+            with redirect_stdout(stdout):
+                code = main([
+                    "evaluate",
+                    "--predictions", str(FIXTURE),
+                    "--postgame", str(FIXTURE),
+                    "--v1", str(FIXTURE),
+                    "--enrollment", str(FIXTURE),
+                    "--output", str(output),
+                ])
+
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8"))["denominators"]["candidate_n"], 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
