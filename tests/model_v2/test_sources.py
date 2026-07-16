@@ -1810,7 +1810,7 @@ class ApprovedExclusionsAndPreflightTest(unittest.TestCase):
             exclusions = root / "exclusions.json"
             rows = [
                 {"timestamp": "2026-06-18T23:59:00+09:00", "type": "message", "role": "assistant", "content": "start"},
-                {"timestamp": "2026-07-09T17:45:12+09:00", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "2026-07-09 Hanwha Eagles vs LG Twins | phase: confirmed\nSide: LG."}]}},
+                {"timestamp": "2026-07-09T17:45:12+09:00", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "2026-07-09 Hanwha Eagles vs LG Twins | phase: confirmed\nSide: Hanwha Eagles."}]}},
                 {"timestamp": "2026-07-10T00:01:00+09:00", "type": "message", "role": "assistant", "content": "end"},
             ]
             session.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
@@ -1824,6 +1824,7 @@ class ApprovedExclusionsAndPreflightTest(unittest.TestCase):
         self.assertTrue(report["ready"])
         self.assertTrue(game["sources"]["session"])
         self.assertEqual(game["pregame_evidence"]["selected"]["source_line_number"], 2)
+        self.assertEqual(game["pregame_evidence"]["selected"]["claims"]["side"], "HH")
         self.assertNotIn("timestamped_pregame_claim", game["missing_required"])
 
     def test_preflight_does_not_accept_inventory_only_session_matches(self):

@@ -1107,8 +1107,12 @@ def _matchups_in_segment(
 
 
 def _team_aliases(team_id: str) -> tuple[str, ...]:
-    aliases = TEAM_MESSAGE_ALIASES.get(team_id, (team_id,))
-    return tuple(dict.fromkeys((team_id, *aliases)))
+    canonical_aliases = tuple(
+        alias for alias, canonical_team_id in TEAM_ALIASES.items()
+        if canonical_team_id == team_id
+    )
+    message_aliases = TEAM_MESSAGE_ALIASES.get(team_id, ())
+    return tuple(dict.fromkeys((team_id, *canonical_aliases, *message_aliases)))
 
 
 def _parse_phase(text: str) -> tuple[str | None, tuple[str, ...]]:

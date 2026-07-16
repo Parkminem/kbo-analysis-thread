@@ -203,6 +203,21 @@ class LegacyExtractionFixtureTest(unittest.TestCase):
 
 
 class LegacyExtractionSelectionTest(unittest.TestCase):
+    def test_accepts_canonical_full_team_name_in_side_claim(self):
+        text = (
+            "2026-07-09 LG vs Hanwha Eagles | phase: confirmed\n"
+            "Side: Hanwha Eagles."
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            _write_rows(path, [_message("2026-07-09T17:00:00+09:00", text)])
+            record = extract_pregame_candidates(path, _schedule())[0]
+
+        self.assertTrue(record.selected)
+        self.assertTrue(record.eligible)
+        self.assertEqual(record.claims.side, "HH")
+        self.assertEqual(record.claims.offsets["side"].text, "Side: Hanwha Eagles")
+
     def test_projected_final_scores_are_valid_pregame_score_claims(self):
         cases = (
             (
