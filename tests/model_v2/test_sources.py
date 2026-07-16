@@ -1634,6 +1634,27 @@ class SessionInventoryTest(unittest.TestCase):
         self.assertEqual(outcomes[0], outcomes[1])
         self.assertEqual(outcomes[0][2], ())
 
+    def test_extreme_aware_timestamp_is_skipped_without_breaking_inventory(self):
+        rows = [
+            {"timestamp": "2026-06-18T23:59:00+09:00", "type": "message", "role": "assistant", "content": "start"},
+            {"timestamp": "9999-12-31T23:59:59-12:00", "type": "message", "role": "user", "content": "20260709-LG-HH candidate"},
+            {"timestamp": "2026-07-10T00:01:00+09:00", "type": "message", "role": "assistant", "content": "end"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+            result = inventory_session(
+                path,
+                start=date(2026, 6, 19),
+                end=date(2026, 7, 9),
+                candidate_terms={"20260709-LG-HH": ("20260709-LG-HH",)},
+            )
+
+        self.assertTrue(result.audit_window_covered)
+        self.assertEqual(result.malformed_lines, 0)
+        self.assertEqual(result.candidate_messages["20260709-LG-HH"], ())
+
 
 class ApprovedExclusionsAndPreflightTest(unittest.TestCase):
     @staticmethod
@@ -1848,6 +1869,35 @@ class ApprovedExclusionsAndPreflightTest(unittest.TestCase):
         self.assertIn("pregame_extraction_failed:malformed_session_json", report["global_data_quality_flags"])
         self.assertIn("pregame_extraction_failed:malformed_session_json", game["data_quality_flags"])
         self.assertIn("timestamped_pregame_claim", game["missing_required"])
+
+    def test_preflight_fails_closed_when_inventory_sees_extreme_aware_timestamp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = self._cache_complete_game(root / "sources")
+            session = root / "session.jsonl"
+            rows = [
+                {"timestamp": "2026-06-18T23:59:00+09:00", "type": "message", "role": "assistant", "content": "start"},
+                {"timestamp": "9999-12-31T23:59:59-12:00", "type": "message", "role": "user", "content": "20260709-LG-HH candidate"},
+                {"timestamp": "2026-07-10T00:01:00+09:00", "type": "message", "role": "assistant", "content": "end"},
+            ]
+            session.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            exclusions = root / "exclusions.json"
+            self._write_empty_exclusions(exclusions)
+
+            report = SourcePreflight(cache, primary_cache=root / "primary", lineup_root=root / "lineups").run(
+                start=date(2026, 6, 19),
+                end=date(2026, 7, 9),
+                session_path=session,
+                approved_exclusions_path=exclusions,
+            )
+
+        self.assertFalse(report["ready"])
+        self.assertTrue(report["session"]["audit_window_covered"])
+        self.assertEqual(report["session"]["malformed_lines"], 0)
+        self.assertIn(
+            "pregame_extraction_failed:invalid_session_timestamp",
+            report["global_data_quality_flags"],
+        )
 
     def test_preflight_fails_on_partial_session_or_missing_postgame_without_mass_exclusion(self):
         with tempfile.TemporaryDirectory() as tmp:

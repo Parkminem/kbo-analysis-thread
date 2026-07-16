@@ -1780,7 +1780,7 @@ def inventory_session(
                 if parsed_timestamp.tzinfo is None or parsed_timestamp.utcoffset() is None:
                     raise SourceValidationError("session timestamps must include an explicit UTC offset")
                 timestamp = parsed_timestamp.astimezone(KST)
-            except SourceValidationError:
+            except (OverflowError, ValueError, SourceValidationError):
                 continue
             message = _session_message(record)
             if message is None:
