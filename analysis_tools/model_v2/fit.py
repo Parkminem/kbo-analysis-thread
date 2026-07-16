@@ -16,6 +16,7 @@ import subprocess
 from typing import Any
 
 from analysis_tools.model_v2.schemas import FittedArtifact
+from analysis_tools.model_v2.v1_shadow import shadow_start_time
 from analysis_tools.model_v2.training_data import (
     FEATURE_SCHEMA_HASH,
     BullpenSegmentRow,
@@ -230,10 +231,16 @@ def validate_fit_inputs(
     known_source_hashes: Iterable[str] | None = None,
     prospective_ids: Iterable[Any] | None = None,
     audit_window: tuple[date, date] | None = AUDIT_WINDOW,
+    shadow_start: Mapping[str, Any] | str | Path | None = None,
 ) -> tuple[TrainingRow, ...]:
     """Validate Task 7 rows before fitting or selecting tuning parameters."""
 
     validated = _coerce_rows(rows)
+    if shadow_start is not None:
+        epoch_start = shadow_start_time(shadow_start)
+        validated = tuple(
+            row for row in validated if row.scheduled_first_pitch < epoch_start
+        )
     sidecar_hashes = None
     if isinstance(rows, TrainingDataset) and rows.source_hash_ledger:
         sidecar_hashes = {
@@ -386,14 +393,19 @@ def fit_model(
     seed: int = 20260714,
     git_commit: str | None = None,
     selected_prior_strengths: Mapping[str, float] | None = None,
+    shadow_start: Mapping[str, Any] | str | Path | None = None,
+    enrollment_ledger: Iterable[Any] | None = None,
 ) -> FittedArtifact:
     """Fit deterministic baseline estimators and return a content-addressed contract."""
 
-    source_dataset = rows if isinstance(rows, TrainingDataset) else None
+    source_dataset = rows if isinstance(rows, TrainingDataset) and shadow_start is None else None
+    enrolled_ids = set(_prospective_ids(prospective_ids))
+    enrolled_ids.update(_prospective_ids(enrollment_ledger))
     validated = validate_fit_inputs(
         rows,
         known_source_hashes=known_source_hashes,
-        prospective_ids=prospective_ids,
+        prospective_ids=enrolled_ids,
+        shadow_start=shadow_start,
     )
     if not validated:
         raise FeatureLeakageError("at least one training row is required")

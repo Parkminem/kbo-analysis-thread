@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import date, datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -34,6 +35,15 @@ from analysis_tools.model_v2.market import (
 from analysis_tools.model_v2.config import load_config
 from analysis_tools.model_v2.evaluate import evaluate_games, load_evaluation_games
 from analysis_tools.model_v2.fit import fit_model, load_training_rows, serialize_fitted_artifact
+from analysis_tools.model_v2.v1_shadow import (
+    ShadowValidationError,
+    capture_v1_artifact,
+    enroll_shadow_game,
+    load_enrollment_ledger,
+    load_shadow_start,
+    write_shadow_start,
+    write_v1_capture,
+)
 
 from analysis_tools.model_v2.sources import (
     NaverHttpClient,
@@ -145,6 +155,8 @@ def build_parser() -> argparse.ArgumentParser:
     fit.add_argument("--training-through-season", type=int, required=True)
     fit.add_argument("--validation-start", required=True)
     fit.add_argument("--validation-end", required=True)
+    fit.add_argument("--shadow-start", type=Path)
+    fit.add_argument("--enrollment", type=Path)
     fit.add_argument("--output", type=Path, required=True)
 
     evaluation = commands.add_parser("evaluate", help="evaluate V2 and eligible V1 fields")
@@ -153,6 +165,32 @@ def build_parser() -> argparse.ArgumentParser:
     evaluation.add_argument("--v1", type=Path, required=True)
     evaluation.add_argument("--enrollment", type=Path, required=True)
     evaluation.add_argument("--output", type=Path, required=True)
+
+    shadow = commands.add_parser("start-shadow", help="write one immutable shadow epoch anchor")
+    shadow.add_argument("--shadow-start", required=True)
+    shadow.add_argument("--created-at")
+    shadow.add_argument("--implementation-commit")
+    shadow.add_argument("--config", type=Path)
+    shadow.add_argument("--config-hash")
+    shadow.add_argument("--fitted", type=Path)
+    shadow.add_argument("--fitted-artifact-revision")
+    shadow.add_argument("--parameter-hash")
+    shadow.add_argument("--feature-schema-hash")
+    shadow.add_argument("--v1-freeze", type=Path)
+    shadow.add_argument("--v1-freeze-hash")
+    shadow.add_argument("--artifact-store-revision", required=True)
+    shadow.add_argument("--output", type=Path, required=True)
+
+    capture = commands.add_parser("capture-v1", help="capture one prospective frozen V1 output")
+    capture.add_argument("--shadow-start", type=Path, required=True)
+    capture.add_argument("--input", type=Path, required=True)
+    capture.add_argument("--output-root", type=Path, required=True)
+
+    enroll = commands.add_parser("enroll-shadow", help="append one validated game to shadow enrollment")
+    enroll.add_argument("--shadow-start", type=Path, required=True)
+    enroll.add_argument("--v1", type=Path, required=True)
+    enroll.add_argument("--v2", type=Path, required=True)
+    enroll.add_argument("--ledger", type=Path, required=True)
     return parser
 
 
@@ -168,6 +206,12 @@ def main(argv: list[str] | None = None) -> int:
             return _fit(args)
         if args.command == "evaluate":
             return _evaluate(args)
+        if args.command == "start-shadow":
+            return _start_shadow(args)
+        if args.command == "capture-v1":
+            return _capture_v1(args)
+        if args.command == "enroll-shadow":
+            return _enroll_shadow(args)
         if args.command in {"cache-sources", "preflight-sources", "build-training-data"}:
             start = _iso_date(args.start, "start")
             end = _iso_date(args.end, "end")
@@ -196,6 +240,12 @@ def main(argv: list[str] | None = None) -> int:
     except MarketThresholdError as error:
         print(f"error: {error}", file=sys.stderr)
         return EXIT_USAGE
+    except ShadowValidationError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return EXIT_NOT_READY
+    except FileExistsError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return EXIT_NOT_READY
     except SourceError as error:
         print(f"source error: {error}", file=sys.stderr)
         return EXIT_SOURCE_ERROR
@@ -426,12 +476,16 @@ def _fit(args: argparse.Namespace) -> int:
     if not training_rows:
         raise TrainingDataError("training root contains no rows through the requested season")
     now = datetime.now(timezone(timedelta(hours=9)))
+    shadow_start = load_shadow_start(args.shadow_start) if args.shadow_start else None
+    enrollment = load_enrollment_ledger(args.enrollment) if args.enrollment else ()
     artifact = fit_model(
         training_rows,
         known_source_hashes={source_hash for row in training_rows for source_hash in row.source_hashes},
         fitted_at=now,
         generated_at=now,
         seed=config.simulation.seed,
+        shadow_start=shadow_start,
+        enrollment_ledger=enrollment,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(serialize_fitted_artifact(artifact))
@@ -443,7 +497,58 @@ def _fit(args: argparse.Namespace) -> int:
         "validation_end": validation_end.isoformat(),
         "training_data_hash": artifact.training_data_hash,
         "source_hashes": list(artifact.source_hashes),
+        "shadow_start": shadow_start["shadow_start"] if shadow_start else None,
     }, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK
+
+
+def _start_shadow(args: argparse.Namespace) -> int:
+    now = datetime.now(timezone(timedelta(hours=9)))
+    fitted = _read_json_object(args.fitted, "fitted artifact") if args.fitted else {}
+    config_hash = args.config_hash or _file_hash(args.config, "config")
+    fitted_revision = args.fitted_artifact_revision or (
+        fitted.get("artifact_revision") or _json_hash(fitted, "fitted artifact")
+    )
+    parameter_hash = args.parameter_hash or fitted.get("parameter_hash")
+    feature_schema_hash = args.feature_schema_hash or fitted.get("feature_schema_hash")
+    implementation_commit = args.implementation_commit or (
+        fitted.get("implementation_commit")
+        or fitted.get("metrics", {}).get("provenance", {}).get("git_commit")
+    )
+    v1_freeze_hash = args.v1_freeze_hash or _freeze_hash(args.v1_freeze)
+    payload = {
+        "schema_version": "shadow-start.v1",
+        "shadow_start": args.shadow_start,
+        "created_at": args.created_at or now.isoformat(),
+        "implementation_commit": implementation_commit,
+        "config_hash": config_hash,
+        "feature_schema_hash": feature_schema_hash,
+        "fitted_artifact_revision": fitted_revision,
+        "parameter_hash": parameter_hash,
+        "v1_freeze_hash": v1_freeze_hash,
+        "artifact_store_revision": args.artifact_store_revision,
+    }
+    write_shadow_start(args.output, payload)
+    print(json.dumps({"output": str(args.output), "shadow_start": args.shadow_start}, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK
+
+
+def _capture_v1(args: argparse.Namespace) -> int:
+    source = _read_json_object(args.input, "V1 input")
+    shadow_start = load_shadow_start(args.shadow_start)
+    artifact = capture_v1_artifact(source, shadow_start)
+    output = args.output_root / datetime.fromisoformat(artifact["scheduled_first_pitch"]).date().isoformat() / f"{artifact['game_id']}.json"
+    write_v1_capture(output, artifact)
+    print(json.dumps({"game_id": artifact["game_id"], "output": str(output), "artifact_hash": artifact["artifact_hash"]}, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK
+
+
+def _enroll_shadow(args: argparse.Namespace) -> int:
+    shadow_start = load_shadow_start(args.shadow_start)
+    v1 = _read_json_object(args.v1, "V1 artifact")
+    v2 = _read_json_object(args.v2, "V2 artifact")
+    record = enroll_shadow_game(v1, v2, shadow_start, args.ledger)
+    print(json.dumps({"game_id": record["game_id"], "ledger": str(args.ledger), "stored_at": record["stored_at"]}, sort_keys=True, separators=(",", ":")))
     return EXIT_OK
 
 
@@ -631,6 +736,42 @@ def _reference_summary(artifact: object, path: Path) -> str:
         "training_range": [artifact.training_first_date.isoformat(), artifact.training_last_date.isoformat()],
         "training_row_counts": dict(artifact.row_counts),
     }, sort_keys=True, separators=(",", ":"))
+
+
+def _read_json_object(path: Path | None, label: str) -> dict[str, Any]:
+    if path is None:
+        return {}
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ShadowValidationError(f"cannot read {label}: {path}") from error
+    if not isinstance(value, dict):
+        raise ShadowValidationError(f"{label} must contain an object")
+    return value
+
+
+def _json_hash(value: Any, label: str) -> str:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def _file_hash(path: Path | None, label: str) -> str | None:
+    if path is None:
+        return None
+    try:
+        return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError as error:
+        raise ShadowValidationError(f"cannot read {label}: {path}") from error
+
+
+def _freeze_hash(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    value = _read_json_object(path, "V1 freeze metadata")
+    raw = value.get("sha256")
+    if type(raw) is str and len(raw) == 64:
+        return "sha256:" + raw
+    return raw
 
 
 def _builder_revision(*, require_clean: bool) -> str:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Repository-root bootstrap for the KBO model V2 CLI, including projection commands."""
+"""Repository-root bootstrap for the KBO model V2 CLI and shadow commands."""
 
 from pathlib import Path
 import sys
