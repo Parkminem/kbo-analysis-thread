@@ -1,0 +1,33 @@
+{
+  "visual_row": {
+    "stuffStats": [
+      {"stuff": "forkball", "total": 12, "avg": 0.333},
+      {"stuff": "sweeper", "total": 8, "avg": 0.25},
+      {"stuff": "unknown-spin", "total": 3, "avg": 0.667}
+    ],
+    "velocityAvg": [
+      {"label": "130-139", "abs": 10, "avg": 0.3},
+      {"label": "140-149", "abs": 14, "avg": 0.286},
+      {"label": "150+", "abs": 5, "avg": 0.2}
+    ]
+  },
+  "season": {"rate": 0.3, "opportunities": 200, "date": "2026-07-09"},
+  "windows": {
+    "30d": {"rate": 0.36, "opportunities": 40, "days_ago": 15},
+    "14d": {"rate": 0.4, "opportunities": 24, "days_ago": 7},
+    "7d": {"rate": 0.45, "opportunities": 12, "days_ago": 3},
+    "3d": {"rate": 0.9, "opportunities": 2, "days_ago": 1}
+  },
+  "expected_pa": [4.7, 4.5, 4.4, 4.2, 4.1, 4.0, 3.8, 3.5, 3.2],
+  "lineup": [
+    {"slot": 1, "expected_pa": 4.7, "traffic_rate": 0.42, "damage_rate": 0.58, "pitch_responses": [{"label": "forkball", "avg": 0.333, "opportunities": 12}], "velocity_responses": [{"label": "140-149", "avg": 0.286, "opportunities": 14}]},
+    {"slot": 2, "expected_pa": 4.5, "traffic_rate": 0.4, "damage_rate": 0.55, "pitch_responses": [{"label": "sweeper", "avg": 0.25, "opportunities": 8}], "velocity_responses": [{"label": "130-139", "avg": 0.3, "opportunities": 10}]},
+    {"slot": 3, "expected_pa": 4.4, "traffic_rate": 0.38, "damage_rate": 0.6, "pitch_responses": [{"label": "forkball", "avg": 0.333, "opportunities": 12}], "velocity_responses": [{"label": "150+", "avg": 0.2, "opportunities": 5}]},
+    {"slot": 4, "expected_pa": 4.2, "traffic_rate": 0.36, "damage_rate": 0.62, "pitch_responses": [], "velocity_responses": []},
+    {"slot": 5, "expected_pa": 4.1, "traffic_rate": 0.35, "damage_rate": 0.57, "pitch_responses": [], "velocity_responses": []},
+    {"slot": 6, "expected_pa": 4.0, "traffic_rate": 0.33, "damage_rate": 0.5, "pitch_responses": [], "velocity_responses": []},
+    {"slot": 7, "expected_pa": 3.8, "traffic_rate": 0.3, "damage_rate": 0.44, "pitch_responses": [], "velocity_responses": []},
+    {"slot": 8, "expected_pa": 3.5, "traffic_rate": 0.28, "damage_rate": 0.4, "pitch_responses": [], "velocity_responses": []},
+    {"slot": 9, "expected_pa": 3.2, "traffic_rate": 0.26, "damage_rate": 0.35, "pitch_responses": [], "velocity_responses": []}
+  ]
+}

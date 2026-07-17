@@ -1,0 +1,34 @@
+{
+  "result": {
+    "lineUpData": {
+      "awayTeamLineUp": {
+        "fullLineUp": [
+          {"playerCode":"fixture-lg-pitcher-01","playerName":"LG Starter","positionName":"선발투수","hitType":"좌완투수"},
+          {"playerCode":"fixture-lg-batter-01","playerName":"LG Batter 1","positionName":"중견수","batorder":1,"hitType":"우투좌타"},
+          {"playerCode":"fixture-lg-batter-02","playerName":"LG Batter 2","positionName":"2루수","batorder":2,"hitType":"우투우타"},
+          {"playerCode":"fixture-lg-batter-03","playerName":"LG Batter 3","positionName":"우익수","batorder":3,"hitType":"좌투좌타"},
+          {"playerCode":"fixture-lg-batter-04","playerName":"LG Batter 4","positionName":"1루수","batorder":4,"hitType":"우투우타"},
+          {"playerCode":"fixture-lg-batter-05","playerName":"LG Batter 5","positionName":"지명타자","batorder":5,"hitType":"우투좌타"},
+          {"playerCode":"fixture-lg-batter-06","playerName":"LG Batter 6","positionName":"포수","batorder":6,"hitType":"우투우타"},
+          {"playerCode":"fixture-lg-batter-07","playerName":"LG Batter 7","positionName":"좌익수","batorder":7,"hitType":"우투좌타"},
+          {"playerCode":"fixture-lg-batter-08","playerName":"LG Batter 8","positionName":"3루수","batorder":8,"hitType":"우투우타"},
+          {"playerCode":"fixture-lg-batter-09","playerName":"LG Batter 9","positionName":"유격수","batorder":9,"hitType":"우투좌타"}
+        ]
+      },
+      "homeTeamLineUp": {
+        "fullLineUp": [
+          {"playerCode":"fixture-hh-pitcher-01","playerName":"HH Starter","positionName":"선발투수","hitType":"우완투수"},
+          {"playerCode":"fixture-hh-batter-01","playerName":"HH Batter 1","positionName":"중견수","batorder":1,"hitType":"우투우타"},
+          {"playerCode":"fixture-hh-batter-02","playerName":"HH Batter 2","positionName":"2루수","batorder":2,"hitType":"우투좌타"},
+          {"playerCode":"fixture-hh-batter-03","playerName":"HH Batter 3","positionName":"우익수","batorder":3,"hitType":"우투우타"},
+          {"playerCode":"fixture-hh-batter-04","playerName":"HH Batter 4","positionName":"1루수","batorder":4,"hitType":"좌투좌타"},
+          {"playerCode":"fixture-hh-batter-05","playerName":"HH Batter 5","positionName":"지명타자","batorder":5,"hitType":"우투우타"},
+          {"playerCode":"fixture-hh-batter-06","playerName":"HH Batter 6","positionName":"포수","batorder":6,"hitType":"우투좌타"},
+          {"playerCode":"fixture-hh-batter-07","playerName":"HH Batter 7","positionName":"좌익수","batorder":7,"hitType":"우투우타"},
+          {"playerCode":"fixture-hh-batter-08","playerName":"HH Batter 8","positionName":"3루수","batorder":8,"hitType":"우투좌타"},
+          {"playerCode":"fixture-hh-batter-09","playerName":"HH Batter 9","positionName":"유격수","batorder":9,"hitType":"우투우타"}
+        ]
+      }
+    }
+  }
+}

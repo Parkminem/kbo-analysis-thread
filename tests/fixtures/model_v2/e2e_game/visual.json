@@ -1,0 +1,12 @@
+{
+  "source": "visualbaseball-local-cache",
+  "captured_at": "2026-07-17T16:40:00+09:00",
+  "source_hash": "sha256:9999999999999999999999999999999999999999999999999999999999999999",
+  "opportunities": {"pitch_type": 184, "velocity": 176},
+  "responses": {
+    "직구": {"pitch_avg": 0.274, "velocity_avg": 144.7, "opportunities": 92},
+    "슬라이더": {"pitch_avg": 0.221, "velocity_avg": 131.6, "opportunities": 48},
+    "체인지업": {"pitch_avg": 0.239, "velocity_avg": 128.4, "opportunities": 36}
+  },
+  "batting_cycles": ["출루", "연결", "장타"]
+}

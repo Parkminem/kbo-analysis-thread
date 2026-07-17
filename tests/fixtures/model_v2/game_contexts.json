@@ -1,0 +1,54 @@
+{
+  "first_pitch": "2026-07-17T18:30:00+09:00",
+  "missing": {
+    "venue_id": "JAMSIL",
+    "roof_state": "open",
+    "source_timestamps": {},
+    "source_hashes": []
+  },
+  "closed_roof": {
+    "venue_id": "GOCHEOK",
+    "roof_state": "closed",
+    "weather": {
+      "wind_speed_kph": 80.0,
+      "wind_direction_degrees": 90.0,
+      "precipitation_mm": 50.0,
+      "temperature_c": 24.0,
+      "humidity_pct": 70.0
+    },
+    "source_timestamps": {
+      "weather": "2026-07-17T16:00:00+09:00"
+    },
+    "source_hashes": ["sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+  },
+  "open_weather": {
+    "venue_id": "JAMSIL",
+    "roof_state": "open",
+    "park_factor": {
+      "version": "daily-2026-07-17",
+      "effective_at": "2026-07-17T16:00:00+09:00",
+      "traffic_multiplier": 1.0,
+      "xbh_multiplier": 1.12,
+      "hr_multiplier": 1.18
+    },
+    "weather": {
+      "wind_speed_kph": 25.0,
+      "wind_direction_degrees": 90.0,
+      "precipitation_mm": 0.0,
+      "temperature_c": 30.0,
+      "humidity_pct": 60.0
+    },
+    "defense_estimate": 0.20,
+    "catcher_control_estimate": 0.30,
+    "source_timestamps": {
+      "park_factor": "2026-07-17T16:00:00+09:00",
+      "weather": "2026-07-17T16:00:00+09:00",
+      "defense": "2026-07-17T16:00:00+09:00",
+      "catcher": "2026-07-17T16:00:00+09:00"
+    },
+    "source_hashes": [
+      "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    ]
+  }
+}

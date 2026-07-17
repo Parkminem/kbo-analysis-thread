@@ -1,0 +1,48 @@
+schema_version: "2.0"
+audit:
+  expected_candidates: 73
+  component_weights:
+    starter_survival: 25
+    scoring_environment: 20
+    side_margin: 15
+    traffic_creation: 15
+    run_conversion: 15
+    bullpen_timing_effect: 10
+  minimum_components: 4
+  minimum_original_weight: 70
+  external_variance_thresholds:
+    game_errors: 2
+    reliever_runs: 3
+    reliever_inherited_runners: 2
+simulation:
+  draws: 10000
+  seed: 20260714
+  interval_low: 0.15
+  interval_high: 0.85
+market:
+  full_game_handicap: 1.5
+  allow_odds_as_features: false
+training:
+  audit_window:
+    start: 2026-06-19
+    end: 2026-07-09
+  initial_training:
+    start: 2024-03-01
+    end: 2025-12-31
+  initial_validation:
+    start: 2026-03-01
+    end: 2026-06-18
+  ewma_half_life_days: 14
+sample_prior:
+  initial_response_strength: 40.0
+promotion:
+  shadow_block_size: 30
+  minimum_shadow_games: 100
+  minimum_completed_blocks: 3
+  aggregate_c_rate_improvement_percentage_points: 3.0
+  minimum_improved_first_three_blocks: 2
+  maximum_block_regression_percentage_points: 5.0
+  sensitivity:
+    minimum_represented_games: 5
+    minimum_remaining_games: 60
+    c_rate_margin_percentage_points: 1.0

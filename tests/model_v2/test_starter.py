@@ -1,0 +1,128 @@
+import csv
+from pathlib import Path
+import unittest
+
+from analysis_tools.model_v2.starter import (
+    COLLAPSE_PATHS,
+    fit_starter_model,
+    load_starter_training,
+    project_starter,
+)
+
+
+FIXTURE = Path(__file__).parents[1] / "fixtures" / "model_v2" / "starter_training.csv"
+
+
+class StarterProjectionTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.rows = load_starter_training(FIXTURE)
+        cls.model = fit_starter_model(cls.rows)
+
+    def test_projection_emits_counts_ip_and_monotonic_exit_bands(self):
+        projection = project_starter(
+            self.model,
+            "stable-sp",
+            opponent={"traffic_rate": 0.31, "damage_rate": 0.35},
+        )
+
+        for field in (
+            "expected_outs",
+            "expected_batters_faced",
+            "expected_hits",
+            "expected_walks_hbp",
+            "expected_home_runs",
+            "expected_strikeouts",
+            "expected_runs",
+        ):
+            self.assertGreaterEqual(getattr(projection, field), 0.0)
+        self.assertAlmostEqual(projection.expected_ip, projection.expected_outs / 3.0)
+        self.assertTrue(
+            0.0
+            <= projection.exit_before_4
+            <= projection.exit_before_5
+            <= projection.exit_before_6
+            <= 1.0
+        )
+
+    def test_short_sample_stays_near_role_prior_and_has_wider_uncertainty(self):
+        stable = project_starter(self.model, "stable-sp")
+        short = project_starter(self.model, "short-sp")
+
+        self.assertEqual(short.role, "unknown_starter")
+        self.assertGreater(short.uncertainty, stable.uncertainty)
+        prior = self.model.role_priors["unknown_starter"]["expected_outs"]
+        self.assertLess(abs(short.expected_outs - prior), 3.0)
+        self.assertGreater(short.pitch_mix_uncertainty, stable.pitch_mix_uncertainty)
+        self.assertEqual(short.pitch_mix_adjustment, 0.0)
+
+    def test_lineup_damage_changes_runs_without_changing_starter_identity_or_role(self):
+        ordinary = project_starter(
+            self.model,
+            "stable-sp",
+            opponent={"traffic_rate": 0.31, "damage_rate": 0.32},
+        )
+        damaging = project_starter(
+            self.model,
+            "stable-sp",
+            opponent={"traffic_rate": 0.31, "damage_rate": 0.58},
+        )
+
+        self.assertEqual(ordinary.starter_id, damaging.starter_id)
+        self.assertEqual(ordinary.role, damaging.role)
+        self.assertGreater(damaging.expected_runs, ordinary.expected_runs)
+
+    def test_tiny_opponent_history_cannot_outweigh_current_component_form(self):
+        current_form = project_starter(
+            self.model,
+            "stable-sp",
+            opponent={
+                "traffic_rate": 0.31,
+                "damage_rate": 0.32,
+                "history_damage_rate": 0.95,
+                "history_opportunities": 3,
+            },
+        )
+        established_form = project_starter(
+            self.model,
+            "stable-sp",
+            opponent={
+                "traffic_rate": 0.31,
+                "damage_rate": 0.48,
+                "history_damage_rate": 0.40,
+                "history_opportunities": 200,
+            },
+        )
+
+        self.assertLess(current_form.expected_runs, established_form.expected_runs)
+
+    def test_collapse_paths_are_named_and_mutually_exclusive(self):
+        projection = project_starter(
+            self.model,
+            "collapse-sp",
+            opponent={"traffic_rate": 0.46, "damage_rate": 0.56},
+        )
+
+        self.assertEqual(set(projection.collapse_paths), set(COLLAPSE_PATHS))
+        self.assertTrue(all(0.0 <= value <= 1.0 for value in projection.collapse_paths.values()))
+        mutually_exclusive = ("hit_heavy", "walk_heavy", "hr_heavy", "mixed_collapse")
+        self.assertAlmostEqual(
+            sum(projection.collapse_paths[name] for name in mutually_exclusive),
+            projection.collapse_probability,
+        )
+        self.assertLessEqual(projection.collapse_probability, 1.0)
+        self.assertTrue(0.0 <= projection.command_suppression <= 1.0)
+        self.assertTrue(0.0 <= projection.traffic_survivor <= 1.0)
+
+    def test_model_artifact_retains_coefficients_role_priors_and_uncertainty(self):
+        artifact = self.model.to_dict()
+
+        self.assertIn("coefficients", artifact)
+        self.assertIn("role_priors", artifact)
+        self.assertIn("uncertainty", artifact)
+        for role in ("established_starter", "swingman", "opener", "unknown_starter"):
+            self.assertIn(role, artifact["role_priors"])
+
+
+if __name__ == "__main__":
+    unittest.main()

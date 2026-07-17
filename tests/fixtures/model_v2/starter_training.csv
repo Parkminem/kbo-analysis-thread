@@ -1,0 +1,13 @@
+pitcher_id,role,outs,batters_faced,hits,walks_hbp,home_runs,strikeouts,runs,pitches,rest_days,season_k_rate,recent_k_rate,season_bb_rate,recent_bb_rate,season_hr_rate,recent_hr_rate,season_contact_rate,recent_contact_rate,pitch_count,pitch_mix_quality,pitch_mix_opportunities,role_certainty,opponent_traffic,opponent_damage,opponent_history_opportunities,tto_1,tto_2,tto_3
+stable-sp,established_starter,18,24,5,1,0,7,1,88,5,.27,.29,.07,.06,.020,.018,.68,.66,88,.76,910,.98,.31,.35,220,.00,.05,.13
+stable-sp,established_starter,19,25,4,2,1,8,1,94,5,.28,.30,.07,.06,.018,.020,.67,.65,94,.78,940,.98,.31,.35,220,.00,.06,.14
+stable-sp,established_starter,18,24,5,1,0,7,2,90,5,.27,.28,.08,.07,.021,.020,.69,.67,90,.74,880,.97,.31,.35,220,.00,.05,.13
+stable-sp,established_starter,20,26,4,1,0,9,1,98,6,.29,.31,.06,.06,.019,.017,.66,.64,98,.80,980,.99,.31,.35,220,.00,.06,.15
+stable-sp,established_starter,18,24,5,2,1,7,2,91,5,.28,.29,.07,.07,.022,.020,.68,.66,900,.77,900,.98,.31,.35,220,.00,.05,.14
+stable-sp,established_starter,17,23,6,2,0,6,2,86,4,.27,.28,.08,.07,.020,.019,.70,.68,860,.75,860,.97,.31,.35,220,.00,.06,.15
+stable-sp,established_starter,19,25,4,1,0,8,1,93,5,.28,.30,.07,.06,.018,.018,.67,.65,930,.79,930,.98,.31,.35,220,.00,.05,.14
+stable-sp,established_starter,18,24,5,1,0,7,1,89,5,.27,.29,.07,.06,.020,.018,.68,.66,890,.76,890,.98,.31,.35,220,.00,.05,.13
+short-sp,unknown_starter,14,22,7,3,1,4,4,79,5,.21,.24,.12,.11,.040,.035,.73,.71,79,,0,.35,.34,.44,6,.00,.18,.30
+short-sp,unknown_starter,16,23,4,2,0,6,2,84,6,.26,.20,.09,.13,.020,.050,.70,.75,84,,0,.35,.34,.44,6,.00,.20,.32
+collapse-sp,established_starter,15,24,10,4,3,4,6,91,5,.18,.16,.15,.16,.070,.085,.78,.80,91,.50,600,.90,.46,.56,180,.00,.18,.36
+collapse-sp,established_starter,16,25,9,5,2,5,5,95,5,.19,.17,.14,.15,.060,.075,.77,.79,95,.52,640,.90,.46,.56,180,.00,.18,.36

@@ -1,6 +1,6 @@
 # KBO Analysis Model Main
 
-Updated: 2026-06-25
+Updated: 2026-07-09
 Status: active
 
 ## Non-Negotiable Rules
@@ -14,10 +14,15 @@ Status: active
 - Every analysis must include a pitch/velocity response table, full-game win/loss, full-game `±1.5` handicap, full-game U/O, 5-inning win/loss, 5-inning handicap, 5-inning U/O, and an integrated priority list.
 - The pitch/velocity response table must use measured batter pitch-type AVG and velocity-band AVG from Visual Baseball or an equivalent measured source. If these measured values are not fetched, do not present the analysis as final.
 - Starter pitch mix and pitch velocity should use Visual Baseball as the primary source when available; use Naver preview only as confirmation or fallback when Visual Baseball starter mix is unavailable.
+- Starter identity must be locked by game-specific player ID before pitch/velocity scoring. Never merge players by name only; if a team has same-name players, use Naver game pCode or another game-specific source to identify the actual starter, then fetch that exact Visual Baseball profile.
+- When Visual Baseball has the actual starter profile, calculate batter response from the starter's full measured pitch mix, not only the top-three pitch list shown in a preview. Use Naver top-three pitch mix only as fallback or discrepancy check.
 - Every game review must include an explicit bullpen path: expected starter length, first bridge/long-relief risk, late bullpen stability, and how that changes win/loss, handicap, and U/O.
 - `Top six` always means batting-order positions 1 through 6, not the six hitters with the highest batting average.
 - If a module or subcheck lacks data, mark it as `미확보` or `약반영`; never silently omit it.
 - U/O, win/loss, and handicap analysis must separate traffic creation from scoreboard run conversion. A traffic read can be right even when the final market pick misses.
+- Opponent-starter handedness batting cycle is starter-segment evidence. Use it strongly for 5-inning and starter matchups, but do not carry it unchanged into full-game sides or totals after the bullpen path matters.
+- If the 5-inning edge is cleaner than the full-game edge because of bullpen conversion risk, rank the 5-inning market or a cleaner U/O above the full-game side or handicap unless bullpen protection passes.
+- When the cleanest total read comes from one team's own starter or bullpen collapse, do not rank that same team's moneyline or handicap unless its offense has an independent scoring floor and its remaining bullpen path can still protect a close game.
 - Model modules or subchecks can only be changed when explicitly approved.
 
 ## Fixed Module Order
@@ -44,10 +49,13 @@ The original 50 checks are preserved as subchecks inside 10 modules. Evaluate mo
 - Starter ERA, WHIP, BB, hits allowed, and recent run suppression. (former layer 4)
 - WHIP type and pitcher damage subtype: walk-heavy, hit-heavy, hard-contact/HR, or mixed. (former layers 5-6)
 - Hit-heavy collapse without walks, WHIP 2.0+ forced risk, and WHIP 1.70+ collapse watch. (former layers 7, 10-11)
+- No-walk hit-heavy collapse check: low BB totals cannot protect a starter when hit volume, contact-chain pressure, or recent opponent surge can create a big inning.
 - Short or role-uncertain starter sample confidence cap.
 - Short-sample starter side cap: do not convert a hot batting cycle into a top side or handicap against a short-sample starter unless starter command/damage risk and bullpen bridge weakness also confirm it.
+- Short-sample starter survival offset: if the opponent lineup has weak pitch/velocity response, low damage density, or GDP/runner-drag risk, treat the short-sample starter as two-way variance instead of an automatic fade.
 - Starter stability overtrust guard: season ERA/WHIP cannot override confirmed-lineup damage, HR, and current-form risk.
 - Stable starter survival suppression: a 6-7 inning survival path can cap opponent scoring even when pitch/velocity AVG is decent, especially when the opponent lower third cannot extend innings.
+- Bad opponent-history fade guard: do not fade a starter only from a poor prior opponent split when current K/BB, HR suppression, workload, and confirmed-lineup conversion point to a 5+ inning survival path.
 - Top-six cluster override: a strong confirmed batting-order 1-6 response can cancel stable-starter suppression when it is connected by OBP, speed, or run-conversion paths.
 - Low-response starter collapse exception: weak lineup-wide pitch/velocity AVG does not erase starter WHIP, BB, HR, or short-sample collapse risk when the opponent has enough confirmed damage bats.
 - K/BB command suppression override. (former layer 22)
@@ -57,8 +65,11 @@ The original 50 checks are preserved as subchecks inside 10 modules. Evaluate mo
 - Pitcher hand and batter-side matchup. (former layer 16)
 - Pitcher primary pitch mix and velocity. (former layer 17)
 - Starter pitch mix source priority: Visual Baseball first, Naver preview second, manual/other measured source third; mark source and discrepancies when possible.
+- Same-name starter guard: confirm player ID before applying starter pitch mix, recent appearances, bullpen usage, or fatigue. If ID confirmation fails, cap the matchup and mark `동명이인 확인 필요`.
 - Batter measured pitch/velocity response. (former layer 18)
 - Pitch-matchup distribution: lineup-wide edge vs 1-2 hitter concentration. (former layer 19)
+- Pitch/velocity concentration and dispersion check: top-six averages must show breadth, not only one or two extreme hitters.
+- Missing starter-mix variance cap: missing pitch mix is not an automatic opponent scoring upgrade; it caps both suppression and collapse confidence.
 - Sample-size adjustment: PA < 30 neutral/variable, PA 30-60 weak, PA >= 60 normal. (former layer 20)
 - Pitch-matchup overconfidence prevention. (former layer 21)
 - Split pitch/velocity response into contact fit and damage/run-conversion fit before using it for side, handicap, or total.
@@ -69,7 +80,11 @@ The original 50 checks are preserved as subchecks inside 10 modules. Evaluate mo
 
 - Season AVG/SLG/OPS. (former layer 23)
 - Batting cycle: season -> recent 30 days -> recent 2 weeks -> recent 1 week -> recent 3 days. (former layer 24)
+- Opponent-starter handedness cycle vs integrated cycle split: use pitcher-hand cycle for starter/5-inning reads, then use integrated cycle and bullpen handedness for full-game conversion.
 - Key-hitter batting cycle split: for the hitters driving the pitch/velocity edge, check the same cycle separately from the team average.
+- Recent-cycle crash side guard: when both the recent 1-week and recent 3-day integrated OPS are at least `.080` below the season or 30-day baseline, or when recent 1-week OPS is below `.700` and recent 3-day OPS is below `.650`, do not let starter name value or season-side strength keep that team high in moneyline or handicap priority. Do not activate this cap when two or more key hitters have current damage cycles or the opponent starter has an independent collapse path. This is a market-specific confidence cap, not a duplicate batting-cycle penalty.
+- Recent-cycle surge under-break guard: when the opponent's recent 1-week or 3-day OPS/R/G materially rises above its season baseline, use it as a volatility and under-break trigger if the opposing starter also has hit-heavy, command, HR, short-hook, defense, or bridge-bullpen risk. This is not a second batting-cycle bonus; it only prevents starter reputation or a high total from suppressing the live scoring path.
+- Recent team-cycle side transfer cap: a hot team cycle cannot outrank confirmed top-six damage density, opposing-starter HR risk, and the opponent's separation path when choosing moneyline or `±1.5`.
 - Batting-order run impact. (former layer 26)
 - Confirmed power-insertion total path. (former layer 30)
 
@@ -88,6 +103,7 @@ The original 50 checks are preserved as subchecks inside 10 modules. Evaluate mo
 - Plus-handicap run-conversion gate: underdog `+1.5` needs a credible scoring floor, not only pitch/velocity contact AVG.
 - Favorite `+1.5` is not an eligible integrated-priority recommendation. When the selected side is the market favorite, evaluate moneyline or `-1.5`; when the selected side is the market underdog, evaluate moneyline or `+1.5`.
 - Plus-handicap vs over-script conflict: when the same underdog starter or bridge collapse is the main reason for an over, do not rank that underdog `+1.5` unless starter survival and a 3-run floor independently pass.
+- Plus-handicap opponent separation audit: before ranking underdog `+1.5`, check whether the favorite has a compressed HR/extra-base path that can win by 2+ even without high traffic.
 - Speed, steal pressure, catcher control, and lower-order run conversion.
 
 ### 6. Bullpen and Defense
@@ -98,7 +114,10 @@ The original 50 checks are preserved as subchecks inside 10 modules. Evaluate mo
 - Blowout-script bullpen exposure: full-game unders must check whether an early 4+ run margin can expose Tier C/D or low-trust relievers late, even when Tier A/B arms are rested.
 - Bullpen stress carryover from previous-day blowouts, heavy middle-relief exposure, or late collapses.
 - Bullpen stress quality split: previous-day damage is separated from today's starter-length path and available bridge quality before upgrading an over.
+- Bullpen-to-over timing gate: bullpen stress supports full-game over only when today's starter path is likely to expose the stressed roles early enough; if the starter can cover six innings with command or K/ground-ball escape tools, keep bullpen stress as side-protection risk before using it as a total upgrade.
 - Bridge-bullpen handicap veto: weak middle relief after a short or traffic-heavy start can block that team's `+1.5`.
+- First-five lead protection gate: a projected 5-inning leader must have a usable sixth-to-eighth bullpen path before its full-game side or `-1.5` can rank high.
+- Tier A/B depletion cover gate: when a team's core or bridge relievers are limited and likely to decide the sixth through ninth innings, downgrade that team's full-game side and block its `+1.5` unless the starter projects deep enough to avoid the depleted bridge.
 - Alternative bullpen quality after early starter exit. (former layer 33)
 - Bullpen stability and win/loss conversion risk. (former layer 34)
 - Bullpen and defense big-inning risk. (former layer 35)
@@ -115,13 +134,16 @@ The original 50 checks are preserved as subchecks inside 10 modules. Evaluate mo
 - U/O conviction score: line gap, scoring paths, bullpen path, 5-inning/full-game alignment, and park/weather.
 - High-total over recheck: totals of 10.5+ can still be playable when both top-six groups and both starters support run pressure.
 - Asymmetric high-total over recheck: high totals can remain playable when one starter has a 7+ run collapse path and the other offense has a modest 2-3 run floor, even if the game is not a balanced two-offense over.
+- High-total pass guard: totals of 10.5+ should not be erased solely by the number when one starter has a live 7+ run allowance path through hit-heavy traffic, errors, lower-order extension, or weak middle relief.
 - HR/SLG under veto and multi-HR starter side trap. (former layers 8-9)
 - Early-collapse total priority over handicap. (former layer 39)
 - Previous-game slugfest reset. (former layer 40)
 - Game-tempo contagion after starter collapse. (former layer 41)
 - Strong-starter under opponent resistance check.
 - Favorite one-team under break audit: an under is downgraded when the favored offense has a realistic 7+ run path even if the opponent is suppressed.
+- One-team under break can come from either side, not only the favorite. Before ranking a full-game under, check whether either offense has a realistic 7+ run path through current cycle, hit-heavy starter collapse, errors, speed, lower-order extension, or exposed middle relief.
 - Low-total one-team under break audit: totals of 7.5 or lower require a stricter check for one offense reaching 6-7 runs; a cold opponent offense is not enough for a top under if the leading offense has a solo break path.
+- Low-total one-team over add-on check: a 7.5 full-game over needs either a second-offense scoring floor or a late add-on path from the leading offense; a one-team 6-7 run early burst may fit 5-inning over better than full-game over.
 - Apply high-total under veto and other U/O guardrails from the detailed adjustments below.
 
 ### 9. First-Five Judgment
@@ -133,6 +155,8 @@ The original 50 checks are preserved as subchecks inside 10 modules. Evaluate mo
 - 5-inning over strict gate: a 5.5+ first-five over needs early starter damage, not only full-game offensive quality.
 - 5-inning over/full-game over split: bullpen-collapse evidence can support full-game over only; it cannot raise first-five over unless the starter and confirmed top-six conversion also support early scoring.
 - 5-inning under HR/SLG concentration gate: low lineup-wide pitch/velocity AVG cannot create a top first-five under when one lineup has three or more credible HR/SLG bats against a starter with HR or hard-contact risk.
+- 5-inning under one-starter break gate: first-five under needs both starters to avoid an early 4+ run inning; one clear hit-heavy, BB/HBP, or short-hook starter can block a top first-five under even when the full-game under remains playable.
+- First-five strong-starter resistance cap: do not rank a 5-inning side high behind a strong starter when the opponent top six has broad pitch/velocity resistance.
 
 ### 10. Full-Game Judgment and Priority
 
@@ -141,7 +165,10 @@ The original 50 checks are preserved as subchecks inside 10 modules. Evaluate mo
 - Favorite `-1.5` strict gate and backdoor-cover risk.
 - Clustered-contact cover risk: opponent top-six contact pressure can block favorite `-1.5` even without a clear HR path.
 - Side and handicap run-conversion split: moneyline needs a scoring-conversion edge, `-1.5` needs separation conversion, and `+1.5` needs a credible scoring floor.
+- Plus-handicap starter-collapse veto: a close-game `+1.5` script is blocked when that team's starter has a live 6+ run allowance path through hits plus walks/HBP, early pitch stress, or weak bridge exposure.
 - Same-side safer handicap check applies only to a selected underdog side. When an underdog moneyline is playable but the game remains close or starter variance is high, evaluate that same team's `+1.5` before the moneyline in the integrated list.
+- First-five to full-game priority split: do not rank a full-game side above a matching 5-inning side or cleaner total when the full-game case depends on an unprotected bullpen handoff.
+- First-five under precedence: if the run-suppression read is starter-driven but the full-game bullpen path is unstable, rank 5-inning under above full-game under and remove same-team side or `+1.5` cover plays that rely on the depleted bullpen.
 - Full-game win/loss. (former layer 49)
 - Full-game `±1.5` handicap judgment.
 - Full-game U/O 기준점 and pick. (former layer 50)
@@ -248,6 +275,7 @@ When active:
 - Cap the opposing moneyline at `중` unless confirmed lineup strength, bullpen bridge weakness, and command/damage risk all support the same side.
 - Do not grade the opposing 5-inning side stronger than `중` unless the starter has both poor command and poor contact suppression in the current role.
 - Do not use one ugly season ERA alone to justify a 9.5+ over; require run-conversion support and a second scoring path.
+- If the opponent batting-order 1-6 pitch/velocity response is below neutral, roughly under `.260/.260`, or the opponent has weak damage density plus GDP/runner-out risk, do not rank the short-sample starter fade as a top side or over without direct command collapse evidence from this starter's current role.
 - If backing the starter's team, also cap confidence unless the starter has a clear survival path or quick-hook bridge support.
 - Treat a hot opposing batting cycle as volatility first, not a side anchor. Do not rank a side or `+1.5` from that game in the top five unless the short-sample starter also shows BB/HR damage, poor escape tools, or a likely weak bridge handoff.
 - When the short-sample starter has fewer than 10 current-season innings in the starting role, separate `opponent scoring volatility` from `opponent side certainty`: the risk can support a total, but do not rank both opponent moneyline and opponent `-1.5` in the top three unless the other starter also has a clean run-suppression path and the opponent lineup has conversion-backed separation.
@@ -255,6 +283,8 @@ When active:
 - If both starters are short-sample or role-uncertain, cap all side and handicap outputs at `중` and prefer U/O or pass unless one bullpen path clearly separates.
 
 Review trigger: if a short-sample starter survives 3+ innings with 0-1 run allowed, mark the miss as a sample-cap failure rather than a pitch-matchup failure.
+
+Review trigger: if a short-sample starter survives 5+ innings against a weak-response lineup and breaks an opponent side, opponent over, or bullpen-stress over, classify it as `short-sample starter side-stack overpromoted`.
 
 Review trigger: if a short-sample starter collapses and flips the side or handicap, classify it as `short-sample starter volatility missed`; if the starter-backed team was ranked high mostly because the opponent's batting cycle was hot, reduce the batting-cycle-to-side transfer on the next slate.
 
@@ -287,6 +317,7 @@ Before using starter stability to support moneyline, `-1.5`, or under confidence
 
 - Confirmed lineup has two or more credible HR or extra-base threats against the starter's pitch mix or velocity band.
 - The opponent's recent batting cycle shows improved contact quality, not only AVG.
+- The opponent's recent 1-week or 3-day R/G and OPS show a real scoring surge, and at least two key hitters from the matchup table are part of that surge.
 - The starter's good surface line depends on strand rate, weak recent opponents, or low HR variance.
 - The starter has a recent times-through-order drop, pitch-count uncertainty, or bullpen handoff risk.
 - The projected pick depends on the starter allowing 0-1 runs through five or six innings.
@@ -315,6 +346,26 @@ When active:
 - Do not use this rule to erase a clear damage-supported matchup; it only suppresses contact-only or conversion-thin edges.
 
 Review trigger: if a stable starter works 6+ innings with 0-2 runs allowed despite opponent AVG fit, classify the miss as `stable starter survival underweighted`.
+
+### Bad Opponent-History Fade Guard
+
+Do not fade a starter mainly because of one poor opponent-specific history line, prior head-to-head split, or a previous start against the same club. Treat that history as context, not as a scoring layer.
+
+Activate this guard when the starter is being downgraded mostly from opponent history and at least three are true:
+
+- Current K/BB, strikeout, or ground-ball escape profile is stable enough to survive traffic.
+- Current HR allowance and extra-base damage are not showing a live collapse trend.
+- Normal workload points to 5+ innings or 85+ pitches rather than an opener or short hook.
+- The confirmed opponent lineup has contact AVG but limited damage density, weak lower-third extension, GDP risk, or poor run-conversion support.
+- The starter's own bullpen handoff is not the main source of late scoring risk.
+
+When active:
+
+- Keep the bad opponent-history note in the starter review, but cap the opponent side, opponent `-1.5`, and full-game over unless current starter risk and confirmed-lineup conversion also support the fade.
+- Prefer 5-inning under, starter-backed side caution, or pass over a direct opponent side stack when the opponent history is the only strong negative.
+- If the opponent has a current top-six damage path or the starter's command/HR profile has worsened, deactivate this guard and score through the normal collapse rules.
+
+Review trigger: if a starter with bad opponent history works 5+ innings with 0-2 runs allowed and breaks an opponent side, handicap, or over, classify the miss as `bad opponent-history fade overtrusted`.
 
 ### Top-Six Cluster Override
 
@@ -371,8 +422,13 @@ Trigger hit-heavy collapse watch when at least two are true:
 - The starter allows frequent barrels, extra-base hits, or clustered singles.
 - The opponent confirmed lineup has at least four credible contact bats in the top seven.
 - The opponent adds speed/contact pressure near the bottom order, making singles easier to convert.
+- The starter's low-BB profile is being used as the main reason to protect an under or favorite side even though recent starts or season shape show frequent hit clusters.
 
 If active, do not downgrade the opponent offense only because it was recently shut down or has low BB traits. For side picks, raise upset/underdog scoring risk. For 5-inning U/O, treat the starter as capable of a 3-5 run contact inning even with zero walks.
+
+If the opponent also has a short-term cycle surge or speed/defense pressure, do not require HR support to block an under. A no-walk starter can still allow a crooked inning through singles, doubles, steals, errors, and pitch-count stress. Keep the contact traffic score separate from HR/SLG, but downgrade under and favorite `-1.5` confidence before downgrading the opponent offense.
+
+Review trigger: if a starter allows 5+ runs or exits before five innings with low walks but high hit volume, classify the miss as `no-walk hit-heavy collapse missed`.
 
 ### HR/SLG Under Veto
 
@@ -434,6 +490,8 @@ Before ranking an over above side or handicap, confirm:
 - Bullpen exposure creates a late add-on path rather than shutting the game down.
 - Park/weather does not suppress carry enough to erase the damage path.
 
+Before using bullpen stress as the main over reason, confirm the starter-entry timing. If the stressed bullpen is unlikely to appear before the seventh because the starter has a 6-inning survival path, downgrade the over by at least one tier and compare 5-inning U/O or side first.
+
 If the over is mostly "one bad starter plus one strong offense," keep it below playable side markets unless the total is low or the opposing bullpen creates a second path.
 
 ### High-Total Over Recheck
@@ -462,7 +520,7 @@ Activate this asymmetric recheck when at least three are true:
 - One starter has WHIP 1.50+, HR allowance, hit-heavy traffic, BB traffic, or poor command escape.
 - The opponent has at least three confirmed damage or conversion bats, including one lower-order extension path.
 - The vulnerable starter projects to hand the game to middle relief by the sixth inning or earlier after heavy traffic.
-- The second offense is not dead: it has at least a 2-3 run path through contact, HR, speed, opponent errors, or the other bullpen.
+- The second offense is not dead: it has at least a 2-3 run path through contact, HR, speed, opponent errors, or the other bullpen. For totals of 10.5, a 2-run floor is enough to keep the over as `조건부` when the leading offense has an 8+ run path.
 - Park/weather does not clearly suppress carry or run conversion.
 
 When active:
@@ -487,6 +545,23 @@ Before ranking an under above side or handicap, confirm:
 
 If an under depends on one team staying at 0-2 runs while the favorite projects 5+ runs, mark it `조건부` or `패스` unless the weaker lineup is suppressed across both top six and lower third.
 
+Do not use a recent team-cycle decline as the main reason to rank an under when either starter has a live one-team 5+ run allowance path. A cold or cooling offense can still be part of an under, but the under must also pass starter damage, bullpen bridge, HR/SLG, and lower-order extension checks.
+
+Do not use a high total such as 10.5 or 11.5 as the main reason to flip from over to under when one starter has a live contact-collapse path. First ask whether either offense can reach 7+ runs by itself through hit-heavy traffic, current-cycle surge, speed/defense pressure, lower-order extension, or weak middle relief. If that path is live, mark the under `패스` or `언더 약` even if the other offense is projected below four runs.
+
+When an under wins but the projected scoring source was wrong, keep the market result separate from model quality. For example, if the model expected Team A scoring plus Team B suppression, but Team B scored most runs and Team A was suppressed, classify the result as a correct market with a wrong scoring-source read and recalibrate side/handicap transfer.
+
+Downgrade or pass the under when at least two are true:
+
+- The under case leans mainly on one offense's recent month/week OPS decline.
+- The opposing starter has WHIP around `1.35+`, hit-heavy traffic, BB/HBP stress, HR risk, or repeated 90+ pitch strain before the sixth.
+- The supposedly cold team still has two or more top-six damage or speed/OBP conversion paths.
+- The other offense has a realistic 5-6 run path by itself through starter collapse, lower-order extension, or exposed middle relief.
+- The full-game total is 7.5 or 8.5 and one crooked inning by either side can break the line.
+- The under requires a strong or stable starter to suppress a team whose recent 1-week or 3-day scoring cycle has surged and whose best matchup hitters are connected in the batting order.
+
+Review trigger: if an under misses because one starter allows 5+ runs while the opponent offense was correctly capped, classify it as `team-cycle under overtrusted`.
+
 ### Favorite One-Team Under Break Audit
 
 A full-game under can fail even when the weaker offense is correctly suppressed. Before ranking an under, check whether the favored offense can break the total almost by itself.
@@ -507,6 +582,26 @@ When active:
 - In the review, explicitly state the favorite's one-team break path, such as starter HR risk, bullpen bridge risk, or lower-order HR extension.
 
 Review trigger: if an under misses because the favored team scores 7+ while the opponent scores 0-2, classify the miss as `favorite one-team under break missed`.
+
+### Non-Favorite One-Team Under Break Audit
+
+The favorite-only audit does not cover games where the underdog or lower-projected team owns the live collapse path. Apply this as part of Under Path Validation, not as a separate scoring layer.
+
+Activate this audit when at least three are true:
+
+- The lower-projected team has a recent 1-week or 3-day OPS/R/G surge that is not purely one-game noise.
+- The opposing starter has hit-heavy traffic, short-hook, command, HR, or times-through-order risk even if his season ERA/WHIP is strong.
+- The lower-projected lineup has at least four contact/OBP bats in the top seven, a speed path, or lower-order extension.
+- The opposing defense, catcher, or bullpen bridge can turn singles into a crooked inning through errors, steals, wild pitches, or low-trust middle relief.
+- The under case depends on that team staying below 4 runs while the other offense is projected around 4-6 runs.
+
+When active:
+
+- Downgrade full-game under before downgrading the lower-projected offense.
+- Keep moneyline and handicap separate: the underdog scoring path can kill the under without making the underdog moneyline a top pick unless its own pitching/bullpen path also passes.
+- For 5-inning U/O, check whether the same contact-collapse path appears before the starter's expected exit; if not, prefer full-game pass or late-over risk rather than forcing a first-five over.
+
+Review trigger: if a lower-projected team scores 7+ and breaks a high-total under while the favorite side also fails, classify the miss as `non-favorite one-team under break missed`.
 
 ### Low-Total Under Solo-Break Audit
 
@@ -620,6 +715,27 @@ Survival indicators:
 
 If survival indicators are present, downgrade the opposing 5-inning side to `근소`, `무/근소`, or `패스` even if the full-game side is strong through bullpen or late lineup depth.
 
+### First-Five Strong-Starter Resistance Cap
+
+A strong starter profile does not automatically create a strong 5-inning side when the opponent's confirmed top six has broad resistance.
+
+Activate this cap before ranking a 5-inning side above `중` when at least two are true:
+
+- The projected 5-inning side is backed mainly by a strong starter's ERA, WHIP, reputation, or season suppression.
+- The opponent batting-order 1-6 pitch response is roughly `.310+`, velocity response is roughly `.285+`, or at least four top-six hitters have credible contact plus OBP, damage, or speed support.
+- The opponent has two or more extra-base or HR candidates in the top six, even if the starter's season HR rate is low.
+- The starter is facing a lineup with recent integrated-cycle improvement or specific key-hitter cycle support.
+- The 5-inning pick needs the opponent to stay at 0-2 runs while the selected side's offense is not clearly projected for 4+ early runs.
+
+When active:
+
+- Cap the 5-inning side at `중` and keep it below a cleaner 5-inning U/O or full-game U/O unless the starter has both K/BB escape tools and opponent conversion weakness.
+- Do not stack the 5-inning side with the full-game moneyline near the top of the priority list. Choose the cleaner market after checking bullpen and total paths.
+- If the opponent's resistance is contact-heavy but the game also has both-starter traffic risk, prefer the 5-inning over or full-game over to the side.
+- Keep the strong starter note in the review, but explicitly state the opponent top-six resistance that caps the side.
+
+Review trigger: if a 5-inning side loses because a strong starter allows 4+ runs to a broadly matched top six, classify it as `first-five strong-starter resistance underweighted`.
+
 ### 5-Inning Over Strict Gate
 
 Do not let full-game offensive quality or bullpen stress push a first-five over by itself. First-five U/O is mostly starter damage plus confirmed top-six conversion.
@@ -662,12 +778,17 @@ Downgrade a 5-inning under when at least two are true:
 - The under requires that starter to allow 0-1 runs through five innings.
 - The opposing lineup has speed or lower-order extension that can turn one walk cluster into a multi-run inning.
 - The starter's first bridge can enter before the fifth and is not clearly stable.
+- One starter has a realistic 4+ run first-five allowance path through hit-heavy traffic plus walks/HBP, even if the other starter can suppress the opponent enough to keep the full-game under alive.
 
 When active, mark the 5-inning under as `조건부` or move it below cleaner sides/totals. Keep it playable only when the opposing lineup is weak across both traffic and damage.
 
 If the starter has HR/hard-contact risk and faces three or more credible HR/SLG bats, activate the downgrade even without elevated walk risk. Do not let a low team response AVG override this, because HR clusters can break a first-five under without broad contact quality.
 
+If a full-game under is supported mostly by one offense being suppressed, do not automatically transfer that read to first-five under. First-five under needs the weaker starter to avoid a single early crooked inning; full-game under can still survive when the other offense contributes only 0-3 runs.
+
 Review trigger: if a 5-inning under misses through one BB/HR-driven inning, classify it as `5-inning under BB-HR break missed`.
+
+Review trigger: if a 5-inning under misses because one starter allows 4+ runs early while the full-game under still survives through opponent suppression, classify it as `5-inning under one-starter break missed`.
 
 ### Pitch-Matchup Overconfidence Prevention
 
@@ -688,12 +809,17 @@ When Visual Baseball and Naver differ meaningfully, prefer Visual Baseball for c
 When active:
 
 - Mark the affected team's pitch/velocity response as `미확보`, not as an inferred edge.
+- Do not treat the missing mix as an automatic opponent scoring upgrade. Missing mix means the starter can hide either suppression or collapse; cap both strong under and strong over until independent evidence appears.
 - Do not rank that game's full-game under in the top five unless both bullpens are stable, both lineups have weak damage paths, and the total is high enough to absorb unknown starter variance.
+- Do not rank that game's full-game over in the top five only because one starter's mix is unknown. Require at least two independent scoring supports: short role sample with BB/WHIP damage, poor recent command, confirmed top-six damage, weak first bridge, or recent bullpen stress that is likely to enter early.
 - Do not rank a side or `+1.5` handicap from that game in the top five unless the known side has a clear starter edge plus bullpen conversion edge.
+- Do not create the unknown-starter opponent's scoring floor from the missing data alone. If backing the opponent side, plus handicap, or over, the opponent must show actual conversion support against available pitch/velocity, handedness, season/month/week cycle, or bullpen exposure.
 - Treat the unknown starter as a variance source for totals. A missing mix can mean either hidden suppression or early collapse; do not default to the safer-looking side.
 - If the unknown starter has a short role sample, combine this with the Short-Sample Starter Confidence Cap and downgrade confidence by another tier.
 
 Review trigger: if a missing-mix starter allows 4+ runs or exits before five innings, classify the miss as `starter pitch-mix missing variance`, not as a normal pitch/velocity response miss.
+
+Review trigger: if a missing-mix starter works 5+ innings with 0-1 runs allowed and breaks an opponent side, plus handicap, or over, classify the miss as `missing-mix starter suppression underweighted`.
 
 ### K/BB Command Suppression Override
 
@@ -707,6 +833,8 @@ Before upgrading a team total, over, or plus handicap because of pitch-matchup s
 - The lineup has limited lower-order support after the top six.
 - The starter's primary pitch mix can change shape the second time through the order.
 - The over or plus-handicap case needs that lineup to convert contact before the starter's third-time-through-order point, but the starter has a realistic 6-7 inning pitch-count path.
+
+Activate a stricter version of this gate for dominant strikeout starters. If the starter has both a strong strikeout/whiff or putaway profile and a credible 5+ inning workload path, do not let pitch/velocity AVG or a hot team cycle create a top-five side, `-1.5`, 5-inning side, or over by itself. Require at least two connected run-conversion supports: distributed extra-base damage, OBP before damage bats, low GDP/runner-out drag, or a bullpen/bridge scoring path after the starter exits.
 
 If active, keep the pitch-matchup edge as a side-pressure note, but reduce opponent scoring projection by 1-2 runs and downgrade 8.5+ overs unless the opponent has clear HR/extra-base or bullpen scoring support.
 
@@ -727,8 +855,11 @@ Rules:
 - If the edge is mostly contact AVG without damage or conversion support, keep it in the response table but cap team scoring projection by one tier.
 - Do not convert a lineup-wide response above `.290` into a strong over unless damage fit or bullpen-collapse fit is also present.
 - Do not convert a top-six response edge into favorite `-1.5` unless the 7-9 hitters or bench can extend innings.
+- Do not convert a top-six response edge into side, `+1.5`, or over strength when the average is carried by one or two extreme hitters and three or more top-six hitters lack credible contact, damage, or OBP support.
+- If the strongest response hitter has a tiny current-season or pitch/velocity sample, mark the hitter edge as `소표본 약반영` and do not let that hitter move the team side, `-1.5`, 5-inning side, or 8.5+ over into the top five without a second connected hitter or lower-order extension.
 - If the opposing starter has K/BB suppression, recent command rebound, or a ground-ball/GDP path, downgrade contact-only edges.
 - If a lower pitch/velocity score team has speed, BB, or lower-order pressure, keep upset and +1.5 paths alive instead of suppressing the offense completely.
+- If a modest lineup-wide response, roughly `.240-.265`, is being used to suppress a team, check whether the starter is hit-heavy and whether the confirmed lineup has a connected contact chain across 1-2 table-setters, one or two middle-order converters, and a lower-order extension bat. When that chain exists, keep the response score modest but raise run-volatility and under-break risk by one tier.
 
 In the output, describe whether the pitch/velocity edge is `contact-only`, `damage-supported`, or `conversion-supported`.
 
@@ -752,6 +883,15 @@ If the edge is mostly a same-side/opposite-side or pitch-name advantage without 
 
 If a team pitch-matchup edge is concentrated in only 1-2 hitters, downgrade team scoring projection and overs. Prefer lineup-wide edges across the top six hitters. If the edge is concentrated in the top order but the bottom order is weak, keep win/loss support but reduce full-game over confidence.
 
+Flag a concentration overread when at least two are true:
+
+- The top-six average is lifted mainly by one extreme hitter or two hitters while the rest of the top six is contact-only or below average.
+- Fewer than four top-six hitters have both pitch/velocity contact and either damage, OBP, speed, or recent conversion support.
+- The lower third lacks extension, so traffic from the few strong bats must score immediately.
+- The selected market needs that concentrated edge to create a full-game side, `+1.5`, or over path.
+
+When active, keep the individual hitter note, but reduce the team response weight by one tier. Do not rank `+1.5`, favorite `-1.5`, or 8.5+ over from that edge above cleaner markets unless the opposing starter or bridge bullpen also has a confirmed collapse path.
+
 ### Key-Hitter Batting Cycle Override
 
 Team batting cycle is a baseline, not a blanket override. After identifying the hitters with the best pitch/velocity response, check their individual season -> 30-day -> 14-day -> 7-day -> 3-day batting cycle.
@@ -762,6 +902,73 @@ Team batting cycle is a baseline, not a blanket override. After identifying the 
 - When team cycle and key-hitter cycle disagree, do not double count both. Use team cycle for lineup-wide floor and key-hitter cycle for damage/conversion concentration.
 
 Review trigger: if a cold team wins or breaks an under because two or more key matchup hitters produce extra-base damage, classify the miss as `key-hitter cycle underweighted`, not as a generic team-cycle miss.
+
+### Recent Team-Cycle Side Transfer Cap
+
+A hot recent team cycle is a volatility signal before it is a side or handicap anchor. Do not let season -> 30-day -> 7-day -> 3-day improvement outrank confirmed damage density, starter damage subtype, and the opponent's separation path.
+
+Activate this cap when a hot-cycle team is being moved into moneyline, `+1.5`, or `-1.5` priority and at least two are true:
+
+- The hot cycle is mostly singles/AVG or one-game run volume rather than extra-base damage, HR, OBP adjacency, or low-GDP conversion.
+- The team's best response hitters are separated in the order, contact-only, or followed by weak lower-third extension.
+- The opposing starter has current HR suppression, K/BB escape, or a credible 5+ inning survival path.
+- The opponent lineup has a compressed 2-4 hitter HR/extra-base path that can create a 2+ run margin even without high traffic.
+- The selected side's own starter or bridge bullpen has an early 4+ run deficit risk.
+
+When active:
+
+- Keep the hot-cycle note in the scoring floor, but cap moneyline and `±1.5` confidence until run-conversion and separation pass independently.
+- For U/O, use the hot cycle only as under-break or volatility support unless the conversion gate also clears.
+- If the hot-cycle team's key hitters also have current damage cycles and the opposing starter has a live collapse path, score normally through the conversion gate; do not apply this cap mechanically.
+
+Review trigger: if a hot-cycle side or handicap loses because the opponent's compact damage path or starter survival mattered more, classify the miss as `recent team-cycle side overtransferred`.
+
+### Modest-Response Contact Chain Check
+
+This check prevents low-to-neutral pitch/velocity AVG from becoming a blanket scoring cap.
+
+Activate it when at least three are true:
+
+- Lineup-wide pitch/velocity response is modest rather than dead, roughly `.240-.265`.
+- The opposing starter is hit-heavy, contact-prone, or has recent starts with clustered singles/doubles even with few walks.
+- The confirmed lineup has at least four contact/OBP bats across the top seven, or the top two hitters can repeatedly create traffic in front of the middle order.
+- At least one lower-order hitter, bench bat, or platoon substitute can extend innings after the first scoring wave.
+- The team has recent integrated-cycle support, speed pressure, or low GDP/runner-out drag.
+
+When active:
+
+- Do not upgrade the team only from this check. It is a cap remover, not a positive bonus.
+- Remove hard suppression from side, handicap, and under reads; re-score through the normal run-conversion gate.
+- Keep 8.5+ over priority capped unless damage, bullpen, or second-offense support also clears.
+
+Review trigger: if a modest-response lineup scores 6+ through 12+ hits, doubles, or table-setter chains against a hit-heavy starter, classify the miss as `modest-response contact chain underweighted`.
+
+### Opponent-Handedness Cycle Transfer Rule
+
+Handedness batting cycle must be tied to the game segment where that handedness actually applies.
+
+Before using a team cycle to move a side, handicap, or U/O:
+
+- Record the batting cycle against the opposing starter's hand: season -> recent month -> recent week.
+- Record the left/right integrated cycle over the same windows.
+- Identify the expected starter length and whether the bullpen path is same-hand heavy, opposite-hand heavy, mixed, or unknown.
+- For key hitters driving the pitch/velocity edge, check whether their recent cycle supports contact only or real run conversion.
+
+Application rules:
+
+- 5-inning side and 5-inning U/O can use the opponent-starter handedness cycle as a primary batting-cycle input.
+- Full-game side, full-game handicap, and full-game U/O must switch to integrated cycle plus bullpen handedness once the starter is projected to exit or face a short-hook path.
+- If a team is cold against the starter's hand but neutral or hot in integrated cycle, do not suppress its full-game scoring floor only from the starter-hand split when the opposing bullpen is mixed, fragile, or likely to enter before the seventh.
+- If a team is hot against the starter's hand but cold in integrated cycle, do not upgrade full-game side or `-1.5` unless starter length risk and bullpen conversion also support late scoring.
+- Do not double count handedness cycle and integrated cycle. Use handedness cycle for starter-segment fit and integrated cycle for full-game floor after bullpen entry.
+
+Market rules:
+
+- A handedness-cycle edge can move a 5-inning pick before it moves a full-game pick.
+- A handedness-cycle edge can support a full-game total only when either the starter is likely to create early scoring or the bullpen path gives the same offense a second scoring wave.
+- If the side depends on suppressing the opponent through a starter-hand cold split, but that opponent has integrated-cycle strength and late bullpen access, cap full-game side at `근소` and compare 5-inning side or U/O first.
+
+Review trigger: if a team is correctly suppressed in the first five but scores late after the starter exits, classify the miss as `starter-hand cycle overextended to bullpen`, not as a team-cycle data failure.
 
 ### Lineup Connectivity Check
 
@@ -800,6 +1007,7 @@ Use this gate as part of run conversion, not as a separate standalone module:
 
 - Weak 7-9 contact, low OBP, GDP risk, runner outs, or no pinch-hit depth caps full-game over and favorite `-1.5` first. Moneyline can remain playable when starter/bullpen support is strong.
 - Contact/speed lower-third hitters can preserve an underdog 3-run floor and `+1.5` path even when headline pitch/velocity AVG or SLG is modest.
+- Lower-third extra-base, speed, or catcher-contact paths can also keep an asymmetric high-total over alive when the top six has already created a one-team 7+ run path. Do not use weak season averages alone to erase 7-9 extension if the confirmed matchup has speed, doubles/triples, or contact against the vulnerable starter.
 - If the favorite top six creates traffic but the lower third cannot extend innings, rank moneyline over `-1.5` and avoid top-priority over unless the opponent offense or bullpen path adds a second scoring route.
 - If the underdog lower third has speed, contact, or late bench paths, do not suppress its cover chance only because the top-six damage score is low.
 - Runner-erasing events such as GDP, caught stealing, pickoff risk, or slow station-to-station middle order reduce separation more than they reduce pure traffic.
@@ -850,6 +1058,8 @@ Pregame grading rules:
 - Medium traffic plus strong conversion is a volatility over: playable only when the line is soft, HR paths are distributed, or both bullpens add late risk.
 - Weak traffic plus weak conversion is normally an under or pass.
 
+Do not treat home-run suppression as full run suppression. If a starter allows high hit volume, frequent doubles, hard contact, or repeated runners in scoring position, keep the traffic score active and downgrade under confidence even when HR allowance is low.
+
 For totals of 9.5 or higher, traffic creation alone cannot carry a top-three over. Require at least medium conversion support or a clear bullpen-collapse path before ranking that over above side or handicap markets. This is a priority cap, not a hard veto: do not remove a high-traffic over automatically when the conversion risk is real but not severe.
 
 For totals of 9.5 or higher, add a starter-survival veto before ranking the over. If both starters project for 6+ innings, or one starter has a clear 7-inning K/BB survival path while the other offense lacks a 4-run floor, cap the over at `조건부` or `패스` unless a forced bullpen-collapse path is also present. This belongs to scoreboard conversion, not a new traffic layer.
@@ -859,7 +1069,9 @@ Postgame grading rules:
 - If baserunners, hits, walks, or pitch-count pressure were high but the final total stayed under, classify it as `traffic read hit / scoreboard conversion miss`.
 - In that case, do not lower the pitch/velocity or OBP traffic score. Adjust only the conversion components that failed, such as extra-base density, GDP, runner outs, lineup adjacency, or starter escape profile.
 - If a downgraded over wins through traffic despite weak pregame conversion indicators, review whether the conversion cap was too strict before making future overs more conservative.
+- If the full-game over wins but the side or handicap loses because the same bullpen volatility creates a late swing, preserve the U/O read and adjust only side protection, handicap separation, or priority-market selection.
 - If a 9.5+ over misses because both starters suppress traffic into 0-2 runs over 6+ innings or one starter records a dominant 7+ inning K/BB escape start, classify it as `high-total starter survival overread`.
+- If an under or downgraded over loses because a low-HR starter allows clustered singles/doubles and traffic converts without many home runs, classify it as `HR suppression mistaken for run suppression`.
 
 ### Plus-Handicap Run-Conversion Gate
 
@@ -886,12 +1098,24 @@ Block or downgrade `+1.5` when at least two are true:
 - The underdog starter has BB traffic or short-hook risk that can expose a weak bridge bullpen.
 - The underdog bullpen has recent multi-run damage from the exact roles likely to appear today.
 - The projected favorite can reach 4-5 runs without needing full collapse from the underdog starter.
+- The underdog starter has a realistic one-team 6+ run allowance path through hits plus BB/HBP, early pitch-count stress, or a weak first bridge.
+- The opponent has a confirmed 6+ run path through connected top-six damage, recent 3-day/7-day batting-cycle lift, or multiple HR/extra-base bats against the selected underdog starter.
+- The selected underdog has a hot recent cycle, but its own starter can create an early 4+ run deficit before the lineup's scoring floor can matter.
+- The selected underdog's scoring path is HR-or-one-inning dependent while the lineup also carries GDP or runner-out drag that can erase normal traffic.
+- The game projects as an under or low-scoring script, but the selected underdog's Tier A/B bullpen is depleted enough to turn a 1-run game into a 2+ run loss after the starter exits.
+- The favorite has a compressed separation path: two or three connected top-six bats with HR/extra-base fit, speed-to-damage adjacency, or late add-on support that can create a 2+ run margin even if overall traffic is not high.
 
 If blocked, keep the cover risk in the game review but do not rank the opposite-side `+1.5` above a cleaner moneyline, total, or same-side handicap.
 
 Review trigger: if an underdog records traffic or 8+ hits but fails `+1.5` because it cannot convert runs or its bullpen collapses, classify the miss as `plus-handicap conversion gate missed`.
 
 Review trigger: if a low-total underdog wins outright or covers with only 2-3 runs because the favorite offense was capped, classify the miss as `low-total plus-handicap underweighted`.
+
+Review trigger: if a `+1.5` pick fails because the selected underdog starter allows 6+ runs or creates an early 4+ run deficit, classify it as `plus-handicap starter-collapse veto missed`.
+
+Review trigger: if a `+1.5` pick fails because a hot underdog offense creates some traffic but scores mostly in one isolated inning while GDP, runner outs, or early deficit prevent cover pressure, classify it as `plus-handicap traffic-to-cover conversion overread`.
+
+Review trigger: if a `+1.5` pick fails because the favorite did not need broad traffic and instead won by 2+ through compact HR/extra-base damage or late add-on scoring, classify it as `plus-handicap opponent separation missed`.
 
 ### Over Run-Conversion Gate
 
@@ -912,6 +1136,10 @@ Build a score conversion read from these supports:
 For totals of 8.5 or higher, require at least two conversion supports before ranking an over strongly. For totals of 9.5 or higher, require at least two conversion supports plus either both teams having realistic scoring floors or one clear bullpen-collapse path.
 
 If a team can get on base but lacks extra-base damage, lower-order support, or recent conversion, cap the over at `패스 또는 오버 약` or downgrade to `패스`, especially when the total is 8.5 or higher. If traffic creation is very strong, keep the over as `조건부` instead of deleting it, but do not push it into top priority without conversion support.
+
+When reviewing an over miss, split the result into `traffic creation`, `scoreboard conversion`, and `line gap`. If both offenses generated enough hits, walks, or pressure for the traffic read to be valid, preserve the traffic score and adjust only the conversion subcheck, especially GDP, isolated HR scoring, weak extra-base density, or stranded-run drag.
+
+When the same game has a strong favorite separation path or one-team 7+ run path, do not pair that read with a full-game under unless the opponent is strongly capped and the favorite's path is only 4-5 runs. If favorite moneyline, favorite `-1.5`, or a blowout script is live because the opponent starter can collapse, compare over or favorite team-total before ranking the under.
 
 ### Contact/OBP Over Downgrade
 
@@ -940,6 +1168,14 @@ Before taking a full-game over at 7.5 or lower, require at least two conversion 
 - The starter/bullpen mix makes middle relief likely before the seventh inning.
 
 Downgrade low-total over to `패스` when both offenses are likely to rely on singles, the lower-scoring team has weak conversion, or the projected winner is capped around 4-5 runs without late add-on support.
+
+For full-game totals of 7.5, separate first-five burst from full-game add-on:
+
+- If the over case is mostly one offense scoring 5-7 runs early while the second offense projects for 0-2, rank 5-inning over above full-game over when the first-five line is available and supported.
+- Full-game over at 7.5 still needs either a second-offense scoring floor, a late add-on path from the leading offense, or a bullpen/defense route that can produce one more run after the first scoring wave.
+- If the leading offense's scoring path is likely to stop after the opponent replaces the starter with stable bridge arms, cap the full-game over at `조건부` even when the first-five over is strong.
+
+Review trigger: if a 7.5 full-game over misses by one run after one team scores 6-7 early and both offenses go quiet late, classify it as `low-total full-game over add-on missed`.
 
 ### Speed and Defense Run-Conversion Pressure
 
@@ -991,6 +1227,8 @@ If the favorite projects for 5-6 runs but the opponent projects below 3, downgra
 
 For totals of 9.5 or higher, require stronger confirmation: the weaker offense must project for 4+ runs, or the leading offense must project for 8+ runs with a clear bullpen-collapse path. If the second offense is likely capped at 1-2 runs by starter command, lineup depth, or poor conversion, mark the over as `패스` even when the favorite can score 6.
 
+Do not count projected hit volume as the weaker offense's scoring floor unless it has conversion support. A lineup projected for singles or contact only, with weak BB, weak SLG, GDP/runner-out risk, or a dominant opposing starter, should be treated as a 0-2 run floor even if it can produce 7-9 hits. This prevents one-starter-collapse overs from being ranked when the second offense can create traffic but not runs.
+
 ### Confirmed-Lineup Delta
 
 When the confirmed lineup differs from the expected lineup, re-check the bottom third and defensive substitutions. If weak bats replace expected bats, downgrade team scoring, 5-inning over, and full-game over before adjusting win/loss.
@@ -1036,6 +1274,8 @@ For every game, identify:
 
 If the projected side depends on a fragile bullpen bridge, cap the moneyline at `근소` and avoid ranking its `-1.5`. If the under case depends on two starters but either bullpen path is fragile, prefer 5-inning under or downgrade full-game under.
 
+If the projected side's own bullpen is the main reason the same game total is playable to the over, do not rank that side as a priority market. Keep the total, opponent side, or 5-inning market ahead unless the side's offense has a separate conversion edge and at least one usable Tier A/B protection path remains.
+
 If a team has a credible long reliever who can cover 3+ innings with command, reduce opponent late scoring and full-game over confidence even when the starter exits early.
 
 ### Bullpen Role-Tier Split
@@ -1063,6 +1303,7 @@ Market rules:
 - Full-game over needs both role exposure and conversion support; non-core bullpen usage alone is not enough.
 - Full-game under is weakened most by Tier A/B fatigue in a close-game script, not by low-leverage innings that are unlikely to repeat.
 - Full-game under is also weakened when the projected script has a realistic 4+ run margin by the seventh inning, because Tier C/D or low-trust arms can be exposed even with Tier A/B available. This is a full-game U/O risk, not a first-five penalty.
+- A team with multiple limited Tier A/B arms cannot receive a full-game `+1.5` cover upgrade only because the game projects low-scoring. It needs starter length, a remaining bridge plan, and a credible late scoring floor; otherwise prefer 5-inning U/O or pass the handicap.
 - In the review, write the role label next to each meaningful reliever, such as `Tier A`, `Tier B`, `Tier C`, or `역할 미확보`.
 
 ### Blowout-Script Late Bullpen Under Break
@@ -1121,6 +1362,7 @@ Rules:
 - If the stress is mostly Tier C middle/long usage and Tier A/B arms remain available, keep side/handicap adjustment small and do not upgrade full-game over from that stress alone.
 - If both bullpens are stressed but both starters have survival paths, prefer 5-inning U/O over full-game over.
 - If both starters have credible 6+ inning paths or rested bridge arms can cover the stressed roles, treat bullpen stress as side/handicap protection risk before using it as full-game over support.
+- If the over requires a specific stressed bullpen to enter before the seventh, state the starter hook path explicitly. Without that hook path, cap the full-game over below cleaner sides or 5-inning totals.
 - If one bullpen was damaged in low-leverage innings by low-trust relievers who are unlikely to repeat, mark the stress as `약반영`.
 - In the review, state whether bullpen stress is `실질 리스크`, `역할 분리`, or `약반영`.
 
@@ -1188,6 +1430,28 @@ Downgrade the full-game side from the 5-inning side when:
 
 Never describe a full-game side as strong only because its 5-inning starter matchup is strong.
 
+### First-Five Lead Protection Gate
+
+A correct 5-inning read is not automatically a full-game side or handicap edge. Before ranking a full-game moneyline or favorite `-1.5` from a projected first-five lead, verify the lead-protection path.
+
+Activate this gate when at least two are true:
+
+- The projected side's edge is mainly starter-driven or first-five driven.
+- The starter is likely to exit before the seventh, has 90+ pitch stress, or faces times-through-order contact risk.
+- The sixth-to-eighth bridge has recent multi-run damage, walk clusters, unclear role quality, or Tier A/B availability concerns.
+- The opponent has late OBP, HR, speed, or lower-order pressure that remains live after the starter exits.
+- The projected margin is only 1-2 runs before bullpen adjustment.
+- The same game has a cleaner U/O path because both teams can create traffic after the starter segment.
+
+When active:
+
+- Cap the full-game moneyline at `근소` unless the bullpen path has at least one usable Tier A/B bridge and late-inning conversion support.
+- Remove favorite `-1.5` from top priority unless the favorite also has a clear late add-on path and the opponent's late scoring floor is weak.
+- Compare the 5-inning side, 5-inning handicap, or full-game total before ranking the full-game side.
+- If the full-game side is still selected, state why the bullpen handoff protects the lead; otherwise keep the starter edge inside the 5-inning review.
+
+Review trigger: if the 5-inning side leads but the full-game side loses or draws because the sixth-to-ninth bullpen allows 3+ runs, classify the miss as `first-five lead protection overtrusted`.
+
 ### Close-Game Handicap Priority
 
 When the moneyline side is graded `근소` or `박빙`, evaluate +1.5 handicap before ranking the side.
@@ -1201,6 +1465,8 @@ Prioritize the underdog +1.5 above the favorite side when at least two are true:
 - The projected total/pace supports a close game.
 
 Do not rank a favorite moneyline above a strong +1.5 handicap just because the favorite is the projected winner. In mixed-market priority lists, close-game handicap can be the better play than a low-confidence side.
+
+Do not activate close-game handicap priority when either team's starter has an unchecked one-team 6+ run allowance path. In that case, resolve the starter-collapse veto first, then compare favorite moneyline, same-side `-1.5`, or total before considering the underdog `+1.5`.
 
 For the final integrated priority list, never pair opposite-direction side/handicap positions from the same game. If the favorite moneyline and underdog `+1.5` both grade well, rank only the market with the better risk profile and leave the other inside the game review. Same-direction side/handicap can both be ranked when both independently pass their gates, such as `A 승` plus `A -1.5`; do not force a choice between them just because they are from the same game. A total pick from the same game can still be ranked separately when it has independent support.
 
@@ -1252,6 +1518,7 @@ Automatic downgrades:
 
 - If the moneyline side is only `근소` or `박빙`, favorite `-1.5` is normally `패스`.
 - If the favorite edge depends on one volatile starter collapse, downgrade `-1.5` unless the opposing bullpen bridge is also weak.
+- Do not apply the one-volatile-starter downgrade mechanically when the opposing starter has a mixed collapse profile: WHIP roughly `1.55+`, elevated hits plus BB/HBP or HR, weak escape tools, and a realistic exit before the fifth. In that case, the starter collapse itself can be separation support, but only if the favorite has at least two connected damage/conversion bats and a bullpen path that can protect the margin.
 - If the favorite bullpen is unstable, recently overworked, or walk-heavy, downgrade `-1.5` even when the side remains playable.
 - If clustered-contact cover risk is active, downgrade `-1.5` even when the favorite moneyline remains playable.
 - If the underdog batting-order 1-6 pitch or velocity response is roughly `.290+` and includes at least four credible bats, favorite `-1.5` must stay below moneyline and first-five side unless the favorite projects for 7+ runs.
@@ -1271,8 +1538,10 @@ Suspend underdog +1.5 priority and evaluate over/team-total first when at least 
 - The underdog's own lineup has enough power or late scoring to keep adding runs after falling behind.
 - The projected game script includes a 4+ run inning or both teams reaching middle relief early.
 - The over case is driven mainly by that underdog's starter or bridge allowing margin. In that case, the same underdog `+1.5` must pass an independent starter-survival and 3-run-floor check before it can rank.
+- Both teams have traffic paths and at least one staff has bridge or starter volatility, making the total cleaner than a fragile side read.
+- The total edge points to one team's own staff collapse. In that case, that team's moneyline, `+1.5`, or close-game handicap must be capped below the total and usually below the opponent side unless its offense and remaining bullpen protection are independently positive.
 
-If active, rank total/over or favorite team total above close-game handicap. A plus handicap is only preferred when starter survival indicators and run environment both support a one-run/two-run game.
+If active, rank total/over or favorite team total above close-game handicap. A plus handicap is only preferred when starter survival indicators and run environment both support a one-run/two-run game. If the side read depends on a bullpen or starter that also creates the over path, avoid using the side as the primary market unless the run-prevention side has an independent protection edge.
 
 ### Previous-Game Slugfest Reset
 
@@ -1357,26 +1626,43 @@ Classify misses into one primary cause:
 - Short-sample starter side-stack overpromoted.
 - Short-sample starter volatility missed.
 - Starter pitch-mix missing variance.
+- Missing-mix starter suppression underweighted.
 - Starter stability overtrusted.
 - Stable starter survival underweighted.
+- Bad opponent-history fade overtrusted.
+- No-walk hit-heavy collapse missed.
 - Command suppression underweighted.
 - High-total starter survival overread.
 - Low-response starter collapse missed.
 - Top-six cluster override missed.
 - Key-hitter cycle underweighted.
+- Starter-hand cycle overextended to bullpen.
+- Pitch/velocity concentration overread.
+- Tiny-sample response overpromoted.
 - Pitch/velocity contact edge failed to convert into runs.
 - Contact/OBP over failed to convert into extra-base damage.
+- Modest-response contact chain underweighted.
 - Hit volume failed to convert.
 - Traffic read hit / scoreboard conversion miss.
+- One-team over second-offense floor overread.
+- Volatile starter separation underweighted.
 - Score conversion gate overcorrected.
+- HR suppression mistaken for run suppression.
 - Favorite one-team under break missed.
+- Non-favorite one-team under break missed.
+- Under vs favorite separation conflict missed.
 - Low-total under solo-break missed.
+- Low-total full-game over add-on missed.
 - Low-AVG HR path missed.
 - Damage/HR path missed.
 - High-total over underweighted.
 - Asymmetric high-total over underweighted.
 - Strong-starter under opponent resistance missed.
 - Low-total over conversion failure.
+- Team-cycle under overtrusted.
+- Recent-cycle crash side underweighted.
+- Recent-cycle surge under-break underweighted.
+- Recent team-cycle side overtransferred.
 - 5-inning over gate too loose.
 - Correct total / wrong collapse source.
 - First-five traffic-to-lead conversion overread.
@@ -1388,18 +1674,25 @@ Classify misses into one primary cause:
 - Bullpen stress overweighted.
 - Bullpen role-tier overweighted.
 - Bullpen-bridge moneyline overtrusted.
+- First-five lead protection overtrusted.
+- First-five strong-starter resistance underweighted.
 - Blowout-script bullpen under break missed.
 - Bridge-bullpen handicap veto missed.
 - Speed/defense run-conversion miss.
 - Lower-third extension overread.
 - Clustered-contact cover missed.
 - Plus-handicap conversion gate missed.
+- Plus-handicap starter-collapse veto missed.
+- Plus-handicap traffic-to-cover conversion overread.
+- Plus-handicap opponent separation missed.
 - Over-script plus-handicap conflict missed.
+- Scoring-environment wrong market selected.
 - Low-total plus-handicap underweighted.
 - Same-side underdog plus-handicap omitted.
 - Favorite `-1.5` backdoor-cover miss.
 - 5-inning under BB-HR break missed.
 - 5-inning under HR concentration missed.
+- 5-inning under one-starter break missed.
 - Bullpen-driven first-five over overpromoted.
 - Total line gate failure.
 - Weather/no-game exclusion.
@@ -1416,28 +1709,55 @@ Calibration rules:
 - If an over was downgraded by conversion risk but later goes over through sustained traffic, classify it as `score conversion gate overcorrected`; loosen only the priority cap for similar high-traffic profiles, not the whole U/O model.
 - If a low pitch/velocity AVG team wins or covers through HR concentration, keep the AVG penalty but force the next slate to check low-AVG HR path before ranking the opponent `-1.5`.
 - If a stable starter collapses against a confirmed damage path, reduce the next slate's starter-stability contribution unless pitch/velocity damage, HR risk, and bullpen conversion also support the pick.
+- If a stable or low-walk starter collapses through hits rather than walks, classify it as `no-walk hit-heavy collapse missed`; next slate, do not use low BB totals to protect that starter's side or an under unless K/ground-ball escape and defense also support it.
 - If a stable starter suppresses a decent opponent AVG fit for 6+ innings, apply stable starter survival suppression before upgrading that opponent total or side the next day.
+- If a starter with poor opponent history survives 5+ innings because current K/BB, HR suppression, workload, and opponent conversion weakness were stronger than the old split, classify it as `bad opponent-history fade overtrusted`; next slate, use opponent history only as context unless current starter risk and confirmed-lineup conversion also support the fade.
 - If a starter with K/BB suppression holds a strong pitch/velocity lineup to 0-2 runs, preserve the lineup traffic note but downgrade high-total over, team-total, and plus-handicap conversion unless damage or bullpen-collapse support is clearer.
+- If a dominant strikeout starter holds a strong pitch/velocity or hot-cycle lineup scoreless while recording 7+ strikeouts, force the stricter K/BB command suppression gate before ranking the next side, `-1.5`, first-five side, or over from a contact-only edge.
 - If a 9.5+ over misses because both starters survive six or more innings or one starter dominates with a 7+ strikeout escape profile, force the starter-survival veto before ranking the next 9.5+ over in the top five.
 - If a stable starter collapses against a connected top-six cluster without a major HR event, apply top-six cluster override before using stable starter survival suppression the next day.
 - If a low-response lineup scores 5+ early because the starter has WHIP, BB, HR, or short-sample collapse traits, preserve the low response score but force low-response starter collapse exception before ranking the next under or starter-backed side.
+- If a modest-response lineup scores 6+ through table-setter traffic, clustered hits, doubles, or lower-order extension, classify it as `modest-response contact chain underweighted`; next slate, keep the pitch/velocity AVG modest but remove hard scoring suppression when the opposing starter is hit-heavy.
 - If a short-sample starter game fails through early command or HR volatility, do not transfer a hot batting cycle directly into a top-five side or handicap on the next slate unless bullpen bridge weakness and command/damage risk also confirm it.
 - If a short-sample starter fade loses because that starter survives five innings while the other starter collapses, classify it as `short-sample starter side-stack overpromoted`; preserve the short-sample volatility note for totals, but do not rank both moneyline and `-1.5` from the same fade in the next slate unless the other starter's survival path is clean.
+- If a short-sample starter suppresses a weak-response lineup for 6+ innings and a projected full-game over fails because stressed bullpen roles are delayed or avoided, classify the same miss as `short-sample starter side-stack overpromoted` with a bullpen-timing note, not as a generic bullpen failure.
+- If a missing-mix starter suppresses an opponent for 5+ innings and breaks the opponent side, plus handicap, or over, classify it as `missing-mix starter suppression underweighted`; next slate, treat missing mix as two-way variance and require independent scoring evidence before upgrading the opponent.
 - If a team-level batting cycle suppresses a side, underdog, or over but two or more key matchup hitters with strong individual cycles create the scoring, classify it as `key-hitter cycle underweighted`; next slate, run the key-hitter cycle override before using team cycle as a side or under anchor.
+- If a side or handicap loses because the selected team had both recent 1-week and 3-day integrated-cycle crash signals, classify it as `recent-cycle crash side underweighted`; next slate, cap that team's moneyline and handicap priority unless key-hitter damage cycles or opponent starter collapse independently clear the cap.
+- If a starter-hand batting cycle correctly describes the first five but the opponent scores after the starter exits, classify it as `starter-hand cycle overextended to bullpen`; next slate, use handedness cycle for starter and 5-inning reads only, then switch to integrated cycle and bullpen handedness for full-game scoring floor.
+- If a top-six response average was carried by one or two hitters and the team side, `+1.5`, or over failed because the rest of the lineup did not convert, classify it as `pitch/velocity concentration overread`; next slate, check response dispersion before moving a market into the top priority list.
+- If a top-five side, handicap, or over is driven by one tiny-sample hitter with a very high pitch/velocity response and the lineup fails to score, classify it as `tiny-sample response overpromoted`; next slate, require a second connected hitter, damage support, or lower-order extension before upgrading the market.
 - If a team wins the hit column but fails to score, downgrade hit-volume and AVG-based totals before changing the underlying contact response score.
+- If an over misses because one vulnerable starter collapses but the second offense stays at 0-2 runs, classify it as `one-team over second-offense floor overread`; next slate, enforce the one-team over contribution floor before ranking the over.
+- If a favorite `-1.5` was downgraded too far only because confirmed-lineup pitch/velocity AVG was modest, but the opposing starter's WHIP/BB/HR mixed collapse creates a blowout, classify it as `volatile starter separation underweighted`; next slate, apply the mixed-collapse exception inside the favorite `-1.5` strict gate.
 - If top-six response is strong but side, `-1.5`, or over fails because the lower third cannot extend innings or runner outs erase traffic, classify it as `lower-third extension overread`; preserve the top-six traffic score but downgrade lower-third extension and separation gates.
 - If an under misses because the favored team scores 7+ while the opponent stays suppressed, run favorite one-team under break audit before ranking the next 9.5+ under.
+- If an under misses because the underdog or lower-projected team scores 7+ through contact, speed, errors, or lower-order extension, run the non-favorite one-team under break audit before ranking the next high-total under.
+- If a recent-cycle surge team breaks a side, handicap, or under despite weaker season baseline, classify it as `recent-cycle surge under-break underweighted`; next slate, use the surge only as an under-break or volatility trigger unless starter risk and conversion support independently upgrade side confidence.
+- If a hot recent team-cycle side or handicap loses because the opponent's compact HR/extra-base path, starter survival, or separation route mattered more, classify it as `recent team-cycle side overtransferred`; next slate, keep the hot cycle in scoring-floor and U/O volatility but cap side/handicap until damage density and separation pass.
+- If an under was ranked while the same game had a live favorite `-1.5`, blowout, or one-team 7+ scoring path, classify it as `under vs favorite separation conflict missed`; next slate, compare under against favorite separation and team-total paths before ranking it.
 - If a 7.5-or-lower under misses because one team scores 6+ while the other offense stays suppressed, run low-total under solo-break audit before ranking the next low-total under above side or handicap.
+- If an under is ranked mostly because one team's recent cycle is falling, but the other starter allows 5+ runs or the other offense breaks the total by itself, classify it as `team-cycle under overtrusted`; next slate, run Under Path Validation before allowing recent cycle decline to carry the under.
+- If a 7.5 full-game over misses by one run after the first-five over path hit through one team's early 6-7 run burst, classify it as `low-total full-game over add-on missed`; next slate, rank 5-inning over above full-game over unless a second-offense floor or late add-on path is explicit.
 - If a 10.5+ total goes over with both top-six groups producing and both starters allowing traffic, stop using high 기준점 alone as a downgrade; run the high-total over recheck first.
 - If a 10.5+ total goes over through one starter allowing 8+ runs while the opponent contributes only 2-3 runs, run asymmetric high-total over recheck before deleting the next high-total over.
+- If a 10.5+ total goes over because one starter allows 7+ runs through hit volume, errors, speed, or lower-third extension rather than home runs, keep the high-total pass guard active next slate; do not require a pure HR path for the one-team break.
+- If the run environment was correctly identified but the final recommendation chose a fragile side instead of the cleaner over/team-total, classify it as `scoring-environment wrong market selected`; next slate, run Early-Collapse Total Priority before ranking that side.
+- If a total wins mainly because the selected side's own starter or bullpen collapses, keep the total read intact but block that team's next similar moneyline or handicap until Bullpen Win/Loss Conversion and Early-Collapse Total Priority both pass.
 - If a missing starter pitch mix creates a major miss, do not place the next missing-mix game in the top-five priority list unless there is a confirmed bullpen-collapse path.
 - If bullpen conversion, bridge failure, or stress carryover decides two or more games in one slate, make bullpen notes mandatory in the next slate's game review and cap any side that lacks bullpen support.
 - If bullpen-stress over fails because rested bridge arms or role separation suppress late scoring, split bullpen damage from available bullpen quality before upgrading the next over.
-- If bullpen-stress over fails because today's starters cover 6+ innings or the stressed roles are not forced into the game early enough, keep bullpen stress active for side/handicap risk but do not upgrade the next full-game over without early bullpen exposure.
+- If bullpen-stress over fails because today's starters cover 6+ innings or the stressed roles are not forced into the game early enough, keep bullpen stress active for side/handicap risk but do not upgrade the next full-game over without an explicit starter hook path before the seventh.
 - If a pick is downgraded or an over is upgraded because non-core Tier C relievers were used, and the game is later handled by available Tier A/B arms, classify it as `bullpen role-tier overweighted`; reduce only the Tier C usage weight, not the entire bullpen module.
 - If a moneyline side loses after its starter creates or protects an early lead but the sixth-to-eighth bridge allows 3+ runs, classify it as `bullpen-bridge moneyline overtrusted`; keep the starter and early scoring read but cap the next similar moneyline unless bridge quality also supports it.
+- If a 5-inning side is correct but the full-game side loses or draws because the sixth-to-ninth bullpen allows 3+ runs, classify it as `first-five lead protection overtrusted`; next slate, force the First-Five Lead Protection Gate and rank the 5-inning side or cleaner total above the full-game side unless bullpen protection clearly passes.
+- If a 5-inning side behind a strong starter fails because the opponent top six produces 4+ early runs from broad pitch/velocity resistance, classify it as `first-five strong-starter resistance underweighted`; next slate, cap strong-starter 5-inning sides until the opponent top-six resistance and conversion checks pass.
 - If a full-game under misses after the first-five read was correct because a multi-run script exposed Tier C/D or low-trust relievers late, run blowout-script late bullpen under break before extending the next first-five under into a full-game under.
 - If a `+1.5` pick fails because the underdog created traffic but lacked run conversion or exposed a weak bridge bullpen, force plus-handicap conversion gate and bridge-bullpen handicap veto before ranking the next underdog handicap.
+- If a `+1.5` pick fails because the selected underdog starter allows 6+ runs or creates an early 4+ run deficit, force the plus-handicap starter-collapse veto before applying close-game handicap priority on the next slate.
+- If a `+1.5` pick fails because the underdog's traffic comes in one isolated inning and GDP, runner outs, or early deficit prevents cover pressure, classify it as `plus-handicap traffic-to-cover conversion overread`; next slate, require a 4-run floor instead of a 3-run floor before ranking that underdog handicap.
+- If a `+1.5` pick fails because the favorite wins by 2+ through compact HR/extra-base damage or late add-on scoring without broad traffic, classify it as `plus-handicap opponent separation missed`; next slate, audit the favorite separation path before ranking the underdog cover.
+- If a `+1.5` pick fails late in an otherwise low-scoring game because the selected team had limited Tier A/B relief, keep the under read separate and block that team's next full-game `+1.5` unless starter length or remaining bridge quality protects the cover.
 - If an underdog `+1.5` fails while the same game's over wins because that underdog starter or bridge was the collapse source, classify it as `over-script plus-handicap conflict missed`; rank the over or favorite team-total first next time unless the underdog starter survival and scoring floor independently pass.
 - If a low-total underdog wins or covers with 2-3 runs because the favorite offense is capped, apply the low-total plus-handicap exception before suppressing the next underdog `+1.5`.
 - If a playable underdog moneyline side also has a cleaner same-side `+1.5`, do not omit the handicap from the integrated list; compare them and rank the cleaner market. Do not apply this to a market favorite.
@@ -1447,6 +1767,8 @@ Calibration rules:
 - If a 5-inning side misses or only ties because early traffic does not become a lead, classify it as `first-five traffic-to-lead conversion overread`; require top-six adjacency, damage, speed, or lower-third extension before ranking the next first-five side above `중`.
 - If a 5-inning under misses because one starter combines BB traffic with HR/hard-contact damage, run the 5-inning under BB-HR break audit before ranking the next first-five under near the top.
 - If a 5-inning under misses through multiple early solo HR or HR clusters despite weak lineup-wide response AVG, classify it as `5-inning under HR concentration missed`; preserve the AVG traffic read but force the HR/SLG concentration gate before the next top-three first-five under.
+- If a 5-inning under misses because one vulnerable starter allows 4+ early runs while the full-game under still survives through opponent suppression, classify it as `5-inning under one-starter break missed`; keep the full-game under read separate and block automatic transfer to first-five under next time.
+- If an under or downgraded over loses because a low-HR starter is beaten by clustered singles, doubles, BB, or HBP traffic, classify it as `HR suppression mistaken for run suppression`; keep the HR-suppression note but lower its under weight unless hit-volume and extra-base traffic are also suppressed.
 - If a first-five over was ranked mostly because of full-game bullpen collapse risk and misses before those bullpens appear, classify it as `bullpen-driven first-five over overpromoted`; keep the full-game bullpen path but remove it from first-five over scoring unless early bridge exposure is likely.
 - If an underdog wins through speed, errors, or lower-order pressure, force the next slate to explicitly check speed/defense pressure before suppressing that underdog's offense.
 - If 5-inning side is correct but full-game side fails, strengthen the 5-inning/full-game split rather than treating the side model as entirely wrong.

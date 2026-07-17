@@ -1,0 +1,37 @@
+{
+  "schema_version": "v1-shadow-input.v1",
+  "game_id": "20260718-LG-DOO",
+  "scheduled_first_pitch": "2026-07-18T18:30:00+09:00",
+  "generated_at": "2026-07-18T16:00:00+09:00",
+  "artifact_store": {
+    "revision": "sha256:9999999999999999999999999999999999999999999999999999999999999999",
+    "stored_at": "2026-07-18T16:00:05+09:00"
+  },
+  "v1_freeze_hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+  "threshold_snapshot_hash": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+  "categorical": {
+    "side": "DOO",
+    "run_line": {"team_id": "DOO", "line": -1.5},
+    "first_five": "DOO",
+    "totals": {"full_game": "under", "first_five": "over"},
+    "explicit_score": [3, 4],
+    "score_range": {"home": [2, 4], "away": [3, 6]}
+  },
+  "numeric": {
+    "win_probability": null,
+    "starter_ip": null,
+    "run_interval": null,
+    "score": null
+  },
+  "narrative": {
+    "text": "DOO's traffic edge survives the first five, with the late innings carrying the side.",
+    "source_claims": [
+      "DOO side",
+      "DOO -1.5",
+      "first five DOO",
+      "full game under",
+      "first five over"
+    ],
+    "source_hash": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+  }
+}

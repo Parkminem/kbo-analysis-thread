@@ -1,0 +1,168 @@
+{
+  "teams": [
+    {
+      "team_id": "CORE",
+      "as_of": "2025-06-15",
+      "relievers": [
+        {
+          "player_id": "core-a",
+          "role": "closer",
+          "appearances": 38,
+          "high_leverage_appearances": 31,
+          "save_opportunities": 19,
+          "holds": 8,
+          "average_entry_inning": 8.2,
+          "inherited_runners": 4,
+          "component_quality": 0.88,
+          "recent_appearances": []
+        },
+        {
+          "player_id": "core-b",
+          "role": "trusted_bridge",
+          "appearances": 42,
+          "high_leverage_appearances": 25,
+          "save_opportunities": 3,
+          "holds": 17,
+          "average_entry_inning": 7.0,
+          "inherited_runners": 19,
+          "component_quality": 0.79,
+          "recent_appearances": []
+        },
+        {
+          "player_id": "core-c",
+          "role": "middle",
+          "appearances": 45,
+          "high_leverage_appearances": 8,
+          "save_opportunities": 0,
+          "holds": 3,
+          "average_entry_inning": 5.8,
+          "inherited_runners": 11,
+          "component_quality": 0.68,
+          "recent_appearances": []
+        },
+        {
+          "player_id": "core-d",
+          "role": "mop_up",
+          "appearances": 24,
+          "high_leverage_appearances": 1,
+          "save_opportunities": 0,
+          "holds": 0,
+          "average_entry_inning": 5.2,
+          "inherited_runners": 2,
+          "component_quality": 0.52,
+          "recent_appearances": []
+        },
+        {
+          "player_id": "bad-outing-a",
+          "role": "primary_setup",
+          "appearances": 36,
+          "high_leverage_appearances": 28,
+          "save_opportunities": 5,
+          "holds": 15,
+          "average_entry_inning": 7.8,
+          "inherited_runners": 9,
+          "component_quality": 0.84,
+          "recent_appearances": [
+            {"days_ago": 1, "pitches": 21, "runs": 4, "leverage": "high"}
+          ]
+        }
+      ]
+    },
+    {
+      "team_id": "WORKLOAD",
+      "as_of": "2025-06-15",
+      "relievers": [
+        {
+          "player_id": "workload-a",
+          "role": "closer",
+          "appearances": 40,
+          "high_leverage_appearances": 33,
+          "save_opportunities": 21,
+          "holds": 6,
+          "average_entry_inning": 8.4,
+          "inherited_runners": 3,
+          "component_quality": 0.87,
+          "recent_appearances": [
+            {"days_ago": 1, "pitches": 29, "runs": 0, "leverage": "high"},
+            {"days_ago": 2, "pitches": 24, "runs": 0, "leverage": "high"}
+          ]
+        },
+        {
+          "player_id": "workload-b",
+          "role": "trusted_bridge",
+          "appearances": 39,
+          "high_leverage_appearances": 24,
+          "save_opportunities": 2,
+          "holds": 16,
+          "average_entry_inning": 6.9,
+          "inherited_runners": 17,
+          "component_quality": 0.78,
+          "recent_appearances": [
+            {"days_ago": 2, "pitches": 14, "runs": 0, "leverage": "medium"},
+            {"days_ago": 3, "pitches": 32, "runs": 0, "leverage": "high"}
+          ]
+        },
+        {
+          "player_id": "workload-c",
+          "role": "middle",
+          "appearances": 44,
+          "high_leverage_appearances": 7,
+          "save_opportunities": 0,
+          "holds": 2,
+          "average_entry_inning": 5.7,
+          "inherited_runners": 10,
+          "component_quality": 0.66,
+          "recent_appearances": [
+            {"days_ago": 1, "pitches": 22, "runs": 0, "leverage": "low"},
+            {"days_ago": 2, "pitches": 18, "runs": 0, "leverage": "low"}
+          ]
+        }
+      ]
+    },
+    {
+      "team_id": "NONCORE",
+      "as_of": "2025-06-15",
+      "relievers": [
+        {
+          "player_id": "noncore-a",
+          "role": "closer",
+          "appearances": 39,
+          "high_leverage_appearances": 31,
+          "save_opportunities": 20,
+          "holds": 7,
+          "average_entry_inning": 8.3,
+          "inherited_runners": 4,
+          "component_quality": 0.86,
+          "recent_appearances": []
+        },
+        {
+          "player_id": "noncore-b",
+          "role": "trusted_bridge",
+          "appearances": 41,
+          "high_leverage_appearances": 24,
+          "save_opportunities": 2,
+          "holds": 15,
+          "average_entry_inning": 6.9,
+          "inherited_runners": 16,
+          "component_quality": 0.78,
+          "recent_appearances": []
+        },
+        {
+          "player_id": "noncore-c",
+          "role": "middle",
+          "appearances": 43,
+          "high_leverage_appearances": 7,
+          "save_opportunities": 0,
+          "holds": 2,
+          "average_entry_inning": 5.8,
+          "inherited_runners": 12,
+          "component_quality": 0.66,
+          "recent_appearances": [
+            {"days_ago": 1, "pitches": 35, "runs": 5, "leverage": "low"},
+            {"days_ago": 2, "pitches": 29, "runs": 3, "leverage": "low"}
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "result": {
+    "teamBatting": [
+      {"teamCode": "LG", "runs": 4, "hits": 9, "walks": 3, "homeRuns": 1},
+      {"teamCode": "HH", "runs": 5, "hits": 10, "walks": 2, "homeRuns": 2}
+    ],
+    "pitchers": [
+      {"teamCode": "LG", "pCode": "fixture-lg-p-01", "name": "LG Starter", "starter": true, "outs": 15, "runs": 3},
+      {"teamCode": "LG", "pCode": "fixture-lg-p-02", "name": "LG Relief One", "starter": false, "outs": 2, "runs": 1},
+      {"teamCode": "LG", "pCode": "fixture-lg-p-03", "name": "LG Relief Two", "starter": false, "outs": 7, "runs": 1},
+      {"teamCode": "HH", "pCode": "fixture-hh-p-01", "name": "HH Starter", "starter": true, "outs": 18, "runs": 2},
+      {"teamCode": "HH", "pCode": "fixture-hh-p-02", "name": "HH Relief", "starter": false, "outs": 9, "runs": 2}
+    ]
+  }
+}

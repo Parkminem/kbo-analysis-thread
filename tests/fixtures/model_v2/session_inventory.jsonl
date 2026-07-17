@@ -1,0 +1,4 @@
+{"timestamp":"2026-06-18T23:59:00+09:00","type":"message","role":"assistant","content":"Audit preparation"}
+{"timestamp":"2026-07-09T17:15:00+09:00","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Pregame candidate 20260709-LG-HH fixture-game-20260709-lg-hh"}]}}
+{"timestamp":"2026-07-09T08:15:00.100Z","type":"event_msg","payload":{"type":"user_message","message":"Pregame candidate 20260709-LG-HH fixture-game-20260709-lg-hh"}}
+{"timestamp":"2026-07-10T00:01:00+09:00","type":"message","role":"assistant","content":"Audit window complete"}

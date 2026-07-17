@@ -1,0 +1,66 @@
+{
+  "game_id": "20260717-LG-DOO",
+  "model_version": "kbo-v2.0.0",
+  "config": {
+    "draws": 10000,
+    "seed": 20260717,
+    "interval_low": 0.15,
+    "interval_high": 0.85
+  },
+  "baseball_input": {
+    "home_team": "LG",
+    "away_team": "DOO",
+    "home_starter": {
+      "starter_id": "lg-sp-01",
+      "source": "confirmed_lineup",
+      "expected_outs": 18.0,
+      "traffic_mean": 0.31,
+      "damage_mean": 0.36,
+      "uncertainty": 0.10
+    },
+    "away_starter": {
+      "starter_id": "doo-sp-01",
+      "source": "confirmed_lineup",
+      "expected_outs": 16.0,
+      "traffic_mean": 0.34,
+      "damage_mean": 0.40,
+      "uncertainty": 0.12
+    },
+    "home_offense": {
+      "traffic_mean": 0.34,
+      "damage_mean": 0.42,
+      "first_five_runs": 2.45,
+      "uncertainty": 0.08
+    },
+    "away_offense": {
+      "traffic_mean": 0.31,
+      "damage_mean": 0.36,
+      "first_five_runs": 2.10,
+      "uncertainty": 0.08
+    },
+    "bullpen": {
+      "home": {
+        "bridge_runs": 0.52,
+        "late_runs": 0.92,
+        "uncertainty": 0.12,
+        "entry_band": "normal"
+      },
+      "away": {
+        "bridge_runs": 0.67,
+        "late_runs": 1.14,
+        "uncertainty": 0.14,
+        "entry_band": "early"
+      }
+    },
+    "context": {
+      "traffic_multiplier": 1.0,
+      "damage_multiplier": 1.0,
+      "uncertainty": 0.04
+    },
+    "market": {
+      "odds": {"home": 1.72, "away": 2.18},
+      "thresholds": {"first_five_total": 4.5, "full_game_total": 8.5},
+      "full_game_handicap": -1.5
+    }
+  }
+}

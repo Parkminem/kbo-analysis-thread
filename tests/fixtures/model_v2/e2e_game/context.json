@@ -1,0 +1,26 @@
+{
+  "venue_id": "JAMSIL",
+  "roof_state": "open",
+  "first_pitch": "2026-07-17T18:30:00+09:00",
+  "park_factor": {
+    "version": "jamsil-2026-v1",
+    "effective_at": "2026-07-17T09:00:00+09:00",
+    "traffic_multiplier": 1.12,
+    "xbh_multiplier": 1.08,
+    "hr_multiplier": 1.04
+  },
+  "weather": {
+    "temperature_c": 28.0,
+    "wind_speed_kph": 9.0,
+    "wind_direction_degrees": 210.0,
+    "humidity_pct": 68.0,
+    "precipitation_mm": 0.0
+  },
+  "defense_estimate": 0.20,
+  "catcher_control_estimate": 0.15,
+  "source_timestamps": {
+    "park": "2026-07-17T09:30:00+09:00",
+    "weather": "2026-07-17T16:00:00+09:00"
+  },
+  "source_hashes": ["sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"]
+}

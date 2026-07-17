@@ -1,0 +1,662 @@
+"""Threshold-only market evaluation for one immutable baseball simulation."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+import hashlib
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+from analysis_tools.model_v2.simulation import simulate_game
+
+
+class MarketThresholdError(ValueError):
+    """A market threshold is missing, unsupported, or internally inconsistent."""
+
+
+_SUPPORTED_HANDICAP = {-1.5, 1.5}
+_BASEBALL_KEYS = (
+    "home_team",
+    "away_team",
+    "home_starter",
+    "away_starter",
+    "home_offense",
+    "away_offense",
+    "bullpen",
+    "context",
+)
+
+
+@dataclass(frozen=True)
+class ThresholdSnapshot:
+    """Normalized threshold values with source material kept outside products."""
+
+    game_id: str | None = None
+    full_game_total: float | None = None
+    first_five_total: float | None = None
+    full_game_handicap: dict[str, Any] | None = None
+    first_five_handicap: dict[str, Any] | None = None
+    moneyline: Mapping[str, Any] | None = None
+    provenance: Mapping[str, Any] | None = None
+
+    def __post_init__(self):
+        object.__setattr__(self, "provenance", dict(self.provenance or {}))
+
+    @property
+    def total(self) -> float | None:
+        """Compatibility alias for the full-game total used by projection callers."""
+
+        return self.full_game_total
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False):
+        values = dict(update or {})
+        if "total" in values and "full_game_total" not in values:
+            values["full_game_total"] = values.pop("total")
+        return replace(self, **values)
+
+    def to_dict(self) -> dict[str, Any]:
+        thresholds: dict[str, Any] = {}
+        if self.full_game_total is not None:
+            thresholds["full_game_total"] = self.full_game_total
+        if self.first_five_total is not None:
+            thresholds["first_five_total"] = self.first_five_total
+        if self.full_game_handicap is not None:
+            thresholds["full_game_handicap"] = dict(self.full_game_handicap)
+        if self.first_five_handicap is not None:
+            thresholds["first_five_handicap"] = dict(self.first_five_handicap)
+        provenance = dict(self.provenance)
+        if self.moneyline is not None:
+            provenance["moneyline"] = _jsonable(self.moneyline)
+        result = {
+            "schema_version": "market-thresholds.v1",
+            "game_id": self.game_id,
+            "thresholds": thresholds,
+            "provenance": _jsonable(provenance),
+        }
+        return result
+
+
+@dataclass(frozen=True)
+class ProjectionResult:
+    """Baseball projection plus optional market evaluation and isolated provenance."""
+
+    baseball_projection: Mapping[str, Any]
+    market_evaluation: Mapping[str, Any]
+    provenance: Mapping[str, Any]
+
+    @property
+    def baseball_projection_bytes(self) -> bytes:
+        return _canonical_bytes(self.baseball_projection)
+
+    @property
+    def baseball_input_hash(self) -> str:
+        return str(self.baseball_projection["baseball_input_hash"])
+
+    @property
+    def draw_hash(self) -> str:
+        return str(self.baseball_projection["draw_hash"])
+
+    @property
+    def win_probability(self) -> float | None:
+        product = self.market_evaluation.get("products", {}).get("full_game_side")
+        if product:
+            return product["probabilities"]["home"]
+        return self.baseball_projection.get("winner_summary", {}).get("home_win_probability")
+
+    @property
+    def over_probability(self) -> float | None:
+        product = self.market_evaluation.get("products", {}).get("full_game_total")
+        return product["probabilities"]["over"] if product else None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "baseball_projection": _jsonable(self.baseball_projection),
+            "market_evaluation": _jsonable(self.market_evaluation),
+            "provenance": _jsonable(self.provenance),
+        }
+
+
+def run_projection(
+    pregame: Mapping[str, Any],
+    fitted_model: Mapping[str, Any] | None = None,
+    thresholds: Mapping[str, Any] | ThresholdSnapshot | None = None,
+) -> ProjectionResult:
+    """Run exactly one baseball simulation, then optionally translate thresholds."""
+
+    if not isinstance(pregame, Mapping):
+        raise TypeError("pregame must be a mapping")
+    _validate_optional_feature_schema(pregame, fitted_model)
+    payload = _allowlisted_simulation_payload(pregame)
+    simulation = simulate_game(payload)
+    snapshot = normalize_thresholds(thresholds) if thresholds is not None else None
+    if snapshot is None or not _has_threshold_values(snapshot):
+        evaluation = unavailable_market(
+            "thresholds_unavailable",
+            _unavailable_products(snapshot or ThresholdSnapshot()),
+        )
+        provenance = dict(snapshot.provenance) if snapshot else {}
+    else:
+        evaluation = translate_thresholds(simulation.to_dict(), snapshot)
+        provenance = dict(snapshot.provenance)
+    return ProjectionResult(simulation.to_dict(), evaluation, provenance)
+
+
+project = run_projection
+
+
+def translate_thresholds(
+    simulation: Mapping[str, Any],
+    thresholds: Mapping[str, Any] | ThresholdSnapshot,
+) -> dict[str, Any]:
+    """Translate only supplied exact thresholds using summaries from one simulation."""
+
+    if not isinstance(simulation, Mapping) and not hasattr(simulation, "to_dict"):
+        raise TypeError("simulation must be a mapping")
+    if not isinstance(simulation, Mapping):
+        simulation = simulation.to_dict()
+    snapshot = normalize_thresholds(thresholds)
+    _validate_snapshot(snapshot)
+    products: dict[str, Any] = {}
+    full_game = _mapping(simulation.get("full_game"))
+    first_five = _mapping(simulation.get("first_five"))
+    if snapshot.moneyline is not None or snapshot.provenance.get("side_team_id"):
+        products["full_game_side"] = _side_product(simulation, full_game)
+    if snapshot.full_game_handicap is not None:
+        products["full_game_handicap"] = _handicap_product(
+            simulation, snapshot.full_game_handicap, full_game, "full_game"
+        )
+    if snapshot.first_five_handicap is not None:
+        products["first_five_handicap"] = _handicap_product(
+            simulation, snapshot.first_five_handicap, first_five, "first_five"
+        )
+    if snapshot.full_game_total is not None:
+        products["full_game_total"] = _total_product(
+            _mapping(_mapping(simulation.get("score_summary")).get("full_game_total")),
+            snapshot.full_game_total,
+            [row["full_home"] + row["full_away"] for row in _draw_rows(simulation)],
+        )
+    if snapshot.first_five_total is not None:
+        products["first_five_total"] = _total_product(
+            _mapping(_mapping(simulation.get("score_summary")).get("first_five_total")),
+            snapshot.first_five_total,
+            [row["first_home"] + row["first_away"] for row in _draw_rows(simulation)],
+        )
+
+    if not products:
+        return unavailable_market(
+            "no_supported_threshold_products",
+            _unavailable_products(snapshot),
+        )
+    priorities = _consistent_priorities(products, snapshot)
+    status = "available" if len(products) >= 2 else "partial"
+    return {
+        "status": status,
+        "products": products,
+        "priorities": priorities,
+        "unavailable_products": _unavailable_products(snapshot, products),
+        "data_quality": [] if priorities or "total" in "".join(products) else ["market_priority_unavailable"],
+    }
+
+
+evaluate_market = translate_thresholds
+
+
+def normalize_thresholds(
+    thresholds: Mapping[str, Any] | ThresholdSnapshot,
+) -> ThresholdSnapshot:
+    if isinstance(thresholds, ThresholdSnapshot):
+        return thresholds
+    if not isinstance(thresholds, Mapping):
+        raise TypeError("thresholds must be a mapping")
+    values = _mapping(thresholds.get("thresholds")) or thresholds
+    full_game_handicap = _normalize_handicap(values.get("full_game_handicap"), values)
+    first_five_handicap = _normalize_handicap(values.get("first_five_handicap"), values)
+    moneyline = values.get("moneyline")
+    if moneyline is None:
+        moneyline = thresholds.get("moneyline")
+    if moneyline is None:
+        provenance = thresholds.get("provenance", {})
+        if isinstance(provenance, Mapping):
+            moneyline = provenance.get("moneyline")
+    provenance = dict(thresholds.get("provenance", {})) if isinstance(thresholds.get("provenance", {}), Mapping) else {}
+    side = values.get("side")
+    if isinstance(side, Mapping):
+        provenance["side_team_id"] = side.get("team_id") or side.get("team")
+    elif side is not None:
+        provenance["side_team_id"] = side
+    return ThresholdSnapshot(
+        game_id=_text(thresholds.get("game_id")),
+        full_game_total=_number_or_none(values.get("full_game_total", values.get("total"))),
+        first_five_total=_number_or_none(values.get("first_five_total")),
+        full_game_handicap=full_game_handicap,
+        first_five_handicap=first_five_handicap,
+        moneyline=dict(moneyline) if isinstance(moneyline, Mapping) else None,
+        provenance=provenance,
+    )
+
+
+def unavailable_market(reason: str, products: Mapping[str, str] | None = None) -> dict[str, Any]:
+    return {
+        "status": "unavailable",
+        "products": {},
+        "priorities": [],
+        "unavailable_products": dict(products or {}),
+        "data_quality": [reason],
+    }
+
+
+def build_threshold_snapshot(
+    market_snapshot: Mapping[str, Any],
+    *,
+    game_id: str | None = None,
+    manual_totocan: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a content-addressed threshold snapshot without inventing products."""
+
+    if not isinstance(market_snapshot, Mapping):
+        raise TypeError("market snapshot must be a mapping")
+    games = _mapping(market_snapshot.get("games"))
+    if game_id is None:
+        if len(games) != 1:
+            raise MarketThresholdError("game_id is required when market snapshot has multiple games")
+        game_id = next(iter(games))
+    game = _mapping(games.get(game_id))
+    if not game:
+        raise MarketThresholdError(f"market game is unavailable: {game_id}")
+    betman = _mapping(game.get("betman"))
+    oddsportal = _mapping(game.get("oddsportal"))
+    thresholds: dict[str, Any] = {}
+    if isinstance(betman.get("full_game_total"), Mapping):
+        thresholds["full_game_total"] = _number_or_none(betman["full_game_total"].get("line"))
+    if isinstance(betman.get("first5_total"), Mapping):
+        thresholds["first_five_total"] = _number_or_none(betman["first5_total"].get("line"))
+    if manual_totocan:
+        manual = _mapping(manual_totocan.get("thresholds")) or manual_totocan
+        for key in ("full_game_total", "first_five_total"):
+            if key not in thresholds and _number_or_none(manual.get(key)) is not None:
+                thresholds[key] = _number_or_none(manual.get(key))
+    asian = _mapping(oddsportal.get("asian_handicap_1_5"))
+    handicap = _handicap_from_market(asian, game)
+    if handicap is not None:
+        thresholds["full_game_handicap"] = handicap
+    moneyline = oddsportal.get("moneyline")
+    provenance = {
+        "sources": {
+            "betman": _source_provenance(betman, market_snapshot),
+            "oddsportal": _source_provenance(oddsportal, market_snapshot),
+        },
+        "fetched_at": _mapping(market_snapshot.get("metadata")).get("fetched_at"),
+        "content_hash": canonical_json_hash(market_snapshot),
+        "prices": _market_prices(betman, oddsportal),
+    }
+    if isinstance(moneyline, Mapping):
+        provenance["moneyline"] = {
+            key: value
+            for key, value in moneyline.items()
+            if key in {"home_odds", "away_odds", "favorite", "row_count"}
+        }
+    result: dict[str, Any] = {
+        "schema_version": "market-thresholds.v1",
+        "game_id": game_id,
+        "thresholds": thresholds,
+        "provenance": provenance,
+    }
+    return result
+
+
+def write_threshold_snapshot(path: Path | str, payload: Mapping[str, Any]) -> Path:
+    """Write a threshold snapshot immutably; identical content is idempotent."""
+
+    target = Path(path)
+    body = _jsonable(payload)
+    provenance = dict(body.get("provenance", {}))
+    provenance["snapshot_hash"] = _snapshot_hash(body)
+    body["provenance"] = provenance
+    encoded = _canonical_bytes(body)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        if target.read_bytes() != encoded:
+            raise FileExistsError(f"threshold snapshot already contains different content: {target}")
+        return target
+    target.write_bytes(encoded)
+    return target
+
+
+def load_threshold_snapshot(path: Path | str) -> dict[str, Any]:
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise MarketThresholdError("threshold snapshot root must be an object")
+    stored_hash = _mapping(payload.get("provenance")).get("snapshot_hash")
+    if stored_hash is not None and stored_hash != _snapshot_hash(payload):
+        raise MarketThresholdError("threshold snapshot content hash mismatch")
+    normalize_thresholds(payload)
+    return payload
+
+
+def canonical_json_hash(value: Any) -> str:
+    return "sha256:" + hashlib.sha256(_canonical_bytes(value)).hexdigest()
+
+
+def _snapshot_hash(payload: Mapping[str, Any]) -> str:
+    body = _jsonable(payload)
+    provenance = dict(_mapping(body.get("provenance")))
+    provenance["snapshot_hash"] = None
+    body["provenance"] = provenance
+    return canonical_json_hash(body)
+
+
+def _allowlisted_simulation_payload(pregame: Mapping[str, Any]) -> dict[str, Any]:
+    source = pregame.get("baseball_input", pregame)
+    if not isinstance(source, Mapping):
+        raise ValueError("baseball_input must be a mapping")
+    baseball = {key: _jsonable(source[key]) for key in _BASEBALL_KEYS if key in source}
+    return {
+        "game_id": str(pregame.get("game_id", source.get("game_id", "unknown-game"))),
+        "model_version": str(pregame.get("model_version", "unknown-model")),
+        "config": _jsonable(pregame.get("config", {})),
+        "baseball_input": baseball,
+    }
+
+
+def _validate_optional_feature_schema(pregame, fitted_model):
+    if not isinstance(fitted_model, Mapping):
+        return
+    expected = pregame.get("feature_schema_hash")
+    actual = fitted_model.get("feature_schema_hash")
+    if expected is not None and actual is not None and expected != actual:
+        raise MarketThresholdError("fitted feature-schema hash does not match pregame")
+
+
+def _validate_snapshot(snapshot: ThresholdSnapshot) -> None:
+    for handicap in (snapshot.full_game_handicap, snapshot.first_five_handicap):
+        if handicap is None:
+            continue
+        line = _number_or_none(handicap.get("line"))
+        if line not in _SUPPORTED_HANDICAP:
+            raise MarketThresholdError("only exact -1.5 or +1.5 handicaps are supported")
+        if not _text(handicap.get("team_id")):
+            raise MarketThresholdError("handicap threshold requires team_id")
+    side = _text((snapshot.provenance or {}).get("side_team_id"))
+    handicap_team = _text((snapshot.full_game_handicap or {}).get("team_id"))
+    if side and handicap_team and side != handicap_team:
+        raise MarketThresholdError("side and handicap priorities cannot select opposite teams")
+
+
+def _side_product(simulation, segment):
+    winner = _mapping(simulation.get("winner_summary"))
+    draws = _draw_rows(simulation)
+    if draws:
+        home_wins = sum(row["full_home"] > row["full_away"] for row in draws)
+        away_wins = sum(row["full_home"] < row["full_away"] for row in draws)
+        ties = len(draws) - home_wins - away_wins
+        probabilities = {
+            "home": _round(home_wins / len(draws)),
+            "away": _round(away_wins / len(draws)),
+            "tie": _round(ties / len(draws)),
+        }
+    else:
+        probabilities = {
+            "home": _float(winner.get("home_win_probability")),
+            "away": _float(winner.get("away_win_probability")),
+            "tie": _float(winner.get("tie_probability")),
+        }
+    return {
+        "available": True,
+        "home_team": segment.get("home_team", "HOME"),
+        "away_team": segment.get("away_team", "AWAY"),
+        "probabilities": probabilities,
+        "segment": "full_game",
+    }
+
+
+def _handicap_product(simulation, handicap, segment, segment_name):
+    line = _float(handicap["line"])
+    team_id = str(handicap["team_id"])
+    home_id = str(_mapping(simulation.get(segment_name, {})).get("home_team", "HOME"))
+    margin = _mapping(simulation.get("margin_summary"))
+    if segment_name == "first_five":
+        first = _mapping(simulation.get("first_five"))
+        mean = _float(_mapping(first.get("home", {})).get("mean")) - _float(_mapping(first.get("away", {})).get("mean"))
+        stddev = math.sqrt(_float(_mapping(first.get("home", {})).get("stddev")) ** 2 + _float(_mapping(first.get("away", {})).get("stddev")) ** 2)
+    else:
+        mean = _float(margin.get("mean"))
+        stddev = _stddev_from_percentiles(margin)
+    direction = 1.0 if team_id == home_id else -1.0
+    draws = _draw_rows(simulation)
+    if draws:
+        scores = (
+            [(row["full_home"], row["full_away"]) for row in draws]
+            if segment_name == "full_game"
+            else [(row["first_home"], row["first_away"]) for row in draws]
+        )
+        probability = sum(
+            ((home + line) > away if team_id == home_id else (away + line) > home)
+            for home, away in scores
+        ) / len(scores)
+    else:
+        probability = _normal_tail(mean * direction, stddev, -line)
+    return {
+        "available": True,
+        "team_id": team_id,
+        "line": line,
+        "probabilities": {"cover": _round(probability), "no_cover": _round(1.0 - probability)},
+        "segment": segment_name,
+    }
+
+
+def _total_product(summary, line, values=None):
+    if not summary:
+        raise MarketThresholdError("simulation is missing the requested total summary")
+    if values:
+        under = sum(value < line for value in values) / len(values)
+        over = sum(value > line for value in values) / len(values)
+        push = sum(value == line for value in values) / len(values)
+        return {
+            "available": True,
+            "line": line,
+            "probabilities": {"under": _round(under), "over": _round(over), "push": _round(push)},
+        }
+    mean = _float(summary.get("mean"))
+    stddev = _float(summary.get("stddev"))
+    if abs(line - round(line)) < 1e-9:
+        under = _normal_cdf(line - 0.5, mean, stddev)
+        over = 1.0 - _normal_cdf(line + 0.5, mean, stddev)
+        push = max(0.0, 1.0 - under - over)
+    else:
+        under = _normal_cdf(line, mean, stddev)
+        over = 1.0 - under
+        push = 0.0
+    return {
+        "available": True,
+        "line": line,
+        "probabilities": {"under": _round(under), "over": _round(over), "push": _round(push)},
+    }
+
+
+def _consistent_priorities(products, snapshot):
+    priorities = []
+    side = products.get("full_game_side")
+    handicap = products.get("full_game_handicap")
+    side_team = None
+    if side:
+        probabilities = side["probabilities"]
+        side_team = "home" if probabilities["home"] >= probabilities["away"] else "away"
+        priorities.append({"kind": "side", "team_id": side["home_team"] if side_team == "home" else side["away_team"], "probability": max(probabilities["home"], probabilities["away"])})
+    if handicap and (side_team is None or handicap["team_id"] in {side["home_team"], side["away_team"]}):
+        if side_team is None or handicap["team_id"] == (side["home_team"] if side_team == "home" else side["away_team"]):
+            priorities.append({"kind": "handicap", "team_id": handicap["team_id"], "probability": handicap["probabilities"]["cover"]})
+    return priorities
+
+
+def _handicap_from_market(asian, game):
+    if not asian:
+        return None
+    rows = {str(key): value for key, value in asian.items() if str(key) in {"-1.5", "+1.5"}}
+    if not rows:
+        return None
+    home = str(game.get("home", "HOME"))
+    away = str(game.get("away", "AWAY"))
+    selected = rows.get("-1.5") or rows.get("+1.5")
+    line = float(selected.get("line", -1.5)) if isinstance(selected, Mapping) else float(selected)
+    team_id = home if line < 0 else away
+    return {"team_id": team_id, "line": line}
+
+
+def _source_provenance(source, snapshot):
+    return {
+        "source": source.get("source"),
+        "url": source.get("url") or _mapping(snapshot.get("metadata")).get("oddsportal_page"),
+        "fetched_at": _mapping(snapshot.get("metadata")).get("fetched_at"),
+    }
+
+
+def _market_prices(betman, oddsportal):
+    return {
+        "betman": {
+            key: value
+            for key, value in betman.items()
+            if key in {"full_game_total", "first5_total"}
+        },
+        "oddsportal": {
+            key: value for key, value in oddsportal.items() if key in {"moneyline", "asian_handicap_1_5"}
+        },
+    }
+
+
+def _normalize_handicap(value, values):
+    if value is None:
+        return None
+    if isinstance(value, Mapping):
+        return {"team_id": value.get("team_id") or value.get("team"), "line": value.get("line", value.get("handicap"))}
+    team_id = values.get("full_game_handicap_team_id")
+    if team_id is None:
+        raise MarketThresholdError("handicap threshold requires team_id")
+    return {"team_id": team_id, "line": value}
+
+
+def _has_threshold_values(snapshot):
+    return any(
+        value is not None
+        for value in (
+            snapshot.full_game_total,
+            snapshot.first_five_total,
+            snapshot.full_game_handicap,
+            snapshot.first_five_handicap,
+            snapshot.moneyline,
+        )
+    )
+
+
+def _unavailable_products(snapshot, products=None):
+    products = products or {}
+    missing = {}
+    if "full_game_side" not in products:
+        missing["full_game_side"] = "moneyline_threshold_missing"
+    if "full_game_handicap" not in products:
+        missing["full_game_handicap"] = "full_game_handicap_threshold_missing"
+    if "first_five_handicap" not in products:
+        missing["first_five_handicap"] = "first_five_handicap_threshold_missing"
+    if "full_game_total" not in products:
+        missing["full_game_total"] = "full_game_total_threshold_missing"
+    if "first_five_total" not in products:
+        missing["first_five_total"] = "first_five_total_threshold_missing"
+    return missing
+
+
+def _draw_rows(simulation):
+    raw = simulation.get("draws") or simulation.get("draw_records") or simulation.get("simulated_draws")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    rows = []
+    for value in raw:
+        if isinstance(value, Mapping):
+            first = _mapping(value.get("first_five"))
+            full = _mapping(value.get("full_game"))
+            row = {
+                "first_home": _number_or_none(value.get("first_home", first.get("home"))),
+                "first_away": _number_or_none(value.get("first_away", first.get("away"))),
+                "full_home": _number_or_none(value.get("full_home", full.get("home"))),
+                "full_away": _number_or_none(value.get("full_away", full.get("away"))),
+            }
+        elif isinstance(value, (list, tuple)) and len(value) >= 4:
+            row = {key: _number_or_none(item) for key, item in zip(("first_home", "first_away", "full_home", "full_away"), value[:4])}
+        else:
+            continue
+        if all(item is not None for item in row.values()):
+            rows.append({key: int(item) for key, item in row.items()})
+    return rows
+
+
+def _stddev_from_percentiles(summary):
+    p10 = _number_or_none(summary.get("p10"))
+    p90 = _number_or_none(summary.get("p90"))
+    if p10 is not None and p90 is not None:
+        return max(0.001, (p90 - p10) / 2.563)
+    return max(0.001, _float(summary.get("stddev")))
+
+
+def _normal_tail(mean, stddev, threshold):
+    return 1.0 - _normal_cdf(threshold, mean, stddev)
+
+
+def _normal_cdf(value, mean, stddev):
+    if stddev <= 0:
+        return 1.0 if mean <= value else 0.0
+    return 0.5 * (1.0 + math.erf((value - mean) / (stddev * math.sqrt(2.0))))
+
+
+def _mapping(value):
+    return value if isinstance(value, Mapping) else {}
+
+
+def _text(value):
+    return str(value).strip() if value is not None and str(value).strip() else ""
+
+
+def _number_or_none(value):
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _float(value):
+    result = _number_or_none(value)
+    return result if result is not None else 0.0
+
+
+def _round(value):
+    return round(float(value), 6)
+
+
+def _jsonable(value):
+    if isinstance(value, Mapping):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    return value
+
+
+def _canonical_bytes(value):
+    return (json.dumps(_jsonable(value), ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+__all__ = [
+    "MarketThresholdError",
+    "ProjectionResult",
+    "ThresholdSnapshot",
+    "build_threshold_snapshot",
+    "canonical_json_hash",
+    "evaluate_market",
+    "load_threshold_snapshot",
+    "normalize_thresholds",
+    "project",
+    "run_projection",
+    "translate_thresholds",
+    "unavailable_market",
+    "write_threshold_snapshot",
+]

@@ -1,0 +1,16 @@
+{
+  "result": {
+    "games": [
+      {
+        "gameId": "fixture-game-20260709-lg-hh",
+        "gameDateTime": "2026-07-09T18:30:00+09:00",
+        "gameStatusCode": "END",
+        "stadium": "Fixture Field",
+        "awayTeamCode": "LG",
+        "awayTeamName": "LG Twins",
+        "homeTeamCode": "HH",
+        "homeTeamName": "Hanwha Eagles"
+      }
+    ]
+  }
+}

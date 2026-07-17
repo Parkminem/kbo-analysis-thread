@@ -1,0 +1,404 @@
+"""Immutable V1 shadow captures and prospective enrollment contracts."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+from typing import Any
+
+
+KST = timezone(timedelta(hours=9))
+SHADOW_START_SCHEMA_VERSION = "shadow-start.v1"
+V1_CAPTURE_SCHEMA_VERSION = "v1-shadow-artifact.v1"
+ENROLLMENT_SCHEMA_VERSION = "shadow-enrollment.v1"
+_COMMIT = re.compile(r"^[0-9a-f]{40}$")
+_HASH = re.compile(r"^sha256:[0-9a-f]{64}$")
+_NUMERIC_FIELDS = ("win_probability", "starter_ip", "run_interval", "score")
+_EPOCH_PINS = (
+    "implementation_commit",
+    "config_hash",
+    "feature_schema_hash",
+    "fitted_artifact_revision",
+    "parameter_hash",
+)
+
+
+class ShadowValidationError(ValueError):
+    """A shadow artifact or enrollment violates an immutable contract."""
+
+
+def _canonical_bytes(value: Any) -> bytes:
+    return (
+        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        + "\n"
+    ).encode("utf-8")
+
+
+def canonical_json_hash(value: Any) -> str:
+    """Return the repository's content-addressed JSON hash."""
+
+    return "sha256:" + hashlib.sha256(_canonical_bytes(value)).hexdigest()
+
+
+def _mapping(value: Any, label: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ShadowValidationError(f"{label} must be an object")
+    return value
+
+
+def _text(value: Any, label: str) -> str:
+    if type(value) is not str or not value:
+        raise ShadowValidationError(f"{label} must be a non-empty string")
+    return value
+
+
+def _hash(value: Any, label: str) -> str:
+    if type(value) is not str or not _HASH.fullmatch(value):
+        raise ShadowValidationError(f"{label} must be a SHA-256 value")
+    return value
+
+
+def _commit(value: Any, label: str) -> str:
+    if type(value) is not str or not _COMMIT.fullmatch(value):
+        raise ShadowValidationError(f"{label} must be a full Git commit")
+    return value
+
+
+def _kst(value: Any, label: str) -> datetime:
+    if type(value) is not str:
+        raise ShadowValidationError(f"{label} must be a KST timestamp")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise ShadowValidationError(f"{label} must be a KST timestamp") from error
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(hours=9):
+        raise ShadowValidationError(f"{label} must be a KST timestamp")
+    return parsed
+
+
+def _load_json(value: str | Path | Mapping[str, Any], label: str) -> dict[str, Any]:
+    if isinstance(value, Mapping):
+        return json.loads(json.dumps(value, ensure_ascii=False))
+    try:
+        loaded = json.loads(Path(value).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ShadowValidationError(f"cannot read {label}: {value}") from error
+    if not isinstance(loaded, dict):
+        raise ShadowValidationError(f"{label} must contain an object")
+    return loaded
+
+
+def _artifact_store(artifact: Mapping[str, Any], label: str) -> Mapping[str, Any]:
+    value = artifact.get("artifact_store")
+    if value is None:
+        value = {
+            "revision": artifact.get("artifact_store_revision"),
+            "stored_at": artifact.get("stored_at"),
+        }
+    store = _mapping(value, f"{label}.artifact_store")
+    _hash(store.get("revision"), f"{label}.artifact_store.revision")
+    _kst(store.get("stored_at"), f"{label}.artifact_store.stored_at")
+    return store
+
+
+def _artifact_hash(artifact: Mapping[str, Any], label: str) -> str:
+    stored = artifact.get("artifact_hash")
+    if stored is None:
+        raise ShadowValidationError(f"{label}.artifact_hash is required")
+    _hash(stored, f"{label}.artifact_hash")
+    unsigned = dict(artifact)
+    unsigned.pop("artifact_hash", None)
+    expected = canonical_json_hash(unsigned)
+    if stored != expected:
+        raise ShadowValidationError(f"{label}.artifact_hash does not match its bytes")
+    return stored
+
+
+def validate_shadow_start(value: str | Path | Mapping[str, Any]) -> dict[str, Any]:
+    payload = _load_json(value, "shadow start")
+    required = {
+        "schema_version",
+        "shadow_start",
+        "created_at",
+        "implementation_commit",
+        "config_hash",
+        "feature_schema_hash",
+        "fitted_artifact_revision",
+        "parameter_hash",
+        "v1_freeze_hash",
+        "artifact_store_revision",
+    }
+    if set(payload) != required:
+        missing = sorted(required - set(payload))
+        extra = sorted(set(payload) - required)
+        raise ShadowValidationError(
+            f"shadow start fields mismatch; missing={missing}, extra={extra}"
+        )
+    if payload["schema_version"] != SHADOW_START_SCHEMA_VERSION:
+        raise ShadowValidationError("shadow start schema version is unsupported")
+    shadow_start = _kst(payload["shadow_start"], "shadow_start")
+    created_at = _kst(payload["created_at"], "created_at")
+    if created_at > shadow_start:
+        raise ShadowValidationError("created_at cannot be after shadow_start")
+    _commit(payload["implementation_commit"], "implementation_commit")
+    for key in required - {"schema_version", "shadow_start", "created_at", "implementation_commit"}:
+        _hash(payload[key], key)
+    return payload
+
+
+def load_shadow_start(path: str | Path) -> dict[str, Any]:
+    return validate_shadow_start(path)
+
+
+def write_shadow_start(path: str | Path, value: Mapping[str, Any]) -> Path:
+    payload = validate_shadow_start(value)
+    target = Path(path)
+    encoded = _canonical_bytes(payload)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        if target.read_bytes() != encoded:
+            raise FileExistsError(f"shadow start already contains different content: {target}")
+        return target
+    target.write_bytes(encoded)
+    return target
+
+
+def _validate_time_window(
+    artifact: Mapping[str, Any],
+    shadow_start: Mapping[str, Any],
+    *,
+    label: str,
+) -> tuple[datetime, datetime, Mapping[str, Any]]:
+    first_pitch = _kst(artifact.get("scheduled_first_pitch"), f"{label}.scheduled_first_pitch")
+    generated_at = _kst(artifact.get("generated_at"), f"{label}.generated_at")
+    store = _artifact_store(artifact, label)
+    stored_at = _kst(store["stored_at"], f"{label}.artifact_store.stored_at")
+    start = _kst(shadow_start["shadow_start"], "shadow_start")
+    if generated_at >= first_pitch or stored_at >= first_pitch:
+        raise ShadowValidationError(f"{label} was generated at or after first pitch")
+    if stored_at < start:
+        raise ShadowValidationError(f"{label} predates shadow start")
+    if generated_at < start:
+        raise ShadowValidationError(f"{label} is retrospective relative to shadow start")
+    if generated_at > stored_at:
+        raise ShadowValidationError(f"{label}.generated_at is after immutable store time")
+    return first_pitch, stored_at, store
+
+
+def _validate_v1_source_claims(payload: Mapping[str, Any]) -> None:
+    categorical = _mapping(payload.get("categorical"), "categorical")
+    if "run_line" in categorical:
+        line = _mapping(categorical["run_line"], "categorical.run_line").get("line")
+        if type(line) not in (int, float) or float(line) not in {-1.5, 1.5}:
+            raise ShadowValidationError("V1 run line must be exactly +/-1.5")
+    narrative = _mapping(payload.get("narrative"), "narrative")
+    _text(narrative.get("text"), "narrative.text")
+    claims = narrative.get("source_claims")
+    if not isinstance(claims, list) or not all(type(item) is str for item in claims):
+        raise ShadowValidationError("narrative.source_claims must be a string list")
+    _hash(narrative.get("source_hash"), "narrative.source_hash")
+
+
+def capture_v1_artifact(
+    value: str | Path | Mapping[str, Any],
+    shadow_start: str | Path | Mapping[str, Any],
+) -> dict[str, Any]:
+    """Capture only the categorical and narrative fields emitted by V1."""
+
+    source = _load_json(value, "V1 input")
+    epoch = validate_shadow_start(shadow_start)
+    if source.get("schema_version") != "v1-shadow-input.v1":
+        raise ShadowValidationError("V1 input schema version is unsupported")
+    game_id = _text(source.get("game_id"), "game_id")
+    first_pitch, stored_at, store = _validate_time_window(source, epoch, label="V1 input")
+    generated_at = _kst(source["generated_at"], "V1 input.generated_at")
+    if generated_at < _kst(epoch["shadow_start"], "shadow_start"):
+        raise ShadowValidationError("V1 input is retrospective relative to shadow start")
+    if _hash(source.get("v1_freeze_hash"), "v1_freeze_hash") != epoch["v1_freeze_hash"]:
+        raise ShadowValidationError("v1_freeze_hash does not match shadow epoch")
+    _hash(source.get("threshold_snapshot_hash"), "threshold_snapshot_hash")
+    _validate_v1_source_claims(source)
+
+    numeric_source = source.get("numeric", {})
+    if not isinstance(numeric_source, Mapping):
+        raise ShadowValidationError("numeric must be an object")
+    artifact = {
+        "schema_version": V1_CAPTURE_SCHEMA_VERSION,
+        "game_id": game_id,
+        "scheduled_first_pitch": first_pitch.isoformat(),
+        "generated_at": generated_at.isoformat(),
+        "artifact_store": {
+            "revision": store["revision"],
+            "stored_at": stored_at.isoformat(),
+        },
+        "v1_freeze_hash": source["v1_freeze_hash"],
+        "threshold_snapshot_hash": source["threshold_snapshot_hash"],
+        "categorical": json.loads(json.dumps(source["categorical"], ensure_ascii=False)),
+        "numeric": {key: numeric_source.get(key) for key in _NUMERIC_FIELDS},
+        "narrative": json.loads(json.dumps(source["narrative"], ensure_ascii=False)),
+    }
+    artifact["artifact_hash"] = canonical_json_hash(artifact)
+    return artifact
+
+
+def write_v1_capture(path: str | Path, artifact: Mapping[str, Any]) -> Path:
+    payload = dict(artifact)
+    if payload.get("schema_version") == "v1-shadow-input.v1":
+        raise ShadowValidationError("write_v1_capture expects a captured V1 artifact")
+    if payload.get("schema_version") != V1_CAPTURE_SCHEMA_VERSION:
+        raise ShadowValidationError("V1 capture schema version is unsupported")
+    _text(payload.get("game_id"), "V1 artifact.game_id")
+    _validate_time_window(payload, {
+        "shadow_start": payload["generated_at"],
+    }, label="V1 artifact")
+    _artifact_hash(payload, "V1 artifact")
+    _hash(payload.get("v1_freeze_hash"), "V1 artifact.v1_freeze_hash")
+    _hash(payload.get("threshold_snapshot_hash"), "V1 artifact.threshold_snapshot_hash")
+    _validate_v1_source_claims(payload)
+    encoded = _canonical_bytes(payload)
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        if target.read_bytes() != encoded:
+            raise FileExistsError(f"V1 capture already contains different content: {target}")
+        return target
+    target.write_bytes(encoded)
+    return target
+
+
+def validate_v2_epoch(
+    v1: Mapping[str, Any],
+    v2: Mapping[str, Any],
+    shadow_start: str | Path | Mapping[str, Any],
+) -> None:
+    epoch = validate_shadow_start(shadow_start)
+    if v1.get("schema_version") != V1_CAPTURE_SCHEMA_VERSION:
+        raise ShadowValidationError("V1 artifact schema version is unsupported")
+    _artifact_hash(v1, "V1 artifact")
+    first_pitch, v1_stored_at, v1_store = _validate_time_window(v1, epoch, label="V1 artifact")
+    if v1.get("v1_freeze_hash") != epoch["v1_freeze_hash"]:
+        raise ShadowValidationError("V1 artifact v1_freeze_hash does not match shadow epoch")
+    _hash(v1.get("threshold_snapshot_hash"), "V1 artifact.threshold_snapshot_hash")
+    v2_game_id = _text(v2.get("game_id"), "V2 artifact.game_id")
+    if v2_game_id != v1["game_id"]:
+        raise ShadowValidationError("game ID mismatch between V1 and V2 artifacts")
+    v2_first_pitch, v2_stored_at, v2_store = _validate_time_window(v2, epoch, label="V2 artifact")
+    if v2_first_pitch != first_pitch:
+        raise ShadowValidationError("scheduled first pitch mismatch")
+    if v1_store["revision"] != epoch["artifact_store_revision"]:
+        raise ShadowValidationError("V1 artifact-store revision does not match shadow epoch")
+    if v2_store["revision"] != epoch["artifact_store_revision"]:
+        raise ShadowValidationError("V2 artifact-store revision does not match shadow epoch")
+    if v2.get("threshold_snapshot_hash") != v1.get("threshold_snapshot_hash"):
+        raise ShadowValidationError("threshold snapshot hash mismatch")
+    _hash(v2.get("threshold_snapshot_hash"), "V2 artifact.threshold_snapshot_hash")
+    _artifact_hash(v2, "V2 artifact")
+    if v2.get("status") not in {"final", "final-lineup"} or v2.get("final_lineup") is not True:
+        raise ShadowValidationError("V2 artifact is not a final-lineup capture")
+    for key in _EPOCH_PINS:
+        if v2.get(key) != epoch[key]:
+            raise ShadowValidationError(f"V2 artifact {key} does not match shadow epoch")
+    if v1_stored_at > first_pitch or v2_stored_at > first_pitch:
+        raise ShadowValidationError("artifact store time is after first pitch")
+
+
+def _read_ledger(path: str | Path) -> list[dict[str, Any]]:
+    target = Path(path)
+    if not target.exists():
+        return []
+    rows: list[dict[str, Any]] = []
+    try:
+        lines = target.read_text(encoding="utf-8").splitlines()
+    except OSError as error:
+        raise ShadowValidationError(f"cannot read enrollment ledger: {target}") from error
+    for line_number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise ShadowValidationError(f"invalid enrollment ledger line {line_number}") from error
+        if not isinstance(row, dict) or row.get("schema_version") != ENROLLMENT_SCHEMA_VERSION:
+            raise ShadowValidationError(f"invalid enrollment ledger row {line_number}")
+        rows.append(row)
+    return rows
+
+
+def load_enrollment_ledger(path: str | Path) -> tuple[dict[str, Any], ...]:
+    return tuple(_read_ledger(path))
+
+
+def enroll_shadow_game(
+    v1: Mapping[str, Any],
+    v2: Mapping[str, Any],
+    shadow_start: str | Path | Mapping[str, Any],
+    ledger: str | Path,
+) -> dict[str, Any]:
+    """Validate and append one game to the prospective enrollment ledger."""
+
+    epoch = validate_shadow_start(shadow_start)
+    validate_v2_epoch(v1, v2, epoch)
+    rows = _read_ledger(ledger)
+    game_id = v1["game_id"]
+    if any(row.get("game_id") == game_id for row in rows):
+        raise ShadowValidationError(f"append-only enrollment cannot replace game ID: {game_id}")
+    v1_store = _artifact_store(v1, "V1 artifact")
+    v2_store = _artifact_store(v2, "V2 artifact")
+    first_pitch = _kst(v1["scheduled_first_pitch"], "scheduled_first_pitch")
+    enrollment_stored_at = max(
+        _kst(v1_store["stored_at"], "V1 artifact store time"),
+        _kst(v2_store["stored_at"], "V2 artifact store time"),
+    )
+    record = {
+        "schema_version": ENROLLMENT_SCHEMA_VERSION,
+        "game_id": game_id,
+        "shadow_start": epoch["shadow_start"],
+        "scheduled_first_pitch": first_pitch.isoformat(),
+        "threshold_snapshot_hash": v1["threshold_snapshot_hash"],
+        "v1_artifact_hash": v1["artifact_hash"],
+        "v2_artifact_hash": v2["artifact_hash"],
+        "v1_store_revision": v1_store["revision"],
+        "v2_store_revision": v2_store["revision"],
+        "v1_stored_at": v1_store["stored_at"],
+        "v2_stored_at": v2_store["stored_at"],
+        "stored_at": enrollment_stored_at.isoformat(),
+        "epoch_pins": {key: epoch[key] for key in _EPOCH_PINS},
+    }
+    target = Path(ledger)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a", encoding="utf-8") as handle:
+        handle.write(_canonical_bytes(record).decode("utf-8"))
+        handle.flush()
+    return record
+
+
+def shadow_start_time(value: str | Path | Mapping[str, Any]) -> datetime:
+    return _kst(validate_shadow_start(value)["shadow_start"], "shadow_start")
+
+
+def is_after_shadow_start(first_pitch: datetime, shadow_start: str | Path | Mapping[str, Any]) -> bool:
+    if first_pitch.tzinfo is None or first_pitch.utcoffset() != timedelta(hours=9):
+        raise ShadowValidationError("first pitch must be a KST timestamp")
+    return first_pitch >= shadow_start_time(shadow_start)
+
+
+__all__ = [
+    "ENROLLMENT_SCHEMA_VERSION",
+    "KST",
+    "ShadowValidationError",
+    "capture_v1_artifact",
+    "canonical_json_hash",
+    "enroll_shadow_game",
+    "is_after_shadow_start",
+    "load_enrollment_ledger",
+    "load_shadow_start",
+    "shadow_start_time",
+    "validate_shadow_start",
+    "validate_v2_epoch",
+    "write_shadow_start",
+    "write_v1_capture",
+]

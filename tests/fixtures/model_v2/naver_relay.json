@@ -1,0 +1,14 @@
+{
+  "result": {
+    "events": [
+      {
+        "eventId": "fixture-event-state-01",
+        "inning": 7,
+        "half": "BOTTOM",
+        "outs": 1,
+        "bases": {"first": true, "second": false, "third": true},
+        "description": "Synthetic scoring play"
+      }
+    ]
+  }
+}

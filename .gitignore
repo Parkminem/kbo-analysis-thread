@@ -6,3 +6,6 @@ __pycache__/
 .ruff_cache/
 .ipynb_checkpoints/
 *.pyc
+/cache/model-v2-sources/
+/data/training/
+/data/shadow/inbox/
