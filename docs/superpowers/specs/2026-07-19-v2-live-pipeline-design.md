@@ -1,348 +1,337 @@
-# KBO V2 Live Projection Pipeline Design
+# KBO V2 라이브 예측 파이프라인 설계
 
-Date: 2026-07-19
-Status: approved
-Owner: analytical_app
+작성일: 2026-07-19
+상태: 승인됨
+소유자: analytical_app
 
-## 1. Purpose
+## 1. 목적
 
-The V2 repository already contains starter, offense, bullpen, context, simulation,
-market translation, V1 capture, shadow enrollment, evaluation, and promotion
-components. It does not yet contain the live bridge that turns a frozen final KBO
-slate into the structured `baseball_input` consumed by those components.
+현재 V2 저장소에는 선발, 타선, 불펜, 경기 환경, 시뮬레이션, 시장 기준점
+변환, V1 캡처, SHADOW 등록, 평가, 승격 모듈이 이미 구현되어 있다. 하지만
+확정된 KBO 전 경기 스냅샷을 이 모듈들이 사용하는 구조화된 `baseball_input`으로
+변환하는 라이브 연결부는 아직 없다.
 
-This design completes that bridge. A confirmed-lineup workflow must be able to
-compile locally cached baseball evidence, produce deterministic V2 probabilities
-and score distributions for every eligible game, compare those outputs with V1,
-and store prospective shadow evidence without giving V2 production authority
-before promotion.
+이 설계의 목적은 그 연결부를 완성하는 것이다. 확정 라인업 분석 과정에서 로컬에
+캐시한 야구 데이터를 컴파일하고, 분석 가능한 모든 경기에 대해 재현 가능한 V2
+확률과 점수 분포를 산출하고, V1과 비교하고, 경기 전 SHADOW 증거를 저장할 수
+있어야 한다. 단, V2가 승격되기 전에는 운영 판단 권한을 갖지 않는다.
 
-## 2. Authority Boundary
+## 2. 판단 권한
 
-Until the existing promotion gates pass:
+기존 승격 기준을 통과하기 전까지 다음 원칙을 지킨다.
 
-- V1 owns the final integrated priority order.
-- V2 publishes shadow probabilities, expected scores, distributions, and
-  product-level judgments.
-- V1 and V2 disagreements are retained as evidence, not silently reconciled.
-- V2 must not change V1 weights, vetoes, selections, or priority order.
-- A V2 probability is always labeled as the probability of the displayed
-  selection, not as an unlabeled home-team probability.
+- 최종 통합 우선순위는 V1이 결정한다.
+- V2는 SHADOW 확률, 예상점수, 점수 분포, 상품별 판단을 제공한다.
+- V1과 V2가 다르면 억지로 일치시키지 않고 검증 자료로 보존한다.
+- V2는 V1의 가중치, 거부 조건, 선택, 우선순위를 변경할 수 없다.
+- V2 확률은 홈팀 승률처럼 모호하게 표시하지 않고, 화면에 표시한 선택지의
+  적중확률임을 항상 명시한다.
 
-The initial `side priority calibration` status remains pending. V2 side outputs
-are diagnostic until a future prospective promotion decision explicitly changes
-that status.
+초기 `side priority calibration` 상태는 계속 `pending`으로 둔다. V2의 승패
+관련 결과는 향후 전향적 승격 결정이 이 상태를 명시적으로 바꾸기 전까지 진단용이다.
 
-## 3. Scope
+## 3. 범위
 
-### 3.1 Included
+### 3.1 포함 사항
 
-- A canonical live source-manifest and compiled-slate contract.
-- Local adapters for final snapshot, official player/team evidence, Visual
-  Baseball response evidence, bullpen usage, batting cycles, and optional game
-  context.
-- Deterministic compilation of starter, offense, bullpen, and context inputs.
-- Actual use of the fitted artifact's frozen priors, schema, and shrinkage
-  parameters during live feature compilation.
-- One slate command that compiles, projects, translates exact market thresholds,
-  compares V1 and V2, and stores outputs.
-- Prospective and replay execution modes.
-- Structured JSON and Korean Markdown reports.
-- Automatic shadow enrollment only when all immutable causal requirements pass.
-- Unit, integration, and end-to-end tests, including a 2026-07-19 replay.
+- 표준 라이브 소스 매니페스트와 컴파일된 전 경기 스냅샷 계약
+- 확정 스냅샷, 공식 선수·팀 데이터, Visual Baseball 대응 데이터, 불펜 사용량,
+  타격 사이클, 선택적 경기 환경 데이터를 읽는 로컬 어댑터
+- 선발, 타선, 불펜, 경기 환경 입력의 재현 가능한 컴파일
+- 실시간 특성 컴파일 과정에서 fitted artifact의 고정 사전분포, 스키마,
+  축소 계수를 실제로 사용하는 처리
+- 컴파일, 예측, 정확한 시장 기준점 변환, V1·V2 비교, 결과 저장을 수행하는
+  전 경기 단일 명령
+- `prospective`와 `replay` 실행 모드
+- 구조화된 JSON과 한글 Markdown 보고서
+- 모든 인과성·불변성 요건을 통과했을 때만 수행하는 SHADOW 자동 등록
+- 2026-07-19 경기 재현을 포함한 단위, 통합, E2E 테스트
 
-### 3.2 Not Included
+### 3.2 제외 사항
 
-- Automatic wagering, bankroll, stake, or expected-value logic.
-- Using odds, prices, payout, popularity, or line movement as model features.
-- Giving V2 final priority authority before promotion.
-- Parsing narrative V1 Markdown into official structured V1 predictions.
-- Backdating or reconstructing prospective artifacts after first pitch.
-- Installing new dependencies without user approval.
+- 자동 베팅, 자금 관리, 베팅 금액, 기대수익 계산
+- 배당, 환급률, 인기, 배당 변동을 모델 특성으로 사용하는 행위
+- 승격 전 V2에 최종 우선순위 판단 권한을 주는 행위
+- 문장형 V1 Markdown을 공식 구조화 V1 예측으로 자동 해석하는 기능
+- 경기 시작 후 전향적 자료를 소급 생성하거나 재구성하는 행위
+- 사용자 승인 없이 새로운 라이브러리를 설치하는 행위
 
-## 4. Current Gap
+## 4. 현재 빠진 부분
 
-The current `project` command accepts a precomputed `baseball_input`. The test
-fixture supplies numeric starter, offense, bullpen, and context projections, but
-the live final snapshot contains lineups, starter pitch mix, team batting cycles,
-summary bullpen status, and market lines instead. It lacks the deterministic
-compiler between those two forms.
+현재 `project` 명령은 미리 계산된 `baseball_input`을 받는다. 테스트 fixture에는
+선발, 타선, 불펜, 경기 환경에 관한 수치형 예측 입력이 들어 있지만, 실제 확정
+스냅샷에는 라인업, 선발 구종 구성, 팀 타격 사이클, 불펜 요약 상태, 시장 기준점만
+들어 있다. 이 두 형식 사이를 재현 가능하게 연결하는 컴파일러가 없다.
 
-The current projection path validates the fitted feature-schema hash but otherwise
-does not use `v2-initial.json` to build live priors. The live compiler must use the
-artifact's selected prior strengths, training-only label means, schema hash, and
-parameter hash. A projection whose compiler did not consume those values is not a
-valid fitted V2 projection.
+현재 예측 경로는 fitted feature schema hash를 검사하지만, 그 외에는
+`v2-initial.json`을 라이브 사전분포 생성에 사용하지 않는다. 새 라이브 컴파일러는
+artifact에 저장된 prior strength, 훈련 구간 label mean, schema hash,
+parameter hash를 사용해야 한다. 이 값을 사용하지 않은 예측은 유효한 fitted V2
+예측으로 인정하지 않는다.
 
-## 5. Architecture
+## 5. 구조
 
 ### 5.1 `live_sources.py`
 
-This module loads an explicit source manifest and normalizes locally frozen source
-files. It never reads browser state, credentials, cookies, or an unlisted cache
-file. Every source record carries:
+명시적으로 전달된 소스 매니페스트를 읽고 로컬에 동결된 소스 파일을 표준화한다.
+브라우저 상태, 인증정보, 쿠키, 매니페스트에 없는 캐시 파일은 읽지 않는다. 모든
+소스 레코드는 다음 항목을 가진다.
 
-- source kind and local path;
-- captured-at KST timestamp;
-- content SHA-256;
-- public source identifier or URL when available;
-- game, team, and player identity fields;
-- availability and validation status.
+- 소스 종류와 로컬 경로
+- KST 기준 수집 시각
+- 콘텐츠 SHA-256
+- 가능한 경우 공개 소스 식별자 또는 URL
+- 경기, 팀, 선수 식별 정보
+- 사용 가능 여부와 검증 상태
 
-The loader rejects a supplied hash mismatch and records an explicit unavailable
-reason for an optional missing source.
+전달된 hash와 실제 파일 hash가 다르면 거부한다. 선택 소스가 없으면 명시적인
+미확보 사유를 기록한다.
 
 ### 5.2 `live_input.py`
 
-This module converts normalized evidence into one canonical `live-pregame.v1`
-game and its allow-listed `baseball_input`.
+표준화된 증거를 경기별 표준 `live-pregame.v1`과 허용 목록 기반
+`baseball_input`으로 변환한다.
 
-It owns:
+이 모듈의 책임은 다음과 같다.
 
-- game, team, starter, and lineup identity locking;
-- final-lineup and pre-first-pitch validation;
-- fitted-prior and shrinkage application;
-- starter projection input construction;
-- per-batter traffic, damage, conversion, and matchup-response construction;
-- bullpen tier and workload input construction;
-- neutral context handling with uncertainty;
-- field-level data-quality flags and confidence caps;
-- baseball-only input hashing.
+- 경기, 팀, 선발, 라인업 신원 고정
+- 확정 라인업과 경기 시작 전 시각 검증
+- fitted 사전분포와 표본 축소 적용
+- 선발 예측 입력 생성
+- 타자별 출루 생산력, 장타력, 득점 변환력, 상대 구종·구속 대응 입력 생성
+- 불펜 티어와 사용량 입력 생성
+- 경기 환경 미확보 시 중립 처리와 불확실성 반영
+- 필드별 데이터 품질 표시와 신뢰도 상한 적용
+- 야구 입력만으로 구성된 hash 생성
 
-It does not own market translation, V1 selection, or promotion decisions.
+시장 기준점 변환, V1 선택, 승격 판단은 이 모듈의 책임이 아니다.
 
 ### 5.3 `live_pipeline.py`
 
-This module orchestrates an entire slate:
+전 경기 실행을 다음 순서로 조율한다.
 
-1. Load and hash the source manifest.
-2. Compile every eligible final game.
-3. Run one deterministic joint first-five/full-game simulation per game.
-4. Translate only the supplied exact market thresholds.
-5. Compare V1 and V2 outputs without changing V1 decisions.
-6. Write immutable game and slate artifacts.
-7. Attempt shadow enrollment only in prospective mode.
+1. 소스 매니페스트를 읽고 hash를 검증한다.
+2. 분석 가능한 확정 경기를 각각 컴파일한다.
+3. 경기별로 5이닝과 풀게임이 연결된 재현 가능한 시뮬레이션을 한 번 실행한다.
+4. 제공된 정확한 시장 기준점만 시뮬레이션 결과에 적용한다.
+5. V1 판단을 바꾸지 않은 상태로 V1과 V2를 비교한다.
+6. 변경 불가능한 경기별·전 경기 산출물을 저장한다.
+7. `prospective` 모드에서만 SHADOW 등록을 시도한다.
 
-A failure in one game does not erase valid projections for other games. The slate
-summary reports `projected`, `blocked`, and `market_partial` counts separately.
+한 경기의 오류 때문에 정상인 다른 경기의 결과를 버리지 않는다. 전 경기 요약에는
+`projected`, `blocked`, `market_partial` 건수를 각각 표시한다.
 
 ### 5.4 `comparison.py`
 
-The comparison layer accepts structured `v1-shadow-input.v1` records and V2
-projection artifacts. It produces:
+구조화된 `v1-shadow-input.v1` 레코드와 V2 예측 artifact를 비교한다. 다음 결과를
+산출한다.
 
-- V1 final priority and V2 diagnostic judgment;
-- displayed-selection probability for each V2 product;
-- expected first-five and full-game scores;
-- agreement or disagreement by side, handicap, first five, and total;
-- unavailable and confidence-cap reasons;
-- authority labels showing V1 as production and V2 as shadow.
+- V1 최종 우선순위와 V2 진단용 판단
+- V2가 표시한 선택지별 적중확률
+- 5이닝과 풀게임 예상점수
+- 승패, 핸디캡, 5이닝, 언더오버의 일치·불일치
+- 상품 미확보와 신뢰도 제한 사유
+- V1은 운영 모델, V2는 SHADOW 모델이라는 권한 표시
 
-It never infers an official V1 prediction from prose.
+문장형 리뷰에서 공식 V1 예측을 추론하지 않는다.
 
 ### 5.5 CLI
 
-The root CLI gains a `project-slate` command. Its stable inputs are:
+최상위 CLI에 `project-slate` 명령을 추가한다. 안정적으로 지원할 입력은 다음과 같다.
 
 ```text
 --manifest <live-source-manifest.json>
 --fitted <v2-initial.json>
 --config <model_v2.yaml>
---v1-root <structured-v1-directory>       optional
---shadow-start <shadow-start.json>        optional
+--v1-root <structured-v1-directory>       선택
+--shadow-start <shadow-start.json>        선택
 --mode prospective|replay
 --output-root <data/predictions>
 --report-root <reports/model_v2>
 ```
 
-The command writes machine-readable status and uses the repository's existing
-exit-code classes. The existing one-game `project` command remains supported.
+명령은 기계 판독 가능한 상태를 출력하고 저장소의 기존 종료 코드 분류를 사용한다.
+기존 단일 경기 `project` 명령은 그대로 지원한다.
 
-## 6. Input Contract
+## 6. 입력 계약
 
-The source manifest contains slate metadata and references to local immutable
-evidence. It does not duplicate full payloads or include secrets.
+소스 매니페스트는 전 경기 메타데이터와 로컬 불변 증거의 참조를 포함한다. 전체
+payload를 중복 저장하거나 인증정보를 포함하지 않는다.
 
-Required slate fields:
+전 경기 필수 필드:
 
-- game date;
-- manifest creation timestamp;
-- execution phase `FINAL`;
-- scheduled first pitch per game;
-- final snapshot reference;
-- fitted artifact reference supplied at execution;
-- source references and hashes.
+- 경기 날짜
+- 매니페스트 생성 시각
+- 실행 단계 `FINAL`
+- 경기별 예정 시작 시각
+- 확정 스냅샷 참조
+- 실행 시 전달할 fitted artifact 참조
+- 소스 참조와 hash
 
-Required game evidence:
+경기별 필수 증거:
 
-- stable game and team identities;
-- stable starter identities and handedness;
-- nine ordered batters per team;
-- starter current/prior component evidence;
-- hitter current/prior component evidence;
-- bullpen reliever role and recent workload evidence.
+- 고정된 경기·팀 신원
+- 고정된 선발 신원과 투구 손
+- 팀별 9명의 확정 타순
+- 선발의 현재·이전 세부 지표
+- 타자의 현재·이전 세부 지표
+- 불펜 투수의 역할과 최근 사용량
 
-Optional evidence:
+선택 증거:
 
-- Visual Baseball pitch and velocity response rows;
-- batting-cycle windows;
-- daily park factor, weather, defense, and catcher context;
-- market thresholds.
+- Visual Baseball 구종·구속 대응 데이터
+- 타격 사이클 구간
+- 일별 구장 팩터, 날씨, 수비, 포수 환경
+- 시장 기준점
 
-Optional evidence never becomes favorable merely because it is missing.
+선택 증거가 없다는 이유로 어느 공격 쪽에도 유리한 값을 만들지 않는다.
 
-## 7. Feature Compilation
+## 7. 특성 컴파일
 
-### 7.1 Starter
+### 7.1 선발
 
-Starter compilation uses training-only fitted priors plus pregame current evidence
-for appearances, outs, batters faced, traffic, home runs, strikeouts, runs,
-rest, pitch count, role certainty, and pitch-mix quality. Opponent pitch/velocity
-response is sample-shrunk once and passed to the existing starter projection.
+훈련 구간에서 고정한 사전분포와 경기 전 확보한 현재 데이터를 함께 사용한다. 현재
+데이터에는 등판, 아웃카운트, 상대 타자 수, 출루 허용, 홈런, 삼진, 실점, 휴식,
+투구 수, 역할 확실성, 구종 구성 품질이 포함된다. 상대 타선의 구종·구속 대응은
+실제 표본 수로 한 번 축소한 뒤 기존 선발 예측 모듈에 전달한다.
 
-Pitch-mix and velocity response must not be counted again in offense after their
-single matchup-response family contribution is constructed.
+구종 구성과 구속 대응은 하나의 상대 대응 계열 입력을 만든 뒤 공격 모듈에서 다시
+별도 가점으로 중복 계산하지 않는다.
 
-### 7.2 Offense
+### 7.2 타선
 
-Each final batter row supplies OBP, walk/contact rates, SLG/ISO, XBH/HR rates,
-speed, GDP/CS/runner-out rates, and actual pitch/velocity response opportunities
-when available. The existing offense projector separates traffic from damage and
-conversion.
+확정 타자별로 출루율, 볼넷·컨택 비율, 장타율·ISO, 장타·홈런 비율, 주력,
+병살·도루실패·주루사 비율과 실제 구종·구속 대응 기회 수를 사용한다. 기존 공격
+예측기는 출루 생산과 장타력·득점 변환력을 분리한다.
 
-Batting-cycle windows modify the corresponding team prior once through a bounded,
-sample-aware recent-form term. Season, 30-day, seven-day, and three-day windows are
-not stacked as four independent bonuses. Opponent-handed split and overall form
-are compiled into one owned cycle feature to avoid double counting.
+타격 사이클은 표본을 고려해 제한된 최근 폼 항목 하나로 팀 사전값을 한 번만
+조정한다. 시즌, 30일, 7일, 3일 수치를 네 개의 독립 가점으로 누적하지 않는다.
+상대 선발 투구 손 기준 사이클과 좌우 통합 사이클도 하나의 소유된 사이클 특성으로
+합쳐 중복 계산을 막는다.
 
-### 7.3 Bullpen
+### 7.3 불펜
 
-Bullpen compilation uses reliever-level role evidence and recent appearance
-workload. A/B/C/D tier classification remains role-based, so a poor recent outing
-does not demote a core arm by itself. Availability reflects dates, consecutive
-use, pitches, rest, and role tier. Non-core workload has less team impact than
-unavailability of a high-leverage A/B arm.
+투수별 역할 증거와 최근 등판 사용량을 사용한다. A/B/C/D 티어는 역할을 기준으로
+분류하므로 최근 한 경기 부진만으로 핵심 투수의 티어를 내리지 않는다. 출전 가능성은
+등판 날짜, 연투, 투구 수, 휴식, 역할 티어를 반영한다. 비핵심 불펜의 소모는 A/B
+필승조의 출전 제한보다 팀 전체에 작은 영향을 준다.
 
-Free-form status strings may remain report metadata but are not numeric model
-inputs.
+문장형 불펜 상태는 보고서 메타데이터로 남길 수 있지만 수치형 모델 입력으로는
+사용하지 않는다.
 
-### 7.4 Context
+### 7.4 경기 환경
 
-Park, weather, defense, and catcher modifiers use the existing context projector.
-Missing context produces neutral multipliers, an uncertainty flag, and the
-configured confidence cap. It never blocks the baseball projection by itself.
+구장, 날씨, 수비, 포수 조정은 기존 경기 환경 예측기를 사용한다. 환경 데이터를
+확보하지 못하면 중립 배율, 불확실성 표시, 설정된 신뢰도 상한을 적용한다. 환경
+미확보 자체만으로 야구 예측을 차단하지 않는다.
 
-### 7.5 Markets
+### 7.5 시장 기준점
 
-Betman supplies full-game and first-five totals. OddsPortal supplies moneyline
-provenance and exact full-game `+1.5` or `-1.5` run-line thresholds. Other run-line
-sizes are rejected.
+Betman은 풀게임과 5이닝 언더오버 기준점을 제공한다. OddsPortal은 승패 배당의
+출처 기록과 풀게임의 정확한 `+1.5` 또는 `-1.5` 핸디캡 기준을 제공한다. 그 외
+핸디캡 수치는 거부한다.
 
-Market thresholds are translated after simulation. Changing odds provenance or a
-threshold must not change the baseball input hash, draw hash, or expected scores.
+시장 기준점은 시뮬레이션이 끝난 뒤 적용한다. 배당 출처나 기준점이 달라져도 야구
+입력 hash, draw hash, 예상점수는 바뀌면 안 된다.
 
-## 8. Data-Quality Policy
+## 8. 데이터 품질 정책
 
-Hard blockers for a game:
+경기별 산출을 차단하는 오류:
 
-- unresolved or conflicting game, team, starter, or player identity;
-- fewer or more than nine final lineup slots, duplicate slots, or non-final phase;
-- generated/captured source evidence at or after first pitch in prospective mode;
-- missing required starter component profile;
-- missing required hitter component profile for enough of the lineup that the
-  configured coverage floor cannot be met;
-- missing required bullpen role/workload profile;
-- fitted schema, parameter, or artifact hash mismatch.
+- 경기, 팀, 선발, 선수 신원이 해결되지 않거나 서로 충돌함
+- 확정 타순이 9명이 아니거나 타순이 중복되거나 단계가 `FINAL`이 아님
+- `prospective` 모드에서 생성·수집 시각이 경기 시작 시각과 같거나 늦음
+- 필수 선발 세부 프로필이 없음
+- 필수 타자 세부 프로필의 누락이 많아 설정된 라인업 확보율 하한을 충족하지 못함
+- 필수 불펜 역할·사용량 프로필이 없음
+- fitted schema, parameter, artifact hash가 일치하지 않음
 
-Soft degradation:
+예측은 허용하되 품질을 낮추는 항목:
 
-- individual Visual response unavailable with known missing opportunities;
-- partial but adequate hitter coverage;
-- optional batting cycle unavailable;
-- context unavailable;
-- one or more market products unavailable.
+- 일부 타자의 Visual 대응 데이터가 없고 실제 기회 수가 미확보임
+- 타자 데이터가 일부 누락됐지만 최소 확보율은 충족함
+- 선택 항목인 타격 사이클이 없음
+- 경기 환경이 없음
+- 일부 시장 상품의 기준점이 없음
 
-Soft degradation uses neutral shrinkage, raises uncertainty, and lowers confidence
-through configured caps. It does not invent samples or copy another player's
-response.
+이 경우 중립 방향으로 축소하고 불확실성을 올리며 설정된 상한으로 신뢰도를 낮춘다.
+표본 수를 임의로 만들거나 다른 선수의 대응 데이터를 복사하지 않는다.
 
-## 9. Execution Modes
+## 9. 실행 모드
 
-### 9.1 Prospective
+### 9.1 `prospective`
 
-Prospective mode requires every official artifact to be generated and stored after
-the shadow epoch starts and before first pitch. When matching V1 and V2 final
-artifacts satisfy the epoch pins, the pipeline appends a shadow-enrollment row.
+공식 artifact가 SHADOW epoch 시작 이후이면서 경기 시작 전에 생성·저장되어야 한다.
+같은 경기의 V1과 V2 확정 artifact가 epoch 고정값을 모두 충족하면 SHADOW 등록
+레코드를 append-only 방식으로 추가한다.
 
-### 9.2 Replay
+### 9.2 `replay`
 
-Replay mode reproduces a past frozen slate for diagnostics. It writes projections
-with `prospective_eligible: false` and reason `retrospective_replay`. It never
-writes to the prospective enrollment ledger, even if payload timestamps precede
-first pitch.
+과거에 동결한 전 경기 스냅샷을 진단 목적으로 재현한다. 예측 결과에는
+`prospective_eligible: false`와 `retrospective_replay` 사유를 기록한다. payload
+시각이 경기 전이더라도 전향적 등록 원장에는 절대 쓰지 않는다.
 
-The 2026-07-19 slate is the first replay fixture and cannot count toward promotion.
+2026-07-19 전 경기는 최초 replay fixture로 사용하며 승격 표본에 포함하지 않는다.
 
-## 10. Outputs
+## 10. 산출물
 
-Per game:
+경기별:
 
 - `data/predictions/YYYY-MM-DD/<game_id>.json`
 - `reports/model_v2/YYYY-MM-DD/<game_id>.md`
 
-Per slate:
+전 경기:
 
 - `data/predictions/YYYY-MM-DD/slate.json`
 - `reports/model_v2/YYYY-MM-DD-final.md`
 
-The slate report includes:
+전 경기 보고서에는 다음 내용을 포함한다.
 
-- matchup, starter handedness, and top pitch mix;
-- V2 first-five and full-game expected scores and intervals;
-- V2 displayed-selection probabilities by product;
-- V1 production judgment and V2 shadow judgment;
-- agreement/disagreement markers;
-- data-quality and unavailable-product reasons;
-- final V1-owned priority order;
-- an explicitly separate V2 diagnostic ordering.
+- 경기, 선발 투구 손, 주요 구종 구성
+- V2 5이닝·풀게임 예상점수와 예측 구간
+- V2 상품별 표시 선택지의 적중확률
+- V1 운영 판단과 V2 SHADOW 판단
+- V1·V2 일치·불일치 표시
+- 데이터 품질과 상품 미확보 사유
+- V1이 결정한 최종 우선순위
+- 명확히 분리된 V2 진단용 우선순위
 
-## 11. Testing
+## 11. 테스트
 
-Implementation follows test-driven development. Required coverage includes:
+구현은 테스트 주도 방식으로 진행한다. 필수 검증 범위는 다음과 같다.
 
-- source-manifest and hash validation;
-- identity and final-lineup validation;
-- fitted artifact consumption and mismatch rejection;
-- starter, hitter, Visual sample, batting-cycle, and bullpen compilation;
-- neutral missing-context behavior;
-- deterministic baseball input and simulation hashes;
-- market metadata and odds isolation;
-- exact `+1.5` and `-1.5` support and rejection of other sizes;
-- no opposite-team side/handicap priority conflict;
-- displayed-selection probability labeling;
-- one-game failure isolation within a slate;
-- prospective timing and immutable-store gates;
-- replay exclusion from shadow enrollment;
-- one-command end-to-end slate output;
-- 2026-07-19 replay reproducibility.
+- 소스 매니페스트와 hash 검증
+- 신원과 확정 라인업 검증
+- fitted artifact 사용 여부와 불일치 거부
+- 선발, 타자, Visual 표본, 타격 사이클, 불펜 컴파일
+- 경기 환경 미확보 시 중립 처리
+- 재현 가능한 야구 입력 hash와 시뮬레이션 hash
+- 시장 메타데이터와 배당의 모델 입력 격리
+- 정확한 `+1.5`, `-1.5` 지원과 다른 핸디캡 거부
+- 같은 경기에서 반대 팀 승패·핸디 우선순위가 함께 나오는 오류 차단
+- 표시 선택지 기준 확률 라벨 검증
+- 한 경기 오류가 전 경기 실행을 중단하지 않는지 검증
+- 경기 전 시각과 불변 저장 조건 검증
+- replay 결과의 SHADOW 등록 차단
+- 단일 명령으로 전 경기 산출물을 만드는 E2E 검증
+- 2026-07-19 경기 재현성 검증
 
-Focused tests run first. The complete repository `unittest` suite must pass before
-completion. No success claim is made from the focused tests alone.
+먼저 집중 테스트를 실행하고, 완료 전 저장소 전체 `unittest`를 실행한다. 집중 테스트만
+통과한 상태로 완료를 선언하지 않는다.
 
-## 12. Acceptance Criteria
+## 12. 완료 기준
 
-The system is complete when:
+다음 조건을 모두 충족하면 시스템 구축을 완료한 것으로 본다.
 
-1. A valid final source manifest can produce V2 outputs for every eligible game
-   with one command.
-2. The fitted artifact materially participates in live input compilation and its
-   hashes are present in every projection artifact.
-3. V1 remains the sole production-priority authority.
-4. V2 probabilities clearly name the selected outcome they measure.
-5. Missing or invalid evidence produces explicit blocking/degradation reasons.
-6. Odds and threshold changes leave baseball simulation outputs unchanged.
-7. Prospective artifacts can enroll automatically and replay artifacts cannot.
-8. The 2026-07-19 snapshot completes as replay evidence without entering the
-   promotion sample.
-9. Focused and full tests pass using the existing environment.
+1. 유효한 확정 소스 매니페스트를 단일 명령으로 실행해 분석 가능한 전 경기의 V2
+   결과를 생성할 수 있다.
+2. fitted artifact가 라이브 입력 컴파일에 실제로 사용되고 해당 hash가 모든 예측
+   artifact에 저장된다.
+3. V1이 유일한 운영 우선순위 판단 권한을 유지한다.
+4. V2 확률이 어떤 선택지의 적중확률인지 명확하게 표시된다.
+5. 데이터 누락·오류가 명시적인 차단 또는 품질 저하 사유로 출력된다.
+6. 배당과 기준점 변경이 야구 시뮬레이션 결과를 바꾸지 않는다.
+7. 전향적 artifact만 SHADOW에 등록되고 replay artifact는 등록되지 않는다.
+8. 2026-07-19 스냅샷을 승격 표본에 넣지 않고 replay 자료로 재현한다.
+9. 기존 환경에서 집중 테스트와 전체 테스트가 모두 통과한다.
 
