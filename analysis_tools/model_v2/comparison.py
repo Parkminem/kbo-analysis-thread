@@ -31,6 +31,7 @@ _FLOAT_ROUNDOFF_CUSHION = 1e-12
 _MARKET_STATUSES = {"available", "partial", "unavailable"}
 _PRODUCT_STATUSES = {"available", "unavailable"}
 _SUPPORTED_SEGMENTS = {"full_game", "first_five"}
+_UNAVAILABLE_PRODUCT_MARKET_STATUSES = {"partial", "unavailable"}
 _UNAVAILABLE_REASON_KEY = "_comparison_unavailable_reason"
 
 
@@ -86,6 +87,19 @@ def _v2_sections(v2: Mapping) -> tuple[Mapping, Mapping]:
         market_value = {}
     market = _mapping(market_value, "v2.market_evaluation")
     status = _optional_status(market, "v2.market_evaluation", _MARKET_STATUSES)
+    unavailable_products = _market_unavailable_products(market)
+    if unavailable_products:
+        if status is None:
+            raise ComparisonError(
+                "v2.market_evaluation.status is required when "
+                "unavailable_products are present"
+            )
+        if status not in _UNAVAILABLE_PRODUCT_MARKET_STATUSES:
+            raise ComparisonError(
+                "v2.market_evaluation.status must be partial or unavailable when "
+                "unavailable_products are present"
+            )
+        market["unavailable_products"] = unavailable_products
     if "products" in market:
         market_products = _mapping(
             market["products"], "v2.market_evaluation.products"
@@ -475,6 +489,11 @@ def _market_unavailable_products(market: Mapping) -> dict[Any, str]:
 
     normalized = {}
     for name, reason in unavailable.items():
+        if type(name) is not str or name not in _PRODUCT_ORDER:
+            raise ComparisonError(
+                "market_evaluation.unavailable_products key must be an exact "
+                "supported product ID"
+            )
         label = f"market_evaluation.unavailable_products.{name}"
         if type(reason) is not str or not reason.strip():
             raise ComparisonError(f"{label} must be a non-empty string")
