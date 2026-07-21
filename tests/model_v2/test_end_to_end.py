@@ -34,6 +34,7 @@ class ModelV2EndToEndTest(unittest.TestCase):
             "build-manifest", "cache-sources", "preflight-sources",
             "build-training-data", "build-reference-stats", "validate-reference-stats",
             "backfill", "validate-audit", "fit", "build-thresholds", "project",
+            "project-slate",
             "start-shadow", "capture-v1", "enroll-shadow", "attach-postgame", "grade",
             "report-audit", "evaluate", "promotion",
         }

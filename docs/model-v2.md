@@ -35,7 +35,7 @@ The command surface is exposed by `tools/model_v2.py`:
 ```text
 build-manifest cache-sources preflight-sources build-training-data
 build-reference-stats validate-reference-stats backfill validate-audit
-fit build-thresholds project start-shadow capture-v1 enroll-shadow
+fit build-thresholds project project-slate start-shadow capture-v1 enroll-shadow
 attach-postgame grade report-audit evaluate promotion
 ```
 
@@ -93,6 +93,44 @@ Build training rows only from completed regular-season games. Reference statisti
 The simulator hashes only baseball inputs. Changing moneyline, payout, movement, or other odds provenance must leave `baseball_projection` and its draw hash unchanged. Changing a total or exact `+/-1.5` threshold changes only the market translation. Removing thresholds yields an explicit unavailable market and no product pick.
 
 Betman totals are the U/O threshold source. OddsPortal supplies the moneyline provenance and the full-game `+/-1.5` threshold. Other handicap sizes, including `+/-2.5`, are rejected. These sources identify the evaluated line; they are never model features.
+
+## Final Slate Projection
+
+`project-slate` compiles every game in one frozen final-lineup manifest. Known source, input, identity, and market-threshold errors are isolated to their game; a fitted-contract mismatch stops the slate before simulation. `prospective` mode can compare a captured V1 artifact and enroll an eligible game in the pinned shadow epoch. `replay` mode never enrolls a game.
+
+```bash
+.venv/bin/python tools/model_v2.py project-slate \
+  --manifest data/pregame/2026-07-21/live-source-manifest.json \
+  --fitted data/fitted/v2-initial.json \
+  --config config/model_v2.yaml \
+  --repository-root . \
+  --v1-root data/shadow/v1 \
+  --shadow-start data/shadow/shadow-start.json \
+  --mode prospective \
+  --output-root data/predictions \
+  --report-root reports/model_v2/live
+```
+
+For a retrospective run, use `--mode replay`; `--v1-root` remains optional for a historical V1/V2 comparison and `--shadow-start` is ignored for enrollment.
+
+The command writes immutable game JSON artifacts below `<output-root>/<game-date>/`, individual Korean Markdown reports below `<report-root>/<game-date>/<game-id>.md`, and the full-slate report to `<report-root>/<game-date>/slate.md`. Re-running with identical inputs accepts identical files; conflicting existing output is not overwritten.
+
+Successful stdout is one JSON object with this contract:
+
+```json
+{
+  "schema_version": "v2-live-slate.v1",
+  "mode": "prospective",
+  "counts": {"projected": 5, "blocked": 0, "market_partial": 1},
+  "shadow": {"eligible": true, "enrolled": true, "reason": "enrolled"},
+  "report_path": "reports/model_v2/live/2026-07-21/slate.md",
+  "game_report_paths": {
+    "20260721-AWAY-HOME-01": "reports/model_v2/live/2026-07-21/20260721-AWAY-HOME-01.md"
+  }
+}
+```
+
+The report contains `구종·구속 대응`, `경기별 리뷰`, `V1·V2 비교`, `상품별 독립 분석`, `최종 V1 우선순위`, and `V2 진단 우선순위`. The primary displayed V2 probability is always `selection_probability`. Raw home, away, tie, over, under, and push probabilities appear only in the secondary probability section. V1 remains the production authority and V2 remains a separate diagnostic ranking until promotion.
 
 ## Visual Baseball and Context
 

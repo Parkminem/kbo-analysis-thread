@@ -1,0 +1,691 @@
+"""Korean Markdown reports for live V2 game and slate artifacts."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+from typing import Any
+
+
+_PRODUCT_ORDER = (
+    "full_game_side",
+    "full_game_total",
+    "full_game_handicap",
+    "first_five_side",
+    "first_five_total",
+)
+_PRODUCT_LABELS = {
+    "full_game_side": "풀게임 승패",
+    "full_game_total": "풀게임 언더오버",
+    "full_game_handicap": "풀게임 1.5 핸디캡",
+    "first_five_side": "5이닝 승패",
+    "first_five_total": "5이닝 언더오버",
+}
+_AGREEMENT_LABELS = {
+    "agree": "일치",
+    "disagree": "불일치",
+    "unavailable": "비교 불가",
+}
+_SAFE_COMPONENT = re.compile(
+    r"^(?:[A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._:-]{0,126}[A-Za-z0-9])$"
+)
+
+
+def render_live_game_report(game_artifact) -> str:
+    """Render one projected or blocked game as Korean Markdown."""
+
+    game = _mapping(game_artifact, "game artifact")
+    game_id = _text(game.get("game_id"), "확인되지 않은 경기")
+    matchup = _matchup(game)
+    comparison = _optional_mapping(game.get("comparison"))
+    lines = [f"# {matchup} 정밀분석", "", f"- 경기 ID: {_cell(game_id)}"]
+    lines.extend(_matchup_section((game,)))
+    lines.extend(_review_section((game,)))
+    lines.extend(_comparison_section((game,)))
+    lines.extend(_product_section((game,)))
+    lines.extend(_v1_priority_section((game,), game_report=True))
+    lines.extend(_v2_priority_section((game,), game_report=True))
+    if not comparison:
+        lines.extend(("", "- 비교 자료가 없어 V1·V2 선택을 표시하지 않았습니다."))
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_live_slate_report(slate_artifact) -> str:
+    """Render a Task 7 game-id keyed slate result as Korean Markdown."""
+
+    slate = _mapping(slate_artifact, "slate artifact")
+    games = _slate_games(slate)
+    mode = _text(slate.get("mode"), "unknown")
+    counts = _optional_mapping(slate.get("counts"))
+    lines = [
+        "# KBO 전 경기 정밀분석",
+        "",
+        f"- 실행 모드: {_cell(mode)}",
+        "- 처리 결과: "
+        f"예측 {counts.get('projected', 0)}경기, "
+        f"차단 {counts.get('blocked', 0)}경기, "
+        f"시장 일부 미확보 {counts.get('market_partial', 0)}경기",
+    ]
+    lines.extend(_matchup_section(games))
+    lines.extend(_review_section(games))
+    lines.extend(_comparison_section(games))
+    lines.extend(_product_section(games))
+    lines.extend(_v1_priority_section(games, game_report=False))
+    lines.extend(_v2_priority_section(games, game_report=False))
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def write_live_reports(slate_artifact, report_root) -> dict[str, Any]:
+    """Write deterministic immutable game and slate reports below one date."""
+
+    slate = _mapping(slate_artifact, "slate artifact")
+    games = _slate_game_items(slate)
+    dates = {
+        _text(game.get("game_date"), "")
+        for _key, game in games
+        if _text(game.get("game_date"), "")
+    }
+    if len(dates) > 1:
+        raise ValueError("live slate contains multiple game dates")
+    game_date = next(iter(dates), "undated")
+    _safe_component(game_date, "game date")
+    root = Path(report_root)
+    date_root = root / game_date
+    root.mkdir(parents=True, exist_ok=True)
+    root_fd = _open_directory(root, "report root")
+    date_fd = -1
+    try:
+        date_fd = _open_child_directory(root_fd, game_date)
+        _verify_directory(root, root_fd, "report root")
+        _verify_child_directory(root_fd, game_date, date_fd)
+
+        game_paths = {}
+        for game_key, game in games:
+            _safe_component(game_key, "game result key")
+            target = date_root / f"{game_key}.md"
+            _write_immutable_text_at(
+                date_fd, f"{game_key}.md", render_live_game_report(game)
+            )
+            game_paths[game_key] = str(target)
+
+        slate_path = date_root / "slate.md"
+        _write_immutable_text_at(
+            date_fd, "slate.md", render_live_slate_report(slate)
+        )
+        os.fsync(date_fd)
+        os.fsync(root_fd)
+        _verify_directory(root, root_fd, "report root")
+        _verify_child_directory(root_fd, game_date, date_fd)
+    finally:
+        if date_fd >= 0:
+            os.close(date_fd)
+        os.close(root_fd)
+    return {
+        "report_path": str(slate_path),
+        "game_report_paths": game_paths,
+    }
+
+
+def _matchup_section(games):
+    lines = [
+        "",
+        "## 구종·구속 대응",
+        "",
+        "| 경기 | 상대 선발(투구 손·주요 구종) | 전체 구종/구속 AVG | "
+        "1-6번 구종/구속 AVG | 대응 좋은 타자 | 데이터 품질 |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    if not games:
+        lines.append("| 경기 없음 | - | - | - | - | - |")
+        return lines
+    for game in games:
+        response = _optional_mapping(game.get("response_detail"))
+        lines.append(
+            "| "
+            + " | ".join(
+                _cell(value)
+                for value in (
+                    _matchup(game),
+                    _opponent_starters(game, response),
+                    _response_pair(response, "full_lineup"),
+                    _response_pair(response, "top_six"),
+                    _good_hitters(response),
+                    _quality(game),
+                )
+            )
+            + " |"
+        )
+    return lines
+
+
+def _review_section(games):
+    lines = ["", "## 경기별 리뷰", ""]
+    if not games:
+        return [*lines, "- 분석할 경기가 없습니다."]
+    for game in games:
+        game_id = _text(game.get("game_id"), "확인되지 않은 경기")
+        if game.get("status") != "projected":
+            error = _optional_mapping(game.get("error"))
+            reason = _text(error.get("message"), "입력 검증 실패")
+            lines.append(f"- **{_inline(game_id)}**: 분석 차단 - {_inline(reason)}")
+            continue
+        projection = _optional_mapping(game.get("baseball_projection"))
+        full = _optional_mapping(projection.get("full_game"))
+        away = _text(full.get("away_team"), "원정")
+        home = _text(full.get("home_team"), "홈")
+        away_mean = _nested_number(full, "away", "mean")
+        home_mean = _nested_number(full, "home", "mean")
+        score = (
+            f"{away} {_decimal(away_mean, 1)}점, "
+            f"{home} {_decimal(home_mean, 1)}점"
+        )
+        lines.append(
+            f"- **{_inline(game_id)}**: 예상 득점 {score}. "
+            f"시장 상태는 {_inline(_text(game.get('market_status'), '미확보'))}입니다."
+        )
+    return lines
+
+
+def _comparison_section(games):
+    lines = ["", "## V1·V2 비교", ""]
+    if not games:
+        return [*lines, "- 비교할 경기가 없습니다."]
+    lines.extend(("| 경기 | 운영 권한 | V2 역할 | 운영 대체 여부 |", "| --- | --- | --- | --- |"))
+    for game in games:
+        comparison = _optional_mapping(game.get("comparison"))
+        authority = _optional_mapping(comparison.get("authority"))
+        production = _text(authority.get("production"), "미확보")
+        diagnostic = _text(authority.get("diagnostic"), "V2")
+        replaces = "예" if authority.get("v2_replaces_v1") is True else "아니오"
+        lines.append(
+            f"| {_cell(_text(game.get('game_id'), '확인되지 않은 경기'))} | "
+            f"{_cell(production)} | {_cell(diagnostic)} | {replaces} |"
+        )
+    if any(
+        _optional_mapping(_optional_mapping(game.get("comparison")).get("authority")).get(
+            "production"
+        )
+        == "V1"
+        for game in games
+    ):
+        lines.append("")
+        lines.append("최종 운영 권한은 V1이며 V2는 진단용으로만 표시합니다.")
+    return lines
+
+
+def _product_section(games):
+    lines = [
+        "",
+        "## 상품별 독립 분석",
+        "",
+        "| 상품 | V1 운영 판단 | V2 표시 선택지 | V2 선택지 적중확률 | "
+        "일치 여부 | 제한 사유 |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    raw_rows = []
+    row_count = 0
+    for game in games:
+        game_id = _text(game.get("game_id"), "확인되지 않은 경기")
+        comparison = _optional_mapping(game.get("comparison"))
+        products = _optional_mapping(comparison.get("products"))
+        agreements = _optional_mapping(comparison.get("agreements"))
+        v1_by_product = {
+            _text(row.get("product"), ""): _text(row.get("selection"), "미제시")
+            for row in _mapping_rows(comparison.get("v1_final_priority"))
+        }
+        for product_id in _ordered_products(products):
+            product = _optional_mapping(products.get(product_id))
+            available = product.get("available") is True
+            selection = _text(product.get("selection"), "이용 불가" if not available else "미제시")
+            probability = _probability(product.get("selection_probability"))
+            limitations = _text_list(product.get("limitations")) or "없음"
+            agreement = _AGREEMENT_LABELS.get(
+                _text(agreements.get(product_id), "unavailable"), "비교 불가"
+            )
+            label = f"{game_id} · {_PRODUCT_LABELS.get(product_id, product_id)}"
+            lines.append(
+                "| "
+                + " | ".join(
+                    _cell(value)
+                    for value in (
+                        label,
+                        v1_by_product.get(product_id, "미제시"),
+                        selection,
+                        probability,
+                        agreement,
+                        limitations,
+                    )
+                )
+                + " |"
+            )
+            row_count += 1
+            raw = _optional_mapping(product.get("raw_probabilities"))
+            if raw:
+                raw_rows.append(
+                    f"- {_inline(game_id)} · "
+                    f"{_inline(_PRODUCT_LABELS.get(product_id, product_id))} 보조 원시 확률: "
+                    + _raw_probabilities(raw)
+                )
+    if row_count == 0:
+        lines.append("| 상품 없음 | 미제시 | 이용 불가 | - | 비교 불가 | 시장 기준선 미확보 |")
+    if raw_rows:
+        lines.extend(("", "### 보조 원시 확률", "", *raw_rows))
+    return lines
+
+
+def _v1_priority_section(games, *, game_report):
+    lines = ["", "## 최종 V1 우선순위", ""]
+    if not game_report:
+        lines.extend(("### V1 경기별 우선순위", ""))
+    lines.extend(("| 순위 | 경기 | 상품 | 선택 |", "| --- | --- | --- | --- |"))
+    count = 0
+    for game in games:
+        game_id = _text(game.get("game_id"), "확인되지 않은 경기")
+        comparison = _optional_mapping(game.get("comparison"))
+        for rank, row in enumerate(
+            _mapping_rows(comparison.get("v1_final_priority")), 1
+        ):
+            product = _text(row.get("product"), "unknown")
+            lines.append(
+                f"| {rank} | {_cell(game_id)} | "
+                f"{_cell(_PRODUCT_LABELS.get(product, product))} | "
+                f"{_cell(_text(row.get('selection'), '미제시'))} |"
+            )
+            count += 1
+    if count == 0:
+        lines.append("| - | - | - | V1 판단 미확보 |")
+    return lines
+
+
+def _v2_priority_section(games, *, game_report):
+    lines = ["", "## V2 진단 우선순위", ""]
+    if not game_report:
+        lines.extend(("### V2 확률순 진단 우선순위", ""))
+    lines.extend(
+        (
+            "| 순위 | 경기 | 상품 | 표시 선택지 | 선택지 적중확률 |",
+            "| --- | --- | --- | --- | --- |",
+        )
+    )
+    rows = []
+    for game in games:
+        game_id = _text(game.get("game_id"), "확인되지 않은 경기")
+        comparison = _optional_mapping(game.get("comparison"))
+        for ordinal, row in enumerate(
+            _mapping_rows(comparison.get("v2_diagnostic_priority"))
+        ):
+            probability = _finite(row.get("selection_probability"))
+            if probability is None:
+                continue
+            rows.append((probability, game_id, ordinal, row))
+    rows.sort(key=lambda value: (-value[0], value[1], value[2]))
+    for rank, (probability, game_id, _ordinal, row) in enumerate(rows, 1):
+        product = _text(row.get("product"), "unknown")
+        lines.append(
+            f"| {rank} | {_cell(game_id)} | "
+            f"{_cell(_PRODUCT_LABELS.get(product, product))} | "
+            f"{_cell(_text(row.get('selection'), '미제시'))} | "
+            f"{_probability(probability)} |"
+        )
+    if not rows:
+        lines.append("| - | - | - | 진단 선택지 없음 | - |")
+    return lines
+
+
+def _slate_games(slate):
+    return tuple(game for _key, game in _slate_game_items(slate))
+
+
+def _slate_game_items(slate):
+    raw_games = _mapping(slate.get("games"), "slate games")
+    games = []
+    for game_key in sorted(raw_games):
+        if not isinstance(game_key, str):
+            raise ValueError("slate game keys must be strings")
+        row = _mapping(raw_games[game_key], f"slate games.{game_key}")
+        game = _resolve_game_artifact(row)
+        if not game.get("game_id"):
+            game = {**game, "game_id": game_key}
+        games.append((game_key, game))
+    return tuple(games)
+
+
+def _resolve_game_artifact(row):
+    if row.get("schema_version") == "v2-live-game.v1":
+        return dict(row)
+    embedded = row.get("artifact")
+    if isinstance(embedded, Mapping):
+        return dict(embedded)
+    path = row.get("artifact_path")
+    if path:
+        try:
+            payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ValueError(f"cannot read game artifact: {path}") from error
+        return dict(_mapping(payload, "game artifact"))
+    return dict(row)
+
+
+def _matchup(game):
+    projection = _optional_mapping(game.get("baseball_projection"))
+    full = _optional_mapping(projection.get("full_game"))
+    away = _text(full.get("away_team"), "원정")
+    home = _text(full.get("home_team"), "홈")
+    return f"{away} @ {home}"
+
+
+def _opponent_starters(game, response):
+    projection = _optional_mapping(game.get("baseball_projection"))
+    sources = _optional_mapping(projection.get("starter_sources"))
+    values = []
+    for batting_side, opponent_side, label in (
+        ("away", "home", "원정 타선"),
+        ("home", "away", "홈 타선"),
+    ):
+        detail = _optional_mapping(
+            _optional_mapping(response.get(batting_side)).get("opponent_starter")
+        )
+        source = _optional_mapping(sources.get(opponent_side))
+        name = _text(detail.get("name"), _text(source.get("starter_id"), "미확보"))
+        throws = _text(detail.get("throws"), "투구 손 미확보")
+        pitches = _text_list(detail.get("primary_pitches")) or "주요 구종 미확보"
+        values.append(f"{label}: {name} ({throws} · {pitches})")
+    return "<br>".join(values)
+
+
+def _response_pair(response, key):
+    values = []
+    for side, label in (("away", "원정"), ("home", "홈")):
+        summary = _optional_mapping(
+            _optional_mapping(
+                _optional_mapping(response.get(side)).get("pitch_velocity")
+            ).get(key)
+        )
+        values.append(
+            f"{label} {_avg_pair(summary.get('pitch_avg'), summary.get('velocity_avg'))}"
+        )
+    return "<br>".join(values)
+
+
+def _good_hitters(response):
+    values = []
+    for side, label in (("away", "원정"), ("home", "홈")):
+        side_detail = _optional_mapping(response.get(side))
+        names = {
+            _text(row.get("player_id"), ""): _text(row.get("name"), "이름 미확보")
+            for row in _mapping_rows(side_detail.get("lineup"))
+        }
+        velocity = _optional_mapping(side_detail.get("pitch_velocity"))
+        hitters = _mapping_rows(velocity.get("good_hitters"))[:3]
+        rendered = [
+            f"{names.get(_text(row.get('player_id'), ''), _text(row.get('player_id'), '타자'))} "
+            f"({_avg_pair(row.get('pitch_avg'), row.get('velocity_avg'))})"
+            for row in hitters
+        ]
+        values.append(f"{label}: " + (", ".join(rendered) if rendered else "미확보"))
+    return "<br>".join(values)
+
+
+def _quality(game):
+    flags = _text_list(_optional_mapping(game.get("quality")).get("flags"))
+    if game.get("status") == "blocked":
+        error = _optional_mapping(game.get("error"))
+        return "차단: " + _text(error.get("message"), "입력 검증 실패")
+    return flags or "특이사항 없음"
+
+
+def _ordered_products(products):
+    present = set(products)
+    return tuple(name for name in _PRODUCT_ORDER if name in present) + tuple(
+        sorted(present.difference(_PRODUCT_ORDER))
+    )
+
+
+def _raw_probabilities(raw):
+    labels = {
+        "home": "홈",
+        "away": "원정",
+        "tie": "무승부",
+        "over": "오버",
+        "under": "언더",
+        "push": "적특",
+        "cover": "핸디 승",
+        "fail": "핸디 패",
+    }
+    ordered = ("home", "away", "tie", "over", "under", "push", "cover", "fail")
+    values = []
+    for key in (*ordered, *sorted(set(raw).difference(ordered))):
+        if key not in raw:
+            continue
+        probability = _finite(raw[key])
+        if probability is not None:
+            values.append(f"{labels.get(key, key)} {_probability(probability)}")
+    return ", ".join(values) or "미확보"
+
+
+def _mapping(value, label):
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be a mapping")
+    return value
+
+
+def _optional_mapping(value):
+    return value if isinstance(value, Mapping) else {}
+
+
+def _mapping_rows(value):
+    if not isinstance(value, Sequence) or isinstance(
+        value, (str, bytes, bytearray)
+    ):
+        return []
+    return [row for row in value if isinstance(row, Mapping)]
+
+
+def _nested_number(value, key, nested_key):
+    return _optional_mapping(value.get(key)).get(nested_key)
+
+
+def _finite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _decimal(value, digits):
+    number = _finite(value)
+    return "미확보" if number is None else f"{number:.{digits}f}"
+
+
+def _probability(value):
+    number = _finite(value)
+    return "-" if number is None else f"{number * 100:.1f}%"
+
+
+def _avg_pair(pitch, velocity):
+    return f"{_avg(pitch)}/{_avg(velocity)}"
+
+
+def _avg(value):
+    number = _finite(value)
+    if number is None:
+        return "미확보"
+    rendered = f"{number:.3f}"
+    return rendered[1:] if rendered.startswith("0.") else rendered
+
+
+def _text(value, default):
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return default
+
+
+def _text_list(value):
+    if not isinstance(value, Sequence) or isinstance(
+        value, (str, bytes, bytearray)
+    ):
+        return ""
+    return ", ".join(item.strip() for item in value if isinstance(item, str) and item.strip())
+
+
+def _cell(value):
+    return _inline(str(value)).replace("|", "\\|")
+
+
+def _inline(value):
+    return str(value).replace("\r", " ").replace("\n", " ").strip()
+
+
+def _safe_component(value, label):
+    if not isinstance(value, str) or _SAFE_COMPONENT.fullmatch(value) is None:
+        raise ValueError(f"{label} is not a safe path component")
+
+
+def _open_directory(path, label):
+    try:
+        lexical = os.lstat(path)
+        if stat.S_ISLNK(lexical.st_mode) or not stat.S_ISDIR(lexical.st_mode):
+            raise FileExistsError(f"{label} must be a real directory")
+        descriptor = os.open(
+            path,
+            os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+        )
+        opened = os.fstat(descriptor)
+        if (opened.st_dev, opened.st_ino) != (lexical.st_dev, lexical.st_ino):
+            os.close(descriptor)
+            raise OSError(f"{label} was replaced while opening")
+        return descriptor
+    except FileExistsError:
+        raise
+    except OSError as error:
+        raise OSError(f"cannot open {label}") from error
+
+
+def _open_child_directory(root_fd, name):
+    try:
+        os.mkdir(name, mode=0o755, dir_fd=root_fd)
+    except FileExistsError:
+        lexical = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        if stat.S_ISLNK(lexical.st_mode) or not stat.S_ISDIR(lexical.st_mode):
+            raise FileExistsError("report date path must be a real directory")
+    try:
+        return os.open(
+            name,
+            os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=root_fd,
+        )
+    except OSError as error:
+        raise FileExistsError("report date directory cannot be opened safely") from error
+
+
+def _verify_directory(path, descriptor, label):
+    opened = os.fstat(descriptor)
+    lexical = os.lstat(path)
+    if (
+        stat.S_ISLNK(lexical.st_mode)
+        or not stat.S_ISDIR(lexical.st_mode)
+        or (opened.st_dev, opened.st_ino) != (lexical.st_dev, lexical.st_ino)
+    ):
+        raise OSError(f"{label} was replaced")
+
+
+def _verify_child_directory(root_fd, name, descriptor):
+    opened = os.fstat(descriptor)
+    lexical = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+    if (
+        stat.S_ISLNK(lexical.st_mode)
+        or not stat.S_ISDIR(lexical.st_mode)
+        or (opened.st_dev, opened.st_ino) != (lexical.st_dev, lexical.st_ino)
+    ):
+        raise OSError("report date directory was replaced")
+
+
+def _write_immutable_text_at(directory_fd, filename, text):
+    encoded = text.encode("utf-8")
+    try:
+        descriptor = os.open(
+            filename,
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0),
+            0o644,
+            dir_fd=directory_fd,
+        )
+    except FileExistsError:
+        descriptor = -1
+        try:
+            descriptor = os.open(
+                filename,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=directory_fd,
+            )
+            opened = os.fstat(descriptor)
+            if not stat.S_ISREG(opened.st_mode):
+                raise FileExistsError(
+                    f"immutable report is not a regular file: {filename}"
+                )
+            with os.fdopen(descriptor, "rb") as stream:
+                descriptor = -1
+                existing = stream.read()
+                opened = os.fstat(stream.fileno())
+            lexical = os.stat(
+                filename, dir_fd=directory_fd, follow_symlinks=False
+            )
+            if (
+                not stat.S_ISREG(lexical.st_mode)
+                or (opened.st_dev, opened.st_ino)
+                != (lexical.st_dev, lexical.st_ino)
+                or existing != encoded
+            ):
+                raise FileExistsError(
+                    f"immutable report already exists: {filename}"
+                )
+        except OSError as error:
+            raise FileExistsError(
+                f"immutable report cannot be verified: {filename}"
+            ) from error
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+        return
+    created_identity = None
+    try:
+        created = os.fstat(descriptor)
+        created_identity = (created.st_dev, created.st_ino)
+        with os.fdopen(descriptor, "wb") as stream:
+            descriptor = -1
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        lexical = os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(lexical.st_mode)
+            or (lexical.st_dev, lexical.st_ino) != created_identity
+        ):
+            raise OSError("immutable report destination was replaced")
+    except BaseException:
+        try:
+            lexical = os.stat(
+                filename, dir_fd=directory_fd, follow_symlinks=False
+            )
+            if (lexical.st_dev, lexical.st_ino) == created_identity:
+                os.unlink(filename, dir_fd=directory_fd)
+        except OSError:
+            pass
+        raise
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
+__all__ = [
+    "render_live_game_report",
+    "render_live_slate_report",
+    "write_live_reports",
+]

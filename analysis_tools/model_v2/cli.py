@@ -38,6 +38,10 @@ from analysis_tools.model_v2.market import (
 from analysis_tools.model_v2.config import load_config
 from analysis_tools.model_v2.evaluate import evaluate_games, load_evaluation_games
 from analysis_tools.model_v2.fit import fit_model, load_training_rows, serialize_fitted_artifact
+from analysis_tools.model_v2.live_input import LiveInputError
+from analysis_tools.model_v2.live_pipeline import project_live_slate
+from analysis_tools.model_v2.live_report import write_live_reports
+from analysis_tools.model_v2.live_sources import LiveSourceError
 from analysis_tools.model_v2.v1_shadow import (
     ShadowValidationError,
     capture_v1_artifact,
@@ -158,6 +162,21 @@ def build_parser() -> argparse.ArgumentParser:
     project.add_argument("--markdown-output", type=Path)
     project.add_argument("--output", type=Path, required=True)
 
+    slate = commands.add_parser(
+        "project-slate", help="compile and project a frozen final KBO slate"
+    )
+    slate.add_argument("--manifest", type=Path, required=True)
+    slate.add_argument("--fitted", type=Path, required=True)
+    slate.add_argument("--config", type=Path, required=True)
+    slate.add_argument("--repository-root", type=Path, default=Path.cwd())
+    slate.add_argument("--v1-root", type=Path)
+    slate.add_argument("--shadow-start", type=Path)
+    slate.add_argument(
+        "--mode", choices=("prospective", "replay"), required=True
+    )
+    slate.add_argument("--output-root", type=Path, required=True)
+    slate.add_argument("--report-root", type=Path, required=True)
+
     fit = commands.add_parser("fit", help="fit a baseball-only V2 artifact")
     fit.add_argument("--config", type=Path, required=True)
     fit.add_argument("--training-root", type=Path, required=True)
@@ -229,6 +248,8 @@ def main(argv: list[str] | None = None) -> int:
             return _build_thresholds(args)
         if args.command == "project":
             return _project(args)
+        if args.command == "project-slate":
+            return _project_slate(args)
         if args.command == "attach-postgame":
             return _attach_postgame(args)
         if args.command == "grade":
@@ -277,6 +298,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {error}", file=sys.stderr)
         return EXIT_NOT_READY
     except (IdentityError, PostgameNormalizationError) as error:
+        print(f"data error: {error}", file=sys.stderr)
+        return EXIT_SOURCE_ERROR
+    except (LiveSourceError, LiveInputError) as error:
         print(f"data error: {error}", file=sys.stderr)
         return EXIT_SOURCE_ERROR
     except FileExistsError as error:
@@ -532,6 +556,37 @@ def _project(args: argparse.Namespace) -> int:
         "market_status": projection.market_evaluation["status"],
         "output": str(args.output),
     }, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK
+
+
+def _project_slate(args: argparse.Namespace) -> int:
+    result = project_live_slate(
+        manifest_path=args.manifest,
+        fitted_path=args.fitted,
+        config_path=args.config,
+        repository_root=args.repository_root,
+        mode=args.mode,
+        output_root=args.output_root,
+        report_root=args.report_root,
+        v1_root=args.v1_root,
+        shadow_start_path=args.shadow_start,
+    )
+    reports = write_live_reports(result, args.report_root)
+    summary = {
+        "schema_version": result["schema_version"],
+        "mode": result["mode"],
+        "counts": result["counts"],
+        "shadow": result["shadow"],
+        **reports,
+    }
+    print(
+        json.dumps(
+            summary,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    )
     return EXIT_OK
 
 

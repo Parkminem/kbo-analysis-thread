@@ -24,6 +24,7 @@ COMMANDS = (
     "fit",
     "build-thresholds",
     "project",
+    "project-slate",
     "start-shadow",
     "capture-v1",
     "enroll-shadow",
