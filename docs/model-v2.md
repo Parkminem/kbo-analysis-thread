@@ -155,10 +155,12 @@ ledger.
 
 Source-backed compile failures retain stable lane provenance in the error
 message as `source_id=<id>; lane=<kind>; <reason>`. This context is added only
-to validated domain errors; internal `TypeError`, `KeyError`, and
-`AssertionError` exceptions remain visible to developers instead of being
-converted into generic input failures. Blocked slate rows and Korean game and
-slate reports preserve the same message.
+to validated domain errors. Expected failures while materializing a requested
+game or source payload, or validating a source reference backed by an external
+`Mapping`, are converted at those boundaries. Internal `RuntimeError`,
+`TypeError`, `KeyError`, and `AssertionError` exceptions remain visible to
+developers instead of being converted into generic input failures. Blocked
+slate rows and Korean game and slate reports preserve the same message.
 
 `tests/fixtures/model_v2/live_slate/actual_profile_gap/` is the negative
 counterpart to the projected fixture. It is deterministically derived from the

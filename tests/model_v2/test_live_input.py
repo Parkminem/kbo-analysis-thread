@@ -1420,6 +1420,28 @@ class CompiledLiveGameTest(unittest.TestCase):
                             "replay",
                         )
 
+    def test_compile_internal_runtime_errors_remain_visible(self):
+        targets = (
+            ("compile_offense", {}),
+            ("project_live_starter", {}),
+            ("compile_context", {"context": {"venue_id": "SEOUL-01"}}),
+        )
+        for target, bundle_options in targets:
+            with self.subTest(target=target):
+                message = f"internal {target} failure"
+                with patch(
+                    f"analysis_tools.model_v2.live_input.{target}",
+                    side_effect=RuntimeError(message),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        compile_live_game(
+                            game(),
+                            _compiled_game_bundle(**bundle_options),
+                            fitted_priors(),
+                            repository_config(),
+                            "replay",
+                        )
+
     def test_component_timestamp_error_preserves_source_context(self):
         with self.assertRaisesRegex(
             LiveInputError,
@@ -2243,13 +2265,55 @@ class CompiledLiveGameTest(unittest.TestCase):
         hostile_payloads["evidence"] = _BrokenMapping()
         object.__setattr__(source_bundle, "payloads", hostile_payloads)
 
-        with self.assertRaisesRegex(LiveInputError, "invalid live game input"):
+        with self.assertRaisesRegex(
+            LiveInputError,
+            "source_id=evidence; lane=baseball_evidence; "
+            "could not materialize source payload",
+        ):
             compile_live_game(
                 game(),
                 source_bundle,
                 fitted_priors(),
                 repository_config(),
                 "prospective",
+            )
+
+    def test_hostile_source_reference_validation_uses_domain_error(self):
+        source_bundle = _compiled_game_bundle()
+        object.__setattr__(source_bundle, "references", _BrokenMapping())
+
+        with self.assertRaisesRegex(
+            LiveInputError,
+            "source_id=final; lane=final_snapshot; "
+            "could not validate source reference",
+        ):
+            compile_live_game(
+                game(),
+                source_bundle,
+                fitted_priors(),
+                repository_config(),
+                "replay",
+            )
+
+    def test_hostile_requested_game_materialization_uses_domain_error(self):
+        result = compile_live_game(
+            _HostileGetMapping(game()),
+            _compiled_game_bundle(),
+            fitted_priors(),
+            repository_config(),
+            "replay",
+        )
+        self.assertEqual(result.baseball_input["away_team"], "AWAY")
+
+        with self.assertRaisesRegex(
+            LiveInputError, "could not materialize requested game"
+        ):
+            compile_live_game(
+                _BrokenMapping(),
+                _compiled_game_bundle(),
+                fitted_priors(),
+                repository_config(),
+                "replay",
             )
 
     def test_context_payload_game_identity_must_match_before_consumption(self):

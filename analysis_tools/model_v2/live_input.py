@@ -43,6 +43,12 @@ _FRESHNESS_FIELDS = frozenset(
     {"as_of", "generated_at", "captured_at", "updated_at", "effective_date"}
 )
 _MAX_COMPONENT_TIMESTAMP_DEPTH = 64
+_EXPECTED_EXTERNAL_MAPPING_ERRORS = (
+    LookupError,
+    RuntimeError,
+    TypeError,
+    ValueError,
+)
 _CONTEXT_SOURCE_TIMESTAMPS_PATH = "/game_context/context/source_timestamps"
 _CONTEXT_PARK_FACTOR_PATH = "/game_context/context/park_factor"
 _LINEUP_REPORT_FIELDS = ("slot", "player_id", "name", "position")
@@ -300,10 +306,41 @@ def compile_live_game(
         raise
     except (LiveSourceError, StarterProjectionError) as error:
         raise LiveInputError(f"invalid live game input: {error}") from error
-    except (TypeError, KeyError, AssertionError):
+
+
+def _materialize_requested_game(game: Mapping[str, Any]) -> Any:
+    try:
+        return _materialize_live_value(game)
+    except _EXPECTED_EXTERNAL_MAPPING_ERRORS as error:
+        raise LiveInputError(
+            "could not materialize requested game"
+        ) from error
+
+
+def _source_reference(
+    bundle: LiveSourceBundle, source_id: str
+):
+    try:
+        return bundle.reference(source_id)
+    except LiveSourceError:
         raise
-    except Exception as error:
-        raise LiveInputError("invalid live game input") from error
+    except _EXPECTED_EXTERNAL_MAPPING_ERRORS as error:
+        raise LiveInputError(
+            "could not validate source reference"
+        ) from error
+
+
+def _source_payload(
+    bundle: LiveSourceBundle, source_id: str
+) -> dict[str, Any]:
+    try:
+        return bundle.payload(source_id)
+    except LiveSourceError:
+        raise
+    except _EXPECTED_EXTERNAL_MAPPING_ERRORS as error:
+        raise LiveInputError(
+            "could not materialize source payload"
+        ) from error
 
 
 @contextmanager
@@ -333,15 +370,15 @@ def _compile_live_game(
         raise LiveInputError("mode must be prospective or replay")
     if not isinstance(bundle, LiveSourceBundle):
         raise LiveInputError("bundle must be a LiveSourceBundle")
-    requested = _materialize_live_value(requested_game)
+    requested = _materialize_requested_game(requested_game)
     if not isinstance(requested, Mapping):
         raise LiveInputError("game must be a mapping")
     game_id = _required_text(requested, "game_id", "game")
 
     final_source_id = bundle.manifest.final_snapshot_source_id
     with _source_lane_context(final_source_id, "final_snapshot"):
-        final_reference = bundle.reference(final_source_id)
-        final_payload = bundle.payload(final_source_id)
+        final_reference = _source_reference(bundle, final_source_id)
+        final_payload = _source_payload(bundle, final_source_id)
         snapshot = _snapshot_game(final_payload, game_id)
         _validate_requested_game(requested, snapshot, bundle, final_reference)
         first_pitch = _kst_datetime(
@@ -365,7 +402,7 @@ def _compile_live_game(
     references = {final_source_id: final_reference}
     for source_id in referenced_ids:
         with _source_lane_context(source_id, "source_reference"):
-            references[source_id] = bundle.reference(source_id)
+            references[source_id] = _source_reference(bundle, source_id)
     for source_id, reference in references.items():
         with _source_lane_context(source_id, reference.kind):
             if reference.game_id is not None and reference.game_id != game_id:
@@ -375,7 +412,7 @@ def _compile_live_game(
     payloads = {}
     for source_id in source_ids:
         with _source_lane_context(source_id, references[source_id].kind):
-            payloads[source_id] = bundle.payload(source_id)
+            payloads[source_id] = _source_payload(bundle, source_id)
     lanes = _source_lanes(tuple(referenced_ids), references)
     evidence_source_id = lanes["baseball_evidence"]
     with _source_lane_context(evidence_source_id, "baseball_evidence"):
