@@ -39,7 +39,7 @@ def full_projection():
                 "away": {"mean": 2.1},
             },
             "products": {
-                "side": {"selection": "HOME", "probability": 0.60},
+                "side": {"selection": "HOME", "probability": 2.0 / 3.0},
                 "total": {
                     "selection": "UNDER",
                     "line": 8.5,
@@ -96,6 +96,28 @@ class ComparisonTest(unittest.TestCase):
             {"home": 0.333333, "away": 0.333333, "tie": 0.333333},
         )
         self.assertEqual(side["selection_probability"], 0.5)
+
+    def test_probability_total_tolerance_is_symmetric_at_boundary(self):
+        for tie in (0.199998, 0.200002):
+            with self.subTest(tie=tie):
+                side = compare_v1_v2(
+                    None,
+                    v2_projection(home=0.4, away=0.4, tie=tie),
+                )["products"]["full_game_side"]
+                self.assertTrue(side["available"])
+                self.assertEqual(side["raw_probabilities"]["tie"], tie)
+
+    def test_probability_total_tolerance_rejects_both_outside_boundaries(self):
+        for tie in (0.1999979, 0.2000021):
+            with self.subTest(tie=tie):
+                with self.assertRaisesRegex(
+                    ComparisonError,
+                    r"^v2 probabilities must sum to 1$",
+                ):
+                    compare_v1_v2(
+                        None,
+                        v2_projection(home=0.4, away=0.4, tie=tie),
+                    )
 
     def test_v1_keeps_final_priority_when_v2_disagrees(self):
         compared = compare_v1_v2(
@@ -206,12 +228,19 @@ class ComparisonTest(unittest.TestCase):
 
         compared = compare_v1_v2(None, projection)
 
-        exposures = [
+        full_game_exposures = [
             row
             for row in compared["v2_diagnostic_priority"]
-            if row["kind"] in {"side", "handicap"}
+            if row["product"] in {"full_game_side", "full_game_handicap"}
         ]
-        self.assertEqual([row["product"] for row in exposures], ["full_game_side"])
+        self.assertEqual(
+            [row["product"] for row in full_game_exposures],
+            ["full_game_side"],
+        )
+        self.assertIn(
+            "first_five_side",
+            [row["product"] for row in compared["v2_diagnostic_priority"]],
+        )
         self.assertIn(
             "opposite_side_conflict",
             compared["products"]["full_game_handicap"]["limitations"],
@@ -231,6 +260,61 @@ class ComparisonTest(unittest.TestCase):
         ]
         self.assertIn("full_game_side", exposures)
         self.assertIn("full_game_handicap", exposures)
+
+    def test_first_five_opposition_does_not_remove_full_game_handicap(self):
+        projection = full_projection()
+        projection["first_five"].update(
+            {
+                "home_win_probability": 0.20,
+                "away_win_probability": 0.70,
+                "tie_probability": 0.10,
+            }
+        )
+
+        compared = compare_v1_v2(None, projection)
+
+        diagnostic_products = {
+            row["product"] for row in compared["v2_diagnostic_priority"]
+        }
+        self.assertIn("full_game_side", diagnostic_products)
+        self.assertIn("full_game_handicap", diagnostic_products)
+        self.assertNotIn(
+            "opposite_side_conflict",
+            compared["products"]["full_game_handicap"]["limitations"],
+        )
+
+    def test_no_decisive_probability_only_makes_side_products_unavailable(self):
+        projection = full_projection()
+        projection.update(
+            {
+                "home_win_probability": 0.0,
+                "away_win_probability": 0.0,
+                "tie_probability": 1.0,
+            }
+        )
+        projection["first_five"].update(
+            {
+                "home_win_probability": 0.0,
+                "away_win_probability": 0.0,
+                "tie_probability": 1.0,
+            }
+        )
+
+        compared = compare_v1_v2(None, projection)
+
+        for name in ("full_game_side", "first_five_side"):
+            product = compared["products"][name]
+            self.assertFalse(product["available"])
+            self.assertEqual(
+                product["raw_probabilities"],
+                {"home": 0.0, "away": 0.0, "tie": 1.0},
+            )
+            self.assertIn("no_decisive_probability", product["limitations"])
+        self.assertTrue(compared["products"]["full_game_total"]["available"])
+        self.assertIn(
+            "full_game_total",
+            [row["product"] for row in compared["v2_diagnostic_priority"]],
+        )
 
     def test_handicap_flips_team_and_line_when_cover_is_below_half(self):
         projection = full_projection()
@@ -262,6 +346,114 @@ class ComparisonTest(unittest.TestCase):
             "full_game_total",
             [row["product"] for row in compare_v1_v2(None, projection)["v2_diagnostic_priority"]],
         )
+
+    def test_product_eligible_requires_an_exact_boolean(self):
+        for value in (0, "false", [], {}, None):
+            with self.subTest(value=value):
+                projection = full_projection()
+                projection["products"]["total"]["eligible"] = value
+                with self.assertRaisesRegex(
+                    ComparisonError,
+                    r"^v2\.products\.total\.eligible must be boolean$",
+                ):
+                    compare_v1_v2(None, projection)
+
+    def test_ineligible_product_is_explicitly_unavailable_and_unranked(self):
+        projection = full_projection()
+        projection["products"]["total"]["eligible"] = False
+
+        compared = compare_v1_v2(None, projection)
+
+        total = compared["products"]["full_game_total"]
+        self.assertFalse(total["available"])
+        self.assertIn("product_ineligible", total["limitations"])
+        self.assertNotIn(
+            "full_game_total",
+            [row["product"] for row in compared["v2_diagnostic_priority"]],
+        )
+
+    def test_unavailable_market_or_product_status_suppresses_contained_product(self):
+        for level in ("market", "product"):
+            with self.subTest(level=level):
+                projection = full_projection()
+                total = projection["products"].pop("total")
+                if level == "market":
+                    projection["market_evaluation"] = {
+                        "status": "unavailable",
+                        "products": {"full_game_total": total},
+                    }
+                else:
+                    total["status"] = "unavailable"
+                    projection["products"]["total"] = total
+
+                compared = compare_v1_v2(None, projection)
+
+                product = compared["products"]["full_game_total"]
+                self.assertFalse(product["available"])
+                self.assertNotIn(
+                    "full_game_total",
+                    [row["product"] for row in compared["v2_diagnostic_priority"]],
+                )
+
+    def test_market_products_require_upstream_market_status(self):
+        projection = {
+            "baseball_projection": v2_projection(),
+            "market_evaluation": {
+                "products": {
+                    "full_game_total": {
+                        "available": True,
+                        "line": 8.5,
+                        "probabilities": {
+                            "under": 0.52,
+                            "over": 0.48,
+                            "push": 0.0,
+                        },
+                    }
+                }
+            },
+        }
+
+        with self.assertRaisesRegex(
+            ComparisonError,
+            r"^v2\.market_evaluation\.status is required when products are present$",
+        ):
+            compare_v1_v2(None, projection)
+
+    def test_direct_side_must_match_computed_display_selection(self):
+        projection = full_projection()
+        projection["products"]["side"] = {
+            "selection": "AWAY",
+            "probability": 0.99,
+        }
+
+        with self.assertRaisesRegex(
+            ComparisonError,
+            r"^full_game_side direct selection contradicts computed selection$",
+        ):
+            compare_v1_v2(None, projection)
+
+    def test_coherent_direct_side_matches_no_tie_probability(self):
+        compared = compare_v1_v2(None, full_projection())
+
+        side = compared["products"]["full_game_side"]
+        self.assertEqual(side["selection"], "HOME 승")
+        self.assertAlmostEqual(side["selection_probability"], 2.0 / 3.0)
+
+    def test_direct_only_side_uses_declared_no_tie_display_probability(self):
+        compared = compare_v1_v2(
+            None,
+            {
+                "products": {
+                    "side": {"selection": "AWAY", "probability": 0.70}
+                }
+            },
+        )
+
+        side = compared["products"]["full_game_side"]
+        self.assertEqual(side["selection"], "AWAY 승")
+        self.assertEqual(side["selection_probability"], 0.70)
+        self.assertAlmostEqual(side["conditional_probabilities"]["home"], 0.30)
+        self.assertAlmostEqual(side["conditional_probabilities"]["away"], 0.70)
 
     def test_v1_categorical_order_and_agreements_are_preserved(self):
         v1 = {
@@ -312,10 +504,6 @@ class ComparisonTest(unittest.TestCase):
         incoherent = v2_projection(home=0.8, away=0.4, tie=0.1)
         with self.assertRaises(ComparisonError):
             compare_v1_v2(None, incoherent)
-
-        zero_decisive = v2_projection(home=0.0, away=0.0, tie=1.0)
-        with self.assertRaises(ComparisonError):
-            compare_v1_v2(None, zero_decisive)
 
         bad_handicap = full_projection()
         bad_handicap["products"]["handicap"]["line"] = -2.5

@@ -27,6 +27,10 @@ _PRODUCT_KIND = {
 }
 # Three independently rounded six-decimal outcomes can accumulate 1.5e-6 error.
 _PROBABILITY_TOLERANCE = 2e-6
+_FLOAT_ROUNDOFF_CUSHION = 1e-12
+_MARKET_STATUSES = {"available", "partial", "unavailable"}
+_PRODUCT_STATUSES = {"available", "unavailable"}
+_UNAVAILABLE_REASON_KEY = "_comparison_unavailable_reason"
 
 
 def compare_v1_v2(v1: Mapping | None, v2: Mapping) -> dict:
@@ -80,6 +84,15 @@ def _v2_sections(v2: Mapping) -> tuple[Mapping, Mapping]:
     if market_value is None:
         market_value = {}
     market = _mapping(market_value, "v2.market_evaluation")
+    status = _optional_status(market, "v2.market_evaluation", _MARKET_STATUSES)
+    if "products" in market:
+        market_products = _mapping(
+            market["products"], "v2.market_evaluation.products"
+        )
+        if market_products and status is None:
+            raise ComparisonError(
+                "v2.market_evaluation.status is required when products are present"
+            )
     return baseball, market
 
 
@@ -87,15 +100,16 @@ def _teams(baseball: Mapping, market: Mapping) -> tuple[str, str]:
     winner = _optional_mapping(baseball.get("winner_summary"), "winner_summary")
     full_game = _optional_mapping(baseball.get("full_game"), "full_game")
     side = _find_product({}, market, "full_game_side", "side")
+    available_side = side if side and not _unavailable_reason(side) else None
     home = _first_text(
-        side.get("home_team") if side else None,
+        available_side.get("home_team") if available_side else None,
         winner.get("home_team"),
         full_game.get("home_team"),
         baseball.get("home_team"),
         default="HOME",
     )
     away = _first_text(
-        side.get("away_team") if side else None,
+        available_side.get("away_team") if available_side else None,
         winner.get("away_team"),
         full_game.get("away_team"),
         baseball.get("away_team"),
@@ -211,8 +225,10 @@ def _probability_fields(source: Mapping, label: str):
 
 
 def _side_product(name, source, fallback_probabilities, home_team, away_team, suffix):
-    if source is not None and source.get("available") is False:
-        return _unavailable("product_marked_unavailable"), None
+    reason = _unavailable_reason(source)
+    if reason is not None:
+        return _unavailable(reason), None
+    direct = _direct_side(source, name, home_team, away_team)
     probabilities = None
     if source is not None:
         raw = source.get("probabilities")
@@ -230,22 +246,53 @@ def _side_product(name, source, fallback_probabilities, home_team, away_team, su
             away_team = _first_text(source.get("away_team"), default=away_team)
     probabilities = probabilities or fallback_probabilities
     if probabilities is None:
-        return _unavailable("probabilities_unavailable"), None
-    decisive = probabilities["home"] + probabilities["away"]
-    if decisive <= 0.0:
-        raise ComparisonError(f"{name} decisive probability must be positive")
-    conditional = {
-        "home": probabilities["home"] / decisive,
-        "away": probabilities["away"] / decisive,
-    }
-    direction = "home" if conditional["home"] >= conditional["away"] else "away"
-    team = home_team if direction == "home" else away_team
+        if direct is None:
+            return _unavailable("probabilities_unavailable"), None
+        team, direction, selection_probability = direct
+        if selection_probability < 0.5:
+            raise ComparisonError(
+                f"{name} direct probability must be at least 0.5"
+            )
+        if selection_probability == 0.5 and direction != "home":
+            raise ComparisonError(
+                f"{name} direct selection contradicts deterministic tie-break"
+            )
+        other = "away" if direction == "home" else "home"
+        conditional = {
+            direction: selection_probability,
+            other: 1.0 - selection_probability,
+        }
+        raw_probabilities = None
+    else:
+        decisive = probabilities["home"] + probabilities["away"]
+        if decisive <= 0.0:
+            return _unavailable_side("no_decisive_probability", probabilities), None
+        conditional = {
+            "home": probabilities["home"] / decisive,
+            "away": probabilities["away"] / decisive,
+        }
+        direction = "home" if conditional["home"] >= conditional["away"] else "away"
+        team = home_team if direction == "home" else away_team
+        raw_probabilities = dict(probabilities)
+        if direct is not None:
+            direct_team, direct_direction, direct_probability = direct
+            if direct_direction != direction:
+                raise ComparisonError(
+                    f"{name} direct selection contradicts computed selection"
+                )
+            if not _within_probability_tolerance(
+                direct_probability, conditional[direction]
+            ):
+                raise ComparisonError(
+                    f"{name} direct probability contradicts computed probability"
+                )
+            team = direct_team
     product = {
         "available": True,
         "selection": f"{team} {suffix}",
         "selection_probability": conditional[direction],
         "probability_basis": "무승부 제외 표시 선택지 적중확률",
-        "raw_probabilities": dict(probabilities),
+        "raw_probabilities": raw_probabilities,
         "conditional_probabilities": conditional,
         "team_id": team,
         "limitations": [],
@@ -253,11 +300,41 @@ def _side_product(name, source, fallback_probabilities, home_team, away_team, su
     return product, ("team", _team_key(team, home_team, away_team))
 
 
+def _direct_side(source, name, home_team, away_team):
+    if source is None:
+        return None
+    has_selection = "selection" in source
+    has_probability = "probability" in source
+    if has_selection != has_probability:
+        raise ComparisonError(
+            f"{name} direct side requires selection and probability"
+        )
+    if not has_selection:
+        return None
+    team = _v1_team(source["selection"], home_team, away_team, f"{name}.selection")
+    direction = _team_key(team, home_team, away_team)
+    probability = _probability(source["probability"], f"{name}.probability")
+    return team, direction, probability
+
+
+def _unavailable_side(reason, probabilities):
+    product = _unavailable(reason)
+    product.update(
+        {
+            "probability_basis": "무승부 제외 표시 선택지 적중확률",
+            "raw_probabilities": dict(probabilities),
+            "conditional_probabilities": None,
+        }
+    )
+    return product
+
+
 def _total_product(name: str, source: Mapping | None):
     if source is None:
         return _unavailable("threshold_product_unavailable"), None
-    if source.get("available") is False:
-        return _unavailable("product_marked_unavailable"), None
+    reason = _unavailable_reason(source)
+    if reason is not None:
+        return _unavailable(reason), None
     line = _nonnegative_number(source.get("line"), f"{name}.line")
     raw = source.get("probabilities")
     limitations: list[str] = []
@@ -307,8 +384,9 @@ def _total_product(name: str, source: Mapping | None):
 def _handicap_product(source: Mapping | None, home_team: str, away_team: str):
     if source is None:
         return _unavailable("threshold_product_unavailable"), None
-    if source.get("available") is False:
-        return _unavailable("product_marked_unavailable"), None
+    reason = _unavailable_reason(source)
+    if reason is not None:
+        return _unavailable(reason), None
     stated_team = _first_text(source.get("team_id"), source.get("selection"))
     if stated_team is None:
         raise ComparisonError("full_game_handicap requires a stated team")
@@ -358,15 +436,60 @@ def _find_product(direct: Mapping, market: Mapping, *names: str):
     if market_products is None:
         market_products = {}
     market_products = _mapping(market_products, "market_evaluation.products")
+    market_status = market.get("status")
     sources = (
-        (market_products, "market_evaluation.products"),
-        (direct, "v2.products"),
+        (market_products, "market_evaluation.products", market_status),
+        (direct, "v2.products", None),
     )
-    for container, label in sources:
+    for container, label, container_status in sources:
         for name in names:
             if name in container:
-                return _mapping(container[name], f"{label}.{name}")
+                product_label = f"{label}.{name}"
+                return _product_source(
+                    container[name], product_label, container_status
+                )
     return None
+
+
+def _product_source(value, label, container_status):
+    source = dict(_mapping(value, label))
+    reason = None
+    if "eligible" in source:
+        eligible = source["eligible"]
+        if type(eligible) is not bool:
+            raise ComparisonError(f"{label}.eligible must be boolean")
+        if not eligible:
+            reason = "product_ineligible"
+    if "available" in source:
+        available = source["available"]
+        if type(available) is not bool:
+            raise ComparisonError(f"{label}.available must be boolean")
+        if not available:
+            reason = reason or "product_marked_unavailable"
+    status = _optional_status(source, label, _PRODUCT_STATUSES)
+    if status == "unavailable":
+        reason = reason or "product_status_unavailable"
+    if container_status == "unavailable":
+        reason = "market_status_unavailable"
+    source.pop(_UNAVAILABLE_REASON_KEY, None)
+    if reason is not None:
+        source[_UNAVAILABLE_REASON_KEY] = reason
+    return source
+
+
+def _optional_status(source, label, allowed):
+    if "status" not in source:
+        return None
+    status = source["status"]
+    if type(status) is not str or status not in allowed:
+        raise ComparisonError(f"{label}.status is unsupported")
+    return status
+
+
+def _unavailable_reason(source):
+    if source is None:
+        return None
+    return source.get(_UNAVAILABLE_REASON_KEY)
 
 
 def _apply_market_limitations(products: dict[str, dict[str, Any]], market: Mapping):
@@ -441,23 +564,20 @@ def _diagnostic_priority(products: dict[str, dict[str, Any]]) -> list[dict[str, 
 
 
 def _remove_opposite_exposures(candidates, products):
-    handicaps = [row for row in candidates if row["kind"] == "handicap"]
-    sides = [row for row in candidates if row["kind"] == "side"]
-    excluded: set[str] = set()
-    for handicap in handicaps:
-        for side in sides:
-            if side["team_id"].casefold() == handicap["team_id"].casefold():
-                continue
-            higher = min(
-                (side, handicap),
-                key=lambda row: (-row["selection_probability"], row["_order"]),
-            )
-            lower = handicap if higher is side else side
-            excluded.add(lower["product"])
-            limitations = products[lower["product"]]["limitations"]
-            if "opposite_side_conflict" not in limitations:
-                limitations.append("opposite_side_conflict")
-    candidates[:] = [row for row in candidates if row["product"] not in excluded]
+    by_product = {row["product"]: row for row in candidates}
+    side = by_product.get("full_game_side")
+    handicap = by_product.get("full_game_handicap")
+    if side is None or handicap is None:
+        return
+    if side["team_id"].casefold() == handicap["team_id"].casefold():
+        return
+    higher = min(
+        (side, handicap),
+        key=lambda row: (-row["selection_probability"], row["_order"]),
+    )
+    lower = handicap if higher is side else side
+    candidates.remove(lower)
+    products[lower["product"]]["limitations"].append("opposite_side_conflict")
 
 
 def _v1_priorities(v1, home_team, away_team):
@@ -670,8 +790,14 @@ def _probability(value: Any, label: str):
 
 
 def _coherent_probability_total(values: Mapping[str, float], label: str):
-    if abs(sum(values.values()) - 1.0) > _PROBABILITY_TOLERANCE:
+    if not _within_probability_tolerance(sum(values.values()), 1.0):
         raise ComparisonError(f"{label} probabilities must sum to 1")
+
+
+def _within_probability_tolerance(left: float, right: float):
+    return abs(left - right) <= (
+        _PROBABILITY_TOLERANCE + _FLOAT_ROUNDOFF_CUSHION
+    )
 
 
 def _first_text(*values, default=None):
