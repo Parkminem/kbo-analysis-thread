@@ -1,0 +1,32 @@
+{
+  "artifact_store": {
+    "revision": "sha256:9b3d44901f1dd9e78838c3a79a2b47453750f9108995f987bcdb9b4fc9a3b6bc",
+    "stored_at": "2026-07-19T17:33:05+09:00"
+  },
+  "categorical": {
+    "first_five": "SS",
+    "run_line": {
+      "line": -1.5,
+      "team_id": "SS"
+    },
+    "side": "SS",
+    "totals": {
+      "first_five": "under",
+      "full_game": "under"
+    }
+  },
+  "game_id": "20260719-LT-SS",
+  "generated_at": "2026-07-19T17:33:00+09:00",
+  "narrative": {
+    "source_claims": [
+      "final-review.md product table"
+    ],
+    "source_hash": "sha256:9b3d44901f1dd9e78838c3a79a2b47453750f9108995f987bcdb9b4fc9a3b6bc",
+    "text": "Frozen 2026-07-19 V1 direction from final-review.md."
+  },
+  "numeric": {},
+  "scheduled_first_pitch": "2026-07-19T18:00:00+09:00",
+  "schema_version": "v1-shadow-input.v1",
+  "threshold_snapshot_hash": "sha256:d0180e85de0db9f1cee8d0c223bb66bb175beff37953783596b8f2b764e66789",
+  "v1_freeze_hash": "sha256:9b3d44901f1dd9e78838c3a79a2b47453750f9108995f987bcdb9b4fc9a3b6bc"
+}

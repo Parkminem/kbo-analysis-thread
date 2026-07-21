@@ -39,6 +39,20 @@ HEADINGS = (
     "V2 진단 우선순위",
 )
 
+LIVE_SLATE_FIXTURE = (
+    Path(__file__).resolve().parents[1]
+    / "fixtures"
+    / "model_v2"
+    / "live_slate"
+)
+LIVE_SLATE_GAME_IDS = {
+    "20260719-KIA-SSG",
+    "20260719-KT-LG",
+    "20260719-LT-SS",
+    "20260719-OB-NC",
+    "20260719-WO-HH",
+}
+
 
 def _rehash_slate(slate):
     payload = dict(slate)
@@ -1268,6 +1282,132 @@ class LivePipelineCliTest(unittest.TestCase):
             code = main(list(arguments))
         payload = json.loads(stdout.getvalue()) if stdout.getvalue().strip() else None
         return code, payload, stderr.getvalue()
+
+    def test_20260719_five_game_replay_is_not_prospective(self):
+        manifest_path = LIVE_SLATE_FIXTURE / "manifest.json"
+        fitted_path = LIVE_SLATE_FIXTURE / "fitted.json"
+        v1_root = LIVE_SLATE_FIXTURE / "v1"
+        self.assertTrue(manifest_path.is_file(), "five-game fixture is missing")
+
+        with tempfile.TemporaryDirectory() as directory:
+            temporary = Path(directory)
+            output_root = temporary / "predictions"
+            report_root = temporary / "reports"
+            output_root.mkdir()
+            report_root.mkdir()
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "tools/model_v2.py",
+                    "project-slate",
+                    "--manifest",
+                    str(manifest_path),
+                    "--fitted",
+                    str(fitted_path),
+                    "--config",
+                    str(Path(__file__).resolve().parents[2] / "config" / "model_v2.yaml"),
+                    "--repository-root",
+                    str(LIVE_SLATE_FIXTURE),
+                    "--v1-root",
+                    str(v1_root),
+                    "--mode",
+                    "replay",
+                    "--output-root",
+                    str(output_root),
+                    "--report-root",
+                    str(report_root),
+                ],
+                cwd=Path(__file__).resolve().parents[2],
+                capture_output=True,
+                text=True,
+                check=False,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            )
+
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            summary = json.loads(completed.stdout)
+            self.assertEqual(
+                summary["counts"],
+                {"projected": 5, "blocked": 0, "market_partial": 0},
+            )
+            slate = json.loads(
+                Path(summary["slate_path"]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(set(slate["games"]), LIVE_SLATE_GAME_IDS)
+            self.assertTrue(
+                all(
+                    not row["prospective_eligible"]
+                    for row in slate["games"].values()
+                )
+            )
+            self.assertFalse(tuple(temporary.rglob("enrollment.jsonl")))
+            slate_report_path = Path(summary["report_path"])
+            self.assertTrue(slate_report_path.is_file())
+            slate_report = slate_report_path.read_text(encoding="utf-8")
+            for heading in HEADINGS:
+                self.assertIn(f"## {heading}", slate_report)
+            self.assertEqual(
+                set(summary["game_report_paths"]), LIVE_SLATE_GAME_IDS
+            )
+            for game_id, path in summary["game_report_paths"].items():
+                game_report_path = Path(path)
+                self.assertTrue(game_report_path.is_file())
+                game_report = game_report_path.read_text(encoding="utf-8")
+                self.assertIn(game_id, game_report)
+                for heading in HEADINGS:
+                    self.assertIn(f"## {heading}", game_report)
+
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for source in manifest["sources"]:
+            source_bytes = (LIVE_SLATE_FIXTURE / source["path"]).read_bytes()
+            self.assertEqual(
+                source["sha256"],
+                "sha256:" + hashlib.sha256(source_bytes).hexdigest(),
+            )
+        fitted_bytes = fitted_path.read_bytes()
+        self.assertEqual(
+            manifest["fitted_contract"]["fitted_artifact_hash"],
+            "sha256:" + hashlib.sha256(fitted_bytes).hexdigest(),
+        )
+
+        fixture_text = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in LIVE_SLATE_FIXTURE.rglob("*.json")
+        )
+        for forbidden in (
+            "cookie",
+            "authorization",
+            "bearer",
+            "session",
+            "browser_profile",
+            "password",
+            "access_token",
+            "/Users/",
+            "http://",
+            "https://",
+        ):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, fixture_text.casefold())
+
+        for source_name in (
+            "final-snapshot.json",
+            "baseball-evidence.json",
+            "visual-response.json",
+        ):
+            payload = json.loads(
+                (LIVE_SLATE_FIXTURE / source_name).read_text(encoding="utf-8")
+            )
+            stack = [payload]
+            while stack:
+                value = stack.pop()
+                if isinstance(value, dict):
+                    if "player_id" in value:
+                        self.assertTrue(
+                            value["player_id"].startswith("fixture-20260719-")
+                        )
+                    stack.extend(value.values())
+                elif isinstance(value, list):
+                    stack.extend(value)
 
     def test_project_slate_cli_writes_korean_reports(self):
         fixture = _SlateFixture(mode="replay", with_v1_root=True)

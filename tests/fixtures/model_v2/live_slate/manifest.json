@@ -1,0 +1,46 @@
+{
+  "final_snapshot_source_id": "final",
+  "fitted_contract": {
+    "feature_schema_hash": "sha256:151d4f80dce63aac14bb41ec51708f2e51550a634b18b09c8d5e09ce45573024",
+    "fitted_artifact_hash": "sha256:38534f294a6a9c091be236e0565deb4ff0156dcc2f36acfd49dbde740903832e",
+    "parameter_hash": "sha256:3502d6f561b27ab9e5342acdc5d0eaadae7d493dd0f045dcb46bd88716206cc9"
+  },
+  "game_date": "2026-07-19",
+  "generated_at": "2026-07-19T17:33:30+09:00",
+  "phase": "FINAL",
+  "schema_version": "live-source-manifest.v1",
+  "sources": [
+    {
+      "captured_at": "2026-07-19T17:25:54+09:00",
+      "game_id": null,
+      "kind": "final_snapshot",
+      "path": "final-snapshot.json",
+      "sha256": "sha256:7c7479e0881777177bab966305a08531acae2c7cc16ba528c35016af0013e47b",
+      "source_id": "final"
+    },
+    {
+      "captured_at": "2026-07-19T17:25:54+09:00",
+      "game_id": null,
+      "kind": "baseball_evidence",
+      "path": "baseball-evidence.json",
+      "sha256": "sha256:857345aaba0707ba81987e2d28f3da6f5611f3d84c8a128e2883bc5935809770",
+      "source_id": "baseball-evidence"
+    },
+    {
+      "captured_at": "2026-07-19T17:25:54+09:00",
+      "game_id": null,
+      "kind": "visual_response",
+      "path": "visual-response.json",
+      "sha256": "sha256:4562f5119a6b6a9bdbdcbe96f7e563ce8d3e9b814cd6634ff1dc0d9cc1563def",
+      "source_id": "visual-response"
+    },
+    {
+      "captured_at": "2026-07-19T17:21:00+09:00",
+      "game_id": null,
+      "kind": "market_thresholds",
+      "path": "thresholds.json",
+      "sha256": "sha256:eb46e28c345edbe41e9e09169bb8d34db12a504d1a5a517d30484efbbbfc0763",
+      "source_id": "market-thresholds"
+    }
+  ]
+}

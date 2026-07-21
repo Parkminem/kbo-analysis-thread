@@ -113,6 +113,46 @@ Betman totals are the U/O threshold source. OddsPortal supplies the moneyline pr
 
 For a retrospective run, use `--mode replay`; `--v1-root` remains optional for a historical V1/V2 comparison and `--shadow-start` is ignored for enrollment.
 
+The checked-in five-game replay fixture is under
+`tests/fixtures/model_v2/live_slate/`. It freezes the exact game IDs,
+confirmed lineups, starter handedness and pitch mixes, Betman total lines, and
+confirmed Visual Baseball aggregate responses from 2026-07-19. One shared
+source file can hold multiple games by using the strict
+`baseball-evidence-bundle.v1`, `visual-response-bundle.v1`, or
+`market-thresholds-bundle.v1` envelope. Every lane must contain exactly one row
+for the requested game, and a separate Visual lane is merged only after its
+game and team identities match.
+
+The historical snapshot does not contain every cumulative hitter, starter,
+and bullpen field required by the live simulator. The fixture therefore marks
+those minimum neutral integration-test fields as
+`fixture-synthetic-minimum-v1`; they are contract-test inputs, not reconstructed
+2026 player statistics. The lineup, starter pitch, market, and Visual values
+remain frozen source values, every player has an explicit fixture-only stable
+ID, and all manifest hashes are calculated from the final checked-in bytes.
+The fixture contains no URL sessions, cookies, browser profiles, authenticated
+responses, or credentials.
+
+Run the deterministic replay with temporary output roots:
+
+```bash
+mkdir -p /private/tmp/v2-live-fixture/predictions \
+  /private/tmp/v2-live-fixture/reports
+.venv/bin/python tools/model_v2.py project-slate \
+  --manifest tests/fixtures/model_v2/live_slate/manifest.json \
+  --fitted tests/fixtures/model_v2/live_slate/fitted.json \
+  --config config/model_v2.yaml \
+  --repository-root tests/fixtures/model_v2/live_slate \
+  --v1-root tests/fixtures/model_v2/live_slate/v1 \
+  --mode replay \
+  --output-root /private/tmp/v2-live-fixture/predictions \
+  --report-root /private/tmp/v2-live-fixture/reports
+```
+
+The fixture replay must report five projected games, zero blocked games, a
+false `prospective_eligible` value for every game, and no SHADOW enrollment
+ledger.
+
 The command writes immutable game JSON artifacts below `<output-root>/<game-date>/`, an immutable slate JSON artifact to `<output-root>/<game-date>/slate.json`, individual Korean Markdown reports below `<report-root>/<game-date>/<game-id>.md`, and the full-slate report to `<report-root>/<game-date>/slate.md`. Re-running with identical inputs accepts identical files; conflicting existing output is not overwritten. JSON and Markdown publication completes a private temporary file and file `fsync` before the final name is atomically published without overwrite.
 
 The slate JSON contains `schema_version`, `slate_hash`, `game_date`, `mode`, `counts`, `artifact_root`, and a game-ID keyed `games` mapping. Every persisted game row carries `prospective_eligible`; replay rows are always `false`. Rows with a game artifact also bind its canonical bytes and identity through `artifact_hash`, `artifact_schema_version`, `game_id`, and `artifact_path`. Report loading accepts that path only below `artifact_root` and verifies the no-follow single-FD snapshot against all bindings.

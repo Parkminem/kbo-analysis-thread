@@ -25,8 +25,19 @@ _LINEUP_SIZE = 9
 _EWMA_HALF_LIFE_DAYS = 14.0
 _KST_OFFSET = timedelta(hours=9)
 _SOURCE_KINDS = frozenset(
-    {"baseball_evidence", "game_context", "market_thresholds"}
+    {
+        "baseball_evidence",
+        "game_context",
+        "market_thresholds",
+        "visual_response",
+    }
 )
+_BUNDLE_SCHEMAS = {
+    "baseball-evidence": "baseball-evidence-bundle.v1",
+    "context": "game-context-bundle.v1",
+    "market": "market-thresholds-bundle.v1",
+    "visual": "visual-response-bundle.v1",
+}
 _FRESHNESS_FIELDS = frozenset(
     {"as_of", "generated_at", "captured_at", "updated_at", "effective_date"}
 )
@@ -336,22 +347,39 @@ def _compile_live_game(
             )
     payloads = {source_id: bundle.payload(source_id) for source_id in source_ids}
     lanes = _source_lanes(tuple(referenced_ids), references)
-    evidence = payloads[lanes["baseball_evidence"]]
-    _validate_evidence_game(evidence, snapshot)
+    baseball_evidence = _lane_game_payload(
+        payloads[lanes["baseball_evidence"]], game_id, "baseball-evidence"
+    )
+    _validate_evidence_game(baseball_evidence, snapshot)
+    evidence = baseball_evidence
     context_payload = (
-        payloads[lanes["game_context"]]
+        _lane_game_payload(
+            payloads[lanes["game_context"]], game_id, "context"
+        )
         if lanes["game_context"] is not None
         else None
     )
     market_payload = (
-        payloads[lanes["market_thresholds"]]
+        _lane_game_payload(
+            payloads[lanes["market_thresholds"]], game_id, "market"
+        )
         if lanes["market_thresholds"] is not None
+        else None
+    )
+    visual_payload = (
+        _lane_game_payload(
+            payloads[lanes["visual_response"]], game_id, "visual"
+        )
+        if lanes["visual_response"] is not None
         else None
     )
     if context_payload is not None:
         _validate_lane_game(context_payload, snapshot, "context")
     if market_payload is not None:
         _validate_lane_game(market_payload, snapshot, "market")
+    if visual_payload is not None:
+        _validate_lane_game(visual_payload, snapshot, "visual")
+        evidence = _merge_visual_evidence(evidence, visual_payload, snapshot)
     source_timestamps: dict[str, Any] = {
         "manifest": {"generated_at": bundle.manifest.generated_at.isoformat()},
         "sources": {
@@ -404,7 +432,8 @@ def _compile_live_game(
     )
     component_timestamps = _component_timestamps(
         snapshot,
-        evidence,
+        baseball_evidence,
+        visual_payload,
         context_payload,
         market_payload,
         first_pitch,
@@ -807,7 +836,7 @@ def _source_lanes(
         raise LiveInputError("baseball_evidence source kind is required")
     if len(evidence_ids) > 1:
         raise LiveInputError("duplicate source kind: baseball_evidence")
-    for kind in ("game_context", "market_thresholds"):
+    for kind in ("game_context", "market_thresholds", "visual_response"):
         if len(grouped[kind]) > 1:
             raise LiveInputError(f"duplicate source kind: {kind}")
     return {
@@ -818,7 +847,65 @@ def _source_lanes(
         "market_thresholds": grouped["market_thresholds"][0]
         if grouped["market_thresholds"]
         else None,
+        "visual_response": grouped["visual_response"][0]
+        if grouped["visual_response"]
+        else None,
     }
+
+
+def _lane_game_payload(
+    payload: Mapping[str, Any], game_id: str, lane: str
+) -> dict[str, Any]:
+    games = payload.get("games")
+    if games is None:
+        return dict(payload)
+    if payload.get("schema_version") != _BUNDLE_SCHEMAS[lane]:
+        raise LiveInputError(f"{lane} bundle schema_version is invalid")
+    if not isinstance(games, Sequence) or isinstance(
+        games, (str, bytes, bytearray)
+    ):
+        raise LiveInputError(f"{lane} bundle games must be a sequence")
+    if any(not isinstance(row, Mapping) for row in games):
+        raise LiveInputError(f"{lane} bundle games must contain mappings")
+    matches = [
+        row
+        for row in games
+        if isinstance(row, Mapping) and row.get("game_id") == game_id
+    ]
+    if len(matches) != 1:
+        raise LiveInputError(
+            f"{lane} bundle must contain exactly one requested game"
+        )
+    return dict(matches[0])
+
+
+def _merge_visual_evidence(
+    evidence: Mapping[str, Any],
+    visual: Mapping[str, Any],
+    snapshot: Mapping[str, Any],
+) -> dict[str, Any]:
+    merged = deepcopy(dict(evidence))
+    for side, team_field in (
+        ("away", "away_team_id"),
+        ("home", "home_team_id"),
+    ):
+        visual_team = visual.get(side)
+        if not isinstance(visual_team, Mapping):
+            raise LiveInputError(f"visual {side} team must be a mapping")
+        expected_team = snapshot.get(team_field)
+        if visual_team.get("team_id") != expected_team:
+            raise LiveInputError(
+                f"visual {side} team identity mismatch"
+            )
+        evidence_team = merged.get(side)
+        if not isinstance(evidence_team, dict):
+            raise LiveInputError(
+                f"baseball-evidence {side} team must be a mapping"
+            )
+        if "visual" in evidence_team:
+            raise LiveInputError(f"duplicate visual evidence for {side} team")
+        evidence_team["visual"] = deepcopy(dict(visual_team))
+    return merged
 
 
 def _validate_evidence_game(
@@ -837,6 +924,7 @@ def _validate_lane_game(
     expected_schema = {
         "context": "game-context.v1",
         "market": "market-thresholds.v1",
+        "visual": "visual-response.v1",
     }[lane]
     if payload.get("schema_version") != expected_schema:
         raise LiveInputError(f"{lane} payload schema_version is invalid")
@@ -859,6 +947,7 @@ def _require_final_lineup(raw_lineup: Any, side: str) -> None:
 def _component_timestamps(
     snapshot: Mapping[str, Any],
     evidence: Mapping[str, Any],
+    visual_payload: Mapping[str, Any] | None,
     context_payload: Mapping[str, Any] | None,
     market_payload: Mapping[str, Any] | None,
     first_pitch: datetime,
@@ -869,6 +958,8 @@ def _component_timestamps(
         ("/final_snapshot", snapshot),
         ("/baseball_evidence", evidence),
     ]
+    if visual_payload is not None:
+        roots.append(("/visual_response", visual_payload))
     if context_payload is not None:
         roots.append(("/game_context", context_payload))
     if market_payload is not None:

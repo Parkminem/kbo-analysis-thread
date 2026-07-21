@@ -284,6 +284,84 @@ def _compiled_game_bundle(
     )
 
 
+def _multigame_compiled_bundle(
+    *,
+    duplicate_evidence=False,
+    evidence_bundle_schema="baseball-evidence-bundle.v1",
+    missing_market=False,
+    visual_home_team_id="HOME",
+):
+    base = _compiled_game_bundle()
+    payloads = {
+        source_id: base.payload(source_id) for source_id in base.references
+    }
+    snapshot = payloads["final"]["games"][0]
+    snapshot["referenced_source_ids"].append("visual")
+
+    evidence = payloads["evidence"]
+    visual = {
+        "schema_version": "visual-response.v1",
+        "game_id": evidence["game_id"],
+        "away_team_id": evidence["away_team_id"],
+        "home_team_id": evidence["home_team_id"],
+        "away": evidence["away"].pop("visual"),
+        "home": evidence["home"].pop("visual"),
+    }
+    visual["away"]["players"][0]["captured_at"] = (
+        "2026-07-21T17:10:00+09:00"
+    )
+    visual["home"]["team_id"] = visual_home_team_id
+
+    def bundled(schema_version, row, *, duplicate=False, missing=False):
+        decoy = copy.deepcopy(row)
+        decoy["game_id"] = "20260721-DECOY-GAME-01"
+        rows = [decoy]
+        if not missing:
+            rows.append(copy.deepcopy(row))
+        if duplicate:
+            rows.append(copy.deepcopy(row))
+        return {"schema_version": schema_version, "games": rows}
+
+    payloads["evidence"] = bundled(
+        evidence_bundle_schema,
+        evidence,
+        duplicate=duplicate_evidence,
+    )
+    payloads["market"] = bundled(
+        "market-thresholds-bundle.v1",
+        payloads["market"],
+        missing=missing_market,
+    )
+    payloads["visual"] = bundled("visual-response-bundle.v1", visual)
+
+    references = dict(base.references)
+    for source_id in ("evidence", "market"):
+        references[source_id] = references[source_id].model_copy(
+            update={"game_id": None}
+        )
+    references["visual"] = LiveSourceReference.model_validate(
+        {
+            "source_id": "visual",
+            "kind": "visual_response",
+            "path": "visual.json",
+            "sha256": SHA_C,
+            "captured_at": datetime.fromisoformat(
+                "2026-07-21T17:15:00+09:00"
+            ),
+            "game_id": None,
+        }
+    )
+    manifest = base.manifest.model_copy(
+        update={"sources": tuple(references.values())}
+    )
+    return LiveSourceBundle(
+        manifest=manifest,
+        repository_root=base.repository_root,
+        references=references,
+        payloads=payloads,
+    )
+
+
 class _HostileGetMapping(Mapping):
     def __init__(self, values):
         self._values = values
@@ -1258,6 +1336,81 @@ class LiveContextInputTest(unittest.TestCase):
 
 
 class CompiledLiveGameTest(unittest.TestCase):
+    def test_multigame_source_bundles_select_game_and_merge_visual_lane(self):
+        result = compile_live_game(
+            game(),
+            _multigame_compiled_bundle(),
+            fitted_priors(),
+            repository_config(),
+            "replay",
+        )
+
+        self.assertEqual(result.thresholds["total"], 8.5)
+        self.assertNotIn(
+            "away_offense:partial_visual_players:0/9",
+            result.quality["flags"],
+        )
+        self.assertGreater(
+            result.response_detail["away"]["pitch_velocity"]["full_lineup"][
+                "pitch_avg"
+            ],
+            result.response_detail["away"]["pitch_velocity"][
+                "team_response_prior"
+            ],
+        )
+        component_paths = result.source_timestamps["components"]
+        self.assertIn("/visual_response/away/players/0", component_paths)
+        self.assertFalse(
+            any(
+                path.startswith("/baseball_evidence/away/visual")
+                for path in component_paths
+            )
+        )
+
+    def test_multigame_bundle_root_schema_is_validated(self):
+        with self.assertRaisesRegex(
+            LiveInputError, "baseball-evidence bundle schema_version"
+        ):
+            compile_live_game(
+                game(),
+                _multigame_compiled_bundle(
+                    evidence_bundle_schema="wrong-bundle.v1"
+                ),
+                fitted_priors(),
+                repository_config(),
+                "replay",
+            )
+
+    def test_multigame_bundle_requires_exactly_one_requested_game_per_lane(self):
+        cases = (
+            ("baseball-evidence", {"duplicate_evidence": True}),
+            ("market", {"missing_market": True}),
+        )
+        for lane, changes in cases:
+            with self.subTest(lane=lane):
+                with self.assertRaisesRegex(
+                    LiveInputError, f"{lane}.*exactly one requested game"
+                ):
+                    compile_live_game(
+                        game(),
+                        _multigame_compiled_bundle(**changes),
+                        fitted_priors(),
+                        repository_config(),
+                        "replay",
+                    )
+
+    def test_visual_lane_team_identity_mismatch_is_blocked(self):
+        with self.assertRaisesRegex(
+            LiveInputError, "visual.*home team identity mismatch"
+        ):
+            compile_live_game(
+                game(),
+                _multigame_compiled_bundle(visual_home_team_id="AWAY"),
+                fitted_priors(),
+                repository_config(),
+                "replay",
+            )
+
     def test_starter_report_normalizes_korean_handedness_aliases(self):
         def aliases(evidence):
             evidence["away"]["starter"]["profile"]["handedness"] = "좌투"

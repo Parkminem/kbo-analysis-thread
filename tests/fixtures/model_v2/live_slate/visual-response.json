@@ -1,0 +1,1310 @@
+{
+  "games": [
+    {
+      "away": {
+        "players": [
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.226,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 910
+              }
+            ],
+            "player_id": "fixture-20260719-KIA-H01",
+            "source_player_code": "65653",
+            "velocity_responses": [
+              {
+                "avg": 0.28,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 380
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.27,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 420
+              }
+            ],
+            "player_id": "fixture-20260719-KIA-H02",
+            "source_player_code": "56626",
+            "velocity_responses": [
+              {
+                "avg": 0.286,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 185
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.265,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 820
+              }
+            ],
+            "player_id": "fixture-20260719-KIA-H03",
+            "source_player_code": "52605",
+            "velocity_responses": [
+              {
+                "avg": 0.264,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 358
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.339,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 883
+              }
+            ],
+            "player_id": "fixture-20260719-KIA-H04",
+            "source_player_code": "62947",
+            "velocity_responses": [
+              {
+                "avg": 0.271,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 337
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.302,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 704
+              }
+            ],
+            "player_id": "fixture-20260719-KIA-H05",
+            "source_player_code": "68646",
+            "velocity_responses": [
+              {
+                "avg": 0.318,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 256
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.255,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 957
+              }
+            ],
+            "player_id": "fixture-20260719-KIA-H06",
+            "source_player_code": "78603",
+            "velocity_responses": [
+              {
+                "avg": 0.202,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 302
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.152,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 225
+              }
+            ],
+            "player_id": "fixture-20260719-KIA-H07",
+            "source_player_code": "52634",
+            "velocity_responses": [
+              {
+                "avg": 0.264,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 95
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.19,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 403
+              }
+            ],
+            "player_id": "fixture-20260719-KIA-H08",
+            "source_player_code": "66614",
+            "velocity_responses": [
+              {
+                "avg": 0.229,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 169
+              }
+            ]
+          }
+        ],
+        "team_id": "KIA"
+      },
+      "away_team_id": "KIA",
+      "game_id": "20260719-KIA-SSG",
+      "home": {
+        "players": [
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.239,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 911
+              }
+            ],
+            "player_id": "fixture-20260719-SSG-H01",
+            "source_player_code": "54812",
+            "velocity_responses": [
+              {
+                "avg": 0.226,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 331
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.339,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 1086
+              }
+            ],
+            "player_id": "fixture-20260719-SSG-H02",
+            "source_player_code": "67893",
+            "velocity_responses": [
+              {
+                "avg": 0.307,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 379
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.308,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 347
+              }
+            ],
+            "player_id": "fixture-20260719-SSG-H03",
+            "source_player_code": "51868",
+            "velocity_responses": [
+              {
+                "avg": 0.322,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 166
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.227,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 308
+              }
+            ],
+            "player_id": "fixture-20260719-SSG-H05",
+            "source_player_code": "50820",
+            "velocity_responses": [
+              {
+                "avg": 0.234,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 113
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.257,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 893
+              }
+            ],
+            "player_id": "fixture-20260719-SSG-H08",
+            "source_player_code": "50854",
+            "velocity_responses": [
+              {
+                "avg": 0.222,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 367
+              }
+            ]
+          }
+        ],
+        "team_id": "SSG"
+      },
+      "home_team_id": "SSG",
+      "schema_version": "visual-response.v1"
+    },
+    {
+      "away": {
+        "players": [
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.319,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 970
+              }
+            ],
+            "player_id": "fixture-20260719-KT-H01",
+            "source_player_code": "66606",
+            "velocity_responses": [
+              {
+                "avg": 0.313,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 384
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.277,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 938
+              }
+            ],
+            "player_id": "fixture-20260719-KT-H02",
+            "source_player_code": "76290",
+            "velocity_responses": [
+              {
+                "avg": 0.262,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 380
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.3,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 466
+              }
+            ],
+            "player_id": "fixture-20260719-KT-H03",
+            "source_player_code": "52001",
+            "velocity_responses": [
+              {
+                "avg": 0.303,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 124
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.245,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 928
+              }
+            ],
+            "player_id": "fixture-20260719-KT-H04",
+            "source_player_code": "56034",
+            "velocity_responses": [
+              {
+                "avg": 0.266,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 405
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.146,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 644
+              }
+            ],
+            "player_id": "fixture-20260719-KT-H05",
+            "source_player_code": "78548",
+            "velocity_responses": [
+              {
+                "avg": 0.17,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 189
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.299,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 487
+              }
+            ],
+            "player_id": "fixture-20260719-KT-H06",
+            "source_player_code": "79240",
+            "velocity_responses": [
+              {
+                "avg": 0.299,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 188
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.177,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 65
+              }
+            ],
+            "player_id": "fixture-20260719-KT-H08",
+            "source_player_code": "68089",
+            "velocity_responses": [
+              {
+                "avg": 0.223,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 26
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.177,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 448
+              }
+            ],
+            "player_id": "fixture-20260719-KT-H09",
+            "source_player_code": "51003",
+            "velocity_responses": [
+              {
+                "avg": 0.248,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 153
+              }
+            ]
+          }
+        ],
+        "team_id": "KT"
+      },
+      "away_team_id": "KT",
+      "game_id": "20260719-KT-LG",
+      "home": {
+        "players": [
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.352,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 166
+              }
+            ],
+            "player_id": "fixture-20260719-LG-H01",
+            "source_player_code": "68119",
+            "velocity_responses": [
+              {
+                "avg": 0.096,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 49
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.347,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 420
+              }
+            ],
+            "player_id": "fixture-20260719-LG-H03",
+            "source_player_code": "53123",
+            "velocity_responses": [
+              {
+                "avg": 0.36,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 115
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.296,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 256
+              }
+            ],
+            "player_id": "fixture-20260719-LG-H04",
+            "source_player_code": "69102",
+            "velocity_responses": [
+              {
+                "avg": 0.237,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 74
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.219,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 114
+              }
+            ],
+            "player_id": "fixture-20260719-LG-H05",
+            "source_player_code": "52121",
+            "velocity_responses": [
+              {
+                "avg": 0.087,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 38
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.175,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 330
+              }
+            ],
+            "player_id": "fixture-20260719-LG-H06",
+            "source_player_code": "79109",
+            "velocity_responses": [
+              {
+                "avg": 0.048,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 77
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.12,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 338
+              }
+            ],
+            "player_id": "fixture-20260719-LG-H08",
+            "source_player_code": "79365",
+            "velocity_responses": [
+              {
+                "avg": 0.345,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 87
+              }
+            ]
+          }
+        ],
+        "team_id": "LG"
+      },
+      "home_team_id": "LG",
+      "schema_version": "visual-response.v1"
+    },
+    {
+      "away": {
+        "players": [
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.21,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 693
+              }
+            ],
+            "player_id": "fixture-20260719-LT-H01",
+            "source_player_code": "50500",
+            "velocity_responses": [
+              {
+                "avg": 0.23,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 266
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.293,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 624
+              }
+            ],
+            "player_id": "fixture-20260719-LT-H02",
+            "source_player_code": "69517",
+            "velocity_responses": [
+              {
+                "avg": 0.254,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 272
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.302,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 920
+              }
+            ],
+            "player_id": "fixture-20260719-LT-H03",
+            "source_player_code": "54529",
+            "velocity_responses": [
+              {
+                "avg": 0.34,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 406
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.261,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 525
+              }
+            ],
+            "player_id": "fixture-20260719-LT-H04",
+            "source_player_code": "68525",
+            "velocity_responses": [
+              {
+                "avg": 0.28,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 207
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.185,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 311
+              }
+            ],
+            "player_id": "fixture-20260719-LT-H07",
+            "source_player_code": "52568",
+            "velocity_responses": [
+              {
+                "avg": 0.22,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 138
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.239,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 723
+              }
+            ],
+            "player_id": "fixture-20260719-LT-H08",
+            "source_player_code": "68205",
+            "velocity_responses": [
+              {
+                "avg": 0.235,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 290
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.253,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 563
+              }
+            ],
+            "player_id": "fixture-20260719-LT-H09",
+            "source_player_code": "51528",
+            "velocity_responses": [
+              {
+                "avg": 0.232,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 220
+              }
+            ]
+          }
+        ],
+        "team_id": "LT"
+      },
+      "away_team_id": "LT",
+      "game_id": "20260719-LT-SS",
+      "home": {
+        "players": [
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.289,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 612
+              }
+            ],
+            "player_id": "fixture-20260719-SS-H02",
+            "source_player_code": "67449",
+            "velocity_responses": [
+              {
+                "avg": 0.262,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 269
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.341,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 714
+              }
+            ],
+            "player_id": "fixture-20260719-SS-H03",
+            "source_player_code": "62404",
+            "velocity_responses": [
+              {
+                "avg": 0.335,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 291
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.321,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 858
+              }
+            ],
+            "player_id": "fixture-20260719-SS-H04",
+            "source_player_code": "72443",
+            "velocity_responses": [
+              {
+                "avg": 0.31,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 346
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.274,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 966
+              }
+            ],
+            "player_id": "fixture-20260719-SS-H05",
+            "source_player_code": "54400",
+            "velocity_responses": [
+              {
+                "avg": 0.289,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 379
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.257,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 832
+              }
+            ],
+            "player_id": "fixture-20260719-SS-H07",
+            "source_player_code": "62234",
+            "velocity_responses": [
+              {
+                "avg": 0.285,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 299
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.243,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 226
+              }
+            ],
+            "player_id": "fixture-20260719-SS-H08",
+            "source_player_code": "69442",
+            "velocity_responses": [
+              {
+                "avg": 0.301,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 80
+              }
+            ]
+          }
+        ],
+        "team_id": "SS"
+      },
+      "home_team_id": "SS",
+      "schema_version": "visual-response.v1"
+    },
+    {
+      "away": {
+        "players": [
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.256,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 769
+              }
+            ],
+            "player_id": "fixture-20260719-OB-H01",
+            "source_player_code": "64646",
+            "velocity_responses": [
+              {
+                "avg": 0.253,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 464
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.321,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 722
+              }
+            ],
+            "player_id": "fixture-20260719-OB-H02",
+            "source_player_code": "53554",
+            "velocity_responses": [
+              {
+                "avg": 0.283,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 368
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.279,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 415
+              }
+            ],
+            "player_id": "fixture-20260719-OB-H03",
+            "source_player_code": "55252",
+            "velocity_responses": [
+              {
+                "avg": 0.295,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 297
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.252,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 17
+              }
+            ],
+            "player_id": "fixture-20260719-OB-H04",
+            "source_player_code": "56236",
+            "velocity_responses": [
+              {
+                "avg": 0.126,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 10
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.21,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 687
+              }
+            ],
+            "player_id": "fixture-20260719-OB-H05",
+            "source_player_code": "76232",
+            "velocity_responses": [
+              {
+                "avg": 0.24,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 430
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.263,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 471
+              }
+            ],
+            "player_id": "fixture-20260719-OB-H06",
+            "source_player_code": "51203",
+            "velocity_responses": [
+              {
+                "avg": 0.259,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 288
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.239,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 325
+              }
+            ],
+            "player_id": "fixture-20260719-OB-H07",
+            "source_player_code": "63123",
+            "velocity_responses": [
+              {
+                "avg": 0.249,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 223
+              }
+            ]
+          }
+        ],
+        "team_id": "OB"
+      },
+      "away_team_id": "OB",
+      "game_id": "20260719-OB-NC",
+      "home": {
+        "players": [
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.283,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 957
+              }
+            ],
+            "player_id": "fixture-20260719-NC-H01",
+            "source_player_code": "51907",
+            "velocity_responses": [
+              {
+                "avg": 0.316,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 282
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.262,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 478
+              }
+            ],
+            "player_id": "fixture-20260719-NC-H02",
+            "source_player_code": "63963",
+            "velocity_responses": [
+              {
+                "avg": 0.304,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 109
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.319,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 861
+              }
+            ],
+            "player_id": "fixture-20260719-NC-H03",
+            "source_player_code": "62907",
+            "velocity_responses": [
+              {
+                "avg": 0.247,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 246
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.52,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 84
+              }
+            ],
+            "player_id": "fixture-20260719-NC-H04",
+            "source_player_code": "56950",
+            "velocity_responses": [
+              {
+                "avg": 0.254,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 23
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.358,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 817
+              }
+            ],
+            "player_id": "fixture-20260719-NC-H05",
+            "source_player_code": "79215",
+            "velocity_responses": [
+              {
+                "avg": 0.332,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 243
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.375,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 776
+              }
+            ],
+            "player_id": "fixture-20260719-NC-H06",
+            "source_player_code": "63260",
+            "velocity_responses": [
+              {
+                "avg": 0.337,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 250
+              }
+            ]
+          }
+        ],
+        "team_id": "NC"
+      },
+      "home_team_id": "NC",
+      "schema_version": "visual-response.v1"
+    },
+    {
+      "away": {
+        "players": [
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.309,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 197
+              }
+            ],
+            "player_id": "fixture-20260719-WO-H01",
+            "source_player_code": "68362",
+            "velocity_responses": [
+              {
+                "avg": 0.285,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 98
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.253,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 588
+              }
+            ],
+            "player_id": "fixture-20260719-WO-H02",
+            "source_player_code": "54944",
+            "velocity_responses": [
+              {
+                "avg": 0.276,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 296
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.269,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 377
+              }
+            ],
+            "player_id": "fixture-20260719-WO-H03",
+            "source_player_code": "56305",
+            "velocity_responses": [
+              {
+                "avg": 0.301,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 153
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.224,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 661
+              }
+            ],
+            "player_id": "fixture-20260719-WO-H04",
+            "source_player_code": "79608",
+            "velocity_responses": [
+              {
+                "avg": 0.277,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 328
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.302,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 267
+              }
+            ],
+            "player_id": "fixture-20260719-WO-H06",
+            "source_player_code": "52348",
+            "velocity_responses": [
+              {
+                "avg": 0.218,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 175
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.243,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 594
+              }
+            ],
+            "player_id": "fixture-20260719-WO-H07",
+            "source_player_code": "53312",
+            "velocity_responses": [
+              {
+                "avg": 0.245,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 297
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.253,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 277
+              }
+            ],
+            "player_id": "fixture-20260719-WO-H08",
+            "source_player_code": "55371",
+            "velocity_responses": [
+              {
+                "avg": 0.159,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 151
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.294,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 182
+              }
+            ],
+            "player_id": "fixture-20260719-WO-H09",
+            "source_player_code": "55393",
+            "velocity_responses": [
+              {
+                "avg": 0.218,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 92
+              }
+            ]
+          }
+        ],
+        "team_id": "WO"
+      },
+      "away_team_id": "WO",
+      "game_id": "20260719-WO-HH",
+      "home": {
+        "players": [
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.151,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 351
+              }
+            ],
+            "player_id": "fixture-20260719-HH-H01",
+            "source_player_code": "56754",
+            "velocity_responses": [
+              {
+                "avg": 0.173,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 113
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.316,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 919
+              }
+            ],
+            "player_id": "fixture-20260719-HH-H02",
+            "source_player_code": "54730",
+            "velocity_responses": [
+              {
+                "avg": 0.395,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 298
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.315,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 875
+              }
+            ],
+            "player_id": "fixture-20260719-HH-H03",
+            "source_player_code": "53764",
+            "velocity_responses": [
+              {
+                "avg": 0.309,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 316
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.278,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 914
+              }
+            ],
+            "player_id": "fixture-20260719-HH-H04",
+            "source_player_code": "68050",
+            "velocity_responses": [
+              {
+                "avg": 0.269,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 291
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.29,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 897
+              }
+            ],
+            "player_id": "fixture-20260719-HH-H05",
+            "source_player_code": "69737",
+            "velocity_responses": [
+              {
+                "avg": 0.227,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 296
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.304,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 640
+              }
+            ],
+            "player_id": "fixture-20260719-HH-H06",
+            "source_player_code": "66704",
+            "velocity_responses": [
+              {
+                "avg": 0.295,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 219
+              }
+            ]
+          },
+          {
+            "pitch_responses": [
+              {
+                "avg": 0.25,
+                "label": "confirmed_weighted_pitch_mix",
+                "opportunities": 790
+              }
+            ],
+            "player_id": "fixture-20260719-HH-H09",
+            "source_player_code": "64006",
+            "velocity_responses": [
+              {
+                "avg": 0.316,
+                "label": "confirmed_weighted_velocity_mix",
+                "opportunities": 226
+              }
+            ]
+          }
+        ],
+        "team_id": "HH"
+      },
+      "home_team_id": "HH",
+      "schema_version": "visual-response.v1"
+    }
+  ],
+  "schema_version": "visual-response-bundle.v1",
+  "source_snapshot_id": "2026-07-19-KBO-FINAL-172554-KST"
+}

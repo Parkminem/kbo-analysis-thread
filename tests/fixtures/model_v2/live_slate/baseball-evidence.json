@@ -1,0 +1,3203 @@
+{
+  "fixture_profile_contract": {
+    "historical_player_rates": false,
+    "name": "synthetic-minimum-v1",
+    "purpose": "pipeline contract verification only"
+  },
+  "games": [
+    {
+      "away": {
+        "bullpen": {
+          "as_of": "2026-07-18T23:59:00+09:00",
+          "relievers": [
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture KIA reliever 1",
+              "player_id": "fixture-20260719-KIA-RP01",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "core"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture KIA reliever 2",
+              "player_id": "fixture-20260719-KIA-RP02",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "bridge"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture KIA reliever 3",
+              "player_id": "fixture-20260719-KIA-RP03",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "middle"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture KIA reliever 4",
+              "player_id": "fixture-20260719-KIA-RP04",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "low"
+            }
+          ],
+          "source_status": "core_mostly_fresh",
+          "source_usage": [
+            {
+              "date": "2026-07-18",
+              "name": "이태양",
+              "pitches": 16,
+              "tier": "B",
+              "window": "latest_usage"
+            },
+            {
+              "date": "2026-07-18",
+              "name": "이형범",
+              "pitches": 25,
+              "tier": "B",
+              "window": "latest_usage"
+            }
+          ],
+          "team_id": "KIA"
+        },
+        "hitters": {
+          "players": [
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.73,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "김호령",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-KIA-H01",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 1,
+              "speed": 0.5,
+              "team_id": "KIA",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.5600000000000005,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "카스트로",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-KIA-H02",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 2,
+              "speed": 0.5,
+              "team_id": "KIA",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.390000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "김도영",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-KIA-H03",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 3,
+              "speed": 0.5,
+              "team_id": "KIA",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.220000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "나성범",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-KIA-H04",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 4,
+              "speed": 0.5,
+              "team_id": "KIA",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.050000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "한준수",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-KIA-H05",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 5,
+              "speed": 0.5,
+              "team_id": "KIA",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.8800000000000003,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "김선빈",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-KIA-H06",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 6,
+              "speed": 0.5,
+              "team_id": "KIA",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.71,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "박상준",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-KIA-H07",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 7,
+              "speed": 0.5,
+              "team_id": "KIA",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.54,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "김규성",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-KIA-H08",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 8,
+              "speed": 0.5,
+              "team_id": "KIA",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.37,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "김민규",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-KIA-H09",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 9,
+              "speed": 0.5,
+              "team_id": "KIA",
+              "xbh_rate": 0.075
+            }
+          ],
+          "team_id": "KIA"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "L",
+            "name": "양현종",
+            "player_id": "fixture-20260719-KIA-SP",
+            "team_id": "KIA"
+          },
+          "profile": {
+            "appearances": 12,
+            "batters_faced": 274,
+            "fixture_profile": "synthetic-minimum-v1",
+            "handedness": "L",
+            "hits": 61,
+            "home_runs": 7,
+            "name": "양현종",
+            "outs": 198,
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.386,
+                "velocity_kph": 137
+              },
+              {
+                "pitch_type": "slider",
+                "usage": 0.27699999999999997,
+                "velocity_kph": 130
+              },
+              {
+                "pitch_type": "changeup",
+                "usage": 0.26899999999999996,
+                "velocity_kph": 126
+              }
+            ],
+            "pitch_mix_opportunities": 960,
+            "role": "established_starter",
+            "runs": 25,
+            "source_throws": "L",
+            "starter_id": "fixture-20260719-KIA-SP",
+            "strikeouts": 72,
+            "team_id": "KIA",
+            "walks_hbp": 21
+          }
+        }
+      },
+      "away_team_id": "KIA",
+      "fixture_profile_contract": "synthetic-minimum-v1",
+      "game_id": "20260719-KIA-SSG",
+      "home": {
+        "bullpen": {
+          "as_of": "2026-07-18T23:59:00+09:00",
+          "relievers": [
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture SSG reliever 1",
+              "player_id": "fixture-20260719-SSG-RP01",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "core"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture SSG reliever 2",
+              "player_id": "fixture-20260719-SSG-RP02",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "bridge"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture SSG reliever 3",
+              "player_id": "fixture-20260719-SSG-RP03",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "middle"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture SSG reliever 4",
+              "player_id": "fixture-20260719-SSG-RP04",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "low"
+            }
+          ],
+          "source_status": "bridge_fatigue_warning",
+          "source_usage": [
+            {
+              "date": "2026-07-18",
+              "name": "서진용",
+              "pitches": 29,
+              "tier": "A",
+              "window": "latest_usage"
+            },
+            {
+              "date": "2026-07-18",
+              "name": "김민",
+              "pitches": 13,
+              "tier": "B",
+              "window": "latest_usage"
+            },
+            {
+              "date": "2026-07-18",
+              "name": "한두솔",
+              "pitches": 38,
+              "tier": "B",
+              "two_day_total": 49,
+              "window": "latest_usage"
+            },
+            {
+              "name": "조병현",
+              "window": "fresh_core"
+            }
+          ],
+          "team_id": "SSG"
+        },
+        "hitters": {
+          "players": [
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.73,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "정준재",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-SSG-H01",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 1,
+              "speed": 0.5,
+              "team_id": "SSG",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.5600000000000005,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "박성한",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-SSG-H02",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 2,
+              "speed": 0.5,
+              "team_id": "SSG",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.390000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "고명준",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-SSG-H03",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 3,
+              "speed": 0.5,
+              "team_id": "SSG",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.220000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "류효승",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-SSG-H04",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 4,
+              "speed": 0.5,
+              "team_id": "SSG",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.050000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "전의산",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-SSG-H05",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 5,
+              "speed": 0.5,
+              "team_id": "SSG",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.8800000000000003,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "이지영",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-SSG-H06",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 6,
+              "speed": 0.5,
+              "team_id": "SSG",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.71,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "채현우",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-SSG-H07",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 7,
+              "speed": 0.5,
+              "team_id": "SSG",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.54,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "최지훈",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-SSG-H08",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 8,
+              "speed": 0.5,
+              "team_id": "SSG",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.37,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "임근우",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-SSG-H09",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 9,
+              "speed": 0.5,
+              "team_id": "SSG",
+              "xbh_rate": 0.075
+            }
+          ],
+          "team_id": "SSG"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "L",
+            "name": "김건우",
+            "player_id": "fixture-20260719-SSG-SP",
+            "team_id": "SSG"
+          },
+          "profile": {
+            "appearances": 12,
+            "batters_faced": 274,
+            "fixture_profile": "synthetic-minimum-v1",
+            "handedness": "L",
+            "hits": 61,
+            "home_runs": 7,
+            "name": "김건우",
+            "outs": 198,
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.52,
+                "velocity_kph": 143
+              },
+              {
+                "pitch_type": "slider",
+                "usage": 0.191,
+                "velocity_kph": 134
+              },
+              {
+                "pitch_type": "changeup",
+                "usage": 0.174,
+                "velocity_kph": 129
+              }
+            ],
+            "pitch_mix_opportunities": 960,
+            "role": "established_starter",
+            "runs": 25,
+            "source_throws": "L",
+            "starter_id": "fixture-20260719-SSG-SP",
+            "strikeouts": 72,
+            "team_id": "SSG",
+            "walks_hbp": 21
+          }
+        }
+      },
+      "home_team_id": "SSG",
+      "schema_version": "baseball-evidence.v1"
+    },
+    {
+      "away": {
+        "bullpen": {
+          "as_of": "2026-07-18T23:59:00+09:00",
+          "relievers": [
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture KT reliever 1",
+              "player_id": "fixture-20260719-KT-RP01",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "core"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture KT reliever 2",
+              "player_id": "fixture-20260719-KT-RP02",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "bridge"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture KT reliever 3",
+              "player_id": "fixture-20260719-KT-RP03",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "middle"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture KT reliever 4",
+              "player_id": "fixture-20260719-KT-RP04",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "low"
+            }
+          ],
+          "source_status": "fresh_closer_moderate_bridge",
+          "source_usage": [
+            {
+              "name": "손동현",
+              "pitches": 25,
+              "window": "two_day"
+            },
+            {
+              "name": "박영현",
+              "window": "fresh_core"
+            }
+          ],
+          "team_id": "KT"
+        },
+        "hitters": {
+          "players": [
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.73,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "최원준",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-KT-H01",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 1,
+              "speed": 0.5,
+              "team_id": "KT",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.5600000000000005,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "김현수",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-KT-H02",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 2,
+              "speed": 0.5,
+              "team_id": "KT",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.390000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "안현민",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-KT-H03",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 3,
+              "speed": 0.5,
+              "team_id": "KT",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.220000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "힐리어드",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-KT-H04",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 4,
+              "speed": 0.5,
+              "team_id": "KT",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.050000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "장성우",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-KT-H05",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 5,
+              "speed": 0.5,
+              "team_id": "KT",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.8800000000000003,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "허경민",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-KT-H06",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 6,
+              "speed": 0.5,
+              "team_id": "KT",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.71,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "오윤석",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-KT-H07",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 7,
+              "speed": 0.5,
+              "team_id": "KT",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.54,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "조대현",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-KT-H08",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 8,
+              "speed": 0.5,
+              "team_id": "KT",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.37,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "권동진",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-KT-H09",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 9,
+              "speed": 0.5,
+              "team_id": "KT",
+              "xbh_rate": 0.075
+            }
+          ],
+          "team_id": "KT"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "R",
+            "name": "고영표",
+            "player_id": "fixture-20260719-KT-SP",
+            "team_id": "KT"
+          },
+          "profile": {
+            "appearances": 12,
+            "batters_faced": 274,
+            "fixture_profile": "synthetic-minimum-v1",
+            "handedness": "R",
+            "hits": 61,
+            "home_runs": 7,
+            "name": "고영표",
+            "outs": 198,
+            "pitch_mix": [
+              {
+                "pitch_type": "changeup",
+                "usage": 0.433,
+                "velocity_kph": 118
+              },
+              {
+                "pitch_type": "two_seam",
+                "usage": 0.287,
+                "velocity_kph": 133
+              },
+              {
+                "pitch_type": "curveball",
+                "usage": 0.106,
+                "velocity_kph": 116
+              }
+            ],
+            "pitch_mix_opportunities": 960,
+            "role": "established_starter",
+            "runs": 25,
+            "source_throws": "R-sidearm",
+            "starter_id": "fixture-20260719-KT-SP",
+            "strikeouts": 72,
+            "team_id": "KT",
+            "walks_hbp": 21
+          }
+        }
+      },
+      "away_team_id": "KT",
+      "fixture_profile_contract": "synthetic-minimum-v1",
+      "game_id": "20260719-KT-LG",
+      "home": {
+        "bullpen": {
+          "as_of": "2026-07-18T23:59:00+09:00",
+          "relievers": [
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture LG reliever 1",
+              "player_id": "fixture-20260719-LG-RP01",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "core"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture LG reliever 2",
+              "player_id": "fixture-20260719-LG-RP02",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "bridge"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture LG reliever 3",
+              "player_id": "fixture-20260719-LG-RP03",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "middle"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture LG reliever 4",
+              "player_id": "fixture-20260719-LG-RP04",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "low"
+            }
+          ],
+          "source_status": "broad_previous_day_usage",
+          "source_usage": [
+            {
+              "name": "리오스",
+              "pitches": 26,
+              "window": "latest_usage"
+            },
+            {
+              "name": "김윤식",
+              "pitches": 15,
+              "window": "latest_usage"
+            },
+            {
+              "name": "김진성",
+              "pitches": 22,
+              "window": "latest_usage"
+            },
+            {
+              "name": "김진수",
+              "pitches": 17,
+              "window": "latest_usage"
+            },
+            {
+              "name": "이우찬",
+              "pitches": 8,
+              "window": "latest_usage"
+            },
+            {
+              "name": "박시원",
+              "pitches": 17,
+              "window": "latest_usage"
+            }
+          ],
+          "team_id": "LG"
+        },
+        "hitters": {
+          "players": [
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.73,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "문성주",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-LG-H01",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 1,
+              "speed": 0.5,
+              "team_id": "LG",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.5600000000000005,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "송찬의",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-LG-H02",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 2,
+              "speed": 0.5,
+              "team_id": "LG",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.390000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "오스틴",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-LG-H03",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 3,
+              "speed": 0.5,
+              "team_id": "LG",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.220000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "문보경",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-LG-H04",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 4,
+              "speed": 0.5,
+              "team_id": "LG",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.050000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "문정빈",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-LG-H05",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 5,
+              "speed": 0.5,
+              "team_id": "LG",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.8800000000000003,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "오지환",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-LG-H06",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 6,
+              "speed": 0.5,
+              "team_id": "LG",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.71,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "이재원",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-LG-H07",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 7,
+              "speed": 0.5,
+              "team_id": "LG",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.54,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "박동원",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-LG-H08",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 8,
+              "speed": 0.5,
+              "team_id": "LG",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.37,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "구본혁",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-LG-H09",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 9,
+              "speed": 0.5,
+              "team_id": "LG",
+              "xbh_rate": 0.075
+            }
+          ],
+          "team_id": "LG"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "L",
+            "name": "송승기",
+            "player_id": "fixture-20260719-LG-SP",
+            "team_id": "LG"
+          },
+          "profile": {
+            "appearances": 12,
+            "batters_faced": 274,
+            "fixture_profile": "synthetic-minimum-v1",
+            "handedness": "L",
+            "hits": 61,
+            "home_runs": 7,
+            "name": "송승기",
+            "outs": 198,
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.444,
+                "velocity_kph": 142
+              },
+              {
+                "pitch_type": "slider",
+                "usage": 0.19899999999999998,
+                "velocity_kph": 130
+              },
+              {
+                "pitch_type": "changeup",
+                "usage": 0.191,
+                "velocity_kph": 129
+              }
+            ],
+            "pitch_mix_opportunities": 960,
+            "role": "established_starter",
+            "runs": 25,
+            "source_throws": "L",
+            "starter_id": "fixture-20260719-LG-SP",
+            "strikeouts": 72,
+            "team_id": "LG",
+            "walks_hbp": 21
+          }
+        }
+      },
+      "home_team_id": "LG",
+      "schema_version": "baseball-evidence.v1"
+    },
+    {
+      "away": {
+        "bullpen": {
+          "as_of": "2026-07-18T23:59:00+09:00",
+          "relievers": [
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture LT reliever 1",
+              "player_id": "fixture-20260719-LT-RP01",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "core"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture LT reliever 2",
+              "player_id": "fixture-20260719-LT-RP02",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "bridge"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture LT reliever 3",
+              "player_id": "fixture-20260719-LT-RP03",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "middle"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture LT reliever 4",
+              "player_id": "fixture-20260719-LT-RP04",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "low"
+            }
+          ],
+          "source_status": "rested_team",
+          "source_usage": [
+            {
+              "name": "이민석",
+              "pitches": 37,
+              "window": "latest_usage"
+            },
+            {
+              "name": "이진하",
+              "pitches": 19,
+              "window": "latest_usage"
+            },
+            {
+              "name": "김강현",
+              "pitches": 8,
+              "window": "latest_usage"
+            }
+          ],
+          "team_id": "LT"
+        },
+        "hitters": {
+          "players": [
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.73,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "황성빈",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-LT-H01",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 1,
+              "speed": 0.5,
+              "team_id": "LT",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.5600000000000005,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "고승민",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-LT-H02",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 2,
+              "speed": 0.5,
+              "team_id": "LT",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.390000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "레이예스",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-LT-H03",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 3,
+              "speed": 0.5,
+              "team_id": "LT",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.220000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "한동희",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-LT-H04",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 4,
+              "speed": 0.5,
+              "team_id": "LT",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.050000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "나승엽",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-LT-H05",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 5,
+              "speed": 0.5,
+              "team_id": "LT",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.8800000000000003,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "윤동희",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-LT-H06",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 6,
+              "speed": 0.5,
+              "team_id": "LT",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.71,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "한태양",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-LT-H07",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 7,
+              "speed": 0.5,
+              "team_id": "LT",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.54,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "전민재",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-LT-H08",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 8,
+              "speed": 0.5,
+              "team_id": "LT",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.37,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "손성빈",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-LT-H09",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 9,
+              "speed": 0.5,
+              "team_id": "LT",
+              "xbh_rate": 0.075
+            }
+          ],
+          "team_id": "LT"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "L",
+            "name": "김진욱",
+            "player_id": "fixture-20260719-LT-SP",
+            "team_id": "LT"
+          },
+          "profile": {
+            "appearances": 12,
+            "batters_faced": 274,
+            "fixture_profile": "synthetic-minimum-v1",
+            "handedness": "L",
+            "hits": 61,
+            "home_runs": 7,
+            "name": "김진욱",
+            "outs": 198,
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.511,
+                "velocity_kph": 145
+              },
+              {
+                "pitch_type": "slider",
+                "usage": 0.29,
+                "velocity_kph": 133
+              },
+              {
+                "pitch_type": "curveball",
+                "usage": 0.121,
+                "velocity_kph": 124
+              }
+            ],
+            "pitch_mix_opportunities": 960,
+            "role": "established_starter",
+            "runs": 25,
+            "source_throws": "L",
+            "starter_id": "fixture-20260719-LT-SP",
+            "strikeouts": 72,
+            "team_id": "LT",
+            "walks_hbp": 21
+          }
+        }
+      },
+      "away_team_id": "LT",
+      "fixture_profile_contract": "synthetic-minimum-v1",
+      "game_id": "20260719-LT-SS",
+      "home": {
+        "bullpen": {
+          "as_of": "2026-07-18T23:59:00+09:00",
+          "relievers": [
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture SS reliever 1",
+              "player_id": "fixture-20260719-SS-RP01",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "core"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture SS reliever 2",
+              "player_id": "fixture-20260719-SS-RP02",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "bridge"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture SS reliever 3",
+              "player_id": "fixture-20260719-SS-RP03",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "middle"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture SS reliever 4",
+              "player_id": "fixture-20260719-SS-RP04",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "low"
+            }
+          ],
+          "source_status": "moderate_previous_day",
+          "source_usage": [
+            {
+              "name": "이승민",
+              "pitches": 13,
+              "window": "latest_usage"
+            },
+            {
+              "name": "이승현",
+              "pitches": 22,
+              "window": "latest_usage"
+            },
+            {
+              "name": "김재윤",
+              "pitches": 8,
+              "window": "latest_usage"
+            }
+          ],
+          "team_id": "SS"
+        },
+        "hitters": {
+          "players": [
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.73,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "김현준",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-SS-H01",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 1,
+              "speed": 0.5,
+              "team_id": "SS",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.5600000000000005,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "김성윤",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-SS-H02",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 2,
+              "speed": 0.5,
+              "team_id": "SS",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.390000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "구자욱",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-SS-H03",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 3,
+              "speed": 0.5,
+              "team_id": "SS",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.220000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "최형우",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-SS-H04",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 4,
+              "speed": 0.5,
+              "team_id": "SS",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.050000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "디아즈",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-SS-H05",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 5,
+              "speed": 0.5,
+              "team_id": "SS",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.8800000000000003,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "전병우",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-SS-H06",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 6,
+              "speed": 0.5,
+              "team_id": "SS",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.71,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "류지혁",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-SS-H07",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 7,
+              "speed": 0.5,
+              "team_id": "SS",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.54,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "김도환",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-SS-H08",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 8,
+              "speed": 0.5,
+              "team_id": "SS",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.37,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "심재훈",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-SS-H09",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 9,
+              "speed": 0.5,
+              "team_id": "SS",
+              "xbh_rate": 0.075
+            }
+          ],
+          "team_id": "SS"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "R",
+            "name": "원태인",
+            "player_id": "fixture-20260719-SS-SP",
+            "team_id": "SS"
+          },
+          "profile": {
+            "appearances": 12,
+            "batters_faced": 274,
+            "fixture_profile": "synthetic-minimum-v1",
+            "handedness": "R",
+            "hits": 61,
+            "home_runs": 7,
+            "name": "원태인",
+            "outs": 198,
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.38799999999999996,
+                "velocity_kph": 143
+              },
+              {
+                "pitch_type": "changeup",
+                "usage": 0.243,
+                "velocity_kph": 129
+              },
+              {
+                "pitch_type": "slider",
+                "usage": 0.158,
+                "velocity_kph": 131
+              }
+            ],
+            "pitch_mix_opportunities": 960,
+            "role": "established_starter",
+            "runs": 25,
+            "source_throws": "R",
+            "starter_id": "fixture-20260719-SS-SP",
+            "strikeouts": 72,
+            "team_id": "SS",
+            "walks_hbp": 21
+          }
+        }
+      },
+      "home_team_id": "SS",
+      "schema_version": "baseball-evidence.v1"
+    },
+    {
+      "away": {
+        "bullpen": {
+          "as_of": "2026-07-18T23:59:00+09:00",
+          "relievers": [
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture OB reliever 1",
+              "player_id": "fixture-20260719-OB-RP01",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "core"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture OB reliever 2",
+              "player_id": "fixture-20260719-OB-RP02",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "bridge"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture OB reliever 3",
+              "player_id": "fixture-20260719-OB-RP03",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "middle"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture OB reliever 4",
+              "player_id": "fixture-20260719-OB-RP04",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "low"
+            }
+          ],
+          "source_status": "core_two_day_fatigue",
+          "source_usage": [
+            {
+              "name": "김택연",
+              "pitches": 39,
+              "tier": "S/A",
+              "window": "two_day"
+            },
+            {
+              "name": "이영하",
+              "pitches": 36,
+              "tier": "A",
+              "window": "two_day"
+            }
+          ],
+          "team_id": "OB"
+        },
+        "hitters": {
+          "players": [
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.73,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "박찬호",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-OB-H01",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 1,
+              "speed": 0.5,
+              "team_id": "OB",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.5600000000000005,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "김민석",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-OB-H02",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 2,
+              "speed": 0.5,
+              "team_id": "OB",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.390000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "박준순",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-OB-H03",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 3,
+              "speed": 0.5,
+              "team_id": "OB",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.220000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "세베리노",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-OB-H04",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 4,
+              "speed": 0.5,
+              "team_id": "OB",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.050000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "양의지",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-OB-H05",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 5,
+              "speed": 0.5,
+              "team_id": "OB",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.8800000000000003,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "안재석",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-OB-H06",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 6,
+              "speed": 0.5,
+              "team_id": "OB",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.71,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "강승호",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-OB-H07",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 7,
+              "speed": 0.5,
+              "team_id": "OB",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.54,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "윤준호",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-OB-H08",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 8,
+              "speed": 0.5,
+              "team_id": "OB",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.37,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "조수행",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-OB-H09",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 9,
+              "speed": 0.5,
+              "team_id": "OB",
+              "xbh_rate": 0.075
+            }
+          ],
+          "team_id": "OB"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "L",
+            "name": "최승용",
+            "player_id": "fixture-20260719-OB-SP",
+            "team_id": "OB"
+          },
+          "profile": {
+            "appearances": 12,
+            "batters_faced": 274,
+            "fixture_profile": "synthetic-minimum-v1",
+            "handedness": "L",
+            "hits": 61,
+            "home_runs": 7,
+            "name": "최승용",
+            "outs": 198,
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.46,
+                "velocity_kph": 142
+              },
+              {
+                "pitch_type": "curveball",
+                "usage": 0.185,
+                "velocity_kph": 115
+              },
+              {
+                "pitch_type": "slider",
+                "usage": 0.124,
+                "velocity_kph": 131
+              }
+            ],
+            "pitch_mix_opportunities": 960,
+            "role": "established_starter",
+            "runs": 25,
+            "source_throws": "L",
+            "starter_id": "fixture-20260719-OB-SP",
+            "strikeouts": 72,
+            "team_id": "OB",
+            "walks_hbp": 21
+          }
+        }
+      },
+      "away_team_id": "OB",
+      "fixture_profile_contract": "synthetic-minimum-v1",
+      "game_id": "20260719-OB-NC",
+      "home": {
+        "bullpen": {
+          "as_of": "2026-07-18T23:59:00+09:00",
+          "relievers": [
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture NC reliever 1",
+              "player_id": "fixture-20260719-NC-RP01",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "core"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture NC reliever 2",
+              "player_id": "fixture-20260719-NC-RP02",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "bridge"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture NC reliever 3",
+              "player_id": "fixture-20260719-NC-RP03",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "middle"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture NC reliever 4",
+              "player_id": "fixture-20260719-NC-RP04",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "low"
+            }
+          ],
+          "source_status": "broad_two_day_fatigue",
+          "source_usage": [
+            {
+              "name": "류진욱",
+              "pitches": 25,
+              "window": "two_day"
+            },
+            {
+              "name": "손주환",
+              "pitches": 19,
+              "window": "two_day"
+            },
+            {
+              "name": "김준원",
+              "pitches": 26,
+              "window": "latest_usage"
+            },
+            {
+              "name": "송명기",
+              "pitches": 25,
+              "window": "latest_usage"
+            },
+            {
+              "name": "하준영",
+              "pitches": 13,
+              "window": "latest_usage"
+            }
+          ],
+          "team_id": "NC"
+        },
+        "hitters": {
+          "players": [
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.73,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "김주원",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-NC-H01",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 1,
+              "speed": 0.5,
+              "team_id": "NC",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.5600000000000005,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "권희동",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-NC-H02",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 2,
+              "speed": 0.5,
+              "team_id": "NC",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.390000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "박민우",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-NC-H03",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 3,
+              "speed": 0.5,
+              "team_id": "NC",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.220000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "블레인",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-NC-H04",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 4,
+              "speed": 0.5,
+              "team_id": "NC",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.050000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "박건우",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-NC-H05",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 5,
+              "speed": 0.5,
+              "team_id": "NC",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.8800000000000003,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "이우성",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-NC-H06",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 6,
+              "speed": 0.5,
+              "team_id": "NC",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.71,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "김휘집",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-NC-H07",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 7,
+              "speed": 0.5,
+              "team_id": "NC",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.54,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "김형준",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-NC-H08",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 8,
+              "speed": 0.5,
+              "team_id": "NC",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.37,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "천재환",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-NC-H09",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 9,
+              "speed": 0.5,
+              "team_id": "NC",
+              "xbh_rate": 0.075
+            }
+          ],
+          "team_id": "NC"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "R",
+            "name": "토다",
+            "player_id": "fixture-20260719-NC-SP",
+            "team_id": "NC"
+          },
+          "profile": {
+            "appearances": 12,
+            "batters_faced": 274,
+            "fixture_profile": "synthetic-minimum-v1",
+            "handedness": "R",
+            "hits": 61,
+            "home_runs": 7,
+            "name": "토다",
+            "outs": 198,
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.376,
+                "velocity_kph": 145
+              },
+              {
+                "pitch_type": "cutter",
+                "usage": 0.198,
+                "velocity_kph": 137
+              },
+              {
+                "pitch_type": "forkball",
+                "usage": 0.193,
+                "velocity_kph": 131
+              }
+            ],
+            "pitch_mix_opportunities": 960,
+            "role": "established_starter",
+            "runs": 25,
+            "source_throws": "R",
+            "starter_id": "fixture-20260719-NC-SP",
+            "strikeouts": 72,
+            "team_id": "NC",
+            "walks_hbp": 21
+          }
+        }
+      },
+      "home_team_id": "NC",
+      "schema_version": "baseball-evidence.v1"
+    },
+    {
+      "away": {
+        "bullpen": {
+          "as_of": "2026-07-18T23:59:00+09:00",
+          "relievers": [
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture WO reliever 1",
+              "player_id": "fixture-20260719-WO-RP01",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "core"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture WO reliever 2",
+              "player_id": "fixture-20260719-WO-RP02",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "bridge"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture WO reliever 3",
+              "player_id": "fixture-20260719-WO-RP03",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "middle"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture WO reliever 4",
+              "player_id": "fixture-20260719-WO-RP04",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "low"
+            }
+          ],
+          "source_status": "two_day_fatigue",
+          "source_usage": [
+            {
+              "name": "유토",
+              "pitches": 34,
+              "window": "two_day"
+            },
+            {
+              "name": "원종현",
+              "pitches": 32,
+              "window": "two_day"
+            }
+          ],
+          "team_id": "WO"
+        },
+        "hitters": {
+          "players": [
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.73,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "추재현",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-WO-H01",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 1,
+              "speed": 0.5,
+              "team_id": "WO",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.5600000000000005,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "데이비슨",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-WO-H02",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 2,
+              "speed": 0.5,
+              "team_id": "WO",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.390000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "히우라",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-WO-H03",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 3,
+              "speed": 0.5,
+              "team_id": "WO",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.220000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "안치홍",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-WO-H04",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 4,
+              "speed": 0.5,
+              "team_id": "WO",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.050000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "임병욱",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-WO-H05",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 5,
+              "speed": 0.5,
+              "team_id": "WO",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.8800000000000003,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "박찬혁",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-WO-H06",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 6,
+              "speed": 0.5,
+              "team_id": "WO",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.71,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "김건희",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-WO-H07",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 7,
+              "speed": 0.5,
+              "team_id": "WO",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.54,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "권혁빈",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-WO-H08",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 8,
+              "speed": 0.5,
+              "team_id": "WO",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.37,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "여동욱",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-WO-H09",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 9,
+              "speed": 0.5,
+              "team_id": "WO",
+              "xbh_rate": 0.075
+            }
+          ],
+          "team_id": "WO"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "R",
+            "name": "박준현",
+            "player_id": "fixture-20260719-WO-SP",
+            "team_id": "WO"
+          },
+          "profile": {
+            "appearances": 12,
+            "batters_faced": 274,
+            "fixture_profile": "synthetic-minimum-v1",
+            "handedness": "R",
+            "hits": 61,
+            "home_runs": 7,
+            "name": "박준현",
+            "outs": 198,
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.5329999999999999,
+                "velocity_kph": 151
+              },
+              {
+                "pitch_type": "slider",
+                "usage": 0.33899999999999997,
+                "velocity_kph": 139
+              },
+              {
+                "pitch_type": "curveball",
+                "usage": 0.12300000000000001,
+                "velocity_kph": 124
+              }
+            ],
+            "pitch_mix_opportunities": 960,
+            "role": "established_starter",
+            "runs": 25,
+            "source_throws": "R",
+            "starter_id": "fixture-20260719-WO-SP",
+            "strikeouts": 72,
+            "team_id": "WO",
+            "walks_hbp": 21
+          }
+        }
+      },
+      "away_team_id": "WO",
+      "fixture_profile_contract": "synthetic-minimum-v1",
+      "game_id": "20260719-WO-HH",
+      "home": {
+        "bullpen": {
+          "as_of": "2026-07-18T23:59:00+09:00",
+          "relievers": [
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture HH reliever 1",
+              "player_id": "fixture-20260719-HH-RP01",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "core"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture HH reliever 2",
+              "player_id": "fixture-20260719-HH-RP02",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "bridge"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture HH reliever 3",
+              "player_id": "fixture-20260719-HH-RP03",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "middle"
+            },
+            {
+              "availability": 0.9,
+              "fixture_profile": "synthetic-minimum-v1",
+              "name": "Fixture HH reliever 4",
+              "player_id": "fixture-20260719-HH-RP04",
+              "recent_pitches": [
+                0,
+                0,
+                0
+              ],
+              "recent_runs": [
+                0,
+                0,
+                0
+              ],
+              "role_tier": "low"
+            }
+          ],
+          "source_status": "fresh_core_noncore_fatigue",
+          "source_usage": [
+            {
+              "name": "이민우",
+              "pitches": 36,
+              "tier": "B",
+              "window": "two_day"
+            },
+            {
+              "name": "박준영",
+              "pitches": 44,
+              "tier": "B",
+              "window": "latest_usage"
+            },
+            {
+              "name": "이상규",
+              "pitches": 32,
+              "tier": "B",
+              "window": "latest_usage"
+            },
+            {
+              "name": "박상원",
+              "window": "fresh_core"
+            }
+          ],
+          "team_id": "HH"
+        },
+        "hitters": {
+          "players": [
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.73,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "오재원",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-HH-H01",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 1,
+              "speed": 0.5,
+              "team_id": "HH",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.5600000000000005,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "페라자",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-HH-H02",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 2,
+              "speed": 0.5,
+              "team_id": "HH",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.390000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "문현빈",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-HH-H03",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 3,
+              "speed": 0.5,
+              "team_id": "HH",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.220000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "강백호",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-HH-H04",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 4,
+              "speed": 0.5,
+              "team_id": "HH",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 4.050000000000001,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "노시환",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-HH-H05",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 5,
+              "speed": 0.5,
+              "team_id": "HH",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.8800000000000003,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "김태연",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-HH-H06",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 6,
+              "speed": 0.5,
+              "team_id": "HH",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.71,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "이도윤",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-HH-H07",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 7,
+              "speed": 0.5,
+              "team_id": "HH",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.54,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "최재훈",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-HH-H08",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 8,
+              "speed": 0.5,
+              "team_id": "HH",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.055,
+              "expected_pa": 3.37,
+              "fixture_profile": "synthetic-minimum-v1",
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "name": "심우준",
+              "obp": 0.33,
+              "player_id": "fixture-20260719-HH-H09",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 9,
+              "speed": 0.5,
+              "team_id": "HH",
+              "xbh_rate": 0.075
+            }
+          ],
+          "team_id": "HH"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "L",
+            "name": "류현진",
+            "player_id": "fixture-20260719-HH-SP",
+            "team_id": "HH"
+          },
+          "profile": {
+            "appearances": 12,
+            "batters_faced": 274,
+            "fixture_profile": "synthetic-minimum-v1",
+            "handedness": "L",
+            "hits": 61,
+            "home_runs": 7,
+            "name": "류현진",
+            "outs": 198,
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.44799999999999995,
+                "velocity_kph": 142
+              },
+              {
+                "pitch_type": "changeup",
+                "usage": 0.239,
+                "velocity_kph": 127
+              },
+              {
+                "pitch_type": "cutter",
+                "usage": 0.175,
+                "velocity_kph": 134
+              }
+            ],
+            "pitch_mix_opportunities": 960,
+            "role": "established_starter",
+            "runs": 25,
+            "source_throws": "L",
+            "starter_id": "fixture-20260719-HH-SP",
+            "strikeouts": 72,
+            "team_id": "HH",
+            "walks_hbp": 21
+          }
+        }
+      },
+      "home_team_id": "HH",
+      "schema_version": "baseball-evidence.v1"
+    }
+  ],
+  "schema_version": "baseball-evidence-bundle.v1"
+}

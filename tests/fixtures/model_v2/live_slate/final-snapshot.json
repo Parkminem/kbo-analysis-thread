@@ -1,0 +1,841 @@
+{
+  "fixture_source": "2026-07-19-final-snapshot",
+  "games": [
+    {
+      "away_lineup": {
+        "final_lineup": true,
+        "players": [
+          {
+            "name": "김호령",
+            "player_id": "fixture-20260719-KIA-H01",
+            "position": "CF",
+            "slot": 1,
+            "team_id": "KIA"
+          },
+          {
+            "name": "카스트로",
+            "player_id": "fixture-20260719-KIA-H02",
+            "position": "DH",
+            "slot": 2,
+            "team_id": "KIA"
+          },
+          {
+            "name": "김도영",
+            "player_id": "fixture-20260719-KIA-H03",
+            "position": "3B",
+            "slot": 3,
+            "team_id": "KIA"
+          },
+          {
+            "name": "나성범",
+            "player_id": "fixture-20260719-KIA-H04",
+            "position": "RF",
+            "slot": 4,
+            "team_id": "KIA"
+          },
+          {
+            "name": "한준수",
+            "player_id": "fixture-20260719-KIA-H05",
+            "position": "C",
+            "slot": 5,
+            "team_id": "KIA"
+          },
+          {
+            "name": "김선빈",
+            "player_id": "fixture-20260719-KIA-H06",
+            "position": "2B",
+            "slot": 6,
+            "team_id": "KIA"
+          },
+          {
+            "name": "박상준",
+            "player_id": "fixture-20260719-KIA-H07",
+            "position": "1B",
+            "slot": 7,
+            "team_id": "KIA"
+          },
+          {
+            "name": "김규성",
+            "player_id": "fixture-20260719-KIA-H08",
+            "position": "SS",
+            "slot": 8,
+            "team_id": "KIA"
+          },
+          {
+            "name": "김민규",
+            "player_id": "fixture-20260719-KIA-H09",
+            "position": "LF",
+            "slot": 9,
+            "team_id": "KIA"
+          }
+        ],
+        "status": "final",
+        "team_id": "KIA"
+      },
+      "away_starter": {
+        "handedness": "L",
+        "name": "양현종",
+        "player_id": "fixture-20260719-KIA-SP",
+        "team_id": "KIA"
+      },
+      "away_team_id": "KIA",
+      "game_date": "2026-07-19",
+      "game_id": "20260719-KIA-SSG",
+      "home_lineup": {
+        "final_lineup": true,
+        "players": [
+          {
+            "name": "정준재",
+            "player_id": "fixture-20260719-SSG-H01",
+            "position": "2B",
+            "slot": 1,
+            "team_id": "SSG"
+          },
+          {
+            "name": "박성한",
+            "player_id": "fixture-20260719-SSG-H02",
+            "position": "SS",
+            "slot": 2,
+            "team_id": "SSG"
+          },
+          {
+            "name": "고명준",
+            "player_id": "fixture-20260719-SSG-H03",
+            "position": "3B",
+            "slot": 3,
+            "team_id": "SSG"
+          },
+          {
+            "name": "류효승",
+            "player_id": "fixture-20260719-SSG-H04",
+            "position": "DH",
+            "slot": 4,
+            "team_id": "SSG"
+          },
+          {
+            "name": "전의산",
+            "player_id": "fixture-20260719-SSG-H05",
+            "position": "1B",
+            "slot": 5,
+            "team_id": "SSG"
+          },
+          {
+            "name": "이지영",
+            "player_id": "fixture-20260719-SSG-H06",
+            "position": "C",
+            "slot": 6,
+            "team_id": "SSG"
+          },
+          {
+            "name": "채현우",
+            "player_id": "fixture-20260719-SSG-H07",
+            "position": "LF",
+            "slot": 7,
+            "team_id": "SSG"
+          },
+          {
+            "name": "최지훈",
+            "player_id": "fixture-20260719-SSG-H08",
+            "position": "CF",
+            "slot": 8,
+            "team_id": "SSG"
+          },
+          {
+            "name": "임근우",
+            "player_id": "fixture-20260719-SSG-H09",
+            "position": "RF",
+            "slot": 9,
+            "team_id": "SSG"
+          }
+        ],
+        "status": "final",
+        "team_id": "SSG"
+      },
+      "home_starter": {
+        "handedness": "L",
+        "name": "김건우",
+        "player_id": "fixture-20260719-SSG-SP",
+        "team_id": "SSG"
+      },
+      "home_team_id": "SSG",
+      "referenced_source_ids": [
+        "baseball-evidence",
+        "visual-response",
+        "market-thresholds"
+      ],
+      "scheduled_first_pitch": "2026-07-19T18:00:00+09:00",
+      "source_captured_at": "2026-07-19T17:25:54+09:00",
+      "status": "scheduled",
+      "venue_id": "fixture-20260719-SSG-park"
+    },
+    {
+      "away_lineup": {
+        "final_lineup": true,
+        "players": [
+          {
+            "name": "최원준",
+            "player_id": "fixture-20260719-KT-H01",
+            "position": "CF",
+            "slot": 1,
+            "team_id": "KT"
+          },
+          {
+            "name": "김현수",
+            "player_id": "fixture-20260719-KT-H02",
+            "position": "1B",
+            "slot": 2,
+            "team_id": "KT"
+          },
+          {
+            "name": "안현민",
+            "player_id": "fixture-20260719-KT-H03",
+            "position": "RF",
+            "slot": 3,
+            "team_id": "KT"
+          },
+          {
+            "name": "힐리어드",
+            "player_id": "fixture-20260719-KT-H04",
+            "position": "LF",
+            "slot": 4,
+            "team_id": "KT"
+          },
+          {
+            "name": "장성우",
+            "player_id": "fixture-20260719-KT-H05",
+            "position": "DH",
+            "slot": 5,
+            "team_id": "KT"
+          },
+          {
+            "name": "허경민",
+            "player_id": "fixture-20260719-KT-H06",
+            "position": "3B",
+            "slot": 6,
+            "team_id": "KT"
+          },
+          {
+            "name": "오윤석",
+            "player_id": "fixture-20260719-KT-H07",
+            "position": "2B",
+            "slot": 7,
+            "team_id": "KT"
+          },
+          {
+            "name": "조대현",
+            "player_id": "fixture-20260719-KT-H08",
+            "position": "C",
+            "slot": 8,
+            "team_id": "KT"
+          },
+          {
+            "name": "권동진",
+            "player_id": "fixture-20260719-KT-H09",
+            "position": "SS",
+            "slot": 9,
+            "team_id": "KT"
+          }
+        ],
+        "status": "final",
+        "team_id": "KT"
+      },
+      "away_starter": {
+        "handedness": "R",
+        "name": "고영표",
+        "player_id": "fixture-20260719-KT-SP",
+        "team_id": "KT"
+      },
+      "away_team_id": "KT",
+      "game_date": "2026-07-19",
+      "game_id": "20260719-KT-LG",
+      "home_lineup": {
+        "final_lineup": true,
+        "players": [
+          {
+            "name": "문성주",
+            "player_id": "fixture-20260719-LG-H01",
+            "position": "CF",
+            "slot": 1,
+            "team_id": "LG"
+          },
+          {
+            "name": "송찬의",
+            "player_id": "fixture-20260719-LG-H02",
+            "position": "LF",
+            "slot": 2,
+            "team_id": "LG"
+          },
+          {
+            "name": "오스틴",
+            "player_id": "fixture-20260719-LG-H03",
+            "position": "DH",
+            "slot": 3,
+            "team_id": "LG"
+          },
+          {
+            "name": "문보경",
+            "player_id": "fixture-20260719-LG-H04",
+            "position": "3B",
+            "slot": 4,
+            "team_id": "LG"
+          },
+          {
+            "name": "문정빈",
+            "player_id": "fixture-20260719-LG-H05",
+            "position": "1B",
+            "slot": 5,
+            "team_id": "LG"
+          },
+          {
+            "name": "오지환",
+            "player_id": "fixture-20260719-LG-H06",
+            "position": "SS",
+            "slot": 6,
+            "team_id": "LG"
+          },
+          {
+            "name": "이재원",
+            "player_id": "fixture-20260719-LG-H07",
+            "position": "RF",
+            "slot": 7,
+            "team_id": "LG"
+          },
+          {
+            "name": "박동원",
+            "player_id": "fixture-20260719-LG-H08",
+            "position": "C",
+            "slot": 8,
+            "team_id": "LG"
+          },
+          {
+            "name": "구본혁",
+            "player_id": "fixture-20260719-LG-H09",
+            "position": "2B",
+            "slot": 9,
+            "team_id": "LG"
+          }
+        ],
+        "status": "final",
+        "team_id": "LG"
+      },
+      "home_starter": {
+        "handedness": "L",
+        "name": "송승기",
+        "player_id": "fixture-20260719-LG-SP",
+        "team_id": "LG"
+      },
+      "home_team_id": "LG",
+      "referenced_source_ids": [
+        "baseball-evidence",
+        "visual-response",
+        "market-thresholds"
+      ],
+      "scheduled_first_pitch": "2026-07-19T18:00:00+09:00",
+      "source_captured_at": "2026-07-19T17:25:54+09:00",
+      "status": "scheduled",
+      "venue_id": "fixture-20260719-LG-park"
+    },
+    {
+      "away_lineup": {
+        "final_lineup": true,
+        "players": [
+          {
+            "name": "황성빈",
+            "player_id": "fixture-20260719-LT-H01",
+            "position": "CF",
+            "slot": 1,
+            "team_id": "LT"
+          },
+          {
+            "name": "고승민",
+            "player_id": "fixture-20260719-LT-H02",
+            "position": "2B",
+            "slot": 2,
+            "team_id": "LT"
+          },
+          {
+            "name": "레이예스",
+            "player_id": "fixture-20260719-LT-H03",
+            "position": "LF",
+            "slot": 3,
+            "team_id": "LT"
+          },
+          {
+            "name": "한동희",
+            "player_id": "fixture-20260719-LT-H04",
+            "position": "DH",
+            "slot": 4,
+            "team_id": "LT"
+          },
+          {
+            "name": "나승엽",
+            "player_id": "fixture-20260719-LT-H05",
+            "position": "1B",
+            "slot": 5,
+            "team_id": "LT"
+          },
+          {
+            "name": "윤동희",
+            "player_id": "fixture-20260719-LT-H06",
+            "position": "RF",
+            "slot": 6,
+            "team_id": "LT"
+          },
+          {
+            "name": "한태양",
+            "player_id": "fixture-20260719-LT-H07",
+            "position": "3B",
+            "slot": 7,
+            "team_id": "LT"
+          },
+          {
+            "name": "전민재",
+            "player_id": "fixture-20260719-LT-H08",
+            "position": "SS",
+            "slot": 8,
+            "team_id": "LT"
+          },
+          {
+            "name": "손성빈",
+            "player_id": "fixture-20260719-LT-H09",
+            "position": "C",
+            "slot": 9,
+            "team_id": "LT"
+          }
+        ],
+        "status": "final",
+        "team_id": "LT"
+      },
+      "away_starter": {
+        "handedness": "L",
+        "name": "김진욱",
+        "player_id": "fixture-20260719-LT-SP",
+        "team_id": "LT"
+      },
+      "away_team_id": "LT",
+      "game_date": "2026-07-19",
+      "game_id": "20260719-LT-SS",
+      "home_lineup": {
+        "final_lineup": true,
+        "players": [
+          {
+            "name": "김현준",
+            "player_id": "fixture-20260719-SS-H01",
+            "position": "CF",
+            "slot": 1,
+            "team_id": "SS"
+          },
+          {
+            "name": "김성윤",
+            "player_id": "fixture-20260719-SS-H02",
+            "position": "RF",
+            "slot": 2,
+            "team_id": "SS"
+          },
+          {
+            "name": "구자욱",
+            "player_id": "fixture-20260719-SS-H03",
+            "position": "LF",
+            "slot": 3,
+            "team_id": "SS"
+          },
+          {
+            "name": "최형우",
+            "player_id": "fixture-20260719-SS-H04",
+            "position": "DH",
+            "slot": 4,
+            "team_id": "SS"
+          },
+          {
+            "name": "디아즈",
+            "player_id": "fixture-20260719-SS-H05",
+            "position": "1B",
+            "slot": 5,
+            "team_id": "SS"
+          },
+          {
+            "name": "전병우",
+            "player_id": "fixture-20260719-SS-H06",
+            "position": "3B",
+            "slot": 6,
+            "team_id": "SS"
+          },
+          {
+            "name": "류지혁",
+            "player_id": "fixture-20260719-SS-H07",
+            "position": "2B",
+            "slot": 7,
+            "team_id": "SS"
+          },
+          {
+            "name": "김도환",
+            "player_id": "fixture-20260719-SS-H08",
+            "position": "C",
+            "slot": 8,
+            "team_id": "SS"
+          },
+          {
+            "name": "심재훈",
+            "player_id": "fixture-20260719-SS-H09",
+            "position": "SS",
+            "slot": 9,
+            "team_id": "SS"
+          }
+        ],
+        "status": "final",
+        "team_id": "SS"
+      },
+      "home_starter": {
+        "handedness": "R",
+        "name": "원태인",
+        "player_id": "fixture-20260719-SS-SP",
+        "team_id": "SS"
+      },
+      "home_team_id": "SS",
+      "referenced_source_ids": [
+        "baseball-evidence",
+        "visual-response",
+        "market-thresholds"
+      ],
+      "scheduled_first_pitch": "2026-07-19T18:00:00+09:00",
+      "source_captured_at": "2026-07-19T17:25:54+09:00",
+      "status": "scheduled",
+      "venue_id": "fixture-20260719-SS-park"
+    },
+    {
+      "away_lineup": {
+        "final_lineup": true,
+        "players": [
+          {
+            "name": "박찬호",
+            "player_id": "fixture-20260719-OB-H01",
+            "position": "SS",
+            "slot": 1,
+            "team_id": "OB"
+          },
+          {
+            "name": "김민석",
+            "player_id": "fixture-20260719-OB-H02",
+            "position": "LF",
+            "slot": 2,
+            "team_id": "OB"
+          },
+          {
+            "name": "박준순",
+            "player_id": "fixture-20260719-OB-H03",
+            "position": "2B",
+            "slot": 3,
+            "team_id": "OB"
+          },
+          {
+            "name": "세베리노",
+            "player_id": "fixture-20260719-OB-H04",
+            "position": "1B",
+            "slot": 4,
+            "team_id": "OB"
+          },
+          {
+            "name": "양의지",
+            "player_id": "fixture-20260719-OB-H05",
+            "position": "DH",
+            "slot": 5,
+            "team_id": "OB"
+          },
+          {
+            "name": "안재석",
+            "player_id": "fixture-20260719-OB-H06",
+            "position": "3B",
+            "slot": 6,
+            "team_id": "OB"
+          },
+          {
+            "name": "강승호",
+            "player_id": "fixture-20260719-OB-H07",
+            "position": "RF",
+            "slot": 7,
+            "team_id": "OB"
+          },
+          {
+            "name": "윤준호",
+            "player_id": "fixture-20260719-OB-H08",
+            "position": "C",
+            "slot": 8,
+            "team_id": "OB"
+          },
+          {
+            "name": "조수행",
+            "player_id": "fixture-20260719-OB-H09",
+            "position": "CF",
+            "slot": 9,
+            "team_id": "OB"
+          }
+        ],
+        "status": "final",
+        "team_id": "OB"
+      },
+      "away_starter": {
+        "handedness": "L",
+        "name": "최승용",
+        "player_id": "fixture-20260719-OB-SP",
+        "team_id": "OB"
+      },
+      "away_team_id": "OB",
+      "game_date": "2026-07-19",
+      "game_id": "20260719-OB-NC",
+      "home_lineup": {
+        "final_lineup": true,
+        "players": [
+          {
+            "name": "김주원",
+            "player_id": "fixture-20260719-NC-H01",
+            "position": "SS",
+            "slot": 1,
+            "team_id": "NC"
+          },
+          {
+            "name": "권희동",
+            "player_id": "fixture-20260719-NC-H02",
+            "position": "RF",
+            "slot": 2,
+            "team_id": "NC"
+          },
+          {
+            "name": "박민우",
+            "player_id": "fixture-20260719-NC-H03",
+            "position": "2B",
+            "slot": 3,
+            "team_id": "NC"
+          },
+          {
+            "name": "블레인",
+            "player_id": "fixture-20260719-NC-H04",
+            "position": "1B",
+            "slot": 4,
+            "team_id": "NC"
+          },
+          {
+            "name": "박건우",
+            "player_id": "fixture-20260719-NC-H05",
+            "position": "DH",
+            "slot": 5,
+            "team_id": "NC"
+          },
+          {
+            "name": "이우성",
+            "player_id": "fixture-20260719-NC-H06",
+            "position": "LF",
+            "slot": 6,
+            "team_id": "NC"
+          },
+          {
+            "name": "김휘집",
+            "player_id": "fixture-20260719-NC-H07",
+            "position": "3B",
+            "slot": 7,
+            "team_id": "NC"
+          },
+          {
+            "name": "김형준",
+            "player_id": "fixture-20260719-NC-H08",
+            "position": "C",
+            "slot": 8,
+            "team_id": "NC"
+          },
+          {
+            "name": "천재환",
+            "player_id": "fixture-20260719-NC-H09",
+            "position": "CF",
+            "slot": 9,
+            "team_id": "NC"
+          }
+        ],
+        "status": "final",
+        "team_id": "NC"
+      },
+      "home_starter": {
+        "handedness": "R",
+        "name": "토다",
+        "player_id": "fixture-20260719-NC-SP",
+        "team_id": "NC"
+      },
+      "home_team_id": "NC",
+      "referenced_source_ids": [
+        "baseball-evidence",
+        "visual-response",
+        "market-thresholds"
+      ],
+      "scheduled_first_pitch": "2026-07-19T18:00:00+09:00",
+      "source_captured_at": "2026-07-19T17:25:54+09:00",
+      "status": "scheduled",
+      "venue_id": "fixture-20260719-NC-park"
+    },
+    {
+      "away_lineup": {
+        "final_lineup": true,
+        "players": [
+          {
+            "name": "추재현",
+            "player_id": "fixture-20260719-WO-H01",
+            "position": "LF",
+            "slot": 1,
+            "team_id": "WO"
+          },
+          {
+            "name": "데이비슨",
+            "player_id": "fixture-20260719-WO-H02",
+            "position": "1B",
+            "slot": 2,
+            "team_id": "WO"
+          },
+          {
+            "name": "히우라",
+            "player_id": "fixture-20260719-WO-H03",
+            "position": "DH",
+            "slot": 3,
+            "team_id": "WO"
+          },
+          {
+            "name": "안치홍",
+            "player_id": "fixture-20260719-WO-H04",
+            "position": "2B",
+            "slot": 4,
+            "team_id": "WO"
+          },
+          {
+            "name": "임병욱",
+            "player_id": "fixture-20260719-WO-H05",
+            "position": "CF",
+            "slot": 5,
+            "team_id": "WO"
+          },
+          {
+            "name": "박찬혁",
+            "player_id": "fixture-20260719-WO-H06",
+            "position": "RF",
+            "slot": 6,
+            "team_id": "WO"
+          },
+          {
+            "name": "김건희",
+            "player_id": "fixture-20260719-WO-H07",
+            "position": "C",
+            "slot": 7,
+            "team_id": "WO"
+          },
+          {
+            "name": "권혁빈",
+            "player_id": "fixture-20260719-WO-H08",
+            "position": "SS",
+            "slot": 8,
+            "team_id": "WO"
+          },
+          {
+            "name": "여동욱",
+            "player_id": "fixture-20260719-WO-H09",
+            "position": "3B",
+            "slot": 9,
+            "team_id": "WO"
+          }
+        ],
+        "status": "final",
+        "team_id": "WO"
+      },
+      "away_starter": {
+        "handedness": "R",
+        "name": "박준현",
+        "player_id": "fixture-20260719-WO-SP",
+        "team_id": "WO"
+      },
+      "away_team_id": "WO",
+      "game_date": "2026-07-19",
+      "game_id": "20260719-WO-HH",
+      "home_lineup": {
+        "final_lineup": true,
+        "players": [
+          {
+            "name": "오재원",
+            "player_id": "fixture-20260719-HH-H01",
+            "position": "LF",
+            "slot": 1,
+            "team_id": "HH"
+          },
+          {
+            "name": "페라자",
+            "player_id": "fixture-20260719-HH-H02",
+            "position": "RF",
+            "slot": 2,
+            "team_id": "HH"
+          },
+          {
+            "name": "문현빈",
+            "player_id": "fixture-20260719-HH-H03",
+            "position": "CF",
+            "slot": 3,
+            "team_id": "HH"
+          },
+          {
+            "name": "강백호",
+            "player_id": "fixture-20260719-HH-H04",
+            "position": "DH",
+            "slot": 4,
+            "team_id": "HH"
+          },
+          {
+            "name": "노시환",
+            "player_id": "fixture-20260719-HH-H05",
+            "position": "3B",
+            "slot": 5,
+            "team_id": "HH"
+          },
+          {
+            "name": "김태연",
+            "player_id": "fixture-20260719-HH-H06",
+            "position": "1B",
+            "slot": 6,
+            "team_id": "HH"
+          },
+          {
+            "name": "이도윤",
+            "player_id": "fixture-20260719-HH-H07",
+            "position": "2B",
+            "slot": 7,
+            "team_id": "HH"
+          },
+          {
+            "name": "최재훈",
+            "player_id": "fixture-20260719-HH-H08",
+            "position": "C",
+            "slot": 8,
+            "team_id": "HH"
+          },
+          {
+            "name": "심우준",
+            "player_id": "fixture-20260719-HH-H09",
+            "position": "SS",
+            "slot": 9,
+            "team_id": "HH"
+          }
+        ],
+        "status": "final",
+        "team_id": "HH"
+      },
+      "home_starter": {
+        "handedness": "L",
+        "name": "류현진",
+        "player_id": "fixture-20260719-HH-SP",
+        "team_id": "HH"
+      },
+      "home_team_id": "HH",
+      "referenced_source_ids": [
+        "baseball-evidence",
+        "visual-response",
+        "market-thresholds"
+      ],
+      "scheduled_first_pitch": "2026-07-19T18:00:00+09:00",
+      "source_captured_at": "2026-07-19T17:25:54+09:00",
+      "status": "scheduled",
+      "venue_id": "fixture-20260719-HH-park"
+    }
+  ],
+  "schema_version": "kbo-pregame-snapshot.v1"
+}
