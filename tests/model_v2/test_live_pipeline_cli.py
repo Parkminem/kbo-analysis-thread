@@ -53,6 +53,17 @@ LIVE_SLATE_GAME_IDS = {
     "20260719-WO-HH",
 }
 SYNTHETIC_MINIMUM_PROFILE = "synthetic-minimum-v1"
+SYNTHETIC_MINIMUM_REPORT = "synthetic&#45;minimum&#45;v1"
+ORIGINAL_SOURCE_HASHES = {
+    "final_snapshot": (
+        "sha256:dc27c0f99a077b8089a5af42d112e716"
+        "ff4127c23d619d205e5fd8f18f69e85a"
+    ),
+    "visual_response": (
+        "sha256:68e0e9cd3c998304712d7fc3e7f275ad"
+        "12065a4743ea143a8a07ea230a8ca5b8"
+    ),
+}
 ACTUAL_PROFILE_GAP_FIXTURE = LIVE_SLATE_FIXTURE / "actual_profile_gap"
 ACTUAL_PROFILE_GAP_REASON = (
     "source_id=actual-baseball-evidence; lane=baseball_evidence; "
@@ -1313,6 +1324,49 @@ class LivePipelineCliTest(unittest.TestCase):
         self.assertIn(f"`{SYNTHETIC_MINIMUM_PROFILE}`", documentation)
         self.assertNotIn("`fixture-synthetic-minimum-v1`", documentation)
 
+    def test_fixture_preserves_original_source_hash_provenance(self):
+        evidence = json.loads(
+            (LIVE_SLATE_FIXTURE / "baseball-evidence.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(
+            evidence["provenance"]["original_source_hashes"],
+            ORIGINAL_SOURCE_HASHES,
+        )
+
+        manifest = json.loads(
+            (LIVE_SLATE_FIXTURE / "manifest.json").read_text(encoding="utf-8")
+        )
+        fixture_hashes = {
+            source["source_id"]: source["sha256"]
+            for source in manifest["sources"]
+        }
+        self.assertNotEqual(
+            fixture_hashes["final"], ORIGINAL_SOURCE_HASHES["final_snapshot"]
+        )
+        self.assertNotEqual(
+            fixture_hashes["visual-response"],
+            ORIGINAL_SOURCE_HASHES["visual_response"],
+        )
+
+        original_paths = {
+            "final_snapshot": Path(
+                "/Users/minhyeok/workspaces/analytical_app/data/pregame/"
+                "2026-07-19/final-snapshot.json"
+            ),
+            "visual_response": Path(
+                "/Users/minhyeok/workspaces/analytical_app/data/pregame/"
+                "2026-07-19/derived/confirmed-visual-response.json"
+            ),
+        }
+        for source_name, source_path in original_paths.items():
+            if source_path.is_file():
+                self.assertEqual(
+                    "sha256:" + hashlib.sha256(source_path.read_bytes()).hexdigest(),
+                    ORIGINAL_SOURCE_HASHES[source_name],
+                )
+
     def test_20260719_five_game_replay_is_not_prospective(self):
         manifest_path = LIVE_SLATE_FIXTURE / "manifest.json"
         fitted_path = LIVE_SLATE_FIXTURE / "fitted.json"
@@ -1374,6 +1428,10 @@ class LivePipelineCliTest(unittest.TestCase):
             slate_report_path = Path(summary["report_path"])
             self.assertTrue(slate_report_path.is_file())
             slate_report = slate_report_path.read_text(encoding="utf-8")
+            self.assertIn("## 데이터 품질 및 제한", slate_report)
+            self.assertIn(SYNTHETIC_MINIMUM_REPORT, slate_report)
+            self.assertIn("실제 선수 통계가 아닙니다", slate_report)
+            self.assertIn("예상점수와 V2 우선순위", slate_report)
             for heading in HEADINGS:
                 self.assertIn(f"## {heading}", slate_report)
             self.assertEqual(
@@ -1384,8 +1442,31 @@ class LivePipelineCliTest(unittest.TestCase):
                 self.assertTrue(game_report_path.is_file())
                 game_report = game_report_path.read_text(encoding="utf-8")
                 self.assertIn(game_id, game_report)
+                self.assertIn("## 데이터 품질 및 제한", game_report)
+                self.assertIn(SYNTHETIC_MINIMUM_REPORT, game_report)
+                self.assertIn("실제 선수 통계가 아닙니다", game_report)
                 for heading in HEADINGS:
                     self.assertIn(f"## {heading}", game_report)
+
+                artifact = json.loads(
+                    Path(slate["games"][game_id]["artifact_path"]).read_text(
+                        encoding="utf-8"
+                    )
+                )
+                expected_quality = {
+                    "classification": SYNTHETIC_MINIMUM_PROFILE,
+                    "limitations": [
+                        "fixture_contract_only",
+                        "not_historical_player_statistics",
+                    ],
+                    "original_source_hashes": ORIGINAL_SOURCE_HASHES,
+                    "source_id": "baseball-evidence",
+                    "synthetic": True,
+                }
+                self.assertEqual(artifact["data_quality"], expected_quality)
+                self.assertEqual(
+                    slate["games"][game_id]["data_quality"], expected_quality
+                )
 
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         for source in manifest["sources"]:

@@ -3,6 +3,7 @@ from collections.abc import Mapping
 import math
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from analysis_tools.model_v2.starter import (
     COLLAPSE_PATHS,
@@ -324,6 +325,51 @@ class StarterProjectionTest(unittest.TestCase):
                 40.0,
                 {"traffic_rate": 0.34, "damage_rate": 0.39},
             )
+
+    def test_live_starter_rejects_cycles_and_excessive_depth(self):
+        cyclic = {}
+        cyclic["self"] = cyclic
+        deep = {"leaf": True}
+        for _index in range(70):
+            deep = {"nested": deep}
+
+        for label, profile, message in (
+            ("cycle", cyclic, "cyclic live input structure"),
+            ("depth", deep, "live input nesting depth exceeds 64"),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(StarterProjectionError, message):
+                    project_live_starter(
+                        profile,
+                        starter_prior_means(),
+                        40.0,
+                        {"traffic_rate": 0.34, "damage_rate": 0.39},
+                    )
+
+    def test_trusted_live_starter_materializer_errors_remain_visible(self):
+        for error_type in (
+            TypeError,
+            ValueError,
+            ArithmeticError,
+            KeyError,
+            AssertionError,
+            RuntimeError,
+        ):
+            with self.subTest(error_type=error_type.__name__):
+                message = f"trusted starter {error_type.__name__}"
+                with patch(
+                    "analysis_tools.model_v2.starter._materialize_live_value",
+                    side_effect=error_type(message),
+                ):
+                    with self.assertRaises(error_type) as captured:
+                        project_live_starter(
+                            starter_profile(),
+                            starter_prior_means(),
+                            40.0,
+                            {"traffic_rate": 0.34, "damage_rate": 0.39},
+                        )
+                self.assertIs(type(captured.exception), error_type)
+                self.assertEqual(captured.exception.args, (message,))
 
     def test_live_starter_huge_appearance_count_uses_domain_error(self):
         profile = starter_profile()

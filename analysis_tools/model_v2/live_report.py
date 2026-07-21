@@ -107,6 +107,7 @@ def render_live_game_report(game_artifact) -> str:
         "",
         f"- 경기 ID: {_cell(game_id)}",
     ]
+    lines.extend(_data_quality_section((game,)))
     lines.extend(_matchup_section((game,)))
     lines.extend(_review_section((game,)))
     lines.extend(_comparison_section((game,)))
@@ -141,6 +142,7 @@ def render_live_slate_report(slate_artifact) -> str:
         f"차단 {_inline(blocked_count)}경기, "
         f"시장 일부 미확보 {_inline(partial_count)}경기",
     ]
+    lines.extend(_data_quality_section(games))
     lines.extend(_matchup_section(games))
     lines.extend(_review_section(games))
     lines.extend(_comparison_section(games))
@@ -202,6 +204,40 @@ def write_live_reports(
         "report_path": str(slate_path),
         "game_report_paths": game_paths,
     }
+
+
+def _data_quality_section(games):
+    lines = [
+        "",
+        "## 데이터 품질 및 제한",
+        "",
+        "| 경기 | 자료 분류 | 제한 사유 |",
+        "| --- | --- | --- |",
+    ]
+    if not games:
+        return [*lines, "| 경기 없음 | - | - |"]
+    for game in games:
+        quality = _optional_mapping(game.get("data_quality"))
+        classification = _text(quality.get("classification"), "미확보")
+        if quality.get("synthetic") is True:
+            limitation = (
+                "계약 검증용 중립 합성 입력이며 실제 선수 통계가 아닙니다. "
+                "예상점수와 V2 우선순위는 실제 통계 기반 결과로 "
+                "해석할 수 없습니다."
+            )
+        elif quality:
+            limitation = "출처 기반 자료이며 별도 합성 자료 제한이 없습니다."
+        else:
+            limitation = "자료 분류가 확보되지 않았습니다."
+        lines.append(
+            "| "
+            + " | ".join(
+                _cell(value)
+                for value in (_matchup(game), classification, limitation)
+            )
+            + " |"
+        )
+    return lines
 
 
 def _matchup_section(games):

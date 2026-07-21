@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 import hashlib
@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 _KST_OFFSET = timedelta(hours=9)
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 _FINAL_SNAPSHOT_KIND = "final_snapshot"
+_MAX_MATERIALIZATION_DEPTH = 64
 
 
 class LiveSourceError(ValueError):
@@ -109,13 +110,20 @@ class LiveSourceBundle:
     payloads: Mapping[str, Mapping[str, Any]]
 
     def __post_init__(self):
-        frozen_references = MappingProxyType(dict(self.references))
-        frozen_payloads = MappingProxyType(
-            {
-                source_id: _freeze_json(payload)
-                for source_id, payload in self.payloads.items()
-            }
-        )
+        try:
+            frozen_references = MappingProxyType(
+                dict(_mapping_items(self.references))
+            )
+            frozen_payloads = MappingProxyType(
+                {
+                    source_id: _freeze_json(payload)
+                    for source_id, payload in _mapping_items(self.payloads)
+                }
+            )
+        except _MaterializationError as error:
+            raise LiveSourceError(
+                f"could not materialize live source bundle: {error}"
+            ) from error
         object.__setattr__(self, "references", frozen_references)
         object.__setattr__(self, "payloads", frozen_payloads)
 
@@ -161,14 +169,9 @@ def load_live_source_manifest(
 ) -> LiveSourceBundle:
     """Load a live source manifest and verify each referenced payload."""
 
-    try:
-        manifest_path = _path(path, "manifest path")
-        manifest_bytes = _read_bytes(manifest_path, "live source manifest")
-        return load_live_source_manifest_bytes(manifest_bytes, repository_root)
-    except LiveSourceError:
-        raise
-    except Exception as error:
-        raise LiveSourceError("failed to load live source manifest") from error
+    manifest_path = _path(path, "manifest path")
+    manifest_bytes = _read_bytes(manifest_path, "live source manifest")
+    return load_live_source_manifest_bytes(manifest_bytes, repository_root)
 
 
 def load_live_source_manifest_bytes(
@@ -177,12 +180,7 @@ def load_live_source_manifest_bytes(
     """Load a live bundle from one immutable manifest byte snapshot."""
     if type(manifest_bytes) is not bytes:
         raise LiveSourceError("live source manifest snapshot must be bytes")
-    try:
-        return _load_live_source_manifest_bytes(manifest_bytes, repository_root)
-    except LiveSourceError:
-        raise
-    except Exception as error:
-        raise LiveSourceError("failed to load live source manifest") from error
+    return _load_live_source_manifest_bytes(manifest_bytes, repository_root)
 
 
 def _load_live_source_manifest_bytes(
@@ -337,18 +335,61 @@ def _parse_json(value: bytes, description: str) -> Any:
 
 
 def _freeze_json(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return MappingProxyType(
-            {key: _freeze_json(item) for key, item in _mapping_items(value)}
-        )
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_json(item) for item in value)
-    return value
+    return _walk_materialized_value(value, mode="freeze", active=set(), depth=0)
 
 
 def _thaw_json(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {key: _thaw_json(item) for key, item in _mapping_items(value)}
-    if isinstance(value, tuple):
-        return [_thaw_json(item) for item in value]
-    return value
+    return _walk_materialized_value(value, mode="thaw", active=set(), depth=0)
+
+
+def _materialize_live_value(value: Any) -> Any:
+    return _walk_materialized_value(
+        value, mode="materialize", active=set(), depth=0
+    )
+
+
+def _walk_materialized_value(
+    value: Any, *, mode: str, active: set[int], depth: int
+) -> Any:
+    is_mapping = isinstance(value, Mapping)
+    is_sequence = (
+        isinstance(value, Sequence)
+        and not isinstance(value, (str, bytes, bytearray))
+        and (mode == "materialize" or isinstance(value, (list, tuple)))
+    )
+    if not is_mapping and not is_sequence:
+        return value
+    if depth >= _MAX_MATERIALIZATION_DEPTH:
+        raise _MaterializationError(
+            "live input nesting depth exceeds 64"
+        )
+    identity = id(value)
+    if identity in active:
+        raise _MaterializationError("cyclic live input structure")
+    active.add(identity)
+    try:
+        if is_mapping:
+            materialized = {
+                key: _walk_materialized_value(
+                    item,
+                    mode=mode,
+                    active=active,
+                    depth=depth + 1,
+                )
+                for key, item in _mapping_items(value)
+            }
+            if mode == "freeze":
+                return MappingProxyType(materialized)
+            return materialized
+        materialized = [
+            _walk_materialized_value(
+                item,
+                mode=mode,
+                active=active,
+                depth=depth + 1,
+            )
+            for item in value
+        ]
+        return tuple(materialized) if mode == "freeze" else materialized
+    finally:
+        active.remove(identity)

@@ -9,6 +9,8 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from .live_sources import _MaterializationError, _materialize_live_value
+
 
 COUNT_TARGETS = (
     "outs",
@@ -404,24 +406,12 @@ def project_live_starter(
         profile = _materialize_live_value(profile)
         prior_means = _materialize_live_value(prior_means)
         opponent = _materialize_live_value(opponent)
-    except Exception as error:
+    except _MaterializationError as error:
         raise StarterProjectionError(
-            "could not materialize live starter projection input"
+            "could not materialize live starter projection input: "
+            f"{error}"
         ) from error
     return _project_live_starter(profile, prior_means, prior_strength, opponent)
-
-
-def _materialize_live_value(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {
-            key: _materialize_live_value(value[key])
-            for key in value
-        }
-    if isinstance(value, Sequence) and not isinstance(
-        value, (str, bytes, bytearray)
-    ):
-        return [_materialize_live_value(item) for item in value]
-    return value
 
 
 def _project_live_starter(

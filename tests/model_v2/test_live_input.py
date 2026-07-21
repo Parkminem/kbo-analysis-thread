@@ -298,6 +298,9 @@ def _multigame_compiled_bundle(
     }
     snapshot = payloads["final"]["games"][0]
     snapshot["referenced_source_ids"].append("visual")
+    decoy_snapshot = copy.deepcopy(snapshot)
+    decoy_snapshot["game_id"] = "20260721-DECOY-GAME-01"
+    payloads["final"]["games"].insert(0, decoy_snapshot)
 
     evidence = payloads["evidence"]
     visual = {
@@ -1382,6 +1385,35 @@ class LiveContextInputTest(unittest.TestCase):
                 ):
                     compile_context(raw_context, FIRST_PITCH, live_config())
 
+    def test_context_materialization_rejects_cycles_and_excessive_depth(self):
+        cyclic = {"venue_id": "SEOUL-01"}
+        cyclic["self"] = cyclic
+        deep = {"leaf": True}
+        for _index in range(70):
+            deep = {"nested": deep}
+
+        for label, nested, message in (
+            ("cycle", cyclic, "cyclic live input structure"),
+            ("depth", deep, "live input nesting depth exceeds 64"),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(LiveInputError, message):
+                    compile_context(
+                        nested,
+                        FIRST_PITCH,
+                        live_config(),
+                    )
+
+    def test_shared_acyclic_mapping_is_materialized_as_independent_copies(self):
+        shared = {"value": 1}
+
+        result = live_input_module._materialize_live_value(
+            {"first": shared, "second": shared}
+        )
+
+        self.assertEqual(result["first"], result["second"])
+        self.assertIsNot(result["first"], result["second"])
+
     def test_trusted_context_projection_errors_remain_visible(self):
         for error_type in (
             TypeError,
@@ -1434,6 +1466,64 @@ class LiveContextInputTest(unittest.TestCase):
 
 
 class CompiledLiveGameTest(unittest.TestCase):
+    def test_synthetic_evidence_classification_is_preserved(self):
+        def mark_synthetic(evidence):
+            evidence["data_classification"] = "synthetic-minimum-v1"
+            evidence["fixture_profile_contract"] = {
+                "historical_player_rates": False,
+                "name": "synthetic-minimum-v1",
+                "purpose": "pipeline contract verification only",
+            }
+            evidence["provenance"] = {
+                "data_classification": "synthetic-minimum-v1",
+                "original_source_hashes": {
+                    "final_snapshot": "sha256:" + "a" * 64,
+                    "visual_response": "sha256:" + "b" * 64,
+                },
+            }
+
+        result = compile_live_game(
+            game(),
+            _compiled_game_bundle(evidence_mutator=mark_synthetic),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+
+        self.assertEqual(
+            result.data_quality["classification"], "synthetic-minimum-v1"
+        )
+        self.assertTrue(result.data_quality["synthetic"])
+        self.assertEqual(result.data_quality["source_id"], "evidence")
+        self.assertEqual(
+            result.data_quality["original_source_hashes"],
+            {
+                "final_snapshot": "sha256:" + "a" * 64,
+                "visual_response": "sha256:" + "b" * 64,
+            },
+        )
+        self.assertIn(
+            "not_historical_player_statistics",
+            result.data_quality["limitations"],
+        )
+        self.assertFalse(result.prospective_eligible)
+        self.assertIn("synthetic_minimum_input", result.quality["flags"])
+
+    def test_source_backed_evidence_does_not_gain_synthetic_marker(self):
+        result = compile_live_game(
+            game(),
+            _compiled_game_bundle(),
+            fitted_priors(),
+            repository_config(),
+            "replay",
+        )
+
+        self.assertEqual(result.data_quality["classification"], "source-backed")
+        self.assertFalse(result.data_quality["synthetic"])
+        self.assertNotIn(
+            "synthetic-minimum-v1", repr(result.data_quality)
+        )
+
     def test_baseball_evidence_error_preserves_source_id_and_lane(self):
         def remove_profiles(evidence):
             for side in ("away", "home"):
@@ -1539,6 +1629,32 @@ class CompiledLiveGameTest(unittest.TestCase):
                             repository_config(),
                             "replay",
                         )
+
+    def test_trusted_starter_materializer_errors_cross_live_game_boundary(self):
+        for error_type in (
+            TypeError,
+            ValueError,
+            ArithmeticError,
+            KeyError,
+            AssertionError,
+            RuntimeError,
+        ):
+            with self.subTest(error_type=error_type.__name__):
+                message = f"trusted starter boundary {error_type.__name__}"
+                with patch(
+                    "analysis_tools.model_v2.starter._materialize_live_value",
+                    side_effect=error_type(message),
+                ):
+                    with self.assertRaises(error_type) as captured:
+                        compile_live_game(
+                            game(),
+                            _compiled_game_bundle(),
+                            fitted_priors(),
+                            repository_config(),
+                            "replay",
+                        )
+                self.assertIs(type(captured.exception), error_type)
+                self.assertEqual(captured.exception.args, (message,))
 
     def test_trusted_context_calculation_errors_cross_live_game_boundary(self):
         targets = (
@@ -1705,6 +1821,22 @@ class CompiledLiveGameTest(unittest.TestCase):
                             "replay",
                         )
 
+    def test_requested_game_cycle_is_a_stable_domain_error(self):
+        requested = game()
+        requested["cycle"] = requested
+
+        with self.assertRaisesRegex(
+            LiveInputError,
+            "could not materialize requested game.*cyclic live input structure",
+        ):
+            compile_live_game(
+                requested,
+                _compiled_game_bundle(),
+                fitted_priors(),
+                repository_config(),
+                "replay",
+            )
+
     def test_component_timestamp_error_preserves_source_context(self):
         with self.assertRaisesRegex(
             LiveInputError,
@@ -1765,6 +1897,36 @@ class CompiledLiveGameTest(unittest.TestCase):
             )
         )
 
+    def test_multigame_lanes_reject_unknown_duplicate_and_malformed_rows(self):
+        cases = (
+            ("unknown", "20260721-UNKNOWN-GAME-99", "outside final snapshot"),
+            ("duplicate", None, "duplicate game_id"),
+            ("malformed", "../bad-game", "invalid game_id"),
+        )
+        for source_id in ("evidence", "market", "visual"):
+            for corruption, replacement, message in cases:
+                with self.subTest(source_id=source_id, corruption=corruption):
+                    source_bundle = _multigame_compiled_bundle()
+                    payloads = {
+                        key: source_bundle.payload(key)
+                        for key in source_bundle.references
+                    }
+                    rows = payloads[source_id]["games"]
+                    if corruption == "duplicate":
+                        rows.append(copy.deepcopy(rows[0]))
+                    else:
+                        rows[0]["game_id"] = replacement
+                    object.__setattr__(source_bundle, "payloads", payloads)
+
+                    with self.assertRaisesRegex(LiveInputError, message):
+                        compile_live_game(
+                            game(),
+                            source_bundle,
+                            fitted_priors(),
+                            repository_config(),
+                            "replay",
+                        )
+
     def test_multigame_bundle_root_schema_is_validated(self):
         with self.assertRaisesRegex(
             LiveInputError, "baseball-evidence bundle schema_version"
@@ -1781,13 +1943,21 @@ class CompiledLiveGameTest(unittest.TestCase):
 
     def test_multigame_bundle_requires_exactly_one_requested_game_per_lane(self):
         cases = (
-            ("baseball-evidence", {"duplicate_evidence": True}),
-            ("market", {"missing_market": True}),
+            (
+                "baseball-evidence",
+                {"duplicate_evidence": True},
+                "duplicate game_id",
+            ),
+            (
+                "market",
+                {"missing_market": True},
+                "exactly one requested game",
+            ),
         )
-        for lane, changes in cases:
+        for lane, changes, message in cases:
             with self.subTest(lane=lane):
                 with self.assertRaisesRegex(
-                    LiveInputError, f"{lane}.*exactly one requested game"
+                    LiveInputError, f"{lane}.*{message}"
                 ):
                     compile_live_game(
                         game(),

@@ -1,8 +1,16 @@
 {
+  "data_classification": "synthetic-minimum-v1",
   "fixture_profile_contract": {
     "historical_player_rates": false,
     "name": "synthetic-minimum-v1",
     "purpose": "pipeline contract verification only"
+  },
+  "provenance": {
+    "data_classification": "synthetic-minimum-v1",
+    "original_source_hashes": {
+      "final_snapshot": "sha256:dc27c0f99a077b8089a5af42d112e716ff4127c23d619d205e5fd8f18f69e85a",
+      "visual_response": "sha256:68e0e9cd3c998304712d7fc3e7f275ad12065a4743ea143a8a07ea230a8ca5b8"
+    }
   },
   "games": [
     {

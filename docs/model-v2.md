@@ -130,6 +130,9 @@ those minimum neutral integration-test fields as
 2026 player statistics. The lineup, starter pitch, market, and Visual values
 remain frozen source values, every player has an explicit fixture-only stable
 ID, and all manifest hashes are calculated from the final checked-in bytes.
+The evidence provenance separately retains `original_source_hashes` for the
+read-only frozen final snapshot and confirmed Visual response. Those origin
+hashes are not the manifest hashes of the transformed fixture files.
 The fixture contains no URL sessions, cookies, browser profiles, authenticated
 responses, or credentials.
 
@@ -152,6 +155,13 @@ mkdir -p /private/tmp/v2-live-fixture/predictions \
 The fixture replay must report five projected games, zero blocked games, a
 false `prospective_eligible` value for every game, and no SHADOW enrollment
 ledger.
+
+Compiled games, immutable game artifacts, slate rows, and Korean reports retain
+the evidence `data_classification`. Reports label `synthetic-minimum-v1` inputs
+as contract-only neutral profiles that are not historical player statistics,
+and explicitly warn that their predicted scores and V2 priorities must not be
+read as real-statistics projections. Source-backed evidence never receives a
+synthetic classification, and synthetic inputs cannot enroll prospectively.
 
 Source-backed compile failures retain stable lane provenance in the error
 message as `source_id=<id>; lane=<kind>; <reason>`. This context is added only

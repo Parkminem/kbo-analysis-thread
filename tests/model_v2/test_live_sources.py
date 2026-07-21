@@ -2,8 +2,10 @@ import hashlib
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from analysis_tools.model_v2.live_sources import (
+    LiveSourceBundle,
     LiveSourceError,
     load_live_source_manifest,
     load_live_source_manifest_bytes,
@@ -31,6 +33,98 @@ def _replace_source(fixture, payload_bytes):
 
 
 class LiveSourceManifestTest(unittest.TestCase):
+    def test_bundle_materialization_rejects_cycles_and_excessive_depth(self):
+        with temporary_manifest() as fixture:
+            loaded = load_live_source_manifest(fixture.manifest, fixture.root)
+
+        cyclic = {}
+        cyclic["self"] = cyclic
+        deep = {"leaf": True}
+        for _index in range(70):
+            deep = {"nested": deep}
+
+        for label, payload, message in (
+            ("cycle", cyclic, "cyclic live input structure"),
+            ("depth", deep, "live input nesting depth exceeds 64"),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(LiveSourceError, message):
+                    LiveSourceBundle(
+                        manifest=loaded.manifest,
+                        repository_root=loaded.repository_root,
+                        references=loaded.references,
+                        payloads={"final": payload},
+                    )
+
+    def test_bundle_allows_shared_acyclic_references(self):
+        with temporary_manifest() as fixture:
+            loaded = load_live_source_manifest(fixture.manifest, fixture.root)
+        shared = {"value": 1}
+        final_payload = loaded.payload("final")
+        final_payload["shared"] = {"first": shared, "second": shared}
+
+        rebuilt = LiveSourceBundle(
+            manifest=loaded.manifest,
+            repository_root=loaded.repository_root,
+            references=loaded.references,
+            payloads={"final": final_payload},
+        )
+        retained = rebuilt.payload("final")["shared"]
+
+        self.assertEqual(retained["first"], retained["second"])
+        self.assertIsNot(retained["first"], retained["second"])
+
+    def test_trusted_path_loader_errors_remain_visible(self):
+        for error_type in (
+            TypeError,
+            ValueError,
+            ArithmeticError,
+            KeyError,
+            AssertionError,
+            RuntimeError,
+        ):
+            with self.subTest(error_type=error_type.__name__), temporary_manifest() as fixture:
+                message = f"trusted path loader {error_type.__name__}"
+                with patch(
+                    "analysis_tools.model_v2.live_sources._read_bytes",
+                    side_effect=error_type(message),
+                ):
+                    with self.assertRaises(error_type) as captured:
+                        load_live_source_manifest(fixture.manifest, fixture.root)
+                self.assertIs(type(captured.exception), error_type)
+                self.assertEqual(captured.exception.args, (message,))
+
+    def test_trusted_bytes_loader_errors_remain_visible(self):
+        for error_type in (
+            TypeError,
+            ValueError,
+            ArithmeticError,
+            KeyError,
+            AssertionError,
+            RuntimeError,
+        ):
+            with self.subTest(error_type=error_type.__name__), temporary_manifest() as fixture:
+                message = f"trusted bytes loader {error_type.__name__}"
+                with patch(
+                    "analysis_tools.model_v2.live_sources._load_live_source_manifest_bytes",
+                    side_effect=error_type(message),
+                ):
+                    with self.assertRaises(error_type) as captured:
+                        load_live_source_manifest_bytes(
+                            fixture.manifest.read_bytes(), fixture.root
+                        )
+                self.assertIs(type(captured.exception), error_type)
+                self.assertEqual(captured.exception.args, (message,))
+
+    def test_filesystem_read_errors_remain_domain_errors(self):
+        with temporary_manifest() as fixture, patch.object(
+            Path, "read_bytes", side_effect=OSError("untrusted read failure")
+        ):
+            with self.assertRaisesRegex(
+                LiveSourceError, "cannot read live source manifest"
+            ):
+                load_live_source_manifest(fixture.manifest, fixture.root)
+
     def test_bytes_loader_uses_the_supplied_manifest_snapshot(self):
         with temporary_manifest() as fixture:
             expected = load_live_source_manifest(fixture.manifest, fixture.root)

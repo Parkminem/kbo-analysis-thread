@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import math
+import re
 from types import MappingProxyType
 from typing import Any
 import unicodedata
@@ -51,6 +53,18 @@ _MAX_COMPONENT_TIMESTAMP_DEPTH = 64
 _CONTEXT_SOURCE_TIMESTAMPS_PATH = "/game_context/context/source_timestamps"
 _CONTEXT_PARK_FACTOR_PATH = "/game_context/context/park_factor"
 _LINEUP_REPORT_FIELDS = ("slot", "player_id", "name", "position")
+_SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
+_GAME_ID = re.compile(
+    r"^(?:[A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._:-]{0,126}[A-Za-z0-9])$"
+)
+_SYNTHETIC_MINIMUM_CLASSIFICATION = "synthetic-minimum-v1"
+_SYNTHETIC_MINIMUM_LIMITATIONS = (
+    "fixture_contract_only",
+    "not_historical_player_statistics",
+)
+_MATERIALIZATION_STATE: ContextVar[dict[str, Any] | None] = ContextVar(
+    "live_input_materialization_state", default=None
+)
 
 
 class LiveInputError(ValueError):
@@ -80,6 +94,7 @@ class CompiledLiveGame:
     source_hashes: tuple[str, ...]
     source_timestamps: Mapping[str, Any]
     quality: Mapping[str, Any]
+    data_quality: Mapping[str, Any]
     response_detail: Mapping[str, Any]
     prospective_eligible: bool
 
@@ -98,6 +113,9 @@ class CompiledLiveGame:
             self, "source_timestamps", _freeze_contract(self.source_timestamps)
         )
         object.__setattr__(self, "quality", _freeze_contract(self.quality))
+        object.__setattr__(
+            self, "data_quality", _freeze_contract(self.data_quality)
+        )
         object.__setattr__(
             self, "response_detail", _freeze_contract(self.response_detail)
         )
@@ -119,7 +137,7 @@ def compile_bullpen(
         config = _materialize_live_value(live_config)
     except _MaterializationError as error:
         raise LiveInputError(
-            "could not materialize live bullpen input"
+            f"could not materialize live bullpen input: {error}"
         ) from error
     return _compile_bullpen(profile, starter_projection, priors, config)
 
@@ -237,7 +255,7 @@ def compile_context(
         )
     except _MaterializationError as error:
         raise LiveInputError(
-            "could not materialize live context input"
+            f"could not materialize live context input: {error}"
         ) from error
 
     if raw_context is None:
@@ -322,7 +340,7 @@ def _materialize_requested_game(game: Mapping[str, Any]) -> Any:
         return _materialize_live_value(game)
     except _MaterializationError as error:
         raise LiveInputError(
-            "could not materialize requested game"
+            f"could not materialize requested game: {error}"
         ) from error
 
 
@@ -335,7 +353,7 @@ def _source_reference(
         raise
     except _MaterializationError as error:
         raise LiveInputError(
-            "could not validate source reference"
+            f"could not validate source reference: {error}"
         ) from error
 
 
@@ -348,7 +366,7 @@ def _source_payload(
         raise
     except _MaterializationError as error:
         raise LiveInputError(
-            "could not materialize source payload"
+            f"could not materialize source payload: {error}"
         ) from error
 
 
@@ -388,7 +406,7 @@ def _compile_live_game(
     with _source_lane_context(final_source_id, "final_snapshot"):
         final_reference = _source_reference(bundle, final_source_id)
         final_payload = _source_payload(bundle, final_source_id)
-        snapshot = _snapshot_game(final_payload, game_id)
+        snapshot, final_game_ids = _snapshot_game(final_payload, game_id)
         _validate_requested_game(requested, snapshot, bundle, final_reference)
         first_pitch = _kst_datetime(
             snapshot.get("scheduled_first_pitch"), "scheduled_first_pitch"
@@ -426,7 +444,10 @@ def _compile_live_game(
     evidence_source_id = lanes["baseball_evidence"]
     with _source_lane_context(evidence_source_id, "baseball_evidence"):
         baseball_evidence = _lane_game_payload(
-            payloads[evidence_source_id], game_id, "baseball-evidence"
+            payloads[evidence_source_id],
+            game_id,
+            "baseball-evidence",
+            final_game_ids,
         )
         _validate_evidence_game(baseball_evidence, snapshot)
     evidence = baseball_evidence
@@ -435,7 +456,10 @@ def _compile_live_game(
     if context_source_id is not None:
         with _source_lane_context(context_source_id, "game_context"):
             context_payload = _lane_game_payload(
-                payloads[context_source_id], game_id, "context"
+                payloads[context_source_id],
+                game_id,
+                "context",
+                final_game_ids,
             )
             _validate_lane_game(context_payload, snapshot, "context")
     market_source_id = lanes["market_thresholds"]
@@ -443,7 +467,10 @@ def _compile_live_game(
     if market_source_id is not None:
         with _source_lane_context(market_source_id, "market_thresholds"):
             market_payload = _lane_game_payload(
-                payloads[market_source_id], game_id, "market"
+                payloads[market_source_id],
+                game_id,
+                "market",
+                final_game_ids,
             )
             _validate_lane_game(market_payload, snapshot, "market")
     visual_source_id = lanes["visual_response"]
@@ -451,7 +478,10 @@ def _compile_live_game(
     if visual_source_id is not None:
         with _source_lane_context(visual_source_id, "visual_response"):
             visual_payload = _lane_game_payload(
-                payloads[visual_source_id], game_id, "visual"
+                payloads[visual_source_id],
+                game_id,
+                "visual",
+                final_game_ids,
             )
             _validate_lane_game(visual_payload, snapshot, "visual")
             evidence = _merge_visual_evidence(
@@ -586,6 +616,9 @@ def _compile_live_game(
             context = compile_context(raw_context, first_pitch, live_config)
 
     fitted_provenance = _fitted_provenance(priors, bundle)
+    data_quality = _evidence_data_quality(
+        baseball_evidence, evidence_source_id
+    )
     quality_flags = [
         *(f"away_offense:{flag}" for flag in away_offense.quality_flags),
         *(f"home_offense:{flag}" for flag in home_offense.quality_flags),
@@ -593,8 +626,12 @@ def _compile_live_game(
         *(f"home_bullpen:{flag}" for flag in home_bullpen.quality_flags),
         *(f"context:{flag}" for flag in context.quality_flags),
     ]
-    prospective_eligible = mode == "prospective"
-    if not prospective_eligible:
+    prospective_eligible = (
+        mode == "prospective" and not data_quality["synthetic"]
+    )
+    if data_quality["synthetic"]:
+        quality_flags.append("synthetic_minimum_input")
+    if mode == "replay":
         quality_flags.append("retrospective_replay")
 
     thresholds = (
@@ -662,6 +699,7 @@ def _compile_live_game(
             },
             "component_timestamps": component_timestamps,
         },
+        data_quality=data_quality,
         response_detail=response_detail,
         prospective_eligible=prospective_eligible,
     )
@@ -861,20 +899,19 @@ def _bullpen_count(value: Any, label: str) -> int:
     return value
 
 
-def _snapshot_game(payload: Mapping[str, Any], game_id: str) -> dict[str, Any]:
+def _snapshot_game(
+    payload: Mapping[str, Any], game_id: str
+) -> tuple[dict[str, Any], frozenset[str]]:
     games = payload.get("games")
     if not isinstance(games, Sequence) or isinstance(
         games, (str, bytes, bytearray)
     ):
         raise LiveInputError("final snapshot must contain a games sequence")
-    matches = [
-        row
-        for row in games
-        if isinstance(row, Mapping) and row.get("game_id") == game_id
-    ]
+    game_ids = _validated_game_ids(games, "final snapshot")
+    matches = [row for row in games if row.get("game_id") == game_id]
     if len(matches) != 1:
         raise LiveInputError("final snapshot must contain exactly one requested game")
-    return dict(matches[0])
+    return dict(matches[0]), frozenset(game_ids)
 
 
 def _validate_requested_game(
@@ -969,7 +1006,10 @@ def _source_lanes(
 
 
 def _lane_game_payload(
-    payload: Mapping[str, Any], game_id: str, lane: str
+    payload: Mapping[str, Any],
+    game_id: str,
+    lane: str,
+    final_game_ids: frozenset[str],
 ) -> dict[str, Any]:
     games = payload.get("games")
     if games is None:
@@ -980,18 +1020,57 @@ def _lane_game_payload(
         games, (str, bytes, bytearray)
     ):
         raise LiveInputError(f"{lane} bundle games must be a sequence")
-    if any(not isinstance(row, Mapping) for row in games):
-        raise LiveInputError(f"{lane} bundle games must contain mappings")
-    matches = [
-        row
-        for row in games
-        if isinstance(row, Mapping) and row.get("game_id") == game_id
-    ]
+    game_ids = _validated_game_ids(games, f"{lane} bundle")
+    if not set(game_ids).issubset(final_game_ids):
+        raise LiveInputError(
+            f"{lane} bundle contains game_id outside final snapshot"
+        )
+    matches = [row for row in games if row.get("game_id") == game_id]
     if len(matches) != 1:
         raise LiveInputError(
             f"{lane} bundle must contain exactly one requested game"
         )
-    return dict(matches[0])
+    selected = dict(matches[0])
+    if lane == "baseball-evidence":
+        for field in (
+            "data_classification",
+            "fixture_profile_contract",
+            "provenance",
+        ):
+            selected_value = selected.get(field)
+            root_value = payload.get(field)
+            compatible_fixture_marker = (
+                field == "fixture_profile_contract"
+                and isinstance(root_value, Mapping)
+                and selected_value == root_value.get("name")
+            )
+            if (
+                field in selected
+                and selected_value != root_value
+                and not compatible_fixture_marker
+            ):
+                raise LiveInputError(
+                    f"{lane} bundle {field} conflicts with selected game"
+                )
+            if field in payload:
+                selected[field] = deepcopy(payload[field])
+    return selected
+
+
+def _validated_game_ids(
+    games: Sequence[Mapping[str, Any]], label: str
+) -> tuple[str, ...]:
+    game_ids = []
+    for row in games:
+        if not isinstance(row, Mapping):
+            raise LiveInputError(f"{label} games must contain mappings")
+        game_id = row.get("game_id")
+        if type(game_id) is not str or _GAME_ID.fullmatch(game_id) is None:
+            raise LiveInputError(f"{label} contains invalid game_id")
+        game_ids.append(game_id)
+    if len(set(game_ids)) != len(game_ids):
+        raise LiveInputError(f"{label} contains duplicate game_id")
+    return tuple(game_ids)
 
 
 def _merge_visual_evidence(
@@ -1031,6 +1110,66 @@ def _validate_evidence_game(
     for field in ("game_id", "away_team_id", "home_team_id"):
         if evidence.get(field) != snapshot.get(field):
             raise LiveInputError(f"baseball-evidence {field} identity mismatch")
+
+
+def _evidence_data_quality(
+    evidence: Mapping[str, Any], source_id: str
+) -> dict[str, Any]:
+    classification = evidence.get("data_classification")
+    provenance = evidence.get("provenance")
+    fixture_contract = evidence.get("fixture_profile_contract")
+    if classification is None:
+        if fixture_contract is not None or (
+            isinstance(provenance, Mapping)
+            and provenance.get("data_classification") is not None
+        ):
+            raise LiveInputError(
+                "baseball-evidence synthetic classification is incomplete"
+            )
+        return {
+            "classification": "source-backed",
+            "synthetic": False,
+            "source_id": source_id,
+            "limitations": (),
+        }
+    if classification != _SYNTHETIC_MINIMUM_CLASSIFICATION:
+        raise LiveInputError(
+            "baseball-evidence data_classification is unsupported"
+        )
+    if not isinstance(provenance, Mapping) or provenance.get(
+        "data_classification"
+    ) != classification:
+        raise LiveInputError(
+            "baseball-evidence synthetic provenance is invalid"
+        )
+    if not isinstance(fixture_contract, Mapping) or fixture_contract.get(
+        "name"
+    ) != classification or fixture_contract.get("historical_player_rates") is not False:
+        raise LiveInputError(
+            "baseball-evidence fixture profile contract is invalid"
+        )
+    original_hashes = provenance.get("original_source_hashes")
+    if not isinstance(original_hashes, Mapping) or set(original_hashes) != {
+        "final_snapshot",
+        "visual_response",
+    }:
+        raise LiveInputError(
+            "baseball-evidence original_source_hashes are invalid"
+        )
+    normalized_hashes = {}
+    for name, value in original_hashes.items():
+        if type(value) is not str or _SHA256.fullmatch(value) is None:
+            raise LiveInputError(
+                "baseball-evidence original_source_hashes are invalid"
+            )
+        normalized_hashes[name] = value
+    return {
+        "classification": classification,
+        "synthetic": True,
+        "source_id": source_id,
+        "limitations": _SYNTHETIC_MINIMUM_LIMITATIONS,
+        "original_source_hashes": dict(sorted(normalized_hashes.items())),
+    }
 
 
 def _validate_lane_game(
@@ -1651,21 +1790,48 @@ def compile_offense(
             )
         )
     except _MaterializationError as error:
-        raise LiveInputError("could not materialize live offense input") from error
+        raise LiveInputError(
+            f"could not materialize live offense input: {error}"
+        ) from error
     return _compile_offense(*normalized)
 
 
 def _materialize_live_value(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {
-            key: _materialize_live_value(item)
-            for key, item in _mapping_items(value)
-        }
-    if isinstance(value, Sequence) and not isinstance(
+    is_mapping = isinstance(value, Mapping)
+    is_sequence = isinstance(value, Sequence) and not isinstance(
         value, (str, bytes, bytearray)
-    ):
-        return [_materialize_live_value(item) for item in value]
-    return value
+    )
+    if not is_mapping and not is_sequence:
+        return value
+
+    state = _MATERIALIZATION_STATE.get()
+    token = None
+    if state is None:
+        state = {"active": set(), "depth": 0}
+        token = _MATERIALIZATION_STATE.set(state)
+    identity = id(value)
+    try:
+        if state["depth"] >= 64:
+            raise _MaterializationError(
+                "live input nesting depth exceeds 64"
+            )
+        if identity in state["active"]:
+            raise _MaterializationError("cyclic live input structure")
+        state["active"].add(identity)
+        state["depth"] += 1
+        try:
+            if is_mapping:
+                return {
+                    key: _materialize_live_value(item)
+                    for key, item in _mapping_items(value)
+                }
+            return [_materialize_live_value(item) for item in value]
+        finally:
+            state["depth"] -= 1
+            state["active"].remove(identity)
+    finally:
+        if token is not None:
+            _MATERIALIZATION_STATE.reset(token)
 
 
 def _compile_offense(

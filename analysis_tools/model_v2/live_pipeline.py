@@ -313,6 +313,7 @@ def _project_pinned_slate(
                 "market_evaluation": market,
                 "comparison": comparison,
                 "quality": _jsonable(compiled.quality),
+                "data_quality": _jsonable(compiled.data_quality),
                 "response_detail": _jsonable(compiled.response_detail),
             }
             artifact_hash = _hash_json(artifact)
@@ -349,6 +350,7 @@ def _project_pinned_slate(
                 "artifact_schema_version": artifact["schema_version"],
                 "baseball_hash": baseball_hash,
                 "draw_hash": draw_hash,
+                "data_quality": _jsonable(compiled.data_quality),
                 "shadow": shadow_status,
             }
         except _GAME_ERRORS as error:
