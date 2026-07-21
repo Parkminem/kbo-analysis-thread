@@ -1032,12 +1032,13 @@ def _resolve_player_id(
         if not isinstance(player_id, str) or player_id.strip() not in known_ids:
             raise LiveInputError("unresolved player identity")
         resolved_id = player_id.strip()
-        supplied_name = row.get("name")
-        if (
-            not isinstance(supplied_name, str)
-            or _normalized_name(supplied_name) != known_ids[resolved_id]
-        ):
-            raise LiveInputError("player identity name does not match evidence")
+        if "name" in row:
+            supplied_name = row["name"]
+            if (
+                not isinstance(supplied_name, str)
+                or _normalized_name(supplied_name) != known_ids[resolved_id]
+            ):
+                raise LiveInputError("player identity name does not match evidence")
         return resolved_id
     name = row.get("name")
     if not isinstance(name, str) or not name.strip():
@@ -1071,12 +1072,13 @@ def _resolve_starter_profile(
     if current_id is not None:
         if not isinstance(current_id, str) or current_id.strip() != evidence_id.strip():
             raise LiveInputError("unresolved player identity for starter")
-        current_name = current.get("name")
-        if (
-            not isinstance(current_name, str)
-            or _normalized_name(current_name) != _normalized_name(evidence_name)
-        ):
-            raise LiveInputError("starter identity name does not match evidence")
+        if "name" in current:
+            current_name = current["name"]
+            if (
+                not isinstance(current_name, str)
+                or _normalized_name(current_name) != _normalized_name(evidence_name)
+            ):
+                raise LiveInputError("starter identity name does not match evidence")
         resolved_id = evidence_id.strip()
     else:
         current_name = current.get("name")
@@ -1093,8 +1095,8 @@ def _resolve_starter_profile(
 
 
 def _normalized_name(value: str) -> str:
-    normalized = unicodedata.normalize("NFC", value)
-    return " ".join(normalized.strip().split())
+    normalized = unicodedata.normalize("NFKC", value)
+    return " ".join(normalized.split()).casefold()
 
 
 def _fitted_provenance(priors: Any, bundle: LiveSourceBundle) -> dict[str, str]:

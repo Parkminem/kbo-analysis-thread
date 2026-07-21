@@ -1267,6 +1267,75 @@ class CompiledLiveGameTest(unittest.TestCase):
             "AWAY-H1",
         )
 
+    def test_missing_ids_use_unicode_casefold_without_changing_korean_names(self):
+        latin = game()
+        latin["away_lineup"]["players"][0].pop("player_id")
+        latin["away_lineup"]["players"][0]["name"] = "away hitter 1"
+
+        korean = game()
+        korean["away_lineup"]["players"][0].pop("player_id")
+        korean["away_lineup"]["players"][0]["name"] = "  김민수  "
+
+        def korean_evidence(evidence):
+            evidence["away"]["hitters"]["players"][0]["name"] = "김민수"
+
+        cases = (
+            (latin, _compiled_game_bundle(latin)),
+            (
+                korean,
+                _compiled_game_bundle(korean, evidence_mutator=korean_evidence),
+            ),
+        )
+        for requested, source_bundle in cases:
+            with self.subTest(name=requested["away_lineup"]["players"][0]["name"]):
+                result = compile_live_game(
+                    requested,
+                    source_bundle,
+                    fitted_priors(),
+                    repository_config(),
+                    "prospective",
+                )
+                self.assertEqual(
+                    result.response_detail["away"]["lineup"][0]["player_id"],
+                    "AWAY-H1",
+                )
+
+    def test_valid_explicit_hitter_id_does_not_require_display_name(self):
+        requested = game()
+        requested["away_lineup"]["players"][0].pop("name")
+
+        result = compile_live_game(
+            requested,
+            _compiled_game_bundle(requested),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+
+        self.assertEqual(
+            result.response_detail["away"]["lineup"][0]["player_id"],
+            "AWAY-H1",
+        )
+
+    def test_valid_explicit_starter_id_does_not_require_display_name(self):
+        requested = game()
+        requested["away_starter"] = {
+            "player_id": "AWAY-SP",
+            "team_id": "AWAY",
+        }
+
+        result = compile_live_game(
+            requested,
+            _compiled_game_bundle(requested),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+
+        self.assertEqual(
+            result.baseball_input["away_starter"]["starter_id"], "AWAY-SP"
+        )
+
     def test_explicit_wrong_player_id_is_not_replaced_by_name_match(self):
         requested = game()
         requested["away_lineup"]["players"][0]["player_id"] = "WRONG-ID"
