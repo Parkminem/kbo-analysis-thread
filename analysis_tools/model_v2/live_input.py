@@ -9,7 +9,7 @@ import math
 from typing import Any
 
 from .features import build_recency_features
-from .offense import _DEFAULT_LEAGUE, project_lineup
+from .offense import _DEFAULT_LEAGUE, _RATE_FIELDS, project_lineup
 
 
 _LINEUP_SIZE = 9
@@ -81,7 +81,14 @@ def _compile_offense(
 
     profile_rows = _rows(hitter_profiles, "hitter_profiles", allow_empty=True)
     profiles_by_id = _index_players(profile_rows, "hitter_profiles")
-    secured_profiles = sum(player_id in profiles_by_id for player_id in player_ids)
+    complete_profiles_by_id = {
+        player_id: row
+        for player_id, row in profiles_by_id.items()
+        if _is_complete_hitter_profile(row)
+    }
+    secured_profiles = sum(
+        player_id in complete_profiles_by_id for player_id in player_ids
+    )
     minimum_profiles = _config_int(
         live_config,
         ("minimum_hitter_profiles",),
@@ -108,7 +115,7 @@ def _compile_offense(
     visual_coverage = 0
     for lineup_row, player_id in zip(ordered_lineup, player_ids):
         slot = _slot(lineup_row, "lineup")
-        profile = profiles_by_id.get(player_id)
+        profile = complete_profiles_by_id.get(player_id)
         row = deepcopy(profile) if profile is not None else {}
         row.update({"slot": slot, "player_id": player_id})
 
@@ -166,7 +173,7 @@ def _compile_offense(
 
     response_summary = _response_summary(
         ordered_lineup=ordered_lineup,
-        secured_profiles=set(profiles_by_id).intersection(player_ids),
+        secured_profiles=set(complete_profiles_by_id).intersection(player_ids),
         evidence=response_evidence,
         projection=projection,
         response_prior=response_prior,
@@ -220,6 +227,27 @@ def _index_players(
             raise LiveInputError(f"{name} player IDs must be unique")
         indexed[player_id] = row
     return indexed
+
+
+def _is_complete_hitter_profile(row: Mapping[str, Any]) -> bool:
+    expected_pa = _profile_number(row.get("expected_pa"))
+    if expected_pa is None or expected_pa <= 0:
+        return False
+    for field in _RATE_FIELDS:
+        value = _profile_number(row.get(field))
+        if value is None or not 0.0 <= value <= 1.0:
+            return False
+    return True
+
+
+def _profile_number(value: Any) -> float | None:
+    if type(value) not in (int, float):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _player_id(row: Mapping[str, Any], name: str) -> str:
@@ -373,30 +401,35 @@ def _response_summary(
     good_hitters.sort(key=lambda row: row["adjusted_response"], reverse=True)
     return {
         "team_response_prior": response_prior,
-        "full_lineup": _weighted_response_view(report_rows),
+        "full_lineup": _weighted_response_view(report_rows, response_prior),
         "top_six": _weighted_response_view(
-            [row for row in report_rows if row["slot"] <= 6]
+            [row for row in report_rows if row["slot"] <= 6],
+            response_prior,
         ),
         "good_hitters": good_hitters,
     }
 
 
-def _weighted_response_view(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _weighted_response_view(
+    rows: Sequence[Mapping[str, Any]], response_prior: float
+) -> dict[str, Any]:
     return {
-        "pitch_avg": _weighted_optional(rows, "pitch_avg"),
-        "velocity_avg": _weighted_optional(rows, "velocity_avg"),
+        "pitch_avg": _weighted_optional(rows, "pitch_avg", response_prior),
+        "velocity_avg": _weighted_optional(
+            rows, "velocity_avg", response_prior
+        ),
     }
 
 
 def _weighted_optional(
-    rows: Sequence[Mapping[str, Any]], field: str
-) -> float | None:
-    available = [row for row in rows if row[field] is not None]
-    total_weight = sum(row["expected_pa"] for row in available)
+    rows: Sequence[Mapping[str, Any]], field: str, response_prior: float
+) -> float:
+    total_weight = sum(row["expected_pa"] for row in rows)
     if total_weight <= 0:
-        return None
+        return response_prior
     return math.fsum(
-        row[field] * row["expected_pa"] for row in available
+        (response_prior if row[field] is None else row[field]) * row["expected_pa"]
+        for row in rows
     ) / total_weight
 
 

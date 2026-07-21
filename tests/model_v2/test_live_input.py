@@ -1,4 +1,5 @@
 import copy
+import math
 import unittest
 
 from analysis_tools.model_v2.live_input import LiveInputError, compile_offense
@@ -53,6 +54,67 @@ class LiveOffenseInputTest(unittest.TestCase):
                 fitted_priors(),
                 live_config(),
             )
+
+    def test_id_only_rows_do_not_satisfy_hitter_profile_coverage(self):
+        profiles = {
+            "players": [
+                {"player_id": f"AWAY-H{slot}", "slot": slot}
+                for slot in range(1, 10)
+            ]
+        }
+
+        with self.assertRaisesRegex(LiveInputError, "hitter profile coverage"):
+            compile_offense(
+                final_lineup(),
+                profiles,
+                visual_players(high_response=True),
+                batting_cycle(),
+                fitted_priors(),
+                live_config(),
+            )
+
+    def test_two_incomplete_profiles_are_neutral_and_not_good_hitters(self):
+        profiles = hitter_profiles()
+        del profiles["players"][7]["obp"]
+        del profiles["players"][8]["expected_pa"]
+
+        result = compile_offense(
+            final_lineup(),
+            profiles,
+            visual_players(high_response=True),
+            batting_cycle(),
+            fitted_priors(),
+            live_config(),
+        )
+
+        self.assertIn("partial_hitter_profiles:7/9", result.quality_flags)
+        good_ids = {
+            row["player_id"]
+            for row in result.detail["response_summary"]["good_hitters"]
+        }
+        self.assertNotIn("AWAY-H8", good_ids)
+        self.assertNotIn("AWAY-H9", good_ids)
+
+    def test_two_nonfinite_or_out_of_range_profiles_are_neutral(self):
+        profiles = hitter_profiles()
+        profiles["players"][7]["obp"] = math.nan
+        profiles["players"][7]["slg"] = 1.1
+        profiles["players"][8]["expected_pa"] = 10**1000
+        profiles["players"][8]["obp"] = math.inf
+
+        result = compile_offense(
+            final_lineup(),
+            profiles,
+            {},
+            batting_cycle(),
+            fitted_priors(),
+            live_config(),
+        )
+
+        self.assertIn("partial_hitter_profiles:7/9", result.quality_flags)
+        self.assertTrue(
+            all(math.isfinite(value) for value in result.simulation.values())
+        )
 
     def test_cycle_uses_one_residual_not_sum_of_nested_windows(self):
         rising = {
@@ -158,6 +220,57 @@ class LiveOffenseInputTest(unittest.TestCase):
                 "confidence",
                 "adjusted_response",
             },
+        )
+
+    def test_one_visual_player_is_weighted_with_neutral_missing_slots(self):
+        profiles = hitter_profiles()
+        visual = visual_players(count=1, high_response=True)
+
+        result = compile_offense(
+            final_lineup(),
+            profiles,
+            visual,
+            batting_cycle(),
+            fitted_priors(),
+            live_config(),
+        )
+
+        prior = result.detail["response_summary"]["team_response_prior"]
+        expected_pa = [row["expected_pa"] for row in profiles["players"]]
+        pitch_avg = visual["players"][0]["pitch_responses"][0]["avg"]
+        expected = (
+            pitch_avg * expected_pa[0] + prior * sum(expected_pa[1:])
+        ) / sum(expected_pa)
+        self.assertAlmostEqual(
+            result.detail["response_summary"]["full_lineup"]["pitch_avg"],
+            expected,
+        )
+        self.assertIn("partial_visual_players:1/9", result.quality_flags)
+
+    def test_top_six_response_view_neutralizes_only_slots_two_through_six(self):
+        profiles = hitter_profiles()
+        source = visual_players(high_response=True)
+        visual = {"players": [source["players"][0], source["players"][6]]}
+
+        result = compile_offense(
+            final_lineup(),
+            profiles,
+            visual,
+            batting_cycle(),
+            fitted_priors(),
+            live_config(),
+        )
+
+        prior = result.detail["response_summary"]["team_response_prior"]
+        top_six = profiles["players"][:6]
+        first_avg = source["players"][0]["pitch_responses"][0]["avg"]
+        expected = (
+            first_avg * top_six[0]["expected_pa"]
+            + prior * sum(row["expected_pa"] for row in top_six[1:])
+        ) / sum(row["expected_pa"] for row in top_six)
+        self.assertAlmostEqual(
+            result.detail["response_summary"]["top_six"]["pitch_avg"],
+            expected,
         )
 
     def test_result_does_not_retain_mutable_input_structures(self):

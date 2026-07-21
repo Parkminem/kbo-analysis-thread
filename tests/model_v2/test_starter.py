@@ -85,6 +85,91 @@ class StarterProjectionTest(unittest.TestCase):
                 {"traffic_rate": 0.34, "damage_rate": 0.39},
             )
 
+    def test_live_starter_rejects_adversarially_incoherent_totals(self):
+        profile = starter_profile()
+        profile.update(
+            {
+                "batters_faced": 1,
+                "hits": 1000,
+                "walks_hbp": 1000,
+                "home_runs": 1000,
+                "strikeouts": 1000,
+            }
+        )
+
+        with self.assertRaisesRegex(StarterProjectionError, "batters_faced"):
+            project_live_starter(
+                profile,
+                starter_prior_means(),
+                40.0,
+                {"traffic_rate": 0.34, "damage_rate": 0.39},
+            )
+
+    def test_live_starter_rejects_each_incoherent_count_boundary(self):
+        contradictions = {
+            "zero batters faced": {"batters_faced": 0},
+            "traffic exceeds batters faced": {
+                "batters_faced": 81,
+                "hits": 61,
+                "walks_hbp": 21,
+            },
+            "home runs exceed hits": {"home_runs": 62},
+            "strikeouts exceed batters faced": {"strikeouts": 275},
+            "outs exceed batters faced": {"outs": 275},
+        }
+
+        for label, values in contradictions.items():
+            with self.subTest(label=label):
+                profile = starter_profile()
+                profile.update(values)
+                with self.assertRaises(StarterProjectionError):
+                    project_live_starter(
+                        profile,
+                        starter_prior_means(),
+                        40.0,
+                        {"traffic_rate": 0.34, "damage_rate": 0.39},
+                    )
+
+    def test_live_starter_accepts_coherent_equal_boundaries(self):
+        profile = starter_profile()
+        profile.update(
+            {
+                "batters_faced": 82,
+                "outs": 82,
+                "hits": 61,
+                "walks_hbp": 21,
+                "home_runs": 61,
+                "strikeouts": 82,
+                "exit_before_4": 0,
+                "exit_before_5": 6,
+                "exit_before_6": 12,
+            }
+        )
+
+        projection = project_live_starter(
+            profile,
+            starter_prior_means(),
+            40.0,
+            {"traffic_rate": 0.34, "damage_rate": 0.39},
+        )
+
+        self.assertLessEqual(projection.exit_before_4, projection.exit_before_5)
+        self.assertLessEqual(projection.exit_before_5, projection.exit_before_6)
+
+    def test_live_starter_rejects_nonmonotonic_exit_counts(self):
+        profile = starter_profile()
+        profile.update(
+            {"exit_before_4": 2, "exit_before_5": 1, "exit_before_6": 3}
+        )
+
+        with self.assertRaisesRegex(StarterProjectionError, "exit counts"):
+            project_live_starter(
+                profile,
+                starter_prior_means(),
+                40.0,
+                {"traffic_rate": 0.34, "damage_rate": 0.39},
+            )
+
     def test_short_sample_stays_near_role_prior_and_has_wider_uncertainty(self):
         stable = project_starter(self.model, "stable-sp")
         short = project_starter(self.model, "short-sp")

@@ -440,6 +440,16 @@ def _project_live_starter(
         target: _live_nonnegative_number(profile.get(target), f"profile.{target}")
         for target in COUNT_TARGETS
     }
+    _validate_live_count_ledger(priors, "prior_means")
+    _validate_live_count_ledger(observed, "profile")
+
+    prior_exits = [
+        priors[f"exit_before_{inning}"] for inning in EXIT_THRESHOLDS
+    ]
+    if any(value > 1.0 for value in prior_exits):
+        raise StarterProjectionError("prior exit means must not exceed 1")
+    if prior_exits != sorted(prior_exits):
+        raise StarterProjectionError("prior exit means must be monotonic")
 
     def posterior(target: str, observed_total: float) -> float:
         return _stable_count_posterior(
@@ -461,17 +471,24 @@ def _project_live_starter(
     expected_runs = predicted["runs"]
 
     exit_values = []
+    observed_exit_counts = []
     for inning in EXIT_THRESHOLDS:
         target = f"exit_before_{inning}"
         raw_count = profile.get(target)
         if raw_count is None:
             raw_count = appearances * priors[target]
+        else:
+            observed_exit_counts.append(
+                _live_nonnegative_number(raw_count, f"profile.{target}")
+            )
         count = _live_nonnegative_number(raw_count, f"profile.{target}")
         if count > appearances:
             raise StarterProjectionError(
                 f"profile.{target} cannot exceed appearances"
             )
         exit_values.append(posterior(target, count))
+    if observed_exit_counts != sorted(observed_exit_counts):
+        raise StarterProjectionError("profile exit counts must be monotonic")
     exit_before_4, exit_before_5, exit_before_6 = _monotonic(exit_values)
 
     opponent_values = {
@@ -564,6 +581,29 @@ def _stable_count_posterior(
     if not math.isfinite(posterior):
         raise StarterProjectionError("starter posterior must be finite")
     return posterior
+
+
+def _validate_live_count_ledger(
+    counts: Mapping[str, float], name: str
+) -> None:
+    batters_faced = counts["batters_faced"]
+    if batters_faced <= 0:
+        raise StarterProjectionError(f"{name}.batters_faced must be positive")
+    if counts["hits"] + counts["walks_hbp"] > batters_faced:
+        raise StarterProjectionError(
+            f"{name}.hits + {name}.walks_hbp cannot exceed "
+            f"{name}.batters_faced"
+        )
+    if counts["home_runs"] > counts["hits"]:
+        raise StarterProjectionError(f"{name}.home_runs cannot exceed {name}.hits")
+    if counts["strikeouts"] > batters_faced:
+        raise StarterProjectionError(
+            f"{name}.strikeouts cannot exceed {name}.batters_faced"
+        )
+    if counts["outs"] > batters_faced:
+        raise StarterProjectionError(
+            f"{name}.outs cannot exceed {name}.batters_faced"
+        )
 
 
 def _live_positive_number(value: Any, name: str) -> float:
