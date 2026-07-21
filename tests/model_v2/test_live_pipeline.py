@@ -1,0 +1,401 @@
+from copy import deepcopy
+from datetime import datetime
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from analysis_tools.model_v2.live_pipeline import project_live_slate
+from analysis_tools.model_v2.live_priors import LivePriorError
+from tests.model_v2.live_test_support import (
+    bundle as baseball_evidence,
+    fitted_artifact,
+    game,
+)
+
+
+def _json_bytes(value):
+    return (
+        json.dumps(
+            value,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=lambda item: item.isoformat()
+            if isinstance(item, datetime)
+            else TypeError(type(item).__name__),
+        ).encode("utf-8")
+        + b"\n"
+    )
+
+
+def _sha256(value):
+    return "sha256:" + hashlib.sha256(value).hexdigest()
+
+
+class _SlateFixture:
+    def __init__(
+        self,
+        *,
+        invalid_game=False,
+        total=8.5,
+        odds=None,
+        with_thresholds=True,
+        mode="prospective",
+        with_shadow_start=False,
+    ):
+        self._temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self._temporary.name).resolve()
+        self.repository_root = self.root / "repository"
+        self.repository_root.mkdir()
+        self.output_root = self.root / "outputs"
+        self.output_root.mkdir()
+        self.report_root = self.root / "reports"
+        self.report_root.mkdir()
+        self.mode = mode
+
+        artifact = fitted_artifact()
+        self.fitted_path = self.repository_root / "fitted.json"
+        fitted_bytes = _json_bytes(artifact)
+        self.fitted_path.write_bytes(fitted_bytes)
+        config_source = Path(__file__).resolve().parents[2] / "config" / "model_v2.yaml"
+        self.config_path = self.repository_root / "model_v2.yaml"
+        self.config_path.write_bytes(config_source.read_bytes())
+
+        games = [game(total=total, odds=odds)]
+        if invalid_game:
+            bad = game(unknown_hitter=True, total=total, odds=odds)
+            bad["game_id"] = "20260721-AWAY-HOME-02"
+            games.append(bad)
+
+        source_rows = []
+        source_bytes = {}
+        final_games = []
+        captured_at = "2026-07-21T17:15:00+09:00"
+        for index, snapshot in enumerate(games, 1):
+            evidence = baseball_evidence()
+            evidence_id = f"evidence-{index:02d}"
+            market_id = f"market-{index:02d}"
+            snapshot = deepcopy(snapshot)
+            snapshot["away_starter"] = deepcopy(evidence["away"]["starter"]["identity"])
+            snapshot["home_starter"] = deepcopy(evidence["home"]["starter"]["identity"])
+            snapshot["referenced_source_ids"] = [evidence_id]
+
+            evidence_payload = {
+                "schema_version": "baseball-evidence.v1",
+                "game_id": snapshot["game_id"],
+                "away_team_id": snapshot["away_team_id"],
+                "home_team_id": snapshot["home_team_id"],
+                "away": deepcopy(evidence["away"]),
+                "home": deepcopy(evidence["home"]),
+            }
+            evidence_path = f"sources/{evidence_id}.json"
+            source_bytes[evidence_path] = _json_bytes(evidence_payload)
+            source_rows.append(
+                self._source_row(
+                    evidence_id,
+                    "baseball_evidence",
+                    evidence_path,
+                    source_bytes[evidence_path],
+                    captured_at,
+                    snapshot["game_id"],
+                )
+            )
+
+            if with_thresholds:
+                snapshot["referenced_source_ids"].append(market_id)
+                market_payload = {
+                    "schema_version": "market-thresholds.v1",
+                    "game_id": snapshot["game_id"],
+                    "thresholds": {
+                        "full_game_total": total,
+                        "moneyline": deepcopy(
+                            odds or {"away": 1.95, "home": 1.85}
+                        ),
+                    },
+                }
+                market_path = f"sources/{market_id}.json"
+                source_bytes[market_path] = _json_bytes(market_payload)
+                source_rows.append(
+                    self._source_row(
+                        market_id,
+                        "market_thresholds",
+                        market_path,
+                        source_bytes[market_path],
+                        captured_at,
+                        snapshot["game_id"],
+                    )
+                )
+            final_games.append(snapshot)
+
+        final_payload = {
+            "schema_version": "kbo-pregame-snapshot.v1",
+            "games": final_games,
+        }
+        final_path = "sources/final.json"
+        source_bytes[final_path] = _json_bytes(final_payload)
+        source_rows.insert(
+            0,
+            self._source_row(
+                "final",
+                "final_snapshot",
+                final_path,
+                source_bytes[final_path],
+                "2026-07-21T17:30:00+09:00",
+                None,
+            ),
+        )
+        for relative, encoded in source_bytes.items():
+            target = self.repository_root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(encoded)
+
+        self.manifest_path = self.repository_root / "live-source-manifest.json"
+        self.manifest = {
+            "schema_version": "live-source-manifest.v1",
+            "game_date": "2026-07-21",
+            "generated_at": "2026-07-21T17:30:00+09:00",
+            "phase": "FINAL",
+            "final_snapshot_source_id": "final",
+            "fitted_contract": {
+                "feature_schema_hash": artifact["feature_schema_hash"],
+                "parameter_hash": artifact["parameter_hash"],
+                "fitted_artifact_hash": _sha256(fitted_bytes),
+            },
+            "sources": source_rows,
+        }
+        self.write_manifest()
+
+        self.v1_root = None
+        self.shadow_start_path = None
+        if with_shadow_start:
+            self.v1_root = self.root / "v1"
+            self.v1_root.mkdir()
+            self.shadow_start_path = self.root / "shadow-start.json"
+            self.shadow_start_path.write_bytes(
+                _json_bytes(
+                    {
+                        "schema_version": "shadow-start.v1",
+                        "shadow_start": "2026-07-21T00:00:00+09:00",
+                        "created_at": "2026-07-20T23:59:00+09:00",
+                        "implementation_commit": "a" * 40,
+                        "config_hash": _sha256(self.config_path.read_bytes()),
+                        "feature_schema_hash": artifact["feature_schema_hash"],
+                        "fitted_artifact_revision": _sha256(fitted_bytes),
+                        "parameter_hash": artifact["parameter_hash"],
+                        "v1_freeze_hash": "sha256:" + "c" * 64,
+                        "artifact_store_revision": "sha256:" + "d" * 64,
+                    }
+                )
+            )
+
+    @staticmethod
+    def _source_row(source_id, kind, path, encoded, captured_at, game_id):
+        return {
+            "source_id": source_id,
+            "kind": kind,
+            "path": path,
+            "sha256": _sha256(encoded),
+            "captured_at": captured_at,
+            "game_id": game_id,
+        }
+
+    def write_manifest(self):
+        self.manifest_path.write_bytes(_json_bytes(self.manifest))
+
+    def arguments(self, **changes):
+        values = {
+            "manifest_path": self.manifest_path,
+            "fitted_path": self.fitted_path,
+            "config_path": self.config_path,
+            "repository_root": self.repository_root,
+            "mode": self.mode,
+            "output_root": self.output_root,
+            "report_root": self.report_root,
+            "v1_root": self.v1_root,
+            "shadow_start_path": self.shadow_start_path,
+        }
+        values.update(changes)
+        return values
+
+    def cleanup(self):
+        self._temporary.cleanup()
+
+    def write_v1_input(self, *, scheduled_first_pitch="2026-07-21T18:30:00+09:00"):
+        game_id = "20260721-AWAY-HOME-01"
+        target = self.v1_root / "2026-07-21" / f"{game_id}.json"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(
+            _json_bytes(
+                {
+                    "schema_version": "v1-shadow-input.v1",
+                    "game_id": game_id,
+                    "scheduled_first_pitch": scheduled_first_pitch,
+                    "generated_at": "2026-07-21T17:20:00+09:00",
+                    "artifact_store": {
+                        "revision": "sha256:" + "d" * 64,
+                        "stored_at": "2026-07-21T17:20:05+09:00",
+                    },
+                    "v1_freeze_hash": "sha256:" + "c" * 64,
+                    "threshold_snapshot_hash": "sha256:" + "e" * 64,
+                    "categorical": {
+                        "side": "HOME",
+                        "run_line": {"team_id": "HOME", "line": -1.5},
+                        "first_five": "HOME",
+                        "totals": {"full_game": "over", "first_five": "over"},
+                        "explicit_score": [3, 4],
+                        "score_range": {"home": [3, 5], "away": [2, 4]},
+                    },
+                    "numeric": {},
+                    "narrative": {
+                        "text": "HOME is the frozen V1 selection.",
+                        "source_claims": ["HOME side"],
+                        "source_hash": "sha256:" + "f" * 64,
+                    },
+                }
+            )
+        )
+        return target
+
+
+class LivePipelineTest(unittest.TestCase):
+    def test_one_invalid_game_is_blocked_without_discarding_good_game(self):
+        fixture = _SlateFixture(invalid_game=True)
+        self.addCleanup(fixture.cleanup)
+
+        result = project_live_slate(**fixture.arguments())
+
+        self.assertEqual(
+            (result["projected"], result["blocked"], result["market_partial"]),
+            (1, 1, 0),
+        )
+        self.assertEqual(
+            result["counts"],
+            {"projected": 1, "blocked": 1, "market_partial": 0},
+        )
+        games = {row["game_id"]: row for row in result["games"]}
+        self.assertEqual(games["20260721-AWAY-HOME-02"]["status"], "blocked")
+        self.assertTrue(Path(games["20260721-AWAY-HOME-01"]["artifact_path"]).is_file())
+
+    def test_output_root_does_not_change_baseball_or_draw_hashes(self):
+        fixture = _SlateFixture()
+        self.addCleanup(fixture.cleanup)
+        second_output = fixture.root / "outputs-copy"
+        second_output.mkdir()
+
+        first = project_live_slate(**fixture.arguments())
+        second = project_live_slate(
+            **fixture.arguments(
+                output_root=second_output,
+                report_root=fixture.root / "reports-copy",
+            )
+        )
+
+        first_game = first["games"][0]
+        second_game = second["games"][0]
+        self.assertEqual(first_game["baseball_hash"], second_game["baseball_hash"])
+        self.assertEqual(first_game["draw_hash"], second_game["draw_hash"])
+
+    def test_fitted_contract_mismatch_is_fatal_before_any_output(self):
+        fixture = _SlateFixture(with_shadow_start=True)
+        self.addCleanup(fixture.cleanup)
+        fixture.manifest["fitted_contract"]["parameter_hash"] = "sha256:" + "f" * 64
+        fixture.write_manifest()
+
+        with self.assertRaisesRegex(LivePriorError, "fitted contract mismatch"):
+            project_live_slate(**fixture.arguments())
+
+        self.assertEqual(list(fixture.output_root.iterdir()), [])
+        self.assertFalse((fixture.shadow_start_path.parent / "enrollment.jsonl").exists())
+
+    def test_market_changes_do_not_change_baseball_projection(self):
+        first_fixture = _SlateFixture(total=8.5, odds={"away": 1.95, "home": 1.85})
+        second_fixture = _SlateFixture(total=9.5, odds={"away": 2.15, "home": 1.65})
+        self.addCleanup(first_fixture.cleanup)
+        self.addCleanup(second_fixture.cleanup)
+
+        first = project_live_slate(**first_fixture.arguments())
+        second = project_live_slate(**second_fixture.arguments())
+        first_artifact = json.loads(Path(first["games"][0]["artifact_path"]).read_text())
+        second_artifact = json.loads(Path(second["games"][0]["artifact_path"]).read_text())
+
+        self.assertEqual(
+            first_artifact["baseball_projection"],
+            second_artifact["baseball_projection"],
+        )
+        self.assertNotEqual(
+            first_artifact["market_evaluation"],
+            second_artifact["market_evaluation"],
+        )
+
+    def test_replay_never_writes_shadow_enrollment(self):
+        fixture = _SlateFixture(mode="replay", with_shadow_start=True)
+        self.addCleanup(fixture.cleanup)
+
+        result = project_live_slate(**fixture.arguments())
+
+        self.assertEqual(
+            result["shadow"],
+            {
+                "eligible": False,
+                "enrolled": False,
+                "reason": "retrospective_replay",
+            },
+        )
+        self.assertFalse((fixture.shadow_start_path.parent / "enrollment.jsonl").exists())
+
+    def test_prospective_shadow_enrollment_is_validated_and_idempotent(self):
+        fixture = _SlateFixture(with_shadow_start=True)
+        self.addCleanup(fixture.cleanup)
+        fixture.write_v1_input()
+
+        first = project_live_slate(**fixture.arguments())
+        second = project_live_slate(**fixture.arguments())
+
+        self.assertEqual(first["shadow"]["reason"], "enrolled")
+        self.assertEqual(second["shadow"], first["shadow"])
+        ledger = fixture.shadow_start_path.parent / "enrollment.jsonl"
+        self.assertEqual(len(ledger.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_output_and_report_roots_must_not_overlap(self):
+        fixture = _SlateFixture()
+        self.addCleanup(fixture.cleanup)
+
+        with self.assertRaisesRegex(ValueError, "separate"):
+            project_live_slate(
+                **fixture.arguments(report_root=fixture.output_root / "reports")
+            )
+        self.assertEqual(list(fixture.output_root.iterdir()), [])
+
+    def test_shadow_identity_failure_blocks_before_projection_publication(self):
+        fixture = _SlateFixture(with_shadow_start=True)
+        self.addCleanup(fixture.cleanup)
+        fixture.write_v1_input(
+            scheduled_first_pitch="2026-07-21T19:30:00+09:00"
+        )
+
+        result = project_live_slate(**fixture.arguments())
+
+        self.assertEqual((result["projected"], result["blocked"]), (0, 1))
+        artifact = json.loads(
+            Path(result["games"][0]["artifact_path"]).read_text(encoding="utf-8")
+        )
+        self.assertEqual(artifact["status"], "blocked")
+        self.assertFalse((fixture.shadow_start_path.parent / "enrollment.jsonl").exists())
+
+    def test_missing_thresholds_preserves_baseball_as_market_partial(self):
+        fixture = _SlateFixture(with_thresholds=False)
+        self.addCleanup(fixture.cleanup)
+
+        result = project_live_slate(**fixture.arguments())
+
+        self.assertEqual(
+            (result["projected"], result["blocked"], result["market_partial"]),
+            (1, 0, 1),
+        )
+        self.assertEqual(result["games"][0]["market_status"], "unavailable")
+        self.assertTrue(Path(result["games"][0]["artifact_path"]).is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()
