@@ -795,6 +795,8 @@ def _fit(args: argparse.Namespace) -> int:
     validation_end = _iso_date(args.validation_end, "validation-end")
     if validation_start > validation_end:
         raise TrainingDataError("validation-start must not be after validation-end")
+    if validation_start <= training_end:
+        raise TrainingDataError("validation window must start after training window")
     quarantined_quality = "quarantined_ambiguous_relay_timing"
     training_candidates = tuple(row for row in rows if row.game_date <= training_end)
     validation_candidates = tuple(

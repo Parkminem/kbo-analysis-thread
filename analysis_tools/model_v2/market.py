@@ -530,7 +530,12 @@ def _consistent_priorities(products, snapshot, priority_policy, priority_context
             })
     if handicap and (side_team is None or handicap["team_id"] in {side["home_team"], side["away_team"]}):
         if side_team is None or handicap["team_id"] == (side["home_team"] if side_team == "home" else side["away_team"]):
-            if side is not None and not side_is_eligible:
+            pending_without_side = (
+                side is None
+                and isinstance(priority_policy, Mapping)
+                and priority_policy.get("calibration_status") == "pending"
+            )
+            if (side is not None and not side_is_eligible) or pending_without_side:
                 blocks.append({
                     "kind": "handicap",
                     "team_id": handicap["team_id"],

@@ -97,6 +97,24 @@ class MarketTranslationTest(unittest.TestCase):
             {"side_priority_calibration_pending", "linked_side_priority_ineligible"},
         )
 
+    def test_pending_calibration_blocks_handicap_priority_without_side_threshold(self):
+        result = translate_thresholds(
+            self.simulation,
+            {"full_game_handicap": {"team_id": "LG", "line": -1.5}},
+            priority_policy={
+                "calibration_status": "pending",
+                "minimum_no_tie_probability": None,
+                "minimum_win_probability_gap": None,
+                "require_v1_v2_direction_agreement": True,
+            },
+        )
+
+        self.assertEqual(result["priorities"], [])
+        self.assertEqual(
+            [block["reason"] for block in result["priority_blocks"]],
+            ["linked_side_priority_ineligible"],
+        )
+
     def test_nested_margin_percentiles_keep_handicap_cover_probability_non_degenerate(self):
         result = translate_thresholds(
             self.simulation,

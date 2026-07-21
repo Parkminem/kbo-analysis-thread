@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 
 from analysis_tools.model_v2.cli import build_parser, main
@@ -133,6 +133,31 @@ class EvaluationContractTest(unittest.TestCase):
                 "end": "2026-06-20",
             })
             self.assertGreater(provenance["validation_row_count"], 0)
+
+    def test_fit_rejects_overlapping_training_and_validation_windows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "training"
+            dataset = build_training_rows(
+                load_normalized_history(HISTORY), regular_season_only=True
+            )
+            write_training_dataset(dataset, root, builder_commit="a" * 40)
+            fitted = Path(tmp) / "v2-initial.json"
+
+            stderr = StringIO()
+            with redirect_stderr(stderr):
+                code = main([
+                    "fit",
+                    "--config", "config/model_v2.yaml",
+                    "--training-root", str(root),
+                    "--training-through-season", "2025",
+                    "--validation-start", "2025-05-17",
+                    "--validation-end", "2025-05-17",
+                    "--output", str(fitted),
+                ])
+
+            self.assertEqual(code, 2)
+            self.assertIn("validation window must start after training window", stderr.getvalue())
+            self.assertFalse(fitted.exists())
 
 
 if __name__ == "__main__":
