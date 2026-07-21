@@ -32,6 +32,7 @@ _PRODUCT_LABELS = {
     "first_five_side": "5이닝 승패",
     "first_five_total": "5이닝 언더오버",
 }
+_BOUND_ROW_OVERLAY_FIELDS = ("prospective_eligible", "shadow")
 _AGREEMENT_LABELS = {
     "agree": "일치",
     "disagree": "불일치",
@@ -112,7 +113,7 @@ def render_live_game_report(game_artifact) -> str:
     lines.extend(_product_section((game,)))
     lines.extend(_v1_priority_section((game,), game_report=True))
     lines.extend(_v2_priority_section((game,), game_report=True))
-    if not comparison:
+    if game.get("status") == "projected" and not comparison:
         lines.extend(("", "- 비교 자료가 없어 V1·V2 선택을 표시하지 않았습니다."))
     return "\n".join(lines).rstrip() + "\n"
 
@@ -293,9 +294,10 @@ def _comparison_section(games):
             f"{_cell(diagnostic)} | {replaces} | - |"
         )
     if any(
-        _optional_mapping(_optional_mapping(game.get("comparison")).get("authority")).get(
-            "production"
-        )
+        game.get("status") == "projected"
+        and _optional_mapping(
+            _optional_mapping(game.get("comparison")).get("authority")
+        ).get("production")
         == "V1"
         for game in games
     ):
@@ -378,6 +380,8 @@ def _v1_priority_section(games, *, game_report):
     lines.extend(("| 순위 | 경기 | 상품 | 선택 |", "| --- | --- | --- | --- |"))
     count = 0
     for game in games:
+        if game.get("status") != "projected":
+            continue
         game_id = _text(game.get("game_id"), "확인되지 않은 경기")
         comparison = _optional_mapping(game.get("comparison"))
         for rank, row in enumerate(
@@ -410,12 +414,16 @@ def _v2_priority_section(games, *, game_report):
     )
     rows = []
     for game in games:
+        if game.get("status") != "projected":
+            continue
         game_id = _text(game.get("game_id"), "확인되지 않은 경기")
         comparison = _optional_mapping(game.get("comparison"))
         for ordinal, row in enumerate(
             _mapping_rows(comparison.get("v2_diagnostic_priority"))
         ):
-            probability = _finite(row.get("selection_probability"))
+            probability = _validated_probability(
+                row.get("selection_probability")
+            )
             if probability is None:
                 continue
             rows.append((probability, game_id, ordinal, row))
@@ -494,7 +502,54 @@ def _slate_game_items(slate):
     finally:
         if root_fd >= 0:
             os.close(root_fd)
-    return tuple(games)
+    resolved_games = tuple(games)
+    _validate_slate_counts(slate, resolved_games)
+    _validate_slate_report_probabilities(resolved_games)
+    return resolved_games
+
+
+def _validate_slate_counts(slate, games):
+    counts = _optional_mapping(slate.get("counts"))
+    declared = {
+        name: _validated_count(counts.get(name, 0), name)
+        for name in ("projected", "blocked", "market_partial")
+    }
+    actual = {"projected": 0, "blocked": 0, "market_partial": 0}
+    for game_key, game in games:
+        status = game.get("status")
+        if status not in {"projected", "blocked"}:
+            raise LiveInputError(
+                f"game {game_key} has invalid report status"
+            )
+        actual[status] += 1
+        if (
+            status == "projected"
+            and game.get("market_status") != "available"
+        ):
+            actual["market_partial"] += 1
+    if declared != actual:
+        raise LiveInputError(
+            "live slate counts do not match resolved game statuses"
+        )
+
+
+def _validate_slate_report_probabilities(games):
+    for _game_key, game in games:
+        if game.get("status") != "projected":
+            continue
+        comparison = _optional_mapping(game.get("comparison"))
+        products = _optional_mapping(comparison.get("products"))
+        for product in products.values():
+            product = _optional_mapping(product)
+            _validated_probability(product.get("selection_probability"))
+            for probability in _optional_mapping(
+                product.get("raw_probabilities")
+            ).values():
+                _validated_probability(probability)
+        for priority in _mapping_rows(
+            comparison.get("v2_diagnostic_priority")
+        ):
+            _validated_probability(priority.get("selection_probability"))
 
 
 def _verify_slate_binding(slate, raw_games):
@@ -551,7 +606,12 @@ def _resolve_game_artifact(
             artifact_root=artifact_root,
             root_fd=root_fd,
         )
-        return {**payload, **row}
+        overlay = {
+            key: row[key]
+            for key in _BOUND_ROW_OVERLAY_FIELDS
+            if key in row
+        }
+        return {**payload, **overlay}
     return dict(row)
 
 
@@ -798,7 +858,7 @@ def _raw_probabilities(raw):
     for key in (*ordered, *sorted(set(raw).difference(ordered))):
         if key not in raw:
             continue
-        probability = _finite(raw[key])
+        probability = _validated_probability(raw[key])
         if probability is not None:
             values.append(
                 f"{_inline(labels.get(key, key))} "
@@ -848,8 +908,19 @@ def _decimal(value, digits):
 
 
 def _probability(value):
-    number = _finite(value)
+    number = _validated_probability(value)
     return "-" if number is None else f"{number * 100:.1f}%"
+
+
+def _validated_probability(value):
+    if value is None:
+        return None
+    number = _finite(value)
+    if number is None or not 0.0 <= number <= 1.0:
+        raise LiveInputError(
+            "report probability must be finite and between 0 and 1"
+        )
+    return number
 
 
 def _avg_pair(pitch, velocity):

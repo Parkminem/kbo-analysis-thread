@@ -184,6 +184,57 @@ class LiveReportTest(unittest.TestCase):
         self.assertIn("원정 1번 (.321/.307)", report)
         self.assertIn("최종 운영 권한은 V1", report)
 
+    def test_blocked_game_excludes_all_stale_analysis_fields(self):
+        artifact = _game_artifact()
+        artifact.update(
+            {
+                "status": "blocked",
+                "market_status": "not_evaluated",
+                "error": {
+                    "type": "BlockedInput",
+                    "message": "blocked artifact truth",
+                },
+                "shadow": {"reason": "game_blocked"},
+            }
+        )
+        comparison = artifact["comparison"]
+        comparison["products"]["full_game_side"][
+            "selection"
+        ] = "STALEPRODUCTPICK"
+        comparison["v1_final_priority"][0]["selection"] = "STALEV1PICK"
+        comparison["v2_diagnostic_priority"][0][
+            "selection"
+        ] = "STALEV2PICK"
+
+        report = render_live_game_report(artifact)
+
+        self.assertIn("분석 차단", report)
+        for stale_value in (
+            "STALEPRODUCTPICK",
+            "STALEV1PICK",
+            "STALEV2PICK",
+            "최종 운영 권한은 V1",
+        ):
+            with self.subTest(stale_value=stale_value):
+                self.assertNotIn(stale_value, report)
+
+    def test_blocked_game_does_not_show_projected_missing_comparison_note(self):
+        artifact = _game_artifact()
+        artifact.update(
+            {
+                "status": "blocked",
+                "market_status": "not_evaluated",
+                "error": {"type": "BlockedInput", "message": "blocked"},
+                "shadow": {"reason": "game_blocked"},
+            }
+        )
+        artifact.pop("comparison")
+
+        report = render_live_game_report(artifact)
+
+        self.assertIn("분석 차단", report)
+        self.assertNotIn("비교 자료가 없어", report)
+
     def test_slate_report_uses_game_id_mapping_and_separate_priorities(self):
         first = _game_artifact()
         second = _game_artifact()
@@ -659,6 +710,154 @@ class LiveReportTest(unittest.TestCase):
         _rehash_slate(slate)
         with self.assertRaises(LiveInputError):
             write_live_reports(slate, fixture.report_root)
+
+    def test_rehashed_blocked_row_cannot_override_artifact_truth(self):
+        fixture = _SlateFixture(mode="replay", all_invalid=True)
+        self.addCleanup(fixture.cleanup)
+        slate = project_live_slate(**fixture.arguments())
+        game_id = "20260721-AWAY-HOME-01"
+        row = slate["games"][game_id]
+        stale_comparison = _game_artifact()["comparison"]
+        stale_comparison["v1_final_priority"][0][
+            "selection"
+        ] = "STALEROWV1PICK"
+        stale_comparison["v2_diagnostic_priority"][0][
+            "selection"
+        ] = "STALEROWV2PICK"
+        row.update(
+            {
+                "market_status": "available",
+                "error": {
+                    "type": "StaleRowError",
+                    "message": "STALEROWTRUTHOVERRIDE",
+                },
+                "comparison": stale_comparison,
+            }
+        )
+        _rehash_slate(slate)
+
+        report = render_live_slate_report(slate)
+
+        self.assertIn("unresolved player identity", report)
+        for stale_value in (
+            "STALEROWTRUTHOVERRIDE",
+            "STALEROWV1PICK",
+            "STALEROWV2PICK",
+        ):
+            with self.subTest(stale_value=stale_value):
+                self.assertNotIn(stale_value, report)
+
+    def test_rehashed_slate_rejects_counts_mismatching_artifact_statuses(self):
+        fixture = _SlateFixture(mode="replay", all_invalid=True)
+        self.addCleanup(fixture.cleanup)
+        slate = project_live_slate(**fixture.arguments())
+        slate["counts"] = {
+            "projected": 1,
+            "blocked": 0,
+            "market_partial": 0,
+        }
+        _rehash_slate(slate)
+
+        with self.assertRaisesRegex(LiveInputError, "counts"):
+            write_live_reports(slate, fixture.report_root)
+
+        self.assertEqual(list(fixture.report_root.iterdir()), [])
+
+    def test_rehashed_slate_rejects_out_of_range_report_probabilities(self):
+        for probability_kind in ("selection", "priority", "raw"):
+            with self.subTest(probability_kind=probability_kind):
+                fixture = _SlateFixture(mode="replay")
+                try:
+                    slate = project_live_slate(**fixture.arguments())
+                    game_id = "20260721-AWAY-HOME-01"
+                    row = slate["games"][game_id]
+                    artifact_path = Path(row["artifact_path"])
+                    artifact = json.loads(
+                        artifact_path.read_text(encoding="utf-8")
+                    )
+                    comparison = artifact["comparison"]
+                    if probability_kind == "selection":
+                        comparison["products"]["full_game_side"][
+                            "selection_probability"
+                        ] = 2.0
+                    elif probability_kind == "priority":
+                        comparison["v2_diagnostic_priority"][0][
+                            "selection_probability"
+                        ] = -0.25
+                    else:
+                        comparison["products"]["full_game_side"][
+                            "raw_probabilities"
+                        ]["home"] = 2.0
+                    encoded = (
+                        json.dumps(
+                            artifact,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            allow_nan=False,
+                        )
+                        + "\n"
+                    ).encode("utf-8")
+                    artifact_path.unlink()
+                    artifact_path.write_bytes(encoded)
+                    row["artifact_hash"] = (
+                        "sha256:" + hashlib.sha256(encoded).hexdigest()
+                    )
+                    _rehash_slate(slate)
+
+                    with self.assertRaisesRegex(
+                        LiveInputError, "probability"
+                    ):
+                        write_live_reports(slate, fixture.report_root)
+
+                    reports = tuple(fixture.report_root.rglob("*.md"))
+                    self.assertEqual(reports, ())
+                finally:
+                    fixture.cleanup()
+
+    def test_game_report_rejects_non_finite_or_invalid_probability_types(self):
+        for invalid_probability in (2.0, -0.01, float("inf"), "0.5", True):
+            with self.subTest(invalid_probability=invalid_probability):
+                artifact = _game_artifact()
+                artifact["comparison"]["products"]["full_game_side"][
+                    "selection_probability"
+                ] = invalid_probability
+
+                with self.assertRaisesRegex(LiveInputError, "probability"):
+                    render_live_game_report(artifact)
+
+    def test_probability_error_blocks_all_reports_in_multi_game_slate(self):
+        fixture = _SlateFixture(mode="replay", second_game=True)
+        self.addCleanup(fixture.cleanup)
+        slate = project_live_slate(**fixture.arguments())
+        game_id = "20260721-AWAY-HOME-02"
+        row = slate["games"][game_id]
+        artifact_path = Path(row["artifact_path"])
+        artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+        artifact["comparison"]["products"]["full_game_side"][
+            "selection_probability"
+        ] = 2.0
+        encoded = (
+            json.dumps(
+                artifact,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+            + "\n"
+        ).encode("utf-8")
+        artifact_path.unlink()
+        artifact_path.write_bytes(encoded)
+        row["artifact_hash"] = (
+            "sha256:" + hashlib.sha256(encoded).hexdigest()
+        )
+        _rehash_slate(slate)
+
+        with self.assertRaisesRegex(LiveInputError, "probability"):
+            write_live_reports(slate, fixture.report_root)
+
+        self.assertEqual(tuple(fixture.report_root.rglob("*.md")), ())
 
     def test_renderer_rejects_bound_artifact_content_or_identity_replacement(self):
         fixture = _SlateFixture(mode="replay")
