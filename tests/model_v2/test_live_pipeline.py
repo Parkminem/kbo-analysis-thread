@@ -43,6 +43,7 @@ class _SlateFixture:
         with_thresholds=True,
         mode="prospective",
         with_shadow_start=False,
+        with_v1_root=False,
     ):
         self._temporary = tempfile.TemporaryDirectory()
         self.root = Path(self._temporary.name).resolve()
@@ -168,9 +169,10 @@ class _SlateFixture:
 
         self.v1_root = None
         self.shadow_start_path = None
-        if with_shadow_start:
+        if with_v1_root or with_shadow_start:
             self.v1_root = self.root / "v1"
             self.v1_root.mkdir()
+        if with_shadow_start:
             self.shadow_start_path = self.root / "shadow-start.json"
             self.shadow_start_path.write_bytes(
                 _json_bytes(
@@ -344,6 +346,45 @@ class LivePipelineTest(unittest.TestCase):
         )
         self.assertFalse((fixture.shadow_start_path.parent / "enrollment.jsonl").exists())
 
+    def test_replay_uses_available_v1_for_comparison_without_shadow_epoch(self):
+        fixture = _SlateFixture(mode="replay", with_v1_root=True)
+        self.addCleanup(fixture.cleanup)
+        fixture.write_v1_input()
+
+        result = project_live_slate(**fixture.arguments())
+
+        artifact = json.loads(
+            Path(result["games"][0]["artifact_path"]).read_text(encoding="utf-8")
+        )
+        self.assertEqual(artifact["comparison"]["authority"]["production"], "V1")
+        self.assertEqual(result["shadow"]["reason"], "retrospective_replay")
+
+    def test_prospective_without_shadow_epoch_still_compares_available_v1(self):
+        fixture = _SlateFixture(with_v1_root=True)
+        self.addCleanup(fixture.cleanup)
+        fixture.write_v1_input()
+
+        result = project_live_slate(**fixture.arguments())
+
+        artifact = json.loads(
+            Path(result["games"][0]["artifact_path"]).read_text(encoding="utf-8")
+        )
+        self.assertEqual(artifact["comparison"]["authority"]["production"], "V1")
+        self.assertEqual(result["shadow"]["reason"], "shadow_start_unavailable")
+
+    def test_missing_v1_keeps_comparison_authority_unavailable(self):
+        fixture = _SlateFixture(mode="replay", with_v1_root=True)
+        self.addCleanup(fixture.cleanup)
+
+        result = project_live_slate(**fixture.arguments())
+
+        artifact = json.loads(
+            Path(result["games"][0]["artifact_path"]).read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            artifact["comparison"]["authority"]["production"], "unavailable"
+        )
+
     def test_prospective_shadow_enrollment_is_validated_and_idempotent(self):
         fixture = _SlateFixture(with_shadow_start=True)
         self.addCleanup(fixture.cleanup)
@@ -354,6 +395,44 @@ class LivePipelineTest(unittest.TestCase):
 
         self.assertEqual(first["shadow"]["reason"], "enrolled")
         self.assertEqual(second["shadow"], first["shadow"])
+        ledger = fixture.shadow_start_path.parent / "enrollment.jsonl"
+        self.assertEqual(len(ledger.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_shadow_artifact_hash_is_reproducible_across_output_roots(self):
+        fixture = _SlateFixture(with_shadow_start=True)
+        self.addCleanup(fixture.cleanup)
+        fixture.write_v1_input()
+        second_output = fixture.root / "outputs-copy"
+        second_report = fixture.root / "reports-copy"
+
+        first = project_live_slate(**fixture.arguments())
+        second = project_live_slate(
+            **fixture.arguments(
+                output_root=second_output,
+                report_root=second_report,
+            )
+        )
+
+        first_shadow = first["games"][0]["shadow"]
+        second_shadow = second["games"][0]["shadow"]
+        self.assertEqual(first_shadow["artifact_hash"], second_shadow["artifact_hash"])
+        self.assertNotEqual(
+            first_shadow["v2_artifact_path"], second_shadow["v2_artifact_path"]
+        )
+        for result, status in ((first, first_shadow), (second, second_shadow)):
+            artifact = json.loads(
+                Path(status["v2_artifact_path"]).read_text(encoding="utf-8")
+            )
+            self.assertNotIn("projection_artifact_path", artifact)
+            self.assertEqual(
+                artifact["projection_artifact_id"],
+                "2026-07-21/20260721-AWAY-HOME-01.json",
+            )
+            projection_path = Path(result["games"][0]["artifact_path"])
+            self.assertEqual(
+                artifact["projection_artifact_hash"],
+                _sha256(projection_path.read_bytes()),
+            )
         ledger = fixture.shadow_start_path.parent / "enrollment.jsonl"
         self.assertEqual(len(ledger.read_text(encoding="utf-8").splitlines()), 1)
 

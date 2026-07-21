@@ -87,13 +87,13 @@ def project_live_slate(
 
     shadow_epoch = None
     shadow_root = None
-    resolved_v1_root = None
+    resolved_v1_root = (
+        _root(v1_root, "V1 root") if v1_root is not None else None
+    )
     if mode == "prospective" and shadow_start_path is not None:
         shadow_epoch = load_shadow_start(shadow_start_path)
         shadow_root = _root(Path(shadow_start_path).parent, "shadow root")
         _verify_shadow_epoch(shadow_epoch, global_provenance)
-        if v1_root is not None:
-            resolved_v1_root = _root(v1_root, "V1 root")
 
     rows: list[dict[str, Any]] = []
     shadow_rows: list[dict[str, Any]] = []
@@ -110,6 +110,7 @@ def project_live_slate(
             v1_payload, v1_path = _find_v1_payload(
                 resolved_v1_root, game_date, game_id
             )
+            _validate_v1_game_identity(v1_payload, game, game_id)
             v1_artifact = _prepare_v1_shadow_artifact(
                 mode, shadow_epoch, game, game_id, v1_payload
             )
@@ -402,7 +403,7 @@ def _shadow_status(
         "status": "final",
         "final_lineup": True,
         "projection_artifact_hash": _hash_json(projection_artifact),
-        "projection_artifact_path": str(projection_artifact_path),
+        "projection_artifact_id": f"{game_date}/{game_id}.json",
     }
     shadow_artifact["artifact_hash"] = shadow_artifact_hash(shadow_artifact)
     shadow_name = f"{game_id}.shadow.json"
@@ -434,6 +435,22 @@ def _prepare_v1_shadow_artifact(mode, epoch, game, game_id, v1_payload):
     ):
         raise IdentityError("V1 scheduled first pitch mismatch")
     return artifact
+
+
+def _validate_v1_game_identity(v1_payload, game, game_id):
+    if v1_payload is None:
+        return
+    if v1_payload.get("schema_version") not in {
+        "v1-shadow-input.v1",
+        "v1-shadow-artifact.v1",
+    }:
+        raise LiveSourceError("V1 payload schema version is unsupported")
+    if v1_payload.get("game_id") != game_id:
+        raise IdentityError("V1 game identity mismatch")
+    if v1_payload.get("scheduled_first_pitch") != game.get(
+        "scheduled_first_pitch"
+    ):
+        raise IdentityError("V1 scheduled first pitch mismatch")
 
 
 def _enroll_idempotently(v1, v2, epoch, ledger, shadow_root):
