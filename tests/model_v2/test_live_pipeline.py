@@ -60,6 +60,7 @@ class _SlateFixture:
         with_shadow_start=False,
         with_v1_root=False,
         synthetic_evidence=False,
+        nested_synthetic_marker_only=False,
     ):
         self._temporary = tempfile.TemporaryDirectory()
         self.root = Path(self._temporary.name).resolve()
@@ -135,6 +136,10 @@ class _SlateFixture:
                         },
                     }
                 )
+            if nested_synthetic_marker_only:
+                evidence_payload["away"]["hitters"]["players"][0][
+                    "fixture_profile"
+                ] = "synthetic-minimum-v1"
             evidence_path = f"sources/{evidence_id}.json"
             source_bytes[evidence_path] = _json_bytes(evidence_payload)
             source_rows.append(
@@ -856,6 +861,30 @@ class LivePipelineTest(unittest.TestCase):
         self.assertEqual(
             artifact["comparison"]["authority"]["production"], "V1"
         )
+        self.assertFalse(tuple(fixture.output_root.rglob("*.shadow.json")))
+        self.assertFalse(
+            (fixture.shadow_start_path.parent / "enrollment.jsonl").exists()
+        )
+
+    def test_nested_synthetic_marker_attack_creates_no_shadow_files(self):
+        fixture = _SlateFixture(
+            with_shadow_start=True,
+            nested_synthetic_marker_only=True,
+        )
+        self.addCleanup(fixture.cleanup)
+        fixture.write_v1_input()
+
+        result = project_live_slate(**fixture.arguments())
+
+        game_result = result["games"]["20260721-AWAY-HOME-01"]
+        self.assertEqual((result["projected"], result["blocked"]), (0, 1))
+        self.assertEqual(game_result["status"], "blocked")
+        self.assertEqual(game_result["error"]["type"], "LiveInputError")
+        self.assertIn(
+            "nested synthetic marker conflicts with top-level classification",
+            game_result["error"]["message"],
+        )
+        self.assertFalse(game_result["prospective_eligible"])
         self.assertFalse(tuple(fixture.output_root.rglob("*.shadow.json")))
         self.assertFalse(
             (fixture.shadow_start_path.parent / "enrollment.jsonl").exists()

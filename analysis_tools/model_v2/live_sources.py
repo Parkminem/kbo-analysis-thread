@@ -39,8 +39,20 @@ def _mapping_items(value: Mapping[Any, Any]) -> tuple[tuple[Any, Any], ...]:
     except _MAPPING_ACCESS_ERRORS as error:
         raise _MaterializationError("mapping iteration failed") from error
 
-    items = []
+    validated_keys = []
+    seen = set()
     for key in keys:
+        if type(key) is not str:
+            raise _MaterializationError(
+                "mapping keys must be exact strings"
+            )
+        if key in seen:
+            raise _MaterializationError("mapping contains duplicate key")
+        seen.add(key)
+        validated_keys.append(key)
+
+    items = []
+    for key in validated_keys:
         try:
             item = value[key]
         except _MAPPING_ACCESS_ERRORS as error:

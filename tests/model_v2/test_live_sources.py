@@ -32,7 +32,59 @@ def _replace_source(fixture, payload_bytes):
     _write_manifest(fixture, manifest)
 
 
+class _KeySequenceMapping(dict):
+    def __init__(self, keys):
+        super().__init__()
+        self._keys = keys
+
+    def __iter__(self):
+        return iter(self._keys)
+
+    def __len__(self):
+        return len(self._keys)
+
+    def __getitem__(self, _key):
+        return "value"
+
+
 class LiveSourceManifestTest(unittest.TestCase):
+    def test_bundle_rejects_non_json_object_keys_without_leaking_type_errors(self):
+        with temporary_manifest() as fixture:
+            loaded = load_live_source_manifest(fixture.manifest, fixture.root)
+
+        cases = (
+            ("duplicate", _KeySequenceMapping(["same", "same"]), "duplicate"),
+            ("unhashable", _KeySequenceMapping([["list-key"]]), "exact strings"),
+            ("nonstring", _KeySequenceMapping([1]), "exact strings"),
+        )
+        for label, hostile, message in cases:
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(LiveSourceError, message):
+                    LiveSourceBundle(
+                        manifest=loaded.manifest,
+                        repository_root=loaded.repository_root,
+                        references=loaded.references,
+                        payloads={"final": {"hostile": hostile}},
+                    )
+
+    def test_trusted_mapping_items_runtime_error_remains_visible(self):
+        with temporary_manifest() as fixture:
+            loaded = load_live_source_manifest(fixture.manifest, fixture.root)
+
+        with patch(
+            "analysis_tools.model_v2.live_sources._mapping_items",
+            side_effect=RuntimeError("trusted mapping helper failure"),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "trusted mapping helper failure"
+            ):
+                LiveSourceBundle(
+                    manifest=loaded.manifest,
+                    repository_root=loaded.repository_root,
+                    references=loaded.references,
+                    payloads=loaded.payloads,
+                )
+
     def test_bundle_materialization_rejects_cycles_and_excessive_depth(self):
         with temporary_manifest() as fixture:
             loaded = load_live_source_manifest(fixture.manifest, fixture.root)

@@ -443,13 +443,19 @@ def _compile_live_game(
     lanes = _source_lanes(tuple(referenced_ids), references)
     evidence_source_id = lanes["baseball_evidence"]
     with _source_lane_context(evidence_source_id, "baseball_evidence"):
+        evidence_source_payload = payloads[evidence_source_id]
         baseball_evidence = _lane_game_payload(
-            payloads[evidence_source_id],
+            evidence_source_payload,
             game_id,
             "baseball-evidence",
             final_game_ids,
         )
         _validate_evidence_game(baseball_evidence, snapshot)
+        data_quality = _evidence_data_quality(
+            baseball_evidence,
+            evidence_source_id,
+            evidence_source_payload,
+        )
     evidence = baseball_evidence
     context_source_id = lanes["game_context"]
     context_payload = None
@@ -616,9 +622,6 @@ def _compile_live_game(
             context = compile_context(raw_context, first_pitch, live_config)
 
     fitted_provenance = _fitted_provenance(priors, bundle)
-    data_quality = _evidence_data_quality(
-        baseball_evidence, evidence_source_id
-    )
     quality_flags = [
         *(f"away_offense:{flag}" for flag in away_offense.quality_flags),
         *(f"home_offense:{flag}" for flag in home_offense.quality_flags),
@@ -1113,11 +1116,21 @@ def _validate_evidence_game(
 
 
 def _evidence_data_quality(
-    evidence: Mapping[str, Any], source_id: str
+    evidence: Mapping[str, Any],
+    source_id: str,
+    source_payload: Mapping[str, Any],
 ) -> dict[str, Any]:
     classification = evidence.get("data_classification")
     provenance = evidence.get("provenance")
     fixture_contract = evidence.get("fixture_profile_contract")
+    if (
+        _contains_synthetic_marker(source_payload)
+        and classification != _SYNTHETIC_MINIMUM_CLASSIFICATION
+    ):
+        raise LiveInputError(
+            "baseball-evidence nested synthetic marker conflicts with "
+            "top-level classification"
+        )
     if classification is None:
         if fixture_contract is not None or (
             isinstance(provenance, Mapping)
@@ -1170,6 +1183,23 @@ def _evidence_data_quality(
         "limitations": _SYNTHETIC_MINIMUM_LIMITATIONS,
         "original_source_hashes": dict(sorted(normalized_hashes.items())),
     }
+
+
+def _contains_synthetic_marker(value: Any) -> bool:
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        if type(current) is str:
+            if current == _SYNTHETIC_MINIMUM_CLASSIFICATION:
+                return True
+            continue
+        if isinstance(current, Mapping):
+            pending.extend(current.values())
+        elif isinstance(current, Sequence) and not isinstance(
+            current, (str, bytes, bytearray)
+        ):
+            pending.extend(current)
+    return False
 
 
 def _validate_lane_game(

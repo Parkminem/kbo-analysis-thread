@@ -290,6 +290,7 @@ def _multigame_compiled_bundle(
     duplicate_evidence=False,
     evidence_bundle_schema="baseball-evidence-bundle.v1",
     missing_market=False,
+    nested_synthetic_decoy=False,
     visual_home_team_id="HOME",
 ):
     base = _compiled_game_bundle()
@@ -331,6 +332,10 @@ def _multigame_compiled_bundle(
         evidence,
         duplicate=duplicate_evidence,
     )
+    if nested_synthetic_decoy:
+        payloads["evidence"]["games"][0]["away"]["hitters"]["players"][0][
+            "fixture_profile"
+        ] = "synthetic-minimum-v1"
     payloads["market"] = bundled(
         "market-thresholds-bundle.v1",
         payloads["market"],
@@ -1523,6 +1528,46 @@ class CompiledLiveGameTest(unittest.TestCase):
         self.assertNotIn(
             "synthetic-minimum-v1", repr(result.data_quality)
         )
+
+    def test_nested_synthetic_marker_requires_complete_top_level_contract(self):
+        for classification in (None, "source-backed"):
+            with self.subTest(classification=classification):
+                def leave_nested_marker_only(evidence):
+                    evidence["away"]["hitters"]["players"][0][
+                        "fixture_profile"
+                    ] = "synthetic-minimum-v1"
+                    if classification is not None:
+                        evidence["data_classification"] = classification
+
+                with self.assertRaisesRegex(
+                    LiveInputError,
+                    "nested synthetic marker conflicts with top-level "
+                    "classification",
+                ):
+                    compile_live_game(
+                        game(),
+                        _compiled_game_bundle(
+                            evidence_mutator=leave_nested_marker_only
+                        ),
+                        fitted_priors(),
+                        repository_config(),
+                        "prospective",
+                    )
+
+    def test_unselected_multigame_synthetic_marker_fails_closed(self):
+        with self.assertRaisesRegex(
+            LiveInputError,
+            "nested synthetic marker conflicts with top-level classification",
+        ):
+            compile_live_game(
+                game(),
+                _multigame_compiled_bundle(
+                    nested_synthetic_decoy=True
+                ),
+                fitted_priors(),
+                repository_config(),
+                "prospective",
+            )
 
     def test_baseball_evidence_error_preserves_source_id_and_lane(self):
         def remove_profiles(evidence):
