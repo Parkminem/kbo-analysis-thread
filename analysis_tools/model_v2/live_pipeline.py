@@ -4,29 +4,33 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-import fcntl
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import secrets
 from typing import Any
 
 from .comparison import compare_v1_v2
 from .config import load_config
 from .identities import IdentityError
 from .live_input import LiveInputError, compile_live_game
-from .live_priors import LivePriorError, load_live_priors
+from .live_priors import LivePriorError, load_live_prior_snapshot
 from .live_sources import LiveSourceError, load_live_source_manifest
-from .market import MarketThresholdError, run_projection
+from .market import (
+    MarketThresholdError,
+    canonical_json_hash as threshold_snapshot_hash,
+    run_projection,
+)
 from .v1_shadow import (
     ShadowValidationError,
     canonical_json_hash as shadow_artifact_hash,
     capture_v1_artifact,
     enroll_shadow_game,
-    load_enrollment_ledger,
     load_shadow_start,
+    validate_v1_for_comparison,
 )
 
 
@@ -53,24 +57,46 @@ def project_live_slate(
         raise ValueError("mode must be prospective or replay")
 
     config = load_config(Path(config_path))
-    priors = load_live_priors(fitted_path, config)
-    fitted_payload = _load_fitted_payload(fitted_path)
+    try:
+        fitted_bytes = Path(fitted_path).read_bytes()
+    except (OSError, TypeError) as error:
+        raise LivePriorError("cannot read fitted artifact snapshot") from error
+    priors, fitted_payload = load_live_prior_snapshot(fitted_bytes, config)
     bundle = load_live_source_manifest(manifest_path, repository_root)
     _verify_fitted_contract(priors, bundle.manifest.fitted_contract)
     games = _discover_games(bundle)
 
-    planned_output = _planned_root(output_root, "output root")
-    planned_reports = _planned_root(report_root, "report root")
-    if planned_output.is_relative_to(
-        planned_reports
-    ) or planned_reports.is_relative_to(planned_output):
-        raise ValueError("output root and report root must be separate")
+    planned_roots = [
+        ("output root", _planned_root(output_root, "output root")),
+        ("report root", _planned_root(report_root, "report root")),
+    ]
+    if shadow_start_path is not None:
+        planned_roots.append(
+            (
+                "shadow root",
+                _planned_root(Path(shadow_start_path).parent, "shadow root"),
+            )
+        )
+    if v1_root is not None:
+        planned_roots.append(("V1 root", _planned_root(v1_root, "V1 root")))
+    _validate_separate_roots(planned_roots)
+
+    planned = dict(planned_roots)
+    planned_output = planned["output root"]
+    planned_reports = planned["report root"]
     output = _root(planned_output, "output root", create=True)
     reports = _root(planned_reports, "report root", create=True)
-    if output.is_relative_to(reports) or reports.is_relative_to(output):
-        raise ValueError("output root and report root must be separate")
+    actual_roots = [("output root", output), ("report root", reports)]
+    resolved_v1_root = None
+    if v1_root is not None:
+        resolved_v1_root = _root(planned["V1 root"], "V1 root")
+        actual_roots.append(("V1 root", resolved_v1_root))
+    shadow_root = None
+    if shadow_start_path is not None:
+        shadow_root = _root(planned["shadow root"], "shadow root")
+        actual_roots.append(("shadow root", shadow_root))
+    _validate_separate_roots(actual_roots)
 
-    fitted_bytes = Path(fitted_path).read_bytes()
     config_bytes = Path(config_path).read_bytes()
     manifest_bytes = Path(manifest_path).read_bytes()
     global_provenance = {
@@ -86,13 +112,8 @@ def project_live_slate(
     }
 
     shadow_epoch = None
-    shadow_root = None
-    resolved_v1_root = (
-        _root(v1_root, "V1 root") if v1_root is not None else None
-    )
     if mode == "prospective" and shadow_start_path is not None:
         shadow_epoch = load_shadow_start(shadow_start_path)
-        shadow_root = _root(Path(shadow_start_path).parent, "shadow root")
         _verify_shadow_epoch(shadow_epoch, global_provenance)
 
     rows: list[dict[str, Any]] = []
@@ -110,10 +131,15 @@ def project_live_slate(
             v1_payload, v1_path = _find_v1_payload(
                 resolved_v1_root, game_date, game_id
             )
-            _validate_v1_game_identity(v1_payload, game, game_id)
-            v1_artifact = _prepare_v1_shadow_artifact(
-                mode, shadow_epoch, game, game_id, v1_payload
-            )
+            try:
+                if v1_payload is not None:
+                    v1_payload = validate_v1_for_comparison(v1_payload)
+                _validate_v1_game_identity(v1_payload, game, game_id)
+                v1_artifact = _prepare_v1_shadow_artifact(
+                    mode, shadow_epoch, game, game_id, v1_payload
+                )
+            except ShadowValidationError as error:
+                raise LiveInputError(f"invalid V1 capture input: {error}") from error
             pregame = {
                 "game_id": game_id,
                 "model_version": priors.model_version,
@@ -177,7 +203,6 @@ def project_live_slate(
                 v1_artifact=v1_artifact,
                 v1_path=v1_path,
                 projection_artifact=artifact,
-                projection_artifact_path=artifact_path,
                 manifest_generated_at=bundle.manifest.generated_at,
             )
             shadow_rows.append(shadow_status)
@@ -247,16 +272,6 @@ def project_live_slate(
         "games": rows,
         "shadow": _slate_shadow_status(mode, shadow_epoch, shadow_rows),
     }
-
-
-def _load_fitted_payload(path: str | Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(Path(path).read_bytes())
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise LivePriorError("cannot load fitted payload") from error
-    if not isinstance(payload, dict):
-        raise LivePriorError("fitted payload must be an object")
-    return payload
 
 
 def _verify_fitted_contract(priors, contract) -> None:
@@ -339,7 +354,11 @@ def _find_v1_payload(root, game_date, game_id):
     if not resolved.is_relative_to(root) or not resolved.is_file():
         raise LiveSourceError("V1 input escapes V1 root")
     try:
-        payload = json.loads(resolved.read_bytes())
+        payload = json.loads(
+            resolved.read_bytes(),
+            parse_constant=_reject_v1_constant,
+            object_pairs_hook=_v1_mapping_without_duplicates,
+        )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise LiveSourceError("V1 input is invalid JSON") from error
     if not isinstance(payload, dict):
@@ -347,6 +366,19 @@ def _find_v1_payload(root, game_date, game_id):
     if payload.get("game_id") != game_id:
         raise IdentityError("V1 game identity mismatch")
     return payload, resolved
+
+
+def _reject_v1_constant(value):
+    raise LiveSourceError(f"non-finite V1 JSON number is not allowed: {value}")
+
+
+def _v1_mapping_without_duplicates(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise LiveSourceError(f"duplicate V1 JSON key: {key}")
+        result[key] = value
+    return result
 
 
 def _shadow_status(
@@ -362,7 +394,6 @@ def _shadow_status(
     v1_artifact,
     v1_path,
     projection_artifact,
-    projection_artifact_path,
     manifest_generated_at,
 ):
     if mode == "replay":
@@ -394,7 +425,9 @@ def _shadow_status(
             "revision": epoch["artifact_store_revision"],
             "stored_at": stored_at,
         },
-        "threshold_snapshot_hash": v1_artifact["threshold_snapshot_hash"],
+        "threshold_snapshot_hash": threshold_snapshot_hash(
+            projection_artifact["market_evaluation"]["threshold_snapshot"]
+        ),
         "fitted_artifact_revision": epoch["fitted_artifact_revision"],
         "parameter_hash": epoch["parameter_hash"],
         "config_hash": epoch["config_hash"],
@@ -451,35 +484,38 @@ def _validate_v1_game_identity(v1_payload, game, game_id):
         "scheduled_first_pitch"
     ):
         raise IdentityError("V1 scheduled first pitch mismatch")
+    categorical = v1_payload.get("categorical", v1_payload)
+    if not isinstance(categorical, Mapping):
+        raise IdentityError("V1 categorical selections must be an object")
+    selections = []
+    for key in ("side", "first_five", "handicap_side"):
+        if key in categorical:
+            selections.append(categorical[key])
+    for key in ("run_line", "handicap"):
+        value = categorical.get(key)
+        if isinstance(value, Mapping):
+            selections.append(value.get("team_id", value.get("selection")))
+    allowed = {
+        "home",
+        "away",
+        str(game.get("home_team_id", "")).casefold(),
+        str(game.get("away_team_id", "")).casefold(),
+    }
+    for selection in selections:
+        if type(selection) is not str:
+            raise IdentityError("V1 team selection is invalid")
+        cleaned = selection.strip()
+        for suffix in ("5이닝 승", "승", " win"):
+            if cleaned.casefold().endswith(suffix.casefold()):
+                cleaned = cleaned[: -len(suffix)].strip()
+        if cleaned.casefold() not in allowed:
+            raise IdentityError("V1 team identity mismatch")
 
 
 def _enroll_idempotently(v1, v2, epoch, ledger, shadow_root):
-    if ledger.is_symlink():
-        raise ShadowValidationError("enrollment ledger must not be a symlink")
-    directory_fd = os.open(shadow_root, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(directory_fd, fcntl.LOCK_EX)
-        rows = load_enrollment_ledger(ledger)
-        existing = [row for row in rows if row.get("game_id") == v1["game_id"]]
-        if existing:
-            row = existing[0]
-            if len(existing) != 1 or row.get("v1_artifact_hash") != v1.get(
-                "artifact_hash"
-            ) or row.get("v2_artifact_hash") != v2.get("artifact_hash"):
-                raise ShadowValidationError(
-                    "existing enrollment does not match immutable artifacts"
-                )
-            return row
-        record = enroll_shadow_game(v1, v2, epoch, ledger)
-        ledger_fd = os.open(ledger, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        try:
-            os.fsync(ledger_fd)
-        finally:
-            os.close(ledger_fd)
-        return record
-    finally:
-        fcntl.flock(directory_fd, fcntl.LOCK_UN)
-        os.close(directory_fd)
+    if ledger.parent.resolve(strict=True) != shadow_root:
+        raise ShadowValidationError("enrollment ledger escapes shadow root")
+    return enroll_shadow_game(v1, v2, epoch, ledger, idempotent=True)
 
 
 def _slate_shadow_status(mode, epoch, rows):
@@ -527,6 +563,15 @@ def _planned_root(value, label):
         raise ValueError(f"{label} cannot be resolved") from error
 
 
+def _validate_separate_roots(roots):
+    for index, (left_label, left) in enumerate(roots):
+        for right_label, right in roots[index + 1 :]:
+            if left.is_relative_to(right) or right.is_relative_to(left):
+                raise ValueError(
+                    f"{left_label} and {right_label} must be separate"
+                )
+
+
 def _artifact_path(root: Path, game_date: str, filename: str) -> Path:
     if "/" in game_date or "\\" in game_date or game_date in {".", ".."}:
         raise IdentityError("game date is not a safe path component")
@@ -539,6 +584,9 @@ def _write_immutable(root: Path, directory: str, filename: str, value: Any):
     encoded = _canonical_bytes(value)
     root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     directory_fd = None
+    temporary_fd = None
+    temporary_name = None
+    temporary_identity = None
     try:
         try:
             os.mkdir(directory, mode=0o755, dir_fd=root_fd)
@@ -555,8 +603,35 @@ def _write_immutable(root: Path, directory: str, filename: str, value: Any):
             | os.O_EXCL
             | getattr(os, "O_NOFOLLOW", 0)
         )
+        for _attempt in range(32):
+            temporary_name = f".{filename}.{secrets.token_hex(16)}.tmp"
+            try:
+                temporary_fd = os.open(
+                    temporary_name, flags, 0o600, dir_fd=directory_fd
+                )
+                break
+            except FileExistsError:
+                continue
+        if temporary_fd is None:
+            raise FileExistsError("cannot allocate private artifact temp file")
+        temporary_stat = os.fstat(temporary_fd)
+        temporary_identity = (temporary_stat.st_dev, temporary_stat.st_ino)
+        view = memoryview(encoded)
+        while view:
+            written = os.write(temporary_fd, view)
+            if written <= 0:
+                raise OSError("short immutable artifact write")
+            view = view[written:]
+        os.fchmod(temporary_fd, 0o644)
+        os.fsync(temporary_fd)
         try:
-            target_fd = os.open(filename, flags, 0o644, dir_fd=directory_fd)
+            os.link(
+                temporary_name,
+                filename,
+                src_dir_fd=directory_fd,
+                dst_dir_fd=directory_fd,
+                follow_symlinks=False,
+            )
         except FileExistsError:
             existing_fd = os.open(
                 filename,
@@ -572,28 +647,27 @@ def _write_immutable(root: Path, directory: str, filename: str, value: Any):
                     f"artifact already contains different content: {root / directory / filename}"
                 )
             return root / directory / filename
-        try:
-            view = memoryview(encoded)
-            while view:
-                written = os.write(target_fd, view)
-                if written <= 0:
-                    raise OSError("short immutable artifact write")
-                view = view[written:]
-            os.fsync(target_fd)
-        except Exception:
-            os.close(target_fd)
-            target_fd = None
-            try:
-                os.unlink(filename, dir_fd=directory_fd)
-            except OSError:
-                pass
-            raise
-        finally:
-            if target_fd is not None:
-                os.close(target_fd)
         os.fsync(directory_fd)
         return root / directory / filename
     finally:
+        if temporary_fd is not None:
+            os.close(temporary_fd)
+        if (
+            directory_fd is not None
+            and temporary_name is not None
+            and temporary_identity is not None
+        ):
+            try:
+                retained = os.stat(
+                    temporary_name,
+                    dir_fd=directory_fd,
+                    follow_symlinks=False,
+                )
+                if (retained.st_dev, retained.st_ino) == temporary_identity:
+                    os.unlink(temporary_name, dir_fd=directory_fd)
+                    os.fsync(directory_fd)
+            except FileNotFoundError:
+                pass
         if directory_fd is not None:
             os.close(directory_fd)
         os.close(root_fd)

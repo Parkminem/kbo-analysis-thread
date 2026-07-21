@@ -5,7 +5,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from analysis_tools.model_v2.live_priors import LivePriorError, load_live_priors
+from analysis_tools.model_v2.live_priors import (
+    LivePriorError,
+    load_live_prior_snapshot,
+    load_live_priors,
+)
 from analysis_tools.model_v2.schemas import FittedArtifact
 from analysis_tools.model_v2.training_data import _jsonable
 from tests.model_v2.live_test_support import fitted_artifact, repository_config, write_artifact
@@ -58,6 +62,21 @@ def parameter_hash(parameters):
 
 
 class FittedLivePriorsTest(unittest.TestCase):
+    def test_immutable_byte_snapshot_returns_validated_priors_and_payload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_artifact(Path(directory) / "fitted.json", fitted_artifact())
+            encoded = path.read_bytes()
+
+        priors, payload = load_live_prior_snapshot(encoded, repository_config())
+
+        self.assertEqual(payload["parameter_hash"], priors.parameter_hash)
+        self.assertEqual(
+            priors.fitted_artifact_hash,
+            "sha256:" + hashlib.sha256(encoded).hexdigest(),
+        )
+        with self.assertRaisesRegex(LivePriorError, "immutable bytes"):
+            load_live_prior_snapshot(bytearray(encoded), repository_config())
+
     def test_loaded_priors_are_deeply_immutable_and_hide_mapping_errors(self):
         with tempfile.TemporaryDirectory() as directory:
             path = write_artifact(Path(directory) / "fitted.json", fitted_artifact())

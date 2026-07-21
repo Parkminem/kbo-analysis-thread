@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+import fcntl
 import hashlib
 import json
+import math
+import os
 from pathlib import Path
 import re
+import stat
 from typing import Any
 
 
@@ -18,6 +23,7 @@ ENROLLMENT_SCHEMA_VERSION = "shadow-enrollment.v1"
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _HASH = re.compile(r"^sha256:[0-9a-f]{64}$")
 _NUMERIC_FIELDS = ("win_probability", "starter_ip", "run_interval", "score")
+_FRESHNESS_FIELDS = frozenset({"captured_at", "generated_at", "stored_at"})
 _EPOCH_PINS = (
     "implementation_commit",
     "config_hash",
@@ -82,7 +88,7 @@ def _kst(value: Any, label: str) -> datetime:
 
 def _load_json(value: str | Path | Mapping[str, Any], label: str) -> dict[str, Any]:
     if isinstance(value, Mapping):
-        return json.loads(json.dumps(value, ensure_ascii=False))
+        return deepcopy(dict(value))
     try:
         loaded = json.loads(Path(value).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
@@ -245,6 +251,80 @@ def capture_v1_artifact(
     return artifact
 
 
+def validate_v1_for_comparison(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a V1 input or capture for pregame comparison without writing."""
+
+    source = _load_json(value, "V1 comparison artifact")
+    _validate_finite_json(source, "V1 comparison artifact")
+    schema = source.get("schema_version")
+    if schema not in {"v1-shadow-input.v1", V1_CAPTURE_SCHEMA_VERSION}:
+        raise ShadowValidationError("V1 comparison schema version is unsupported")
+    _text(source.get("game_id"), "V1 comparison.game_id")
+    first_pitch = _kst(
+        source.get("scheduled_first_pitch"),
+        "V1 comparison.scheduled_first_pitch",
+    )
+    _validate_freshness_times(source, first_pitch, "V1 comparison")
+    generated_at = _kst(
+        source.get("generated_at"), "V1 comparison.generated_at"
+    )
+    store = _artifact_store(source, "V1 comparison")
+    stored_at = _kst(
+        store.get("stored_at"), "V1 comparison.artifact_store.stored_at"
+    )
+    if generated_at >= first_pitch or stored_at >= first_pitch:
+        raise ShadowValidationError(
+            "V1 comparison was generated or stored at or after first pitch"
+        )
+    if generated_at > stored_at:
+        raise ShadowValidationError(
+            "V1 comparison generated_at is after immutable store time"
+        )
+    _hash(source.get("v1_freeze_hash"), "V1 comparison.v1_freeze_hash")
+    _hash(
+        source.get("threshold_snapshot_hash"),
+        "V1 comparison.threshold_snapshot_hash",
+    )
+    _validate_v1_source_claims(source)
+    numeric = source.get("numeric", {})
+    if not isinstance(numeric, Mapping):
+        raise ShadowValidationError("V1 comparison.numeric must be an object")
+    if schema == V1_CAPTURE_SCHEMA_VERSION:
+        _artifact_hash(source, "V1 comparison")
+    return source
+
+
+def _validate_freshness_times(
+    value: Any, first_pitch: datetime, label: str
+) -> None:
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            child_label = f"{label}.{key}"
+            if key in _FRESHNESS_FIELDS:
+                if _kst(item, child_label) >= first_pitch:
+                    raise ShadowValidationError(
+                        f"{child_label} must be strictly before first pitch"
+                    )
+            else:
+                _validate_freshness_times(item, first_pitch, child_label)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _validate_freshness_times(item, first_pitch, f"{label}[{index}]")
+
+
+def _validate_finite_json(value: Any, label: str) -> None:
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if type(key) is not str:
+                raise ShadowValidationError(f"{label} keys must be strings")
+            _validate_finite_json(item, label)
+    elif isinstance(value, list):
+        for item in value:
+            _validate_finite_json(item, label)
+    elif isinstance(value, float) and not math.isfinite(value):
+        raise ShadowValidationError(f"{label} numbers must be finite")
+
+
 def write_v1_capture(path: str | Path, artifact: Mapping[str, Any]) -> Path:
     payload = dict(artifact)
     if payload.get("schema_version") == "v1-shadow-input.v1":
@@ -306,26 +386,116 @@ def validate_v2_epoch(
         raise ShadowValidationError("artifact store time is after first pitch")
 
 
-def _read_ledger(path: str | Path) -> list[dict[str, Any]]:
-    target = Path(path)
-    if not target.exists():
-        return []
+def _parse_ledger(raw: bytes, target: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     try:
-        lines = target.read_text(encoding="utf-8").splitlines()
-    except OSError as error:
+        lines = raw.decode("utf-8").splitlines()
+    except UnicodeDecodeError as error:
         raise ShadowValidationError(f"cannot read enrollment ledger: {target}") from error
     for line_number, line in enumerate(lines, 1):
         if not line.strip():
             continue
         try:
-            row = json.loads(line)
+            row = json.loads(
+                line,
+                parse_constant=lambda value: _reject_ledger_constant(
+                    value, line_number
+                ),
+                object_pairs_hook=lambda pairs: _ledger_mapping(
+                    pairs, line_number
+                ),
+            )
         except json.JSONDecodeError as error:
             raise ShadowValidationError(f"invalid enrollment ledger line {line_number}") from error
         if not isinstance(row, dict) or row.get("schema_version") != ENROLLMENT_SCHEMA_VERSION:
             raise ShadowValidationError(f"invalid enrollment ledger row {line_number}")
         rows.append(row)
     return rows
+
+
+def _reject_ledger_constant(value: str, line_number: int):
+    raise ShadowValidationError(
+        f"non-finite enrollment ledger value on line {line_number}: {value}"
+    )
+
+
+def _ledger_mapping(pairs, line_number: int):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ShadowValidationError(
+                f"duplicate enrollment ledger key on line {line_number}: {key}"
+            )
+        result[key] = value
+    return result
+
+
+def _read_fd(file_descriptor: int) -> bytes:
+    os.lseek(file_descriptor, 0, os.SEEK_SET)
+    chunks = []
+    while True:
+        chunk = os.read(file_descriptor, 1024 * 1024)
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+
+
+def _ledger_directory(target: Path, *, create: bool) -> int:
+    try:
+        if create:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        parent = target.parent.resolve(strict=True)
+        descriptor = os.open(
+            parent,
+            os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+        )
+    except (OSError, RuntimeError) as error:
+        raise ShadowValidationError(
+            f"cannot open enrollment ledger directory: {target.parent}"
+        ) from error
+    return descriptor
+
+
+def _open_ledger(target: Path, directory_fd: int, *, create: bool) -> int | None:
+    flags = os.O_RDWR | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    if create:
+        flags |= os.O_CREAT
+    try:
+        descriptor = os.open(target.name, flags, 0o644, dir_fd=directory_fd)
+    except FileNotFoundError:
+        if not create:
+            return None
+        raise
+    except OSError as error:
+        raise ShadowValidationError(
+            f"cannot open enrollment ledger: {target}"
+        ) from error
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise ShadowValidationError("enrollment ledger must be a regular file")
+    return descriptor
+
+
+def _read_ledger(path: str | Path) -> list[dict[str, Any]]:
+    target = Path(path)
+    try:
+        directory_fd = _ledger_directory(target, create=False)
+    except ShadowValidationError:
+        if not target.parent.exists():
+            return []
+        raise
+    descriptor = None
+    try:
+        descriptor = _open_ledger(target, directory_fd, create=False)
+        if descriptor is None:
+            return []
+        fcntl.flock(descriptor, fcntl.LOCK_SH)
+        return _parse_ledger(_read_fd(descriptor), target)
+    finally:
+        if descriptor is not None:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            os.close(descriptor)
+        os.close(directory_fd)
 
 
 def load_enrollment_ledger(path: str | Path) -> tuple[dict[str, Any], ...]:
@@ -337,15 +507,14 @@ def enroll_shadow_game(
     v2: Mapping[str, Any],
     shadow_start: str | Path | Mapping[str, Any],
     ledger: str | Path,
+    *,
+    idempotent: bool = False,
 ) -> dict[str, Any]:
     """Validate and append one game to the prospective enrollment ledger."""
 
     epoch = validate_shadow_start(shadow_start)
     validate_v2_epoch(v1, v2, epoch)
-    rows = _read_ledger(ledger)
     game_id = v1["game_id"]
-    if any(row.get("game_id") == game_id for row in rows):
-        raise ShadowValidationError(f"append-only enrollment cannot replace game ID: {game_id}")
     v1_store = _artifact_store(v1, "V1 artifact")
     v2_store = _artifact_store(v2, "V2 artifact")
     first_pitch = _kst(v1["scheduled_first_pitch"], "scheduled_first_pitch")
@@ -369,11 +538,40 @@ def enroll_shadow_game(
         "epoch_pins": {key: epoch[key] for key in _EPOCH_PINS},
     }
     target = Path(ledger)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("a", encoding="utf-8") as handle:
-        handle.write(_canonical_bytes(record).decode("utf-8"))
-        handle.flush()
-    return record
+    directory_fd = _ledger_directory(target, create=True)
+    descriptor = None
+    try:
+        descriptor = _open_ledger(target, directory_fd, create=True)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        rows = _parse_ledger(_read_fd(descriptor), target)
+        existing = [row for row in rows if row.get("game_id") == game_id]
+        if existing:
+            if idempotent and len(existing) == 1 and existing[0] == record:
+                return existing[0]
+            raise ShadowValidationError(
+                f"append-only enrollment cannot replace game ID: {game_id}"
+            )
+        encoded = _canonical_bytes(record)
+        view = memoryview(encoded)
+        while view:
+            written = os.write(descriptor, view)
+            if written <= 0:
+                raise OSError("short enrollment ledger write")
+            view = view[written:]
+        os.fsync(descriptor)
+        os.fsync(directory_fd)
+        return record
+    except ShadowValidationError:
+        raise
+    except OSError as error:
+        raise ShadowValidationError(
+            f"cannot append enrollment ledger: {target}"
+        ) from error
+    finally:
+        if descriptor is not None:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            os.close(descriptor)
+        os.close(directory_fd)
 
 
 def shadow_start_time(value: str | Path | Mapping[str, Any]) -> datetime:
@@ -398,6 +596,7 @@ __all__ = [
     "load_shadow_start",
     "shadow_start_time",
     "validate_shadow_start",
+    "validate_v1_for_comparison",
     "validate_v2_epoch",
     "write_shadow_start",
     "write_v1_capture",

@@ -1,11 +1,14 @@
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
+from unittest.mock import patch
 
 from analysis_tools.model_v2.fit import load_training_rows, validate_fit_inputs
 from analysis_tools.model_v2.cli import main
@@ -131,6 +134,70 @@ class V1CaptureTest(unittest.TestCase):
 
 
 class EnrollmentTest(unittest.TestCase):
+    def test_ledger_reader_rejects_duplicate_keys_and_nonfinite_values(self):
+        corruptions = (
+            '{"schema_version":"shadow-enrollment.v1",'
+            '"schema_version":"shadow-enrollment.v1"}\n',
+            '{"schema_version":"shadow-enrollment.v1","value":NaN}\n',
+        )
+        for index, body in enumerate(corruptions):
+            with self.subTest(index=index), tempfile.TemporaryDirectory() as tmp:
+                ledger = Path(tmp) / "enrollment.jsonl"
+                ledger.write_text(body, encoding="utf-8")
+                with self.assertRaises(ShadowValidationError):
+                    load_enrollment_ledger(ledger)
+
+    def test_idempotent_enrollment_is_concurrency_safe(self):
+        v1 = capture_v1_artifact(load_fixture(), shadow_start_payload())
+        v2 = v2_payload(v1)
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "enrollment.jsonl"
+            barrier = threading.Barrier(8)
+
+            def enroll(_index):
+                barrier.wait()
+                return enroll_shadow_game(
+                    v1,
+                    v2,
+                    shadow_start_payload(),
+                    ledger,
+                    idempotent=True,
+                )
+
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                rows = list(executor.map(enroll, range(8)))
+
+            self.assertEqual({row["v2_artifact_hash"] for row in rows}, {v2["artifact_hash"]})
+            self.assertEqual(len(load_enrollment_ledger(ledger)), 1)
+
+    def test_enrollment_rejects_ledger_symlink_swap_without_touching_target(self):
+        v1 = capture_v1_artifact(load_fixture(), shadow_start_payload())
+        v2 = v2_payload(v1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = root / "enrollment.jsonl"
+            outside = root / "outside-sentinel"
+            ledger.write_bytes(b"")
+            sentinel = b"outside-must-not-change\n"
+            outside.write_bytes(sentinel)
+            real_open = __import__("os").open
+            swapped = False
+
+            def swap_before_open(path, flags, *args, dir_fd=None, **kwargs):
+                nonlocal swapped
+                if path == ledger.name and dir_fd is not None and not swapped:
+                    swapped = True
+                    ledger.unlink()
+                    ledger.symlink_to(outside)
+                return real_open(path, flags, *args, dir_fd=dir_fd, **kwargs)
+
+            with patch("os.open", swap_before_open):
+                with self.assertRaises(ShadowValidationError):
+                    enroll_shadow_game(v1, v2, shadow_start_payload(), ledger)
+
+            self.assertTrue(swapped)
+            self.assertEqual(outside.read_bytes(), sentinel)
+
     def test_shadow_cli_commands_write_capture_and_append_enrollment(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

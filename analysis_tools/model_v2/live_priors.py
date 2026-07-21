@@ -118,18 +118,31 @@ class FittedLivePriors:
 def load_live_priors(path: str | Path, config: ModelConfig) -> FittedLivePriors:
     """Load fitted label means after validating the live prior contract."""
 
+    try:
+        artifact_bytes = Path(path).read_bytes()
+    except (OSError, TypeError) as error:
+        raise LivePriorError(f"invalid fitted artifact at {path}: {error}") from error
+    priors, _payload = load_live_prior_snapshot(artifact_bytes, config)
+    return priors
+
+
+def load_live_prior_snapshot(
+    artifact_bytes: bytes, config: ModelConfig
+) -> tuple[FittedLivePriors, dict[str, Any]]:
+    """Strictly parse one immutable fitted byte snapshot for live use."""
+
     if not isinstance(config, ModelConfig):
         raise LivePriorError("config must be a validated ModelConfig")
+    if type(artifact_bytes) is not bytes:
+        raise LivePriorError("fitted artifact snapshot must be immutable bytes")
     try:
-        artifact_path = Path(path)
-        artifact_bytes = artifact_path.read_bytes()
         artifact = json.loads(
             artifact_bytes,
             parse_constant=lambda value: _reject_json_constant(value),
             object_pairs_hook=_mapping_without_duplicate_keys,
         )
-    except (OSError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise LivePriorError(f"invalid fitted artifact at {path}: {error}") from error
+    except (TypeError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise LivePriorError(f"invalid fitted artifact snapshot: {error}") from error
 
     root = _mapping(artifact, "artifact")
     model_version = _required_string(root, "model_version")
@@ -180,7 +193,7 @@ def load_live_priors(path: str | Path, config: ModelConfig) -> FittedLivePriors:
     fitted_artifact_hash = (
         "sha256:" + hashlib.sha256(artifact_bytes).hexdigest()
     )
-    return FittedLivePriors(
+    priors = FittedLivePriors(
         model_version=model_version,
         feature_schema_hash=feature_schema_hash,
         parameter_hash=parameter_hash,
@@ -188,6 +201,7 @@ def load_live_priors(path: str | Path, config: ModelConfig) -> FittedLivePriors:
         response_prior_strength=strength,
         label_means=label_means,
     )
+    return priors, artifact
 
 
 def _reject_json_constant(value: str):
@@ -275,4 +289,9 @@ def _nonnegative_number(value: Any, name: str) -> float:
     return converted
 
 
-__all__ = ["FittedLivePriors", "LivePriorError", "load_live_priors"]
+__all__ = [
+    "FittedLivePriors",
+    "LivePriorError",
+    "load_live_prior_snapshot",
+    "load_live_priors",
+]

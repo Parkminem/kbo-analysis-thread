@@ -1,13 +1,22 @@
 from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 
-from analysis_tools.model_v2.live_pipeline import project_live_slate
+from analysis_tools.model_v2.live_pipeline import (
+    _canonical_bytes,
+    _write_immutable,
+    project_live_slate,
+)
 from analysis_tools.model_v2.live_priors import LivePriorError
+from analysis_tools.model_v2.market import canonical_json_hash as threshold_hash
+from analysis_tools.model_v2.v1_shadow import ShadowValidationError
 from tests.model_v2.live_test_support import (
     bundle as baseball_evidence,
     fitted_artifact,
@@ -38,6 +47,7 @@ class _SlateFixture:
         self,
         *,
         invalid_game=False,
+        second_game=False,
         total=8.5,
         odds=None,
         with_thresholds=True,
@@ -54,6 +64,14 @@ class _SlateFixture:
         self.report_root = self.root / "reports"
         self.report_root.mkdir()
         self.mode = mode
+        self.thresholds = (
+            {
+                "full_game_total": total,
+                "moneyline": deepcopy(odds or {"away": 1.95, "home": 1.85}),
+            }
+            if with_thresholds
+            else None
+        )
 
         artifact = fitted_artifact()
         self.fitted_path = self.repository_root / "fitted.json"
@@ -68,6 +86,10 @@ class _SlateFixture:
             bad = game(unknown_hitter=True, total=total, odds=odds)
             bad["game_id"] = "20260721-AWAY-HOME-02"
             games.append(bad)
+        elif second_game:
+            other = game(total=total, odds=odds)
+            other["game_id"] = "20260721-AWAY-HOME-02"
+            games.append(other)
 
         source_rows = []
         source_bytes = {}
@@ -108,12 +130,7 @@ class _SlateFixture:
                 market_payload = {
                     "schema_version": "market-thresholds.v1",
                     "game_id": snapshot["game_id"],
-                    "thresholds": {
-                        "full_game_total": total,
-                        "moneyline": deepcopy(
-                            odds or {"away": 1.95, "home": 1.85}
-                        ),
-                    },
+                    "thresholds": deepcopy(self.thresholds),
                 }
                 market_path = f"sources/{market_id}.json"
                 source_bytes[market_path] = _json_bytes(market_payload)
@@ -173,7 +190,9 @@ class _SlateFixture:
             self.v1_root = self.root / "v1"
             self.v1_root.mkdir()
         if with_shadow_start:
-            self.shadow_start_path = self.root / "shadow-start.json"
+            shadow_root = self.root / "shadow"
+            shadow_root.mkdir()
+            self.shadow_start_path = shadow_root / "shadow-start.json"
             self.shadow_start_path.write_bytes(
                 _json_bytes(
                     {
@@ -223,32 +242,43 @@ class _SlateFixture:
     def cleanup(self):
         self._temporary.cleanup()
 
-    def write_v1_input(self, *, scheduled_first_pitch="2026-07-21T18:30:00+09:00"):
-        game_id = "20260721-AWAY-HOME-01"
+    def write_v1_input(
+        self,
+        *,
+        game_id="20260721-AWAY-HOME-01",
+        scheduled_first_pitch="2026-07-21T18:30:00+09:00",
+        generated_at="2026-07-21T17:20:00+09:00",
+        stored_at="2026-07-21T17:20:05+09:00",
+        freeze_hash=None,
+        snapshot_hash=None,
+        side="HOME",
+        numeric=None,
+    ):
         target = self.v1_root / "2026-07-21" / f"{game_id}.json"
-        target.parent.mkdir(parents=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(
             _json_bytes(
                 {
                     "schema_version": "v1-shadow-input.v1",
                     "game_id": game_id,
                     "scheduled_first_pitch": scheduled_first_pitch,
-                    "generated_at": "2026-07-21T17:20:00+09:00",
+                    "generated_at": generated_at,
                     "artifact_store": {
                         "revision": "sha256:" + "d" * 64,
-                        "stored_at": "2026-07-21T17:20:05+09:00",
+                        "stored_at": stored_at,
                     },
-                    "v1_freeze_hash": "sha256:" + "c" * 64,
-                    "threshold_snapshot_hash": "sha256:" + "e" * 64,
+                    "v1_freeze_hash": freeze_hash or "sha256:" + "c" * 64,
+                    "threshold_snapshot_hash": snapshot_hash
+                    or threshold_hash(self.thresholds),
                     "categorical": {
-                        "side": "HOME",
-                        "run_line": {"team_id": "HOME", "line": -1.5},
-                        "first_five": "HOME",
+                        "side": side,
+                        "run_line": {"team_id": side, "line": -1.5},
+                        "first_five": side,
                         "totals": {"full_game": "over", "first_five": "over"},
                         "explicit_score": [3, 4],
                         "score_range": {"home": [3, 5], "away": [2, 4]},
                     },
-                    "numeric": {},
+                    "numeric": deepcopy(numeric or {}),
                     "narrative": {
                         "text": "HOME is the frozen V1 selection.",
                         "source_claims": ["HOME side"],
@@ -261,6 +291,102 @@ class _SlateFixture:
 
 
 class LivePipelineTest(unittest.TestCase):
+    def test_immutable_writer_handles_concurrent_identical_and_different_values(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            identical = {"schema_version": "test.v1", "value": 1}
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                paths = list(
+                    executor.map(
+                        lambda _index: _write_immutable(
+                            root, "2026-07-21", "same.json", identical
+                        ),
+                        range(8),
+                    )
+                )
+            self.assertEqual(len(set(paths)), 1)
+            self.assertEqual(paths[0].read_bytes(), _canonical_bytes(identical))
+
+            barrier = threading.Barrier(2)
+
+            def publish(value):
+                barrier.wait()
+                return _write_immutable(
+                    root, "2026-07-21", "different.json", {"value": value}
+                )
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [executor.submit(publish, value) for value in (1, 2)]
+                outcomes = []
+                for future in futures:
+                    try:
+                        outcomes.append(future.result())
+                    except FileExistsError as error:
+                        outcomes.append(error)
+            self.assertEqual(sum(isinstance(item, Path) for item in outcomes), 1)
+            self.assertEqual(
+                sum(isinstance(item, FileExistsError) for item in outcomes), 1
+            )
+
+    def test_immutable_writer_never_exposes_partial_destination(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            target = root / "2026-07-21" / "artifact.json"
+            first_write = threading.Event()
+            release = threading.Event()
+            real_write = __import__("os").write
+            calls = 0
+
+            def stalled_write(file_descriptor, value):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    size = max(1, len(value) // 2)
+                    written = real_write(file_descriptor, value[:size])
+                    first_write.set()
+                    release.wait(5)
+                    return written
+                return real_write(file_descriptor, value)
+
+            with patch("analysis_tools.model_v2.live_pipeline.os.write", stalled_write):
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    future = executor.submit(
+                        _write_immutable,
+                        root,
+                        "2026-07-21",
+                        "artifact.json",
+                        {"payload": "x" * 4096},
+                    )
+                    self.assertTrue(first_write.wait(5))
+                    try:
+                        self.assertFalse(target.exists())
+                    finally:
+                        release.set()
+                    future.result()
+            self.assertTrue(target.is_file())
+
+    def test_immutable_writer_cleanup_never_unlinks_replacement_destination(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            target = root / "2026-07-21" / "artifact.json"
+            sentinel = b"outside-writer\n"
+
+            def replace_then_fail(_file_descriptor, _value):
+                if target.exists():
+                    target.unlink()
+                target.write_bytes(sentinel)
+                raise OSError("injected write failure")
+
+            with patch(
+                "analysis_tools.model_v2.live_pipeline.os.write",
+                replace_then_fail,
+            ):
+                with self.assertRaisesRegex(OSError, "injected"):
+                    _write_immutable(
+                        root, "2026-07-21", "artifact.json", {"value": 1}
+                    )
+            self.assertEqual(target.read_bytes(), sentinel)
+
     def test_one_invalid_game_is_blocked_without_discarding_good_game(self):
         fixture = _SlateFixture(invalid_game=True)
         self.addCleanup(fixture.cleanup)
@@ -436,6 +562,170 @@ class LivePipelineTest(unittest.TestCase):
         ledger = fixture.shadow_start_path.parent / "enrollment.jsonl"
         self.assertEqual(len(ledger.read_text(encoding="utf-8").splitlines()), 1)
 
+    def test_shadow_uses_canonical_compiled_threshold_hash(self):
+        fixture = _SlateFixture(with_shadow_start=True)
+        self.addCleanup(fixture.cleanup)
+        fixture.write_v1_input()
+
+        result = project_live_slate(**fixture.arguments())
+
+        shadow = json.loads(
+            Path(result["games"][0]["shadow"]["v2_artifact_path"]).read_text()
+        )
+        self.assertEqual(
+            shadow["threshold_snapshot_hash"], threshold_hash(fixture.thresholds)
+        )
+
+    def test_shadow_rejects_v1_threshold_hash_that_does_not_match_compiled(self):
+        fixture = _SlateFixture(with_shadow_start=True)
+        self.addCleanup(fixture.cleanup)
+        fixture.write_v1_input(snapshot_hash="sha256:" + "9" * 64)
+
+        with self.assertRaisesRegex(ShadowValidationError, "threshold snapshot"):
+            project_live_slate(**fixture.arguments())
+
+        ledger = fixture.shadow_start_path.parent / "enrollment.jsonl"
+        self.assertFalse(ledger.exists())
+
+    def test_shadow_hashes_empty_compiled_thresholds(self):
+        fixture = _SlateFixture(with_shadow_start=True, with_thresholds=False)
+        self.addCleanup(fixture.cleanup)
+        fixture.write_v1_input()
+
+        result = project_live_slate(**fixture.arguments())
+
+        shadow = json.loads(
+            Path(result["games"][0]["shadow"]["v2_artifact_path"]).read_text()
+        )
+        self.assertEqual(shadow["threshold_snapshot_hash"], threshold_hash(None))
+        self.assertTrue(result["shadow"]["enrolled"])
+
+    def test_replay_blocks_post_pitch_v1_before_comparison(self):
+        fixture = _SlateFixture(mode="replay", with_v1_root=True)
+        self.addCleanup(fixture.cleanup)
+        fixture.write_v1_input(
+            generated_at="2026-07-21T18:30:00+09:00",
+            stored_at="2026-07-21T18:30:01+09:00",
+        )
+
+        result = project_live_slate(**fixture.arguments())
+
+        self.assertEqual((result["projected"], result["blocked"]), (0, 1))
+        self.assertEqual(result["games"][0]["error"]["type"], "LiveInputError")
+
+    def test_all_v1_freshness_timestamps_are_strictly_pregame_kst(self):
+        cases = (
+            ("replay", False, "captured_at", "2026-07-21T18:30:00+09:00"),
+            ("prospective", False, "generated_at", "2026-07-21T09:00:00Z"),
+            ("prospective", True, "stored_at", "2026-07-21T18:30:00+09:00"),
+        )
+        for mode, with_epoch, field, value in cases:
+            with self.subTest(mode=mode, with_epoch=with_epoch, field=field):
+                fixture = _SlateFixture(
+                    mode=mode,
+                    with_shadow_start=with_epoch,
+                    with_v1_root=True,
+                )
+                self.addCleanup(fixture.cleanup)
+                path = fixture.write_v1_input()
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                if field == "stored_at":
+                    payload["artifact_store"][field] = value
+                else:
+                    payload.setdefault("freshness", {})[field] = value
+                path.write_bytes(_json_bytes(payload))
+
+                result = project_live_slate(**fixture.arguments())
+
+                self.assertEqual(
+                    (result["projected"], result["blocked"]),
+                    (0, 1),
+                )
+                self.assertEqual(
+                    result["games"][0]["error"]["type"], "LiveInputError"
+                )
+
+    def test_replay_strictly_rejects_nonfinite_and_duplicate_v1_json(self):
+        for corruption in ("nonfinite", "duplicate"):
+            with self.subTest(corruption=corruption):
+                fixture = _SlateFixture(mode="replay", with_v1_root=True)
+                self.addCleanup(fixture.cleanup)
+                path = fixture.write_v1_input(
+                    numeric={"win_probability": float("nan")}
+                    if corruption == "nonfinite"
+                    else None
+                )
+                if corruption == "duplicate":
+                    marker = '"game_id":"20260721-AWAY-HOME-01"'
+                    body = path.read_text(encoding="utf-8")
+                    path.write_text(
+                        body.replace(marker, marker + "," + marker, 1),
+                        encoding="utf-8",
+                    )
+
+                result = project_live_slate(**fixture.arguments())
+
+                self.assertEqual((result["projected"], result["blocked"]), (0, 1))
+
+    def test_v1_team_identity_mismatch_is_a_game_local_block(self):
+        fixture = _SlateFixture(mode="replay", with_v1_root=True)
+        self.addCleanup(fixture.cleanup)
+        fixture.write_v1_input(side="OTHER")
+
+        result = project_live_slate(**fixture.arguments())
+
+        self.assertEqual((result["projected"], result["blocked"]), (0, 1))
+        self.assertEqual(result["games"][0]["error"]["type"], "IdentityError")
+
+    def test_bad_v1_capture_blocks_one_game_while_good_game_enrolls(self):
+        fixture = _SlateFixture(second_game=True, with_shadow_start=True)
+        self.addCleanup(fixture.cleanup)
+        fixture.write_v1_input(game_id="20260721-AWAY-HOME-01")
+        fixture.write_v1_input(
+            game_id="20260721-AWAY-HOME-02",
+            freeze_hash="sha256:" + "9" * 64,
+        )
+
+        result = project_live_slate(**fixture.arguments())
+
+        self.assertEqual((result["projected"], result["blocked"]), (1, 1))
+        ledger = fixture.shadow_start_path.parent / "enrollment.jsonl"
+        self.assertEqual(len(ledger.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_corrupt_enrollment_ledger_remains_slate_fatal(self):
+        fixture = _SlateFixture(with_shadow_start=True)
+        self.addCleanup(fixture.cleanup)
+        fixture.write_v1_input()
+        ledger = fixture.shadow_start_path.parent / "enrollment.jsonl"
+        ledger.write_text("not-json\n", encoding="utf-8")
+
+        with self.assertRaisesRegex(ShadowValidationError, "ledger"):
+            project_live_slate(**fixture.arguments())
+
+    def test_fitted_file_is_read_once_as_one_immutable_snapshot(self):
+        fixture = _SlateFixture()
+        self.addCleanup(fixture.cleanup)
+        original_read_bytes = Path.read_bytes
+        first = fixture.fitted_path.read_bytes()
+        replacement = _json_bytes(fitted_artifact(starter_outs=16.0))
+        reads = 0
+
+        def replace_after_first(path):
+            nonlocal reads
+            if path == fixture.fitted_path:
+                reads += 1
+                return first if reads == 1 else replacement
+            return original_read_bytes(path)
+
+        with patch.object(Path, "read_bytes", replace_after_first):
+            result = project_live_slate(**fixture.arguments())
+
+        artifact = json.loads(Path(result["games"][0]["artifact_path"]).read_text())
+        self.assertEqual(reads, 1)
+        self.assertEqual(
+            artifact["provenance"]["fitted_artifact_revision"], _sha256(first)
+        )
+
     def test_output_and_report_roots_must_not_overlap(self):
         fixture = _SlateFixture()
         self.addCleanup(fixture.cleanup)
@@ -444,6 +734,34 @@ class LivePipelineTest(unittest.TestCase):
             project_live_slate(
                 **fixture.arguments(report_root=fixture.output_root / "reports")
             )
+        self.assertEqual(list(fixture.output_root.iterdir()), [])
+
+    def test_output_shadow_and_v1_roots_are_pairwise_separate_before_writes(self):
+        fixture = _SlateFixture(with_shadow_start=True)
+        self.addCleanup(fixture.cleanup)
+        shadow_root = fixture.shadow_start_path.parent
+
+        with self.assertRaisesRegex(ValueError, "separate"):
+            project_live_slate(
+                **fixture.arguments(output_root=shadow_root)
+            )
+        self.assertFalse((shadow_root / "2026-07-21").exists())
+
+        nested_v1 = fixture.output_root / "v1"
+        nested_v1.mkdir()
+        with self.assertRaisesRegex(ValueError, "separate"):
+            project_live_slate(**fixture.arguments(v1_root=nested_v1))
+        self.assertFalse((fixture.output_root / "2026-07-21").exists())
+
+    def test_symlink_alias_between_input_and_output_roots_is_rejected(self):
+        fixture = _SlateFixture()
+        self.addCleanup(fixture.cleanup)
+        alias = fixture.root / "v1-output-alias"
+        alias.symlink_to(fixture.output_root, target_is_directory=True)
+
+        with self.assertRaisesRegex(ValueError, "separate"):
+            project_live_slate(**fixture.arguments(v1_root=alias))
+
         self.assertEqual(list(fixture.output_root.iterdir()), [])
 
     def test_shadow_identity_failure_blocks_before_projection_publication(self):
