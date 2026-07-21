@@ -401,11 +401,27 @@ def project_live_starter(
     """Project one live starter from aggregate counts and fitted priors."""
 
     try:
-        return _project_live_starter(profile, prior_means, prior_strength, opponent)
-    except StarterProjectionError:
-        raise
-    except (ArithmeticError, KeyError, TypeError, ValueError) as error:
-        raise StarterProjectionError("invalid live starter projection input") from error
+        profile = _materialize_live_value(profile)
+        prior_means = _materialize_live_value(prior_means)
+        opponent = _materialize_live_value(opponent)
+    except Exception as error:
+        raise StarterProjectionError(
+            "could not materialize live starter projection input"
+        ) from error
+    return _project_live_starter(profile, prior_means, prior_strength, opponent)
+
+
+def _materialize_live_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            key: _materialize_live_value(value[key])
+            for key in value
+        }
+    if isinstance(value, Sequence) and not isinstance(
+        value, (str, bytes, bytearray)
+    ):
+        return [_materialize_live_value(item) for item in value]
+    return value
 
 
 def _project_live_starter(
@@ -425,6 +441,7 @@ def _project_live_starter(
     appearances = profile.get("appearances")
     if type(appearances) is not int or appearances <= 0:
         raise StarterProjectionError("appearances must be a positive integer")
+    appearances_float = _live_nonnegative_number(appearances, "appearances")
 
     required_targets = (
         *COUNT_TARGETS,
@@ -442,6 +459,10 @@ def _project_live_starter(
     }
     _validate_live_count_ledger(priors, "prior_means")
     _validate_live_count_ledger(observed, "profile")
+    if priors["outs"] > 27.0:
+        raise StarterProjectionError("prior_means.outs cannot exceed 27")
+    if observed["outs"] > 27.0 * appearances:
+        raise StarterProjectionError("profile.outs cannot exceed 27 per appearance")
 
     prior_exits = [
         priors[f"exit_before_{inning}"] for inning in EXIT_THRESHOLDS
@@ -454,7 +475,7 @@ def _project_live_starter(
     def posterior(target: str, observed_total: float) -> float:
         return _stable_count_posterior(
             observed_total=observed_total,
-            opportunities=float(appearances),
+            opportunities=appearances_float,
             prior_mean=priors[target],
             prior_strength=strength,
         )
@@ -616,7 +637,12 @@ def _live_positive_number(value: Any, name: str) -> float:
 def _live_nonnegative_number(value: Any, name: str) -> float:
     if type(value) not in (int, float):
         raise StarterProjectionError(f"{name} must be a finite nonnegative number")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as error:
+        raise StarterProjectionError(
+            f"{name} must be a finite nonnegative number"
+        ) from error
     if not math.isfinite(number) or number < 0:
         raise StarterProjectionError(f"{name} must be a finite nonnegative number")
     return number

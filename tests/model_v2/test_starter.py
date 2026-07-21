@@ -1,4 +1,5 @@
 import csv
+from collections.abc import Mapping
 import math
 from pathlib import Path
 import unittest
@@ -16,6 +17,34 @@ from tests.model_v2.live_test_support import starter_prior_means, starter_profil
 
 
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "model_v2" / "starter_training.csv"
+
+
+class _HostileGetMapping(Mapping):
+    def __init__(self, values):
+        self._values = values
+
+    def __getitem__(self, key):
+        return self._values[key]
+
+    def __iter__(self):
+        return iter(self._values)
+
+    def __len__(self):
+        return len(self._values)
+
+    def get(self, *_args, **_kwargs):
+        raise RuntimeError("hostile get")
+
+
+class _BrokenMapping(Mapping):
+    def __getitem__(self, key):
+        raise RuntimeError(f"broken item: {key}")
+
+    def __iter__(self):
+        raise RuntimeError("broken iteration")
+
+    def __len__(self):
+        return 1
 
 
 class StarterProjectionTest(unittest.TestCase):
@@ -163,6 +192,98 @@ class StarterProjectionTest(unittest.TestCase):
         )
 
         with self.assertRaisesRegex(StarterProjectionError, "exit counts"):
+            project_live_starter(
+                profile,
+                starter_prior_means(),
+                40.0,
+                {"traffic_rate": 0.34, "damage_rate": 0.39},
+            )
+
+    def test_live_starter_rejects_more_than_27_outs_per_appearance(self):
+        profile = starter_profile()
+        profile.update(
+            {
+                "appearances": 1,
+                "outs": 28,
+                "batters_faced": 30,
+                "hits": 5,
+                "walks_hbp": 2,
+                "home_runs": 1,
+                "strikeouts": 5,
+                "runs": 2,
+            }
+        )
+
+        with self.assertRaisesRegex(StarterProjectionError, "profile.outs"):
+            project_live_starter(
+                profile,
+                starter_prior_means(),
+                40.0,
+                {"traffic_rate": 0.34, "damage_rate": 0.39},
+            )
+
+    def test_live_starter_rejects_prior_outs_mean_above_27(self):
+        priors = starter_prior_means()
+        priors.update({"outs": 28.0, "batters_faced": 30.0})
+
+        with self.assertRaisesRegex(StarterProjectionError, "prior_means.outs"):
+            project_live_starter(
+                starter_profile(),
+                priors,
+                40.0,
+                {"traffic_rate": 0.34, "damage_rate": 0.39},
+            )
+
+    def test_live_starter_accepts_exact_27_out_boundary(self):
+        profile = starter_profile()
+        profile.update(
+            {
+                "appearances": 1,
+                "outs": 27,
+                "batters_faced": 30,
+                "hits": 5,
+                "walks_hbp": 2,
+                "home_runs": 1,
+                "strikeouts": 5,
+                "runs": 2,
+            }
+        )
+
+        projection = project_live_starter(
+            profile,
+            starter_prior_means(),
+            40.0,
+            {"traffic_rate": 0.34, "damage_rate": 0.39},
+        )
+
+        self.assertAlmostEqual(projection.expected_outs, (27 + 40 * 15) / 41)
+
+    def test_live_starter_materializes_hostile_get_mappings(self):
+        projection = project_live_starter(
+            _HostileGetMapping(starter_profile()),
+            _HostileGetMapping(starter_prior_means()),
+            40.0,
+            _HostileGetMapping(
+                {"traffic_rate": 0.34, "damage_rate": 0.39}
+            ),
+        )
+
+        self.assertTrue(math.isfinite(projection.expected_outs))
+
+    def test_live_starter_mapping_failures_use_domain_error(self):
+        with self.assertRaisesRegex(StarterProjectionError, "materialize"):
+            project_live_starter(
+                _BrokenMapping(),
+                starter_prior_means(),
+                40.0,
+                {"traffic_rate": 0.34, "damage_rate": 0.39},
+            )
+
+    def test_live_starter_huge_appearance_count_uses_domain_error(self):
+        profile = starter_profile()
+        profile["appearances"] = 10**1000
+
+        with self.assertRaises(StarterProjectionError):
             project_live_starter(
                 profile,
                 starter_prior_means(),

@@ -1,8 +1,10 @@
 import copy
+from collections.abc import Mapping
 import math
 import unittest
 
 from analysis_tools.model_v2.live_input import LiveInputError, compile_offense
+from analysis_tools.model_v2.features import build_recency_features
 from tests.model_v2.live_test_support import (
     batting_cycle,
     final_lineup,
@@ -11,6 +13,34 @@ from tests.model_v2.live_test_support import (
     live_config,
     visual_players,
 )
+
+
+class _HostileGetMapping(Mapping):
+    def __init__(self, values):
+        self._values = values
+
+    def __getitem__(self, key):
+        return self._values[key]
+
+    def __iter__(self):
+        return iter(self._values)
+
+    def __len__(self):
+        return len(self._values)
+
+    def get(self, *_args, **_kwargs):
+        raise RuntimeError("hostile get")
+
+
+class _BrokenMapping(Mapping):
+    def __getitem__(self, key):
+        raise RuntimeError(f"broken item: {key}")
+
+    def __iter__(self):
+        raise RuntimeError("broken iteration")
+
+    def __len__(self):
+        return 1
 
 
 class LiveOffenseInputTest(unittest.TestCase):
@@ -183,6 +213,158 @@ class LiveOffenseInputTest(unittest.TestCase):
             ]
         )
 
+    def test_cumulative_cycle_windows_use_each_plate_appearance_once(self):
+        cycle = {
+            "overall": {
+                "season": {
+                    "plate_appearances": 400,
+                    "traffic_rate": 0.300,
+                    "damage_rate": 0.400,
+                },
+                "30_day": {
+                    "plate_appearances": 120,
+                    "traffic_rate": 0.360,
+                    "damage_rate": 0.460,
+                },
+                "14_day": {
+                    "plate_appearances": 60,
+                    "traffic_rate": 0.400,
+                    "damage_rate": 0.500,
+                },
+                "7_day": {
+                    "plate_appearances": 30,
+                    "traffic_rate": 0.440,
+                    "damage_rate": 0.540,
+                },
+                "3_day": {
+                    "plate_appearances": 12,
+                    "traffic_rate": 0.500,
+                    "damage_rate": 0.620,
+                },
+            }
+        }
+
+        result = compile_offense(
+            final_lineup(),
+            hitter_profiles(),
+            {},
+            cycle,
+            fitted_priors(),
+            live_config(),
+        )
+
+        expected = build_recency_features(
+            season={"rate": 0.300, "opportunities": 400},
+            windows={
+                "30day": {"rate": 0.320, "opportunities": 60},
+                "14day": {"rate": 0.360, "opportunities": 30},
+                "7day": {"rate": 0.440, "opportunities": 30},
+                "3day": {"rate": 0.500, "opportunities": 12},
+            },
+            half_life_days=14.0,
+            minimum_opportunities=20,
+        )
+        expected_damage = build_recency_features(
+            season={"rate": 0.400, "opportunities": 400},
+            windows={
+                "30day": {"rate": 0.420, "opportunities": 60},
+                "14day": {"rate": 0.460, "opportunities": 30},
+                "7day": {"rate": 0.540, "opportunities": 30},
+                "3day": {"rate": 0.620, "opportunities": 12},
+            },
+            half_life_days=14.0,
+            minimum_opportunities=20,
+        )
+        traffic = result.detail["cycle"]["overall"]["traffic"]
+        damage = result.detail["cycle"]["overall"]["damage"]
+        self.assertEqual(traffic["opportunities"], 120)
+        self.assertEqual(damage["opportunities"], 120)
+        self.assertAlmostEqual(
+            traffic["ewma_residual"], expected["ewma_residual"]
+        )
+        self.assertAlmostEqual(
+            damage["ewma_residual"], expected_damage["ewma_residual"]
+        )
+        self.assertEqual(
+            traffic["three_day_descriptive"]["opportunities"], 12
+        )
+        self.assertFalse(traffic["three_day_model_eligible"])
+
+    def test_identical_cumulative_windows_do_not_create_zero_division(self):
+        cycle = {
+            "overall": {
+                "season": {
+                    "plate_appearances": 300,
+                    "traffic_rate": 0.300,
+                    "damage_rate": 0.400,
+                },
+                "30_day": {
+                    "plate_appearances": 60,
+                    "traffic_rate": 0.400,
+                    "damage_rate": 0.500,
+                },
+                "14_day": {
+                    "plate_appearances": 60,
+                    "traffic_rate": 0.400,
+                    "damage_rate": 0.500,
+                },
+                "7_day": {
+                    "plate_appearances": 30,
+                    "traffic_rate": 0.440,
+                    "damage_rate": 0.540,
+                },
+            }
+        }
+
+        result = compile_offense(
+            final_lineup(),
+            hitter_profiles(),
+            {},
+            cycle,
+            fitted_priors(),
+            live_config(),
+        )
+
+        traffic = result.detail["cycle"]["overall"]["traffic"]
+        self.assertEqual(traffic["opportunities"], 60)
+        self.assertTrue(math.isfinite(traffic["ewma_residual"]))
+
+    def test_incoherent_cumulative_cycle_ledgers_are_rejected(self):
+        cases = (
+            ((60, 0.400), (61, 0.400)),
+            ((120, 0.200), (60, 0.600)),
+        )
+        for wider, narrower in cases:
+            with self.subTest(wider=wider, narrower=narrower):
+                cycle = {
+                    "overall": {
+                        "season": {
+                            "plate_appearances": 300,
+                            "traffic_rate": 0.300,
+                            "damage_rate": 0.400,
+                        },
+                        "30_day": {
+                            "plate_appearances": wider[0],
+                            "traffic_rate": wider[1],
+                            "damage_rate": 0.500,
+                        },
+                        "14_day": {
+                            "plate_appearances": narrower[0],
+                            "traffic_rate": narrower[1],
+                            "damage_rate": 0.500,
+                        },
+                    }
+                }
+                with self.assertRaisesRegex(LiveInputError, "cumulative cycle"):
+                    compile_offense(
+                        final_lineup(),
+                        hitter_profiles(),
+                        {},
+                        cycle,
+                        fitted_priors(),
+                        live_config(),
+                    )
+
     def test_response_summary_reports_weighted_views_and_actual_good_hitters(self):
         visual = visual_players(high_response=True)
         result = compile_offense(
@@ -273,6 +455,74 @@ class LiveOffenseInputTest(unittest.TestCase):
             expected,
         )
 
+    def test_zero_opportunity_visual_avgs_are_unobserved_in_response_views(self):
+        neutral = compile_offense(
+            final_lineup(),
+            hitter_profiles(),
+            {},
+            batting_cycle(),
+            fitted_priors(),
+            live_config(),
+        )
+        for unobserved_avg in (0.990, None):
+            with self.subTest(unobserved_avg=unobserved_avg):
+                visual = {
+                    "players": [
+                        {
+                            "player_id": "AWAY-H1",
+                            "pitch_avg": unobserved_avg,
+                            "pitch_response_sample_sum": 0,
+                            "velocity_avg": unobserved_avg,
+                            "velocity_response_sample_sum": 0,
+                        }
+                    ]
+                }
+                result = compile_offense(
+                    final_lineup(),
+                    hitter_profiles(),
+                    visual,
+                    batting_cycle(),
+                    fitted_priors(),
+                    live_config(),
+                )
+
+                summary = result.detail["response_summary"]
+                prior = summary["team_response_prior"]
+                self.assertAlmostEqual(summary["full_lineup"]["pitch_avg"], prior)
+                self.assertAlmostEqual(
+                    summary["full_lineup"]["velocity_avg"], prior
+                )
+                self.assertAlmostEqual(summary["top_six"]["pitch_avg"], prior)
+                self.assertAlmostEqual(summary["top_six"]["velocity_avg"], prior)
+                self.assertEqual(summary["good_hitters"], [])
+                self.assertIn("partial_visual_players:0/9", result.quality_flags)
+                self.assertEqual(result.simulation, neutral.simulation)
+
+    def test_good_hitters_require_secured_pitch_and_velocity_evidence(self):
+        visual = {
+            "players": [
+                {
+                    "player_id": "AWAY-H1",
+                    "pitch_avg": 0.990,
+                    "pitch_response_sample_sum": 100,
+                    "velocity_avg": None,
+                    "velocity_response_sample_sum": 0,
+                }
+            ]
+        }
+
+        result = compile_offense(
+            final_lineup(),
+            hitter_profiles(),
+            visual,
+            batting_cycle(),
+            fitted_priors(),
+            live_config(),
+        )
+
+        self.assertEqual(result.detail["response_summary"]["good_hitters"], [])
+        self.assertIn("partial_visual_players:0/9", result.quality_flags)
+
     def test_result_does_not_retain_mutable_input_structures(self):
         lineup = final_lineup()
         profiles = hitter_profiles()
@@ -290,6 +540,68 @@ class LiveOffenseInputTest(unittest.TestCase):
             lineup, profiles, visual, cycle, fitted_priors(), live_config()
         )
         self.assertEqual(rebuilt.detail["coverage"]["hitter_profiles"], 9)
+
+    def test_public_and_nested_hostile_get_mappings_are_materialized(self):
+        lineup = final_lineup()
+        lineup["players"][0] = _HostileGetMapping(lineup["players"][0])
+        profiles = hitter_profiles()
+        profiles["players"][0] = _HostileGetMapping(profiles["players"][0])
+        visual = visual_players()
+        visual["players"][0] = _HostileGetMapping(visual["players"][0])
+        fitted = fitted_priors()
+        priors = {
+            family: _HostileGetMapping(dict(means))
+            for family, means in fitted.label_means.items()
+        }
+        priors["response_prior_strength"] = fitted.response_prior_strength
+
+        result = compile_offense(
+            _HostileGetMapping(lineup),
+            _HostileGetMapping(profiles),
+            _HostileGetMapping(visual),
+            _HostileGetMapping(batting_cycle()),
+            _HostileGetMapping(priors),
+            _HostileGetMapping(live_config()),
+        )
+
+        self.assertEqual(result.detail["coverage"]["hitter_profiles"], 9)
+
+    def test_mapping_materialization_failures_use_live_input_error(self):
+        with self.assertRaisesRegex(LiveInputError, "materialize"):
+            compile_offense(
+                _BrokenMapping(),
+                hitter_profiles(),
+                visual_players(),
+                batting_cycle(),
+                fitted_priors(),
+                live_config(),
+            )
+
+        lineup = final_lineup()
+        lineup["players"][0] = _BrokenMapping()
+        with self.assertRaisesRegex(LiveInputError, "materialize"):
+            compile_offense(
+                lineup,
+                hitter_profiles(),
+                visual_players(),
+                batting_cycle(),
+                fitted_priors(),
+                live_config(),
+            )
+
+    def test_huge_numeric_config_input_uses_live_input_error(self):
+        config = live_config()
+        config["cycle_prior_plate_appearances"] = 10**1000
+
+        with self.assertRaises(LiveInputError):
+            compile_offense(
+                final_lineup(),
+                hitter_profiles(),
+                visual_players(),
+                batting_cycle(),
+                fitted_priors(),
+                config,
+            )
 
     def test_rejects_duplicate_lineup_players_with_domain_error(self):
         lineup = final_lineup()

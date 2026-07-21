@@ -46,18 +46,33 @@ def compile_offense(
     """Compile a final batting order into simulation and reporting inputs."""
 
     try:
-        return _compile_offense(
-            lineup,
-            hitter_profiles,
-            visual_players,
-            batting_cycle,
-            priors,
-            live_config,
+        normalized = tuple(
+            _materialize_live_value(value)
+            for value in (
+                lineup,
+                hitter_profiles,
+                visual_players,
+                batting_cycle,
+                priors,
+                live_config,
+            )
         )
-    except LiveInputError:
-        raise
-    except (ArithmeticError, KeyError, TypeError, ValueError) as error:
-        raise LiveInputError(f"invalid live offense input: {error}") from error
+    except Exception as error:
+        raise LiveInputError("could not materialize live offense input") from error
+    return _compile_offense(*normalized)
+
+
+def _materialize_live_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            key: _materialize_live_value(value[key])
+            for key in value
+        }
+    if isinstance(value, Sequence) and not isinstance(
+        value, (str, bytes, bytearray)
+    ):
+        return [_materialize_live_value(item) for item in value]
+    return value
 
 
 def _compile_offense(
@@ -302,7 +317,7 @@ def _visual_evidence(
         "velocity_avg": velocity_avg,
         "pitch_opportunities": pitch_opportunities,
         "velocity_opportunities": velocity_opportunities,
-        "secured": pitch_opportunities > 0 or velocity_opportunities > 0,
+        "secured": pitch_opportunities > 0 and velocity_opportunities > 0,
     }
 
 
@@ -317,11 +332,14 @@ def _response_aggregate(
     average = _first(row, *average_keys)
     opportunities = _first(row, *opportunity_keys)
     if average is not None or opportunities is not None:
-        if average is None or opportunities is None:
+        if opportunities is None:
             raise LiveInputError(f"{label} aggregate requires AVG and opportunities")
-        return _rate(average, f"{label} AVG"), _opportunities(
-            opportunities, f"{label} opportunities"
-        )
+        count = _opportunities(opportunities, f"{label} opportunities")
+        if count == 0:
+            return None, 0
+        if average is None:
+            raise LiveInputError(f"{label} aggregate requires AVG and opportunities")
+        return _rate(average, f"{label} AVG"), count
 
     responses = row.get(array_key, [])
     if not isinstance(responses, Sequence) or isinstance(
@@ -333,12 +351,14 @@ def _response_aggregate(
     for response in responses:
         if not isinstance(response, Mapping):
             raise LiveInputError(f"{label} response rows must be mappings")
-        response_average = _rate(
-            _first(response, "avg", "average", "AVG"), f"{label} AVG"
-        )
         response_opportunities = _opportunities(
             _first(response, "opportunities", "total", "abs"),
             f"{label} opportunities",
+        )
+        if response_opportunities == 0:
+            continue
+        response_average = _rate(
+            _first(response, "avg", "average", "AVG"), f"{label} AVG"
         )
         weighted_sum = math.fsum(
             (weighted_sum, response_average * response_opportunities)
@@ -578,12 +598,108 @@ def _metric_recency(
         if canonical_label in windows:
             raise LiveInputError("batting_cycle window labels must be unique")
         windows[canonical_label] = _cycle_rate_input(value, metric, label)
+    windows = _disjoint_cycle_windows(
+        windows,
+        season_opportunities=season_input["opportunities"],
+        minimum_opportunities=minimum_pa,
+    )
     return build_recency_features(
         season=season_input,
         windows=windows,
         half_life_days=_EWMA_HALF_LIFE_DAYS,
         minimum_opportunities=minimum_pa,
     )
+
+
+def _disjoint_cycle_windows(
+    windows: Mapping[str, Mapping[str, Any]],
+    *,
+    season_opportunities: int,
+    minimum_opportunities: int,
+) -> dict[str, dict[str, Any]]:
+    cumulative = sorted(
+        (
+            (days, label, dict(row))
+            for label, row in windows.items()
+            if (days := _cycle_window_days(label)) is not None
+        ),
+        reverse=True,
+    )
+    if not cumulative:
+        return {label: dict(row) for label, row in windows.items()}
+    if cumulative[0][2]["opportunities"] > season_opportunities:
+        raise LiveInputError(
+            "cumulative cycle opportunities cannot exceed season opportunities"
+        )
+    for wider, narrower in zip(cumulative, cumulative[1:]):
+        _cumulative_cycle_difference(wider[2], narrower[2])
+
+    report_only_three_day = None
+    modeled = []
+    for days, label, row in cumulative:
+        if days == 3 and row["opportunities"] < minimum_opportunities:
+            report_only_three_day = (label, row)
+        else:
+            modeled.append((days, label, row))
+
+    disjoint = {
+        label: dict(row)
+        for label, row in windows.items()
+        if _cycle_window_days(label) is None
+    }
+    for wider, narrower in zip(modeled, modeled[1:]):
+        row = _cumulative_cycle_difference(wider[2], narrower[2])
+        if row is not None:
+            disjoint[wider[1]] = row
+    if modeled:
+        disjoint[modeled[-1][1]] = dict(modeled[-1][2])
+    if report_only_three_day is not None:
+        disjoint[report_only_three_day[0]] = dict(report_only_three_day[1])
+    return disjoint
+
+
+def _cumulative_cycle_difference(
+    wider: Mapping[str, Any], narrower: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    opportunities = wider["opportunities"] - narrower["opportunities"]
+    numerator = math.fsum(
+        (
+            wider["rate"] * wider["opportunities"],
+            -narrower["rate"] * narrower["opportunities"],
+        )
+    )
+    tolerance = 1e-12 * max(
+        1.0,
+        wider["opportunities"],
+        abs(wider["rate"] * wider["opportunities"]),
+        abs(narrower["rate"] * narrower["opportunities"]),
+    )
+    if opportunities < 0:
+        raise LiveInputError(
+            "cumulative cycle opportunities must decrease with shorter windows"
+        )
+    if numerator < -tolerance or numerator > opportunities + tolerance:
+        raise LiveInputError("cumulative cycle weighted numerators are incoherent")
+    if opportunities == 0:
+        if abs(numerator) > tolerance:
+            raise LiveInputError(
+                "cumulative cycle identical opportunities require identical rates"
+            )
+        return None
+    result = dict(wider)
+    result["rate"] = _clamp(numerator / opportunities, 0.0, 1.0)
+    result["opportunities"] = opportunities
+    return result
+
+
+def _cycle_window_days(label: str) -> int | None:
+    normalized = label.lower().replace("-", "").replace("_", "").replace(" ", "")
+    if normalized.endswith("days"):
+        normalized = normalized[:-1]
+    if not normalized.endswith("day"):
+        return None
+    digits = normalized[:-3]
+    return int(digits) if digits.isdigit() else None
 
 
 def _cycle_rate_input(
@@ -734,7 +850,10 @@ def _positive_number(value: Any, name: str) -> float:
 def _finite_number(value: Any, name: str) -> float:
     if type(value) not in (int, float):
         raise LiveInputError(f"{name} must be a finite number")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as error:
+        raise LiveInputError(f"{name} must be a finite number") from error
     if not math.isfinite(number):
         raise LiveInputError(f"{name} must be a finite number")
     return number
