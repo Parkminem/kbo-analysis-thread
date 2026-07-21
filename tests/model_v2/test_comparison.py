@@ -218,6 +218,62 @@ class ComparisonTest(unittest.TestCase):
         self.assertNotIn("full_game_side", diagnostic_products)
         self.assertIn("full_game_total", diagnostic_products)
 
+    def test_priority_blocks_route_only_exact_supported_segments(self):
+        projection = full_projection()
+        projection["market_evaluation"] = {
+            "status": "available",
+            "priority_blocks": [
+                {
+                    "kind": "side",
+                    "segment": "full_game",
+                    "reason": "full_side_block",
+                },
+                {
+                    "kind": "total",
+                    "segment": "first_five",
+                    "reason": "first_five_total_block",
+                },
+            ],
+        }
+
+        compared = compare_v1_v2(None, projection)
+
+        self.assertIn(
+            "full_side_block",
+            compared["products"]["full_game_side"]["limitations"],
+        )
+        self.assertNotIn(
+            "full_side_block",
+            compared["products"]["first_five_side"]["limitations"],
+        )
+        self.assertIn(
+            "first_five_total_block",
+            compared["products"]["first_five_total"]["limitations"],
+        )
+        self.assertNotIn(
+            "first_five_total_block",
+            compared["products"]["full_game_total"]["limitations"],
+        )
+
+    def test_priority_blocks_reject_unknown_or_unsupported_segments(self):
+        cases = (
+            {"kind": "side", "segment": "first5"},
+            {"kind": "side", "segment": None},
+            {"kind": "side", "segment": 5},
+            {"kind": "handicap", "segment": "first_five"},
+        )
+        for block in cases:
+            with self.subTest(block=block):
+                projection = full_projection()
+                projection["market_evaluation"] = {
+                    "status": "available",
+                    "priority_blocks": [
+                        {**block, "reason": "must_not_misroute"}
+                    ],
+                }
+                with self.assertRaises(ComparisonError):
+                    compare_v1_v2(None, projection)
+
     def test_opposite_side_and_handicap_keep_only_higher_probability(self):
         projection = full_projection()
         projection["products"]["handicap"] = {
@@ -394,6 +450,55 @@ class ComparisonTest(unittest.TestCase):
                     "full_game_total",
                     [row["product"] for row in compared["v2_diagnostic_priority"]],
                 )
+
+    def test_unavailable_market_status_prevents_direct_product_resurrection(self):
+        projection = full_projection()
+        projection["market_evaluation"] = {
+            "status": "unavailable",
+            "products": {},
+            "unavailable_products": {},
+        }
+
+        compared = compare_v1_v2(None, projection)
+
+        for name in (
+            "full_game_side",
+            "full_game_total",
+            "full_game_handicap",
+            "first_five_side",
+            "first_five_total",
+        ):
+            self.assertFalse(compared["products"][name]["available"])
+            self.assertNotIn(
+                name,
+                [row["product"] for row in compared["v2_diagnostic_priority"]],
+            )
+        self.assertEqual(
+            compared["products"]["full_game_side"]["raw_probabilities"],
+            {"home": 0.60, "away": 0.30, "tie": 0.10},
+        )
+
+    def test_product_specific_market_unavailability_prevents_direct_fallback(self):
+        projection = full_projection()
+        projection["market_evaluation"] = {
+            "status": "partial",
+            "products": {},
+            "unavailable_products": {
+                "full_game_total": "full_game_total_threshold_missing"
+            },
+        }
+
+        compared = compare_v1_v2(None, projection)
+
+        total = compared["products"]["full_game_total"]
+        self.assertFalse(total["available"])
+        self.assertIn("market_product_unavailable", total["limitations"])
+        self.assertIn("full_game_total_threshold_missing", total["limitations"])
+        self.assertNotIn(
+            "full_game_total",
+            [row["product"] for row in compared["v2_diagnostic_priority"]],
+        )
+        self.assertTrue(compared["products"]["full_game_handicap"]["available"])
 
     def test_market_products_require_upstream_market_status(self):
         projection = {

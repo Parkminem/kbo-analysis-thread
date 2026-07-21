@@ -30,6 +30,7 @@ _PROBABILITY_TOLERANCE = 2e-6
 _FLOAT_ROUNDOFF_CUSHION = 1e-12
 _MARKET_STATUSES = {"available", "partial", "unavailable"}
 _PRODUCT_STATUSES = {"available", "unavailable"}
+_SUPPORTED_SEGMENTS = {"full_game", "first_five"}
 _UNAVAILABLE_REASON_KEY = "_comparison_unavailable_reason"
 
 
@@ -227,6 +228,8 @@ def _probability_fields(source: Mapping, label: str):
 def _side_product(name, source, fallback_probabilities, home_team, away_team, suffix):
     reason = _unavailable_reason(source)
     if reason is not None:
+        if fallback_probabilities is not None:
+            return _unavailable_side(reason, fallback_probabilities), None
         return _unavailable(reason), None
     direct = _direct_side(source, name, home_team, away_team)
     probabilities = None
@@ -436,18 +439,36 @@ def _find_product(direct: Mapping, market: Mapping, *names: str):
     if market_products is None:
         market_products = {}
     market_products = _mapping(market_products, "market_evaluation.products")
-    market_status = market.get("status")
-    sources = (
-        (market_products, "market_evaluation.products", market_status),
-        (direct, "v2.products", None),
+    authoritative_reason = _market_unavailability(market, names[0])
+    for name in names:
+        if name in market_products:
+            product_label = f"market_evaluation.products.{name}"
+            source = _product_source(
+                market_products[name], product_label, market.get("status")
+            )
+            if authoritative_reason is not None:
+                source[_UNAVAILABLE_REASON_KEY] = authoritative_reason
+            return source
+    if authoritative_reason is not None:
+        return {_UNAVAILABLE_REASON_KEY: authoritative_reason}
+    for name in names:
+        if name in direct:
+            product_label = f"v2.products.{name}"
+            return _product_source(direct[name], product_label, None)
+    return None
+
+
+def _market_unavailability(market, product_name):
+    if market.get("status") == "unavailable":
+        return "market_status_unavailable"
+    unavailable = market.get("unavailable_products", {})
+    if unavailable is None:
+        unavailable = {}
+    unavailable = _mapping(
+        unavailable, "market_evaluation.unavailable_products"
     )
-    for container, label, container_status in sources:
-        for name in names:
-            if name in container:
-                product_label = f"{label}.{name}"
-                return _product_source(
-                    container[name], product_label, container_status
-                )
+    if product_name in unavailable:
+        return "market_product_unavailable"
     return None
 
 
@@ -523,19 +544,49 @@ def _apply_market_limitations(products: dict[str, dict[str, Any]], market: Mappi
 
 def _block_products(block: Mapping) -> list[str]:
     product = block.get("product")
-    if type(product) is str and product in _PRODUCT_ORDER:
-        return [product]
     kind = block.get("kind")
-    if kind in _PRODUCT_ORDER:
-        return [kind]
+    if product is not None and type(product) is not str:
+        raise ComparisonError("priority block product must be text")
+    if kind is not None and type(kind) is not str:
+        raise ComparisonError("priority block kind must be text")
+
     segment = block.get("segment")
-    if kind == "side":
-        return ["first_five_side" if segment == "first_five" else "full_game_side"]
-    if kind == "handicap":
-        return ["full_game_handicap"]
-    if kind == "total":
-        return ["first_five_total" if segment == "first_five" else "full_game_total"]
-    return []
+    if "segment" in block and (
+        type(segment) is not str or segment not in _SUPPORTED_SEGMENTS
+    ):
+        raise ComparisonError("priority block segment is unsupported")
+
+    target = None
+    if product is not None:
+        if product not in _PRODUCT_ORDER:
+            raise ComparisonError("priority block product is unsupported")
+        target = product
+        if kind is not None and kind not in {product, _PRODUCT_KIND[product]}:
+            raise ComparisonError("priority block product and kind disagree")
+    elif kind in _PRODUCT_ORDER:
+        target = kind
+    elif kind in {"side", "total", "handicap"}:
+        effective_segment = segment or "full_game"
+        if kind == "handicap" and effective_segment == "first_five":
+            raise ComparisonError(
+                "first-five handicap priority blocks are unsupported"
+            )
+        target = {
+            ("side", "full_game"): "full_game_side",
+            ("side", "first_five"): "first_five_side",
+            ("total", "full_game"): "full_game_total",
+            ("total", "first_five"): "first_five_total",
+            ("handicap", "full_game"): "full_game_handicap",
+        }[(kind, effective_segment)]
+    else:
+        return []
+
+    expected_segment = (
+        "first_five" if target.startswith("first_five") else "full_game"
+    )
+    if segment is not None and segment != expected_segment:
+        raise ComparisonError("priority block segment contradicts its product")
+    return [target]
 
 
 def _diagnostic_priority(products: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
