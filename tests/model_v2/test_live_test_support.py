@@ -1,6 +1,7 @@
 import hashlib
 import json
 import subprocess
+import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +23,35 @@ BASE_SLATE_KEYS = {
 
 
 class LiveTestSupportContractTest(unittest.TestCase):
+    def test_direct_slate_expansion_keeps_owned_paths_alive_during_call(self):
+        def project_live_slate(
+            *,
+            manifest_path,
+            fitted_path,
+            config_path,
+            repository_root,
+            mode,
+            output_root,
+            report_root,
+        ):
+            self.assertTrue(repository_root.is_dir())
+            self.assertTrue(manifest_path.is_file())
+            self.assertTrue(fitted_path.is_file())
+            self.assertTrue(config_path.is_file())
+            self.assertTrue(output_root.is_dir())
+            self.assertTrue(report_root.is_dir())
+            return mode
+
+        try:
+            self.assertEqual(
+                project_live_slate(**support.slate_args()), "prospective"
+            )
+        finally:
+            cleanup = getattr(
+                support, "_cleanup_owned_temporary_fixtures", lambda: None
+            )
+            cleanup()
+
     def test_slate_args_are_direct_project_live_slate_keywords(self):
         def project_live_slate(
             *,
@@ -101,7 +131,6 @@ class LiveTestSupportContractTest(unittest.TestCase):
                     encoding="utf-8"
                 )
             )
-            self.assertEqual(fitted["parameter_hash"], support.SHA_B)
             self.assertEqual(
                 manifest["fitted_contract"]["parameter_hash"], parameter_hash
             )
@@ -313,6 +342,23 @@ class TemporaryManifestContractTest(unittest.TestCase):
             self.assertEqual(reference["path"], "../outside.json")
             self.assertEqual(fixture.source, fixture.root.parent / "outside.json")
             self.assertTrue(fixture.source.is_file())
+            self.assertTrue(fixture.source.is_relative_to(fixture.root.parent))
+
+        with tempfile.TemporaryDirectory() as outside_directory:
+            absolute_path = Path(outside_directory) / "absolute.json"
+            with self.assertRaises(ValueError):
+                support.temporary_manifest(source_path=absolute_path)
+
+        escaped_fixture = None
+        try:
+            with self.assertRaises(ValueError):
+                escaped_fixture = support.temporary_manifest(
+                    source_path="../../escape.json"
+                )
+        finally:
+            if escaped_fixture is not None:
+                escaped_fixture.source.unlink(missing_ok=True)
+                escaped_fixture.cleanup()
 
 
 if __name__ == "__main__":

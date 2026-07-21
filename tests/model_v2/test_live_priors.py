@@ -1,9 +1,13 @@
+import hashlib
+import json
 import math
 import tempfile
 import unittest
 from pathlib import Path
 
 from analysis_tools.model_v2.live_priors import LivePriorError, load_live_priors
+from analysis_tools.model_v2.schemas import FittedArtifact
+from analysis_tools.model_v2.training_data import _jsonable
 from tests.model_v2.live_test_support import fitted_artifact, repository_config, write_artifact
 
 
@@ -43,7 +47,77 @@ EXPECTED_LABEL_MEAN_TARGETS = {
 }
 
 
+def parameter_hash(parameters):
+    canonical = json.dumps(
+        _jsonable(parameters),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(canonical).hexdigest()
+
+
 class FittedLivePriorsTest(unittest.TestCase):
+    def test_loaded_priors_are_deeply_immutable_and_hide_mapping_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_artifact(Path(directory) / "fitted.json", fitted_artifact())
+            priors = load_live_priors(path, repository_config())
+
+        with self.assertRaises(TypeError):
+            priors.label_means["starter-appearance"]["outs"] = 99.0
+        with self.assertRaises(TypeError):
+            priors.label_means["starter-appearance"] = {"outs": 99.0}
+        with self.assertRaises(LivePriorError):
+            priors.posterior_count("missing-family", "outs", 1.0, 1.0)
+        with self.assertRaises(LivePriorError):
+            priors.posterior_count("starter-appearance", "missing-target", 1.0, 1.0)
+        with self.assertRaises(LivePriorError):
+            priors.posterior_count([], "outs", 1.0, 1.0)
+
+    def test_helper_emits_real_contract_hash_and_tampering_is_rejected(self):
+        artifact = fitted_artifact()
+        validated = FittedArtifact.model_validate(artifact)
+        expected_hash = parameter_hash(artifact["parameters"])
+
+        self.assertEqual(validated.parameter_hash, expected_hash)
+
+        artifact["parameters"]["estimators"]["starter-appearance"][
+            "label_means"
+        ]["outs"] = 99.0
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_artifact(Path(directory) / "tampered.json", artifact)
+            with self.assertRaisesRegex(LivePriorError, "parameter_hash"):
+                load_live_priors(path, repository_config())
+
+    def test_posterior_count_stays_finite_for_huge_finite_values(self):
+        artifact = fitted_artifact(starter_outs=1e308)
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_artifact(Path(directory) / "huge.json", artifact)
+            priors = load_live_priors(path, repository_config())
+
+        posterior = priors.posterior_count(
+            "starter-appearance", "outs", 1e308, 1e308
+        )
+        self.assertTrue(math.isfinite(posterior))
+        self.assertAlmostEqual(posterior, 41.0)
+
+    def test_rejects_duplicate_json_keys(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "duplicate.json"
+            serialized = write_artifact(path, fitted_artifact()).read_text(
+                encoding="utf-8"
+            )
+            needle = '"model_version":"kbo-v2-fit-v1"'
+            duplicated = serialized.replace(
+                needle,
+                needle + ',"model_version":"duplicate-version"',
+                1,
+            )
+            self.assertNotEqual(serialized, duplicated)
+            path.write_text(duplicated, encoding="utf-8")
+            with self.assertRaisesRegex(LivePriorError, "duplicate JSON key"):
+                load_live_priors(path, repository_config())
+
     def test_loads_fitted_strength_label_means_and_provenance(self):
         artifact = fitted_artifact(empirical_bayes_k=40.0, starter_outs=15.0)
 
@@ -94,6 +168,9 @@ class FittedLivePriorsTest(unittest.TestCase):
                 unexpected_only["parameters"]["estimators"][family][
                     "label_means"
                 ] = {"unexpected": 1.0}
+                unexpected_only["parameter_hash"] = parameter_hash(
+                    unexpected_only["parameters"]
+                )
                 invalid_artifacts.append(
                     (f"{family} unexpected only", unexpected_only)
                 )
@@ -102,12 +179,14 @@ class FittedLivePriorsTest(unittest.TestCase):
                 missing["parameters"]["estimators"][family]["label_means"].pop(
                     sorted(expected)[0]
                 )
+                missing["parameter_hash"] = parameter_hash(missing["parameters"])
                 invalid_artifacts.append((f"{family} missing", missing))
 
                 extra = fitted_artifact()
                 extra["parameters"]["estimators"][family]["label_means"][
                     "unexpected"
                 ] = 1.0
+                extra["parameter_hash"] = parameter_hash(extra["parameters"])
                 invalid_artifacts.append((f"{family} extra", extra))
 
             for index, (name, artifact) in enumerate(invalid_artifacts):

@@ -9,10 +9,12 @@ import json
 import math
 from pathlib import Path
 import re
+from types import MappingProxyType
 from typing import Any
 
 from analysis_tools.model_v2.config import ModelConfig
 from analysis_tools.model_v2.fit import LABEL_ALLOWLISTS
+from analysis_tools.model_v2.training_data import _jsonable
 
 
 _ESTIMATOR_FAMILIES = (
@@ -45,7 +47,34 @@ class FittedLivePriors:
     parameter_hash: str
     fitted_artifact_hash: str
     response_prior_strength: float
-    label_means: dict[str, dict[str, float]]
+    label_means: Mapping[str, Mapping[str, float]]
+
+    def __post_init__(self):
+        strength = _positive_number(
+            self.response_prior_strength, "response_prior_strength"
+        )
+        if not isinstance(self.label_means, Mapping):
+            raise LivePriorError("label_means must be a mapping")
+        frozen_families: dict[str, Mapping[str, float]] = {}
+        for family, raw_means in self.label_means.items():
+            if not isinstance(family, str) or not family:
+                raise LivePriorError("label_means family keys must be strings")
+            if not isinstance(raw_means, Mapping):
+                raise LivePriorError(f"{family}.label_means must be a mapping")
+            means: dict[str, float] = {}
+            for target, value in raw_means.items():
+                if not isinstance(target, str) or not target:
+                    raise LivePriorError(
+                        f"{family}.label_means keys must be strings"
+                    )
+                means[target] = _nonnegative_number(
+                    value, f"{family}.label_means.{target}"
+                )
+            frozen_families[family] = MappingProxyType(means)
+        object.__setattr__(self, "response_prior_strength", strength)
+        object.__setattr__(
+            self, "label_means", MappingProxyType(frozen_families)
+        )
 
     def posterior_count(
         self,
@@ -63,7 +92,19 @@ class FittedLivePriors:
                 f"unknown fitted prior label: {family!r}/{target!r}"
             ) from error
         strength = self.response_prior_strength
-        return (observed + strength * prior) / (sample_size + strength)
+        scale = max(sample_size, strength)
+        try:
+            normalized_denominator = sample_size / scale + strength / scale
+            observed_component = observed / scale / normalized_denominator
+            prior_component = (
+                prior * (strength / scale) / normalized_denominator
+            )
+            posterior = math.fsum((observed_component, prior_component))
+        except (ArithmeticError, TypeError, ValueError) as error:
+            raise LivePriorError("posterior_count arithmetic failed") from error
+        if not math.isfinite(posterior):
+            raise LivePriorError("posterior_count result must be finite")
+        return posterior
 
     def provenance(self) -> dict[str, str]:
         return {
@@ -85,6 +126,7 @@ def load_live_priors(path: str | Path, config: ModelConfig) -> FittedLivePriors:
         artifact = json.loads(
             artifact_bytes,
             parse_constant=lambda value: _reject_json_constant(value),
+            object_pairs_hook=_mapping_without_duplicate_keys,
         )
     except (OSError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise LivePriorError(f"invalid fitted artifact at {path}: {error}") from error
@@ -95,6 +137,11 @@ def load_live_priors(path: str | Path, config: ModelConfig) -> FittedLivePriors:
     parameter_hash = _required_hash(root, "parameter_hash")
 
     parameters = _required_mapping(root, "parameters")
+    computed_parameter_hash = _canonical_parameter_hash(parameters)
+    if parameter_hash != computed_parameter_hash:
+        raise LivePriorError(
+            "parameter_hash does not match canonical fitted parameters"
+        )
     selected = _required_mapping(parameters, "selected_prior_strengths")
     strength = _positive_number(
         _required(selected, "empirical_bayes_k"),
@@ -145,6 +192,28 @@ def load_live_priors(path: str | Path, config: ModelConfig) -> FittedLivePriors:
 
 def _reject_json_constant(value: str):
     raise LivePriorError(f"non-finite JSON number is not allowed: {value}")
+
+
+def _mapping_without_duplicate_keys(pairs):
+    mapping = {}
+    for key, value in pairs:
+        if key in mapping:
+            raise LivePriorError(f"duplicate JSON key: {key}")
+        mapping[key] = value
+    return mapping
+
+
+def _canonical_parameter_hash(parameters: Mapping[str, Any]) -> str:
+    try:
+        canonical = json.dumps(
+            _jsonable(parameters),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+    except (TypeError, ValueError, OverflowError) as error:
+        raise LivePriorError("parameters are not canonically serializable") from error
+    return "sha256:" + hashlib.sha256(canonical).hexdigest()
 
 
 def _mapping(value: Any, name: str) -> Mapping[str, Any]:

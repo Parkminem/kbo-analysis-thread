@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import atexit
 from copy import deepcopy
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -14,6 +16,8 @@ from typing import Any
 import yaml
 
 from analysis_tools.model_v2.config import load_config
+from analysis_tools.model_v2.fit import FEATURE_ALLOWLISTS, LABEL_ALLOWLISTS
+from analysis_tools.model_v2.training_data import _jsonable
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,6 +25,17 @@ SHA_A = "sha256:" + "a" * 64
 SHA_B = "sha256:" + "b" * 64
 SHA_C = "sha256:" + "c" * 64
 SHA_D = "sha256:" + "d" * 64
+_OWNED_TEMPORARY_FIXTURES: set[tempfile.TemporaryDirectory] = set()
+
+
+def _cleanup_owned_temporary_fixtures():
+    owners = tuple(_OWNED_TEMPORARY_FIXTURES)
+    _OWNED_TEMPORARY_FIXTURES.clear()
+    for owner in owners:
+        owner.cleanup()
+
+
+atexit.register(_cleanup_owned_temporary_fixtures)
 
 
 class _TemporaryFixture(dict):
@@ -29,6 +44,7 @@ class _TemporaryFixture(dict):
     def __init__(self, temporary_directory: tempfile.TemporaryDirectory, **values):
         super().__init__(**values)
         self._temporary_directory = temporary_directory
+        _OWNED_TEMPORARY_FIXTURES.add(temporary_directory)
 
     def __getattr__(self, name):
         try:
@@ -43,6 +59,7 @@ class _TemporaryFixture(dict):
         self.cleanup()
 
     def cleanup(self):
+        _OWNED_TEMPORARY_FIXTURES.discard(self._temporary_directory)
         self._temporary_directory.cleanup()
 
 
@@ -50,63 +67,102 @@ def fitted_artifact(
     *,
     empirical_bayes_k: float = 40.0,
     starter_outs: float = 15.0,
-    parameter_hash: str = SHA_B,
 ) -> dict[str, Any]:
+    label_means = {
+        "starter-appearance": {
+            "outs": starter_outs,
+            "batters_faced": 22.0,
+            "hits": 5.2,
+            "walks": 1.8,
+            "hit_by_pitch": 0.3,
+            "walks_hbp": 2.1,
+            "home_runs": 0.7,
+            "strikeouts": 5.4,
+            "runs": 2.4,
+            "exit_before_4": 0.08,
+            "exit_before_5": 0.25,
+            "exit_before_6": 0.55,
+        },
+        "team-game-segment": {
+            "traffic": 4.2,
+            "hits": 3.1,
+            "walks": 1.1,
+            "hit_by_pitch": 0.2,
+            "extra_base_hits": 0.9,
+            "home_runs": 0.35,
+            "gdp": 0.3,
+            "lob": 2.8,
+            "runs": 2.0,
+        },
+        "reliever-appearance": {
+            "entry_inning": 7.0,
+            "pitches": 18.0,
+            "inherited_runners": 0.4,
+            "runs": 0.5,
+        },
+        "bullpen-segment": {
+            "outs": 9.0,
+            "innings": 3.0,
+            "runs": 1.3,
+        },
+    }
+    parameters = {
+        "fit_schema_version": "1.0",
+        "feature_schema_version": "2.0",
+        "feature_allowlists": {
+            family: list(names) for family, names in FEATURE_ALLOWLISTS.items()
+        },
+        "label_allowlists": {
+            family: list(names) for family, names in LABEL_ALLOWLISTS.items()
+        },
+        "transformations": {
+            "scalar_features": "arithmetic_mean_by_row_family",
+            "non_scalar_features": "retained_in_schema_but_not_averaged",
+        },
+        "selected_prior_strengths": {
+            "empirical_bayes_k": empirical_bayes_k,
+            "ewma_half_life_days": 14.0,
+        },
+        "estimators": {
+            family: {
+                "feature_names": list(FEATURE_ALLOWLISTS[family]),
+                "label_names": list(LABEL_ALLOWLISTS[family]),
+                "feature_means": {},
+                "label_means": means,
+                "row_count": 1,
+            }
+            for family, means in label_means.items()
+        },
+    }
     return {
         "schema_version": "2.0",
         "model_version": "kbo-v2-fit-v1",
+        "generated_at": datetime.fromisoformat("2026-07-20T12:00:00+09:00"),
+        "fitted_at": datetime.fromisoformat("2026-07-20T12:00:00+09:00"),
+        "training_started_at": datetime.fromisoformat("2025-03-01T18:30:00+09:00"),
+        "training_ended_at": datetime.fromisoformat("2025-10-01T18:30:00+09:00"),
         "feature_schema_hash": SHA_A,
-        "parameter_hash": parameter_hash,
-        "parameters": {
-            "selected_prior_strengths": {
-                "empirical_bayes_k": empirical_bayes_k,
-                "ewma_half_life_days": 14.0,
+        "parameter_hash": _fit_parameter_hash(parameters),
+        "training_data_hash": SHA_C,
+        "source_hashes": [SHA_D],
+        "reference_stats_revision": "sha256:" + "e" * 64,
+        "parameters": parameters,
+        "metrics": {
+            "provenance": {
+                "schema_version": "1.0",
+                "seed": 20260714,
+                "library_versions": {},
+                "git_commit": "a" * 40,
+                "source_hash_count": 1,
+                "source_hash_set_hash": SHA_D,
+                "training_date_range": {
+                    "start": "2025-03-01",
+                    "end": "2025-10-01",
+                },
+                "row_count": 4,
             },
-            "estimators": {
-                "starter-appearance": {
-                    "label_means": {
-                        "outs": starter_outs,
-                        "batters_faced": 22.0,
-                        "hits": 5.2,
-                        "walks": 1.8,
-                        "hit_by_pitch": 0.3,
-                        "walks_hbp": 2.1,
-                        "home_runs": 0.7,
-                        "strikeouts": 5.4,
-                        "runs": 2.4,
-                        "exit_before_4": 0.08,
-                        "exit_before_5": 0.25,
-                        "exit_before_6": 0.55,
-                    }
-                },
-                "team-game-segment": {
-                    "label_means": {
-                        "traffic": 4.2,
-                        "hits": 3.1,
-                        "walks": 1.1,
-                        "hit_by_pitch": 0.2,
-                        "extra_base_hits": 0.9,
-                        "home_runs": 0.35,
-                        "gdp": 0.3,
-                        "lob": 2.8,
-                        "runs": 2.0,
-                    }
-                },
-                "reliever-appearance": {
-                    "label_means": {
-                        "entry_inning": 7.0,
-                        "pitches": 18.0,
-                        "inherited_runners": 0.4,
-                        "runs": 0.5,
-                    }
-                },
-                "bullpen-segment": {
-                    "label_means": {
-                        "outs": 9.0,
-                        "innings": 3.0,
-                        "runs": 1.3,
-                    }
-                },
+            "row_counts": {
+                family: 1 for family in FEATURE_ALLOWLISTS
             },
         },
     }
@@ -128,9 +184,26 @@ def _json_bytes(value: Any) -> bytes:
             sort_keys=True,
             separators=(",", ":"),
             allow_nan=True,
+            default=_json_default,
         ).encode("utf-8")
         + b"\n"
     )
+
+
+def _json_default(value: Any) -> str:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    raise TypeError(f"unsupported JSON value: {type(value).__name__}")
+
+
+def _fit_parameter_hash(parameters: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        _jsonable(parameters),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(canonical).hexdigest()
 
 
 def repository_config():
@@ -467,15 +540,19 @@ def temporary_manifest(source_path: str | Path | None = None) -> dict[str, Any]:
     root = Path(temporary_directory.name) / "repository"
     root.mkdir()
     artifact = fitted_artifact()
-    manifest_path, resolved_source = _write_live_manifest(
-        root,
-        source_path=source_path,
-        source_payload={
-            "schema_version": "kbo-pregame-snapshot.v1",
-            "games": [game()],
-        },
-        artifact=artifact,
-    )
+    try:
+        manifest_path, resolved_source = _write_live_manifest(
+            root,
+            source_path=source_path,
+            source_payload={
+                "schema_version": "kbo-pregame-snapshot.v1",
+                "games": [game()],
+            },
+            artifact=artifact,
+        )
+    except Exception:
+        temporary_directory.cleanup()
+        raise
     return _TemporaryFixture(
         temporary_directory,
         root=root.resolve(),
@@ -493,7 +570,12 @@ def _write_live_manifest(
     fitted_contract_parameter_hash: str | None = None,
 ) -> tuple[Path, Path]:
     source_reference = Path(source_path or "sources/live-source.json")
-    resolved_source = root / source_reference
+    fixture_base = root.parent.resolve()
+    if source_reference.is_absolute():
+        raise ValueError("fixture source path must be relative")
+    resolved_source = (root / source_reference).resolve()
+    if not resolved_source.is_relative_to(fixture_base):
+        raise ValueError("fixture source path escapes the temporary base")
     resolved_source.parent.mkdir(parents=True, exist_ok=True)
     source_bytes = _json_bytes(source_payload)
     resolved_source.write_bytes(source_bytes)
@@ -509,7 +591,9 @@ def _write_live_manifest(
         "fitted_contract": {
             "feature_schema_hash": artifact["feature_schema_hash"],
             "parameter_hash": (
-                fitted_contract_parameter_hash or artifact["parameter_hash"]
+                artifact["parameter_hash"]
+                if fitted_contract_parameter_hash is None
+                else fitted_contract_parameter_hash
             ),
             "fitted_artifact_hash": _sha256_bytes(artifact_bytes),
         },
@@ -537,7 +621,7 @@ def slate_args(
     *,
     one_invalid_game: bool = False,
     output_suffix: str = "",
-    fitted_parameter_hash: str = SHA_B,
+    fitted_parameter_hash: str | None = None,
     total: float = 8.5,
     odds: dict[str, float] | None = None,
     mode: str = "prospective",
