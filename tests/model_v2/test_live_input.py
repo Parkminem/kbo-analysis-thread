@@ -1382,13 +1382,55 @@ class LiveContextInputTest(unittest.TestCase):
                 ):
                     compile_context(raw_context, FIRST_PITCH, live_config())
 
-    def test_internal_context_programmer_errors_remain_visible(self):
-        with patch(
-            "analysis_tools.model_v2.live_input.project_game_context",
-            side_effect=RuntimeError("internal context failure"),
+    def test_trusted_context_projection_errors_remain_visible(self):
+        for error_type in (
+            TypeError,
+            ValueError,
+            ArithmeticError,
+            KeyError,
+            AssertionError,
+            RuntimeError,
         ):
-            with self.assertRaisesRegex(RuntimeError, "internal context failure"):
-                compile_context(None, FIRST_PITCH, live_config())
+            with self.subTest(error_type=error_type.__name__):
+                message = f"trusted projection {error_type.__name__}"
+                with patch(
+                    "analysis_tools.model_v2.live_input.project_game_context",
+                    side_effect=error_type(message),
+                ):
+                    with self.assertRaises(error_type) as captured:
+                        compile_context(None, FIRST_PITCH, live_config())
+                self.assertIs(type(captured.exception), error_type)
+                self.assertEqual(captured.exception.args, (message,))
+
+    def test_trusted_context_serialization_errors_remain_visible(self):
+        for error_type in (
+            TypeError,
+            ValueError,
+            ArithmeticError,
+            KeyError,
+            AssertionError,
+            RuntimeError,
+        ):
+            with self.subTest(error_type=error_type.__name__):
+                message = f"trusted serialization {error_type.__name__}"
+                with patch(
+                    "analysis_tools.model_v2.context.GameContextProjection.to_dict",
+                    side_effect=error_type(message),
+                ):
+                    with self.assertRaises(error_type) as captured:
+                        compile_context(None, FIRST_PITCH, live_config())
+                self.assertIs(type(captured.exception), error_type)
+                self.assertEqual(captured.exception.args, (message,))
+
+    def test_malformed_context_remains_a_domain_error(self):
+        with self.assertRaisesRegex(
+            LiveInputError, "invalid live context input"
+        ):
+            compile_context(
+                {"venue_id": "SEOUL-01", "roof_state": "open-ish"},
+                FIRST_PITCH,
+                live_config(),
+            )
 
 
 class CompiledLiveGameTest(unittest.TestCase):
@@ -1497,6 +1539,58 @@ class CompiledLiveGameTest(unittest.TestCase):
                             repository_config(),
                             "replay",
                         )
+
+    def test_trusted_context_calculation_errors_cross_live_game_boundary(self):
+        targets = (
+            "analysis_tools.model_v2.live_input.project_game_context",
+            "analysis_tools.model_v2.context.GameContextProjection.to_dict",
+        )
+        for target in targets:
+            for error_type in (
+                TypeError,
+                ValueError,
+                ArithmeticError,
+                KeyError,
+                AssertionError,
+                RuntimeError,
+            ):
+                with self.subTest(
+                    target=target.rsplit(".", 1)[-1],
+                    error_type=error_type.__name__,
+                ):
+                    message = f"trusted context {error_type.__name__}"
+                    with patch(target, side_effect=error_type(message)):
+                        with self.assertRaises(error_type) as captured:
+                            compile_live_game(
+                                game(),
+                                _compiled_game_bundle(
+                                    context={"venue_id": "SEOUL-01"}
+                                ),
+                                fitted_priors(),
+                                repository_config(),
+                                "replay",
+                            )
+                    self.assertIs(type(captured.exception), error_type)
+                    self.assertEqual(captured.exception.args, (message,))
+
+    def test_malformed_context_preserves_source_id_and_lane(self):
+        with self.assertRaisesRegex(
+            LiveInputError,
+            "source_id=context; lane=game_context; "
+            "invalid live context input",
+        ):
+            compile_live_game(
+                game(),
+                _compiled_game_bundle(
+                    context={
+                        "venue_id": "SEOUL-01",
+                        "roof_state": "open-ish",
+                    }
+                ),
+                fitted_priors(),
+                repository_config(),
+                "replay",
+            )
 
     def test_nested_component_runtime_errors_follow_successful_game_materialization(
         self,

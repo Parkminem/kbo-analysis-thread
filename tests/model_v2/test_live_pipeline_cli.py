@@ -52,6 +52,7 @@ LIVE_SLATE_GAME_IDS = {
     "20260719-OB-NC",
     "20260719-WO-HH",
 }
+SYNTHETIC_MINIMUM_PROFILE = "synthetic-minimum-v1"
 ACTUAL_PROFILE_GAP_FIXTURE = LIVE_SLATE_FIXTURE / "actual_profile_gap"
 ACTUAL_PROFILE_GAP_REASON = (
     "source_id=actual-baseball-evidence; lane=baseball_evidence; "
@@ -1287,6 +1288,30 @@ class LivePipelineCliTest(unittest.TestCase):
             code = main(list(arguments))
         payload = json.loads(stdout.getvalue()) if stdout.getvalue().strip() else None
         return code, payload, stderr.getvalue()
+
+    def test_synthetic_fixture_profile_marker_matches_documentation(self):
+        evidence = json.loads(
+            (LIVE_SLATE_FIXTURE / "baseball-evidence.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        markers = {evidence["fixture_profile_contract"]["name"]}
+        stack = [evidence]
+        while stack:
+            value = stack.pop()
+            if isinstance(value, dict):
+                if "fixture_profile" in value:
+                    markers.add(value["fixture_profile"])
+                stack.extend(value.values())
+            elif isinstance(value, list):
+                stack.extend(value)
+
+        self.assertEqual(markers, {SYNTHETIC_MINIMUM_PROFILE})
+        documentation = (
+            Path(__file__).resolve().parents[2] / "docs" / "model-v2.md"
+        ).read_text(encoding="utf-8")
+        self.assertIn(f"`{SYNTHETIC_MINIMUM_PROFILE}`", documentation)
+        self.assertNotIn("`fixture-synthetic-minimum-v1`", documentation)
 
     def test_20260719_five_game_replay_is_not_prospective(self):
         manifest_path = LIVE_SLATE_FIXTURE / "manifest.json"

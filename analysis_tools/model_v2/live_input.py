@@ -240,63 +240,64 @@ def compile_context(
             "could not materialize live context input"
         ) from error
 
-    try:
-        if raw_context is None:
-            payload: dict[str, Any] = {
-                "venue_id": "unknown",
-                "roof_state": "unknown",
-                "first_pitch": pitch,
-            }
-        else:
-            payload = materialized_context
-            if not isinstance(payload, Mapping):
-                raise LiveInputError("raw_context must be a mapping or None")
-            payload = dict(payload)
-            supplied_pitch = payload.get(
-                "first_pitch", payload.get("scheduled_first_pitch")
-            )
-            if supplied_pitch is not None and _kst_datetime(
-                supplied_pitch, "context first_pitch"
-            ) != pitch:
-                raise LiveInputError("context first_pitch does not match game")
-            payload.pop("scheduled_first_pitch", None)
-            payload["first_pitch"] = pitch
-        projection = project_game_context(
-            GameContextInput.model_validate(payload),
-            base_confidence=_config_number(
-                config,
-                ("context_base_confidence",),
-                "context_base_confidence",
-                nonnegative=True,
-            ),
-        )
-        detail = projection.to_dict()
-        simulation = {
-            "traffic_multiplier": projection.traffic_multiplier,
-            "damage_multiplier": math.fsum(
-                (
-                    projection.xbh_multiplier,
-                    projection.hr_multiplier,
-                    projection.runner_conversion_multiplier,
-                )
-            )
-            / 3.0,
-            "uncertainty": projection.uncertainty,
+    if raw_context is None:
+        payload: dict[str, Any] = {
+            "venue_id": "unknown",
+            "roof_state": "unknown",
+            "first_pitch": pitch,
         }
-        if not all(math.isfinite(float(value)) for value in simulation.values()):
-            raise LiveInputError("compiled context simulation must be finite")
-        return CompiledComponent(
-            simulation=simulation,
-            detail=detail,
-            quality_flags=projection.uncertainty_flags,
-            confidence=_bounded(
-                projection.confidence * (1.0 - projection.uncertainty)
-            ),
+    else:
+        payload = materialized_context
+        if not isinstance(payload, Mapping):
+            raise LiveInputError("raw_context must be a mapping or None")
+        payload = dict(payload)
+        supplied_pitch = payload.get(
+            "first_pitch", payload.get("scheduled_first_pitch")
         )
-    except LiveInputError:
-        raise
-    except (ValidationError, ArithmeticError, TypeError, ValueError) as error:
+        if supplied_pitch is not None and _kst_datetime(
+            supplied_pitch, "context first_pitch"
+        ) != pitch:
+            raise LiveInputError("context first_pitch does not match game")
+        payload.pop("scheduled_first_pitch", None)
+        payload["first_pitch"] = pitch
+
+    try:
+        context_input = GameContextInput.model_validate(payload)
+    except ValidationError as error:
         raise LiveInputError(f"invalid live context input: {error}") from error
+
+    projection = project_game_context(
+        context_input,
+        base_confidence=_config_number(
+            config,
+            ("context_base_confidence",),
+            "context_base_confidence",
+            nonnegative=True,
+        ),
+    )
+    detail = projection.to_dict()
+    simulation = {
+        "traffic_multiplier": projection.traffic_multiplier,
+        "damage_multiplier": math.fsum(
+            (
+                projection.xbh_multiplier,
+                projection.hr_multiplier,
+                projection.runner_conversion_multiplier,
+            )
+        )
+        / 3.0,
+        "uncertainty": projection.uncertainty,
+    }
+    if not all(math.isfinite(float(value)) for value in simulation.values()):
+        raise LiveInputError("compiled context simulation must be finite")
+    return CompiledComponent(
+        simulation=simulation,
+        detail=detail,
+        quality_flags=projection.uncertainty_flags,
+        confidence=_bounded(
+            projection.confidence * (1.0 - projection.uncertainty)
+        ),
+    )
 
 
 def compile_live_game(

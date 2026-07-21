@@ -126,7 +126,7 @@ game and team identities match.
 The historical snapshot does not contain every cumulative hitter, starter,
 and bullpen field required by the live simulator. The fixture therefore marks
 those minimum neutral integration-test fields as
-`fixture-synthetic-minimum-v1`; they are contract-test inputs, not reconstructed
+`synthetic-minimum-v1`; they are contract-test inputs, not reconstructed
 2026 player statistics. The lineup, starter pitch, market, and Visual values
 remain frozen source values, every player has an explicit fixture-only stable
 ID, and all manifest hashes are calculated from the final checked-in bytes.
@@ -160,11 +160,11 @@ game, offense, bullpen, or context component input, or source payload, or while
 validating a source reference backed by an external `Mapping`, are first
 converted at the exact iteration or item-access operation to an internal
 `_MaterializationError` that retains the original cause. Only that exception
-is converted into a live-input domain error. A `RuntimeError` raised by the
-trusted materializer, offense, bullpen, or context component materialization
-path, or source bundle methods themselves remains visible, as do internal
-`TypeError`, `KeyError`, and `AssertionError` exceptions. Blocked slate rows
-and Korean game and slate reports preserve the same message.
+is converted into a live-input domain error. Trusted materializer, offense,
+bullpen, context projection, context serialization, and source bundle failures
+remain visible as their original `TypeError`, `ValueError`, `ArithmeticError`,
+`KeyError`, `AssertionError`, or `RuntimeError`. Blocked slate rows and Korean
+game and slate reports preserve the same message.
 
 `tests/fixtures/model_v2/live_slate/actual_profile_gap/` is the negative
 counterpart to the projected fixture. It is deterministically derived from the
