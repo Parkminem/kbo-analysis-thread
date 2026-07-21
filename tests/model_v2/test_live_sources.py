@@ -94,6 +94,31 @@ class LiveSourceManifestTest(unittest.TestCase):
             with self.assertRaisesRegex(LiveSourceError, "duplicate JSON key"):
                 load_live_source_manifest(fixture.manifest, fixture.root)
 
+    def test_rejects_overflowing_float_in_manifest_json(self):
+        with temporary_manifest() as fixture:
+            manifest_text = fixture.manifest.read_text(encoding="utf-8").rstrip()
+            fixture.manifest.write_text(
+                manifest_text[:-1] + ',"nested":[{"overflow":1e400}]}\n',
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(
+                LiveSourceError, "non-finite JSON number"
+            ):
+                load_live_source_manifest(fixture.manifest, fixture.root)
+
+    def test_rejects_overflowing_float_nested_in_source_list(self):
+        with temporary_manifest() as fixture:
+            _replace_source(
+                fixture,
+                b'{"nested":[0,{"overflow":-1e400}]}\n',
+            )
+
+            with self.assertRaisesRegex(
+                LiveSourceError, "non-finite JSON number"
+            ):
+                load_live_source_manifest(fixture.manifest, fixture.root)
+
     def test_rejects_duplicate_source_id(self):
         with temporary_manifest() as fixture:
             manifest = _manifest_data(fixture)
@@ -219,6 +244,25 @@ class LiveSourceManifestTest(unittest.TestCase):
             with self.subTest(lookup=lookup.__name__):
                 with self.assertRaisesRegex(LiveSourceError, "unknown source_id"):
                     lookup("missing")
+
+    def test_lookup_rejects_string_subclass_without_hashing_it(self):
+        class RaisingHashString(str):
+            hash_called = False
+
+            def __hash__(self):
+                type(self).hash_called = True
+                raise RuntimeError("hostile hash")
+
+        with temporary_manifest() as fixture:
+            bundle = load_live_source_manifest(fixture.manifest, fixture.root)
+
+        for lookup in (bundle.reference, bundle.payload):
+            with self.subTest(lookup=lookup.__name__):
+                RaisingHashString.hash_called = False
+                key = RaisingHashString("final")
+                with self.assertRaisesRegex(LiveSourceError, "exact str"):
+                    lookup(key)
+                self.assertFalse(RaisingHashString.hash_called)
 
 
 if __name__ == "__main__":

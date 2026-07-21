@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 import hashlib
 import json
+import math
 from pathlib import Path, PureWindowsPath
 import re
 from types import MappingProxyType
@@ -100,12 +101,14 @@ class LiveSourceBundle:
         return self.manifest.phase
 
     def reference(self, source_id: str) -> LiveSourceReference:
+        source_id = _exact_source_id(source_id)
         try:
             return self.references[source_id]
         except (KeyError, TypeError) as error:
             raise LiveSourceError(f"unknown source_id: {source_id!r}") from error
 
     def payload(self, source_id: str) -> dict[str, Any]:
+        source_id = _exact_source_id(source_id)
         try:
             retained = self.payloads[source_id]
         except (KeyError, TypeError) as error:
@@ -114,6 +117,12 @@ class LiveSourceBundle:
         if not isinstance(copied, dict):  # Guard construction outside the loader.
             raise LiveSourceError(f"payload for source_id {source_id!r} is invalid")
         return copied
+
+
+def _exact_source_id(value: object) -> str:
+    if type(value) is not str:
+        raise LiveSourceError("source_id must be an exact str")
+    return value
 
 
 def load_live_source_manifest(
@@ -249,6 +258,14 @@ def _parse_json(value: bytes, description: str) -> Any:
             f"non-finite JSON number in {description}: {constant}"
         )
 
+    def finite_float(number: str) -> float:
+        parsed = float(number)
+        if not math.isfinite(parsed):
+            raise LiveSourceError(
+                f"non-finite JSON number in {description}: {number}"
+            )
+        return parsed
+
     def without_duplicate_keys(pairs):
         result = {}
         for key, item in pairs:
@@ -263,6 +280,7 @@ def _parse_json(value: bytes, description: str) -> Any:
         return json.loads(
             value,
             parse_constant=reject_constant,
+            parse_float=finite_float,
             object_pairs_hook=without_duplicate_keys,
         )
     except LiveSourceError:
