@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -20,6 +21,7 @@ from analysis_tools.model_v2.v1_shadow import (
     load_enrollment_ledger,
     load_shadow_start,
     write_shadow_start,
+    write_v1_capture,
 )
 
 
@@ -94,6 +96,34 @@ class ShadowStartTest(unittest.TestCase):
 
 
 class V1CaptureTest(unittest.TestCase):
+    def test_artifact_writer_uses_pinned_root_for_nested_destination(self):
+        artifact = capture_v1_artifact(load_fixture(), shadow_start_payload())
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            root = parent / "captures"
+            pinned = parent / "pinned-captures"
+            outside = parent / "outside-captures"
+            root.mkdir()
+            root_fd = os.open(
+                root,
+                os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+            )
+            try:
+                root.rename(pinned)
+                outside.mkdir()
+                root.symlink_to(outside, target_is_directory=True)
+
+                write_v1_capture(
+                    "2026-07-18/game.json",
+                    artifact,
+                    root_fd=root_fd,
+                )
+            finally:
+                os.close(root_fd)
+
+            self.assertTrue((pinned / "2026-07-18" / "game.json").is_file())
+            self.assertFalse((outside / "2026-07-18").exists())
+
     def test_capture_round_trips_categorical_narrative_and_absent_numeric_fields(self):
         artifact = capture_v1_artifact(load_fixture(), shadow_start_payload())
 
@@ -134,6 +164,83 @@ class V1CaptureTest(unittest.TestCase):
 
 
 class EnrollmentTest(unittest.TestCase):
+    def test_pinned_api_closes_internal_duplicates_on_success_and_error(self):
+        v1 = capture_v1_artifact(load_fixture(), shadow_start_payload())
+        v2 = v2_payload(v1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            root_fd = os.open(
+                root,
+                os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+            )
+            duplicates = []
+            real_dup = os.dup
+
+            def record_duplicate(descriptor):
+                duplicate = real_dup(descriptor)
+                duplicates.append(duplicate)
+                return duplicate
+
+            try:
+                with patch(
+                    "analysis_tools.model_v2.v1_shadow.os.dup",
+                    record_duplicate,
+                ):
+                    enroll_shadow_game(
+                        v1,
+                        v2,
+                        shadow_start_payload(),
+                        "enrollment.jsonl",
+                        root_fd=root_fd,
+                    )
+                    (root / "linked").symlink_to(root, target_is_directory=True)
+                    with self.assertRaises(ShadowValidationError):
+                        write_v1_capture(
+                            "linked/game.json",
+                            v1,
+                            root_fd=root_fd,
+                        )
+
+                os.fstat(root_fd)
+                self.assertGreaterEqual(len(duplicates), 2)
+                for descriptor in duplicates:
+                    with self.assertRaises(OSError):
+                        os.fstat(descriptor)
+            finally:
+                os.close(root_fd)
+
+    def test_enrollment_uses_caller_pinned_root_after_path_replacement(self):
+        v1 = capture_v1_artifact(load_fixture(), shadow_start_payload())
+        v2 = v2_payload(v1)
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            root = parent / "shadow"
+            pinned = parent / "pinned-shadow"
+            outside = parent / "outside-shadow"
+            root.mkdir()
+            root_fd = os.open(
+                root,
+                os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+            )
+            try:
+                root.rename(pinned)
+                outside.mkdir()
+                root.symlink_to(outside, target_is_directory=True)
+
+                enroll_shadow_game(
+                    v1,
+                    v2,
+                    shadow_start_payload(),
+                    "enrollment.jsonl",
+                    idempotent=True,
+                    root_fd=root_fd,
+                )
+            finally:
+                os.close(root_fd)
+
+            self.assertTrue((pinned / "enrollment.jsonl").is_file())
+            self.assertFalse((outside / "enrollment.jsonl").exists())
+
     def test_ledger_reader_rejects_duplicate_keys_and_nonfinite_values(self):
         corruptions = (
             '{"schema_version":"shadow-enrollment.v1",'

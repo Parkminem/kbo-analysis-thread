@@ -40,6 +40,24 @@ _GAME_ID = re.compile(
 _GAME_ERRORS = (LiveSourceError, LiveInputError, IdentityError, MarketThresholdError)
 
 
+class _PinnedRoot:
+    __slots__ = ("fd", "label", "path")
+
+    def __init__(self, path: Path, label: str):
+        self.path = path
+        self.label = label
+        self.fd = os.open(
+            path,
+            os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+        )
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            descriptor = self.fd
+            self.fd = -1
+            os.close(descriptor)
+
+
 def project_live_slate(
     manifest_path,
     fitted_path,
@@ -97,6 +115,54 @@ def project_live_slate(
         actual_roots.append(("shadow root", shadow_root))
     _validate_separate_roots(actual_roots)
 
+    pinned_roots = []
+    try:
+        output_store = _PinnedRoot(output, "output root")
+        pinned_roots.append(output_store)
+        report_store = _PinnedRoot(reports, "report root")
+        pinned_roots.append(report_store)
+        shadow_store = None
+        if shadow_root is not None:
+            shadow_store = _PinnedRoot(shadow_root, "shadow root")
+            pinned_roots.append(shadow_store)
+        return _project_pinned_slate(
+            manifest_path=manifest_path,
+            config_path=config_path,
+            config=config,
+            fitted_bytes=fitted_bytes,
+            fitted_payload=fitted_payload,
+            priors=priors,
+            bundle=bundle,
+            games=games,
+            mode=mode,
+            output=output,
+            output_store=output_store,
+            resolved_v1_root=resolved_v1_root,
+            shadow_start_path=shadow_start_path,
+            shadow_store=shadow_store,
+        )
+    finally:
+        for pinned_root in reversed(pinned_roots):
+            pinned_root.close()
+
+
+def _project_pinned_slate(
+    *,
+    manifest_path,
+    config_path,
+    config,
+    fitted_bytes,
+    fitted_payload,
+    priors,
+    bundle,
+    games,
+    mode,
+    output,
+    output_store,
+    resolved_v1_root,
+    shadow_start_path,
+    shadow_store,
+):
     config_bytes = Path(config_path).read_bytes()
     manifest_bytes = Path(manifest_path).read_bytes()
     global_provenance = {
@@ -113,7 +179,10 @@ def project_live_slate(
 
     shadow_epoch = None
     if mode == "prospective" and shadow_start_path is not None:
-        shadow_epoch = load_shadow_start(shadow_start_path)
+        shadow_epoch = load_shadow_start(
+            Path(shadow_start_path).name,
+            root_fd=shadow_store.fd,
+        )
         _verify_shadow_epoch(shadow_epoch, global_provenance)
 
     rows: list[dict[str, Any]] = []
@@ -189,13 +258,16 @@ def project_live_slate(
                 "quality": _jsonable(compiled.quality),
                 "response_detail": _jsonable(compiled.response_detail),
             }
-            _write_immutable(output, game_date, f"{game_id}.json", artifact)
+            _write_immutable(
+                output_store, game_date, f"{game_id}.json", artifact
+            )
 
             shadow_status = _shadow_status(
                 mode=mode,
                 epoch=shadow_epoch,
-                shadow_root=shadow_root,
+                shadow_store=shadow_store,
                 output_root=output,
+                output_store=output_store,
                 game_date=game_date,
                 game=game,
                 game_id=game_id,
@@ -253,7 +325,10 @@ def project_live_slate(
                     output, game_date, f"{raw_game_id}.json"
                 )
                 _write_immutable(
-                    output, game_date, f"{raw_game_id}.json", blocked_artifact
+                    output_store,
+                    game_date,
+                    f"{raw_game_id}.json",
+                    blocked_artifact,
                 )
                 blocked_row["artifact_path"] = str(blocked_path)
             rows.append(blocked_row)
@@ -385,8 +460,9 @@ def _shadow_status(
     *,
     mode,
     epoch,
-    shadow_root,
+    shadow_store,
     output_root,
+    output_store,
     game_date,
     game,
     game_id,
@@ -441,9 +517,13 @@ def _shadow_status(
     shadow_artifact["artifact_hash"] = shadow_artifact_hash(shadow_artifact)
     shadow_name = f"{game_id}.shadow.json"
     shadow_path = _artifact_path(output_root, game_date, shadow_name)
-    _write_immutable(output_root, game_date, shadow_name, shadow_artifact)
-    ledger = shadow_root / "enrollment.jsonl"
-    _enroll_idempotently(v1_artifact, shadow_artifact, epoch, ledger, shadow_root)
+    _write_immutable(output_store, game_date, shadow_name, shadow_artifact)
+    _enroll_idempotently(
+        v1_artifact,
+        shadow_artifact,
+        epoch,
+        shadow_store.fd,
+    )
     return {
         "eligible": True,
         "enrolled": True,
@@ -512,10 +592,15 @@ def _validate_v1_game_identity(v1_payload, game, game_id):
             raise IdentityError("V1 team identity mismatch")
 
 
-def _enroll_idempotently(v1, v2, epoch, ledger, shadow_root):
-    if ledger.parent.resolve(strict=True) != shadow_root:
-        raise ShadowValidationError("enrollment ledger escapes shadow root")
-    return enroll_shadow_game(v1, v2, epoch, ledger, idempotent=True)
+def _enroll_idempotently(v1, v2, epoch, shadow_root_fd):
+    return enroll_shadow_game(
+        v1,
+        v2,
+        epoch,
+        "enrollment.jsonl",
+        idempotent=True,
+        root_fd=shadow_root_fd,
+    )
 
 
 def _slate_shadow_status(mode, epoch, rows):
@@ -580,9 +665,26 @@ def _artifact_path(root: Path, game_date: str, filename: str) -> Path:
     return root / game_date / filename
 
 
-def _write_immutable(root: Path, directory: str, filename: str, value: Any):
+def _write_immutable(
+    root: Path | _PinnedRoot,
+    directory: str,
+    filename: str,
+    value: Any,
+):
     encoded = _canonical_bytes(value)
-    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    owned_root = None
+    if isinstance(root, _PinnedRoot):
+        if root.fd < 0:
+            raise OSError(f"{root.label} descriptor is closed")
+        root_store = root
+        root_path = root.path
+        target_path = _artifact_path(root_path, directory, filename)
+    else:
+        root_path = Path(root)
+        target_path = _artifact_path(root_path, directory, filename)
+        root_store = _PinnedRoot(root_path, "artifact root")
+        owned_root = root_store
+    root_fd = root_store.fd
     directory_fd = None
     temporary_fd = None
     temporary_name = None
@@ -644,11 +746,32 @@ def _write_immutable(root: Path, directory: str, filename: str, value: Any):
                 os.close(existing_fd)
             if existing != encoded:
                 raise FileExistsError(
-                    f"artifact already contains different content: {root / directory / filename}"
+                    f"artifact already contains different content: {target_path}"
                 )
-            return root / directory / filename
+            return target_path
+        published_fd = os.open(
+            filename,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=directory_fd,
+        )
+        try:
+            published = os.fstat(published_fd)
+            named = os.stat(
+                filename,
+                dir_fd=directory_fd,
+                follow_symlinks=False,
+            )
+        finally:
+            os.close(published_fd)
+        if (
+            (published.st_dev, published.st_ino) != temporary_identity
+            or (named.st_dev, named.st_ino) != temporary_identity
+        ):
+            raise OSError(
+                "published artifact does not match trusted temp inode"
+            )
         os.fsync(directory_fd)
-        return root / directory / filename
+        return target_path
     finally:
         if temporary_fd is not None:
             os.close(temporary_fd)
@@ -670,7 +793,8 @@ def _write_immutable(root: Path, directory: str, filename: str, value: Any):
                 pass
         if directory_fd is not None:
             os.close(directory_fd)
-        os.close(root_fd)
+        if owned_root is not None:
+            owned_root.close()
 
 
 def _read_fd(file_descriptor: int) -> bytes:

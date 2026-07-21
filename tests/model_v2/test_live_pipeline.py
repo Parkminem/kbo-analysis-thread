@@ -3,17 +3,20 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
 import unittest
 from unittest.mock import patch
 
+from analysis_tools.model_v2 import live_pipeline
 from analysis_tools.model_v2.live_pipeline import (
     _canonical_bytes,
     _write_immutable,
     project_live_slate,
 )
+from analysis_tools.model_v2.identities import IdentityError
 from analysis_tools.model_v2.live_priors import LivePriorError
 from analysis_tools.model_v2.market import canonical_json_hash as threshold_hash
 from analysis_tools.model_v2.v1_shadow import ShadowValidationError
@@ -386,6 +389,81 @@ class LivePipelineTest(unittest.TestCase):
                         root, "2026-07-21", "artifact.json", {"value": 1}
                     )
             self.assertEqual(target.read_bytes(), sentinel)
+
+    def test_immutable_writer_never_accepts_a_substituted_temp_inode(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            target = root / "2026-07-21" / "artifact.json"
+            attacker = b"attacker-controlled\n"
+            real_link = os.link
+            substituted = False
+
+            def substitute_before_publish(
+                source,
+                destination,
+                *,
+                src_dir_fd=None,
+                dst_dir_fd=None,
+                follow_symlinks=True,
+            ):
+                nonlocal substituted
+                substituted = True
+                os.unlink(source, dir_fd=src_dir_fd)
+                attacker_fd = os.open(
+                    source,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                    dir_fd=src_dir_fd,
+                )
+                try:
+                    os.write(attacker_fd, attacker)
+                    os.fsync(attacker_fd)
+                finally:
+                    os.close(attacker_fd)
+                return real_link(
+                    source,
+                    destination,
+                    src_dir_fd=src_dir_fd,
+                    dst_dir_fd=dst_dir_fd,
+                    follow_symlinks=follow_symlinks,
+                )
+
+            with patch(
+                "analysis_tools.model_v2.live_pipeline.os.link",
+                substitute_before_publish,
+            ):
+                with self.assertRaisesRegex(OSError, "trusted temp inode"):
+                    _write_immutable(
+                        root, "2026-07-21", "artifact.json", {"value": 1}
+                    )
+
+            self.assertTrue(substituted)
+            self.assertEqual(target.read_bytes(), attacker)
+
+    def test_immutable_writer_closes_owned_root_on_component_error(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            real_open = os.open
+            root_descriptor = None
+
+            def record_root(path, flags, *args, dir_fd=None, **kwargs):
+                nonlocal root_descriptor
+                descriptor = real_open(
+                    path, flags, *args, dir_fd=dir_fd, **kwargs
+                )
+                if dir_fd is None and Path(path) == root:
+                    root_descriptor = descriptor
+                return descriptor
+
+            with patch(
+                "analysis_tools.model_v2.live_pipeline.os.open", record_root
+            ):
+                with self.assertRaises(IdentityError):
+                    _write_immutable(root, "..", "artifact.json", {"value": 1})
+
+            if root_descriptor is not None:
+                with self.assertRaises(OSError):
+                    os.fstat(root_descriptor)
 
     def test_one_invalid_game_is_blocked_without_discarding_good_game(self):
         fixture = _SlateFixture(invalid_game=True)
@@ -763,6 +841,127 @@ class LivePipelineTest(unittest.TestCase):
             project_live_slate(**fixture.arguments(v1_root=alias))
 
         self.assertEqual(list(fixture.output_root.iterdir()), [])
+
+    def test_output_root_replacement_after_pin_cannot_redirect_artifacts(self):
+        fixture = _SlateFixture()
+        self.addCleanup(fixture.cleanup)
+        pinned_output = fixture.root / "pinned-output"
+        outside = fixture.root / "outside-output"
+        real_write = live_pipeline._write_immutable
+        swapped = False
+
+        def swap_then_write(root, directory, filename, value):
+            nonlocal swapped
+            if not swapped:
+                swapped = True
+                fixture.output_root.rename(pinned_output)
+                outside.mkdir()
+                fixture.output_root.symlink_to(outside, target_is_directory=True)
+            return real_write(root, directory, filename, value)
+
+        with patch(
+            "analysis_tools.model_v2.live_pipeline._write_immutable",
+            swap_then_write,
+        ):
+            project_live_slate(**fixture.arguments())
+
+        self.assertTrue(swapped)
+        self.assertFalse((outside / "2026-07-21").exists())
+        self.assertTrue(
+            (pinned_output / "2026-07-21" / "20260721-AWAY-HOME-01.json").is_file()
+        )
+
+    def test_shadow_root_replacement_after_pin_cannot_redirect_epoch_or_ledger(self):
+        fixture = _SlateFixture(with_shadow_start=True)
+        self.addCleanup(fixture.cleanup)
+        fixture.write_v1_input()
+        shadow_root = fixture.shadow_start_path.parent
+        pinned_shadow = fixture.root / "pinned-shadow"
+        outside = fixture.root / "outside-shadow"
+        epoch_bytes = fixture.shadow_start_path.read_bytes()
+        real_load = live_pipeline.load_shadow_start
+        swapped = False
+
+        def swap_then_load(path, **kwargs):
+            nonlocal swapped
+            if not swapped:
+                swapped = True
+                shadow_root.rename(pinned_shadow)
+                outside.mkdir()
+                (outside / "shadow-start.json").write_bytes(epoch_bytes)
+                shadow_root.symlink_to(outside, target_is_directory=True)
+            return real_load(path, **kwargs)
+
+        with patch(
+            "analysis_tools.model_v2.live_pipeline.load_shadow_start",
+            swap_then_load,
+        ):
+            result = project_live_slate(**fixture.arguments())
+
+        self.assertTrue(result["shadow"]["enrolled"])
+        self.assertFalse((outside / "enrollment.jsonl").exists())
+        self.assertTrue((pinned_shadow / "enrollment.jsonl").is_file())
+        self.assertFalse(list(outside.glob("*.shadow.json")))
+
+    def test_symlinked_output_descendant_is_rejected_without_outside_write(self):
+        fixture = _SlateFixture()
+        self.addCleanup(fixture.cleanup)
+        outside = fixture.root / "outside-descendant"
+        outside.mkdir()
+        (fixture.output_root / "2026-07-21").symlink_to(
+            outside, target_is_directory=True
+        )
+
+        with self.assertRaises(OSError):
+            project_live_slate(**fixture.arguments())
+
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_pinned_root_descriptors_close_on_success_and_error(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                fixture = _SlateFixture(with_shadow_start=True)
+                self.addCleanup(fixture.cleanup)
+                fixture.write_v1_input()
+                roots = {
+                    fixture.output_root.resolve(): "output",
+                    fixture.report_root.resolve(): "report",
+                    fixture.shadow_start_path.parent.resolve(): "shadow",
+                }
+                opened = {}
+                real_open = os.open
+
+                if fail:
+                    outside = fixture.root / "fd-error-outside"
+                    outside.mkdir()
+                    (fixture.output_root / "2026-07-21").symlink_to(
+                        outside, target_is_directory=True
+                    )
+
+                def record_root_open(path, flags, *args, dir_fd=None, **kwargs):
+                    descriptor = real_open(
+                        path, flags, *args, dir_fd=dir_fd, **kwargs
+                    )
+                    if dir_fd is None and flags & os.O_DIRECTORY:
+                        candidate = Path(path)
+                        if candidate in roots:
+                            opened[roots[candidate]] = descriptor
+                    return descriptor
+
+                with patch(
+                    "analysis_tools.model_v2.live_pipeline.os.open",
+                    record_root_open,
+                ):
+                    if fail:
+                        with self.assertRaises(OSError):
+                            project_live_slate(**fixture.arguments())
+                    else:
+                        project_live_slate(**fixture.arguments())
+
+                self.assertEqual(set(opened), {"output", "report", "shadow"})
+                for descriptor in opened.values():
+                    with self.assertRaises(OSError):
+                        os.fstat(descriptor)
 
     def test_shadow_identity_failure_blocks_before_projection_publication(self):
         fixture = _SlateFixture(with_shadow_start=True)

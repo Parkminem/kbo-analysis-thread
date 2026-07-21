@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 from typing import Any
 
@@ -125,7 +126,12 @@ def _artifact_hash(artifact: Mapping[str, Any], label: str) -> str:
 
 
 def validate_shadow_start(value: str | Path | Mapping[str, Any]) -> dict[str, Any]:
-    payload = _load_json(value, "shadow start")
+    if not isinstance(value, Mapping):
+        return load_shadow_start(value)
+    return _validate_shadow_start_payload(_load_json(value, "shadow start"))
+
+
+def _validate_shadow_start_payload(payload: dict[str, Any]) -> dict[str, Any]:
     required = {
         "schema_version",
         "shadow_start",
@@ -156,21 +162,53 @@ def validate_shadow_start(value: str | Path | Mapping[str, Any]) -> dict[str, An
     return payload
 
 
-def load_shadow_start(path: str | Path) -> dict[str, Any]:
-    return validate_shadow_start(path)
+def load_shadow_start(
+    path: str | Path, *, root_fd: int | None = None
+) -> dict[str, Any]:
+    target = Path(path)
+    directory_fd = _ledger_directory(
+        target,
+        create=False,
+        root_fd=root_fd,
+        label="shadow root",
+    )
+    descriptor = None
+    try:
+        descriptor = _open_regular_file(
+            target,
+            directory_fd,
+            os.O_RDONLY,
+            "shadow start",
+        )
+        try:
+            payload = json.loads(_read_fd(descriptor))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ShadowValidationError(
+                f"cannot read shadow start: {path}"
+            ) from error
+        if not isinstance(payload, dict):
+            raise ShadowValidationError("shadow start must contain an object")
+        return _validate_shadow_start_payload(payload)
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        os.close(directory_fd)
 
 
-def write_shadow_start(path: str | Path, value: Mapping[str, Any]) -> Path:
+def write_shadow_start(
+    path: str | Path,
+    value: Mapping[str, Any],
+    *,
+    root_fd: int | None = None,
+) -> Path:
     payload = validate_shadow_start(value)
     target = Path(path)
-    encoded = _canonical_bytes(payload)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        if target.read_bytes() != encoded:
-            raise FileExistsError(f"shadow start already contains different content: {target}")
-        return target
-    target.write_bytes(encoded)
-    return target
+    return _write_immutable_file(
+        target,
+        _canonical_bytes(payload),
+        root_fd=root_fd,
+        label="shadow start",
+    )
 
 
 def _validate_time_window(
@@ -325,7 +363,12 @@ def _validate_finite_json(value: Any, label: str) -> None:
         raise ShadowValidationError(f"{label} numbers must be finite")
 
 
-def write_v1_capture(path: str | Path, artifact: Mapping[str, Any]) -> Path:
+def write_v1_capture(
+    path: str | Path,
+    artifact: Mapping[str, Any],
+    *,
+    root_fd: int | None = None,
+) -> Path:
     payload = dict(artifact)
     if payload.get("schema_version") == "v1-shadow-input.v1":
         raise ShadowValidationError("write_v1_capture expects a captured V1 artifact")
@@ -339,15 +382,13 @@ def write_v1_capture(path: str | Path, artifact: Mapping[str, Any]) -> Path:
     _hash(payload.get("v1_freeze_hash"), "V1 artifact.v1_freeze_hash")
     _hash(payload.get("threshold_snapshot_hash"), "V1 artifact.threshold_snapshot_hash")
     _validate_v1_source_claims(payload)
-    encoded = _canonical_bytes(payload)
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        if target.read_bytes() != encoded:
-            raise FileExistsError(f"V1 capture already contains different content: {target}")
-        return target
-    target.write_bytes(encoded)
-    return target
+    return _write_immutable_file(
+        target,
+        _canonical_bytes(payload),
+        root_fd=root_fd,
+        label="V1 capture",
+    )
 
 
 def validate_v2_epoch(
@@ -440,7 +481,200 @@ def _read_fd(file_descriptor: int) -> bytes:
         chunks.append(chunk)
 
 
-def _ledger_directory(target: Path, *, create: bool) -> int:
+def _safe_relative_name(target: Path, label: str) -> str:
+    if (
+        target.is_absolute()
+        or len(target.parts) != 1
+        or target.name in {"", ".", ".."}
+    ):
+        raise ShadowValidationError(
+            f"{label} must be one relative path component"
+        )
+    return target.name
+
+
+def _duplicate_directory_fd(root_fd: int, label: str) -> int:
+    if type(root_fd) is not int or root_fd < 0:
+        raise ShadowValidationError(f"{label} root descriptor is invalid")
+    descriptor = None
+    try:
+        descriptor = os.dup(root_fd)
+        if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise ShadowValidationError(
+                f"{label} root descriptor must reference a directory"
+            )
+        return descriptor
+    except ShadowValidationError:
+        if descriptor is not None:
+            os.close(descriptor)
+        raise
+    except OSError as error:
+        if descriptor is not None:
+            os.close(descriptor)
+        raise ShadowValidationError(
+            f"cannot pin {label} root descriptor"
+        ) from error
+
+
+def _artifact_directory(
+    target: Path,
+    *,
+    create: bool,
+    root_fd: int | None,
+    label: str,
+) -> int:
+    if root_fd is None:
+        try:
+            if create:
+                target.parent.mkdir(parents=True, exist_ok=True)
+            parent = target.parent.resolve(strict=True)
+            return os.open(
+                parent,
+                os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+            )
+        except (OSError, RuntimeError) as error:
+            raise ShadowValidationError(
+                f"cannot open {label} directory: {target.parent}"
+            ) from error
+
+    if (
+        target.is_absolute()
+        or not target.parts
+        or any(part in {"", ".", ".."} for part in target.parts)
+    ):
+        raise ShadowValidationError(
+            f"{label} path must stay beneath its pinned root"
+        )
+    directory_fd = _duplicate_directory_fd(root_fd, label)
+    try:
+        for component in target.parts[:-1]:
+            if create:
+                try:
+                    os.mkdir(component, mode=0o755, dir_fd=directory_fd)
+                except FileExistsError:
+                    pass
+            next_fd = os.open(
+                component,
+                os.O_RDONLY
+                | os.O_DIRECTORY
+                | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=directory_fd,
+            )
+            os.close(directory_fd)
+            directory_fd = next_fd
+        return directory_fd
+    except OSError as error:
+        os.close(directory_fd)
+        raise ShadowValidationError(
+            f"cannot open {label} descendant directory"
+        ) from error
+
+
+def _write_immutable_file(
+    target: Path,
+    encoded: bytes,
+    *,
+    root_fd: int | None,
+    label: str,
+) -> Path:
+    directory_fd = _artifact_directory(
+        target,
+        create=True,
+        root_fd=root_fd,
+        label=label,
+    )
+    temporary_fd = None
+    temporary_name = None
+    temporary_identity = None
+    try:
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        for _attempt in range(32):
+            temporary_name = f".{target.name}.{secrets.token_hex(16)}.tmp"
+            try:
+                temporary_fd = os.open(
+                    temporary_name,
+                    flags,
+                    0o600,
+                    dir_fd=directory_fd,
+                )
+                break
+            except FileExistsError:
+                continue
+        if temporary_fd is None:
+            raise FileExistsError(f"cannot allocate private {label} temp file")
+        temporary_stat = os.fstat(temporary_fd)
+        temporary_identity = (temporary_stat.st_dev, temporary_stat.st_ino)
+        view = memoryview(encoded)
+        while view:
+            written = os.write(temporary_fd, view)
+            if written <= 0:
+                raise OSError(f"short {label} write")
+            view = view[written:]
+        os.fchmod(temporary_fd, 0o644)
+        os.fsync(temporary_fd)
+        try:
+            os.link(
+                temporary_name,
+                target.name,
+                src_dir_fd=directory_fd,
+                dst_dir_fd=directory_fd,
+                follow_symlinks=False,
+            )
+        except FileExistsError:
+            existing_fd = _open_regular_file(
+                target, directory_fd, os.O_RDONLY, label
+            )
+            try:
+                existing = _read_fd(existing_fd)
+            finally:
+                os.close(existing_fd)
+            if existing != encoded:
+                raise FileExistsError(
+                    f"{label} already contains different content: {target}"
+                )
+            return target
+        published = os.stat(
+            target.name,
+            dir_fd=directory_fd,
+            follow_symlinks=False,
+        )
+        if (published.st_dev, published.st_ino) != temporary_identity:
+            raise OSError(f"published {label} does not match trusted temp inode")
+        os.fsync(directory_fd)
+        return target
+    finally:
+        if temporary_fd is not None:
+            os.close(temporary_fd)
+        if temporary_name is not None and temporary_identity is not None:
+            try:
+                retained = os.stat(
+                    temporary_name,
+                    dir_fd=directory_fd,
+                    follow_symlinks=False,
+                )
+                if (retained.st_dev, retained.st_ino) == temporary_identity:
+                    os.unlink(temporary_name, dir_fd=directory_fd)
+                    os.fsync(directory_fd)
+            except FileNotFoundError:
+                pass
+        os.close(directory_fd)
+
+
+def _ledger_directory(
+    target: Path,
+    *,
+    create: bool,
+    root_fd: int | None = None,
+    label: str = "enrollment ledger",
+) -> int:
+    if root_fd is not None:
+        _safe_relative_name(target, label)
+        return _duplicate_directory_fd(root_fd, label)
     try:
         if create:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -451,8 +685,30 @@ def _ledger_directory(target: Path, *, create: bool) -> int:
         )
     except (OSError, RuntimeError) as error:
         raise ShadowValidationError(
-            f"cannot open enrollment ledger directory: {target.parent}"
+            f"cannot open {label} directory: {target.parent}"
         ) from error
+    return descriptor
+
+
+def _open_regular_file(
+    target: Path,
+    directory_fd: int,
+    flags: int,
+    label: str,
+    mode: int = 0o644,
+) -> int:
+    try:
+        descriptor = os.open(
+            target.name,
+            flags | getattr(os, "O_NOFOLLOW", 0),
+            mode,
+            dir_fd=directory_fd,
+        )
+    except OSError as error:
+        raise ShadowValidationError(f"cannot open {label}: {target}") from error
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise ShadowValidationError(f"{label} must be a regular file")
     return descriptor
 
 
@@ -476,12 +732,16 @@ def _open_ledger(target: Path, directory_fd: int, *, create: bool) -> int | None
     return descriptor
 
 
-def _read_ledger(path: str | Path) -> list[dict[str, Any]]:
+def _read_ledger(
+    path: str | Path, *, root_fd: int | None = None
+) -> list[dict[str, Any]]:
     target = Path(path)
     try:
-        directory_fd = _ledger_directory(target, create=False)
+        directory_fd = _ledger_directory(
+            target, create=False, root_fd=root_fd
+        )
     except ShadowValidationError:
-        if not target.parent.exists():
+        if root_fd is None and not target.parent.exists():
             return []
         raise
     descriptor = None
@@ -498,8 +758,10 @@ def _read_ledger(path: str | Path) -> list[dict[str, Any]]:
         os.close(directory_fd)
 
 
-def load_enrollment_ledger(path: str | Path) -> tuple[dict[str, Any], ...]:
-    return tuple(_read_ledger(path))
+def load_enrollment_ledger(
+    path: str | Path, *, root_fd: int | None = None
+) -> tuple[dict[str, Any], ...]:
+    return tuple(_read_ledger(path, root_fd=root_fd))
 
 
 def enroll_shadow_game(
@@ -509,6 +771,7 @@ def enroll_shadow_game(
     ledger: str | Path,
     *,
     idempotent: bool = False,
+    root_fd: int | None = None,
 ) -> dict[str, Any]:
     """Validate and append one game to the prospective enrollment ledger."""
 
@@ -538,7 +801,7 @@ def enroll_shadow_game(
         "epoch_pins": {key: epoch[key] for key in _EPOCH_PINS},
     }
     target = Path(ledger)
-    directory_fd = _ledger_directory(target, create=True)
+    directory_fd = _ledger_directory(target, create=True, root_fd=root_fd)
     descriptor = None
     try:
         descriptor = _open_ledger(target, directory_fd, create=True)
