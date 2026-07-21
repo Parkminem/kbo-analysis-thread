@@ -27,24 +27,36 @@ class _TemporaryFixture(dict):
     """A dictionary fixture that also owns its temporary directory."""
 
     def __init__(self, temporary_directory: tempfile.TemporaryDirectory, **values):
-        super().__init__(temporary_directory=temporary_directory, **values)
+        super().__init__(**values)
         self._temporary_directory = temporary_directory
+
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError as error:
+            raise AttributeError(name) from error
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_args):
+        self.cleanup()
+
+    def cleanup(self):
         self._temporary_directory.cleanup()
 
 
 def fitted_artifact(
-    *, empirical_bayes_k: float = 40.0, starter_outs: float = 15.0
+    *,
+    empirical_bayes_k: float = 40.0,
+    starter_outs: float = 15.0,
+    parameter_hash: str = SHA_B,
 ) -> dict[str, Any]:
     return {
         "schema_version": "2.0",
         "model_version": "kbo-v2-fit-v1",
         "feature_schema_hash": SHA_A,
-        "parameter_hash": SHA_B,
+        "parameter_hash": parameter_hash,
         "parameters": {
             "selected_prior_strengths": {
                 "empirical_bayes_k": empirical_bayes_k,
@@ -56,6 +68,8 @@ def fitted_artifact(
                         "outs": starter_outs,
                         "batters_faced": 22.0,
                         "hits": 5.2,
+                        "walks": 1.8,
+                        "hit_by_pitch": 0.3,
                         "walks_hbp": 2.1,
                         "home_runs": 0.7,
                         "strikeouts": 5.4,
@@ -70,6 +84,7 @@ def fitted_artifact(
                         "traffic": 4.2,
                         "hits": 3.1,
                         "walks": 1.1,
+                        "hit_by_pitch": 0.2,
                         "extra_base_hits": 0.9,
                         "home_runs": 0.35,
                         "gdp": 0.3,
@@ -102,16 +117,20 @@ def write_artifact(path: str | Path, artifact: dict[str, Any] | None = None) -> 
     if target.suffix.lower() != ".json":
         target = target / "fitted.json"
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(
+    target.write_bytes(_json_bytes(artifact if artifact is not None else fitted_artifact()))
+    return target
+
+
+def _json_bytes(value: Any) -> bytes:
+    return (
         json.dumps(
-            artifact if artifact is not None else fitted_artifact(),
+            value,
             sort_keys=True,
             separators=(",", ":"),
             allow_nan=True,
         ).encode("utf-8")
         + b"\n"
     )
-    return target
 
 
 def repository_config():
@@ -163,7 +182,13 @@ def hitter_profiles(count: int = 9, team_id: str = "AWAY") -> dict[str, Any]:
     return {"team_id": team_id, "players": players}
 
 
-def visual_players(count: int = 9, team_id: str = "AWAY") -> dict[str, Any]:
+def visual_players(
+    count: int = 9,
+    team_id: str = "AWAY",
+    *,
+    high_response: bool = False,
+) -> dict[str, Any]:
+    response_adjustment = 0.15 if high_response else 0.0
     return {
         "team_id": team_id,
         "players": [
@@ -172,14 +197,14 @@ def visual_players(count: int = 9, team_id: str = "AWAY") -> dict[str, Any]:
                 "pitch_responses": [
                     {
                         "label": "fastball",
-                        "avg": 0.270 + slot * 0.002,
+                        "avg": 0.270 + slot * 0.002 + response_adjustment,
                         "opportunities": 80 + slot,
                     }
                 ],
                 "velocity_responses": [
                     {
                         "label": "140-149",
-                        "avg": 0.265 + slot * 0.002,
+                        "avg": 0.265 + slot * 0.002 + response_adjustment,
                         "opportunities": 70 + slot,
                     }
                 ],
@@ -290,8 +315,14 @@ def live_config() -> dict[str, Any]:
     }
 
 
-def bullpen_profile(team_id: str = "HOME") -> dict[str, Any]:
-    return {
+def bullpen_profile(
+    team_id: str = "HOME",
+    *,
+    core_consecutive: bool = False,
+    noncore_consecutive: bool = False,
+    core_last_game_runs: int = 0,
+) -> dict[str, Any]:
+    result = {
         "team_id": team_id,
         "as_of": "2026-07-20T23:00:00+09:00",
         "relievers": [
@@ -303,6 +334,7 @@ def bullpen_profile(team_id: str = "HOME") -> dict[str, Any]:
                 "prior_outs": 60 - index * 3,
                 "prior_runs": 7 + index,
                 "recent_pitches": [0, index * 3, index * 2],
+                "recent_runs": [0, 0, 0],
             }
             for index, (tier, availability) in enumerate(
                 (("core", 0.95), ("bridge", 0.88), ("middle", 0.82), ("low", 0.75)),
@@ -310,9 +342,28 @@ def bullpen_profile(team_id: str = "HOME") -> dict[str, Any]:
             )
         ],
     }
+    if core_consecutive:
+        result["relievers"][0]["recent_pitches"] = [24, 22, 0]
+    if noncore_consecutive:
+        result["relievers"][-1]["recent_pitches"] = [20, 18, 0]
+    result["relievers"][0]["recent_runs"][0] = core_last_game_runs
+    return result
 
 
-def game() -> dict[str, Any]:
+def game(
+    *,
+    duplicate_home_slot: bool = False,
+    unknown_hitter: bool = False,
+    source_captured_at: str = "2026-07-21T17:30:00+09:00",
+    total: float = 8.5,
+    odds: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    home_lineup = final_lineup("HOME")
+    if duplicate_home_slot:
+        home_lineup["players"][1]["slot"] = home_lineup["players"][0]["slot"]
+    if unknown_hitter:
+        home_lineup["players"][-1]["player_id"] = "UNKNOWN-HITTER"
+        home_lineup["players"][-1]["name"] = "Unknown Hitter"
     return {
         "game_id": "20260721-AWAY-HOME-01",
         "game_date": "2026-07-21",
@@ -321,6 +372,15 @@ def game() -> dict[str, Any]:
         "home_team_id": "HOME",
         "venue_id": "SEOUL-01",
         "status": "scheduled",
+        "source_captured_at": source_captured_at,
+        "away_lineup": final_lineup("AWAY"),
+        "home_lineup": home_lineup,
+        "away_hitter_profiles": hitter_profiles(team_id="AWAY"),
+        "home_hitter_profiles": hitter_profiles(team_id="HOME"),
+        "market": {
+            "total": total,
+            "odds": deepcopy(odds or {"away": 1.95, "home": 1.85}),
+        },
     }
 
 
@@ -352,18 +412,20 @@ def config() -> dict[str, Any]:
     )
 
 
-def v1_pick() -> dict[str, Any]:
+def v1_pick(side: str = "HOME") -> dict[str, Any]:
     return {
         "game_id": game()["game_id"],
         "model_version": "legacy-v1",
-        "side": "HOME",
+        "side": side,
         "total": "OVER",
-        "handicap_side": "HOME",
-        "handicap": -1.5,
+        "handicap_side": side,
+        "handicap": -1.5 if side == "HOME" else 1.5,
     }
 
 
-def v2_projection() -> dict[str, Any]:
+def v2_projection(
+    *, home: float = 0.61, away: float = 0.39, tie: float = 0.0
+) -> dict[str, Any]:
     return {
         "game_id": game()["game_id"],
         "model_version": "kbo-v2.0.0",
@@ -371,9 +433,9 @@ def v2_projection() -> dict[str, Any]:
         "final_lineup": True,
         "away_expected_runs": 3.8,
         "home_expected_runs": 4.6,
-        "away_win_probability": 0.39,
-        "home_win_probability": 0.61,
-        "tie_probability": 0.0,
+        "away_win_probability": away,
+        "home_win_probability": home,
+        "tie_probability": tie,
         "expected_total_runs": 8.4,
         "expected_run_margin": 0.8,
         "feature_schema_hash": SHA_A,
@@ -400,63 +462,151 @@ def opposite_side_and_handicap_projection() -> dict[str, Any]:
     return value
 
 
-def temporary_manifest() -> dict[str, Any]:
+def temporary_manifest(source_path: str | Path | None = None) -> dict[str, Any]:
     temporary_directory = tempfile.TemporaryDirectory()
-    root = Path(temporary_directory.name)
-    source_path = root / "source.json"
-    manifest_path = root / "manifest.json"
-    output_path = root / "output.json"
-    source_bytes = json.dumps(
-        bundle(), sort_keys=True, separators=(",", ":")
-    ).encode("utf-8") + b"\n"
-    source_path.write_bytes(source_bytes)
-    source_hash = "sha256:" + hashlib.sha256(source_bytes).hexdigest()
-    manifest = {
-        "schema_version": "2.0",
-        "game_id": game()["game_id"],
-        "sources": [
-            {
-                "kind": "live_bundle",
-                "path": str(source_path.resolve()),
-                "sha256": source_hash,
-            }
-        ],
-    }
-    manifest_path.write_text(
-        json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
-        encoding="utf-8",
+    root = Path(temporary_directory.name) / "repository"
+    root.mkdir()
+    artifact = fitted_artifact()
+    manifest_path, resolved_source = _write_live_manifest(
+        root,
+        source_path=source_path,
+        source_payload={"games": [game()]},
+        artifact=artifact,
     )
     return _TemporaryFixture(
         temporary_directory,
         root=root.resolve(),
-        manifest=manifest,
-        manifest_path=manifest_path.resolve(),
-        source_path=source_path.resolve(),
-        source_bytes=source_bytes,
-        source_hash=source_hash,
-        output_path=output_path.resolve(),
+        manifest=manifest_path.resolve(),
+        source=resolved_source.resolve(),
     )
 
 
-def slate_args() -> dict[str, Any]:
-    fixture = temporary_manifest()
-    fixture["args"] = [
-        "project-live",
-        "--manifest",
-        str(fixture["manifest_path"]),
-        "--output",
-        str(fixture["output_path"]),
-    ]
-    return fixture
+def _write_live_manifest(
+    root: Path,
+    *,
+    source_path: str | Path | None,
+    source_payload: dict[str, Any],
+    artifact: dict[str, Any],
+) -> tuple[Path, Path]:
+    source_reference = Path(source_path or "sources/live-source.json")
+    resolved_source = root / source_reference
+    resolved_source.parent.mkdir(parents=True, exist_ok=True)
+    source_bytes = _json_bytes(source_payload)
+    resolved_source.write_bytes(source_bytes)
+    artifact_bytes = _json_bytes(artifact)
+    source_id = "final-snapshot"
+    first_game = source_payload["games"][0]
+    manifest = {
+        "schema_version": "live-source-manifest.v1",
+        "phase": "FINAL",
+        "final_snapshot_source_id": source_id,
+        "fitted_contract": {
+            "feature_schema_hash": artifact["feature_schema_hash"],
+            "parameter_hash": artifact["parameter_hash"],
+            "fitted_artifact_hash": _sha256_bytes(artifact_bytes),
+        },
+        "sources": [
+            {
+                "source_id": source_id,
+                "kind": "final_snapshot",
+                "path": source_reference.as_posix(),
+                "sha256": _sha256_bytes(source_bytes),
+                "captured_at": first_game["source_captured_at"],
+                "game_id": first_game["game_id"],
+            }
+        ],
+    }
+    manifest_path = root / "live-source-manifest.json"
+    manifest_path.write_bytes(_json_bytes(manifest))
+    return manifest_path, resolved_source
 
 
-def game_hashes() -> dict[str, str]:
-    return {
+def _sha256_bytes(value: bytes) -> str:
+    return "sha256:" + hashlib.sha256(value).hexdigest()
+
+
+def slate_args(
+    *,
+    one_invalid_game: bool = False,
+    output_suffix: str = "",
+    fitted_parameter_hash: str = SHA_B,
+    total: float = 8.5,
+    odds: dict[str, float] | None = None,
+    mode: str = "write",
+    with_shadow_start: bool = False,
+    with_thresholds: bool = False,
+) -> dict[str, Any]:
+    temporary_directory = tempfile.TemporaryDirectory()
+    repository_root = Path(temporary_directory.name) / "repository"
+    repository_root.mkdir()
+
+    artifact = fitted_artifact(parameter_hash=fitted_parameter_hash)
+    fitted_path = write_artifact(repository_root / "fitted.json", artifact)
+    source_payload: dict[str, Any] = {
+        "games": [game(total=total, odds=odds)],
+    }
+    if one_invalid_game:
+        invalid_game = game(unknown_hitter=True, total=total, odds=odds)
+        invalid_game["game_id"] = "20260721-AWAY-HOME-02"
+        invalid_game["invalid"] = True
+        source_payload["games"].append(invalid_game)
+    if with_thresholds:
+        source_payload["thresholds"] = {
+            "total": total,
+            "home": 0.55,
+            "away": 0.45,
+        }
+    manifest_path, _source = _write_live_manifest(
+        repository_root,
+        source_path=None,
+        source_payload=source_payload,
+        artifact=artifact,
+    )
+
+    config_path = repository_root / "model_v2.yaml"
+    config_path.write_bytes((ROOT / "config" / "model_v2.yaml").read_bytes())
+    suffix = f"-{output_suffix}" if output_suffix else ""
+    output_root = repository_root / f"outputs{suffix}"
+    report_root = repository_root / f"reports{suffix}"
+    output_root.mkdir()
+    report_root.mkdir()
+    values: dict[str, Any] = {
+        "manifest_path": manifest_path.resolve(),
+        "fitted_path": fitted_path.resolve(),
+        "config_path": config_path.resolve(),
+        "repository_root": repository_root.resolve(),
+        "mode": mode,
+        "output_root": output_root.resolve(),
+        "report_root": report_root.resolve(),
+    }
+    if with_shadow_start:
+        v1_root = repository_root / "v1"
+        v1_root.mkdir()
+        shadow_start_path = repository_root / "shadow-start.json"
+        shadow_start_path.write_bytes(
+            _json_bytes(
+                {
+                    "shadow_start": "2026-07-21T00:00:00+09:00",
+                    "parameter_hash": fitted_parameter_hash,
+                }
+            )
+        )
+        values["v1_root"] = v1_root.resolve()
+        values["shadow_start_path"] = shadow_start_path.resolve()
+    return _TemporaryFixture(temporary_directory, **values)
+
+
+def game_hashes(result: dict[str, Any] | None = None) -> dict[str, str]:
+    defaults = {
         "feature_schema_hash": SHA_A,
         "parameter_hash": SHA_B,
         "fitted_artifact_hash": SHA_C,
         "input_hash": SHA_D,
     }
+    if result is None:
+        return defaults
+    source = result.get("provenance", result)
+    return {name: str(source.get(name, value)) for name, value in defaults.items()}
 
 
 def baseball_projection() -> dict[str, Any]:
@@ -476,21 +626,53 @@ def market_evaluation() -> dict[str, Any]:
     }
 
 
-def run_cli(*arguments: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+def run_cli(*arguments: str) -> tuple[int, dict[str, Any]]:
+    completed = subprocess.run(
         [sys.executable, "-m", "analysis_tools.model_v2.cli", *arguments],
         cwd=ROOT,
         text=True,
         capture_output=True,
         check=False,
     )
+    summary: dict[str, Any] = {}
+    for line in reversed(completed.stdout.splitlines()):
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            summary = parsed
+            break
+    return completed.returncode, summary
 
 
-def run_replay_fixture(*arguments: str) -> dict[str, Any]:
-    fixture = slate_args()
-    result = run_cli(*(arguments or tuple(fixture["args"])))
-    fixture["result"] = result
-    return fixture
+def run_replay_fixture() -> tuple[int, dict[str, Any]]:
+    values = slate_args(mode="replay", with_shadow_start=True)
+    try:
+        arguments = [
+            "project-live-slate",
+            "--manifest",
+            str(values["manifest_path"]),
+            "--fitted",
+            str(values["fitted_path"]),
+            "--config",
+            str(values["config_path"]),
+            "--repository-root",
+            str(values["repository_root"]),
+            "--mode",
+            values["mode"],
+            "--output-root",
+            str(values["output_root"]),
+            "--report-root",
+            str(values["report_root"]),
+            "--v1-root",
+            str(values["v1_root"]),
+            "--shadow-start",
+            str(values["shadow_start_path"]),
+        ]
+        return run_cli(*arguments)
+    finally:
+        values.cleanup()
 
 
 __all__ = [

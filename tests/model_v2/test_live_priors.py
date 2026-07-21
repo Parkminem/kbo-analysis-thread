@@ -7,6 +7,42 @@ from analysis_tools.model_v2.live_priors import LivePriorError, load_live_priors
 from tests.model_v2.live_test_support import fitted_artifact, repository_config, write_artifact
 
 
+EXPECTED_LABEL_MEAN_TARGETS = {
+    "starter-appearance": {
+        "outs",
+        "batters_faced",
+        "hits",
+        "walks",
+        "hit_by_pitch",
+        "walks_hbp",
+        "home_runs",
+        "strikeouts",
+        "runs",
+        "exit_before_4",
+        "exit_before_5",
+        "exit_before_6",
+    },
+    "team-game-segment": {
+        "traffic",
+        "hits",
+        "walks",
+        "hit_by_pitch",
+        "extra_base_hits",
+        "home_runs",
+        "gdp",
+        "lob",
+        "runs",
+    },
+    "reliever-appearance": {
+        "entry_inning",
+        "pitches",
+        "inherited_runners",
+        "runs",
+    },
+    "bullpen-segment": {"outs", "innings", "runs"},
+}
+
+
 class FittedLivePriorsTest(unittest.TestCase):
     def test_loads_fitted_strength_label_means_and_provenance(self):
         artifact = fitted_artifact(empirical_bayes_k=40.0, starter_outs=15.0)
@@ -37,6 +73,50 @@ class FittedLivePriorsTest(unittest.TestCase):
             path = write_artifact(Path(directory) / "fitted.json", artifact)
             with self.assertRaises(LivePriorError):
                 load_live_priors(path, repository_config())
+
+    def test_requires_the_exact_fitted_label_mean_targets_for_every_estimator(self):
+        with tempfile.TemporaryDirectory() as directory:
+            valid_path = write_artifact(
+                Path(directory) / "valid.json", fitted_artifact()
+            )
+            loaded = load_live_priors(valid_path, repository_config())
+            self.assertEqual(
+                {
+                    family: set(means)
+                    for family, means in loaded.label_means.items()
+                },
+                EXPECTED_LABEL_MEAN_TARGETS,
+            )
+
+            invalid_artifacts = []
+            for family, expected in EXPECTED_LABEL_MEAN_TARGETS.items():
+                unexpected_only = fitted_artifact()
+                unexpected_only["parameters"]["estimators"][family][
+                    "label_means"
+                ] = {"unexpected": 1.0}
+                invalid_artifacts.append(
+                    (f"{family} unexpected only", unexpected_only)
+                )
+
+                missing = fitted_artifact()
+                missing["parameters"]["estimators"][family]["label_means"].pop(
+                    sorted(expected)[0]
+                )
+                invalid_artifacts.append((f"{family} missing", missing))
+
+                extra = fitted_artifact()
+                extra["parameters"]["estimators"][family]["label_means"][
+                    "unexpected"
+                ] = 1.0
+                invalid_artifacts.append((f"{family} extra", extra))
+
+            for index, (name, artifact) in enumerate(invalid_artifacts):
+                with self.subTest(name=name):
+                    path = write_artifact(
+                        Path(directory) / f"labels-{index}.json", artifact
+                    )
+                    with self.assertRaises(LivePriorError):
+                        load_live_priors(path, repository_config())
 
     def test_rejects_missing_or_malformed_fitted_contracts(self):
         invalid_artifacts = []

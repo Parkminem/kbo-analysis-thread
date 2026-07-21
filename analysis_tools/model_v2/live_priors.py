@@ -12,6 +12,7 @@ import re
 from typing import Any
 
 from analysis_tools.model_v2.config import ModelConfig
+from analysis_tools.model_v2.fit import LABEL_ALLOWLISTS
 
 
 _ESTIMATOR_FAMILIES = (
@@ -20,6 +21,16 @@ _ESTIMATOR_FAMILIES = (
     "reliever-appearance",
     "bullpen-segment",
 )
+_NON_NUMERIC_LABELS = {
+    "starter-appearance": frozenset(),
+    "team-game-segment": frozenset({"re_observations"}),
+    "reliever-appearance": frozenset({"role", "tier_evidence"}),
+    "bullpen-segment": frozenset({"role_mixture", "leverage_band"}),
+}
+_LABEL_MEAN_TARGETS = {
+    family: frozenset(LABEL_ALLOWLISTS[family]) - _NON_NUMERIC_LABELS[family]
+    for family in _ESTIMATOR_FAMILIES
+}
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
@@ -101,8 +112,15 @@ def load_live_priors(path: str | Path, config: ModelConfig) -> FittedLivePriors:
     for family in _ESTIMATOR_FAMILIES:
         estimator = _required_mapping(estimators, family)
         raw_means = _required_mapping(estimator, "label_means")
-        if not raw_means:
-            raise LivePriorError(f"{family}.label_means must not be empty")
+        actual_targets = set(raw_means)
+        expected_targets = _LABEL_MEAN_TARGETS[family]
+        if actual_targets != expected_targets:
+            missing = sorted(expected_targets - actual_targets)
+            unexpected = sorted(actual_targets - expected_targets)
+            raise LivePriorError(
+                f"{family}.label_means target mismatch: "
+                f"missing={missing}, unexpected={unexpected}"
+            )
         means: dict[str, float] = {}
         for target, value in raw_means.items():
             if not isinstance(target, str) or not target:
