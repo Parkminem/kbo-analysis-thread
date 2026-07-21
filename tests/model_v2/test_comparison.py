@@ -1,10 +1,17 @@
 import copy
 from collections.abc import Mapping
 import json
+from pathlib import Path
 import unittest
 
 from analysis_tools.model_v2.comparison import ComparisonError, compare_v1_v2
+from analysis_tools.model_v2.market import run_projection
 from tests.model_v2.live_test_support import v1_pick, v2_projection
+
+
+ROOT = Path(__file__).parents[1]
+SIMULATION_FIXTURE = ROOT / "fixtures" / "model_v2" / "simulation_input.json"
+FITTED_FIXTURE = ROOT / "fixtures" / "model_v2" / "fitted_model.json"
 
 
 class HostileMapping(Mapping):
@@ -511,7 +518,11 @@ class ComparisonTest(unittest.TestCase):
 
     def test_unavailable_product_reasons_require_nonempty_exact_strings(self):
         invalid_reasons = (None, True, 1, 1.5, [], {}, "", "   ")
-        for product_name in ("full_game_total", "first_five_total"):
+        for product_name in (
+            "full_game_total",
+            "first_five_total",
+            "first_five_handicap",
+        ):
             for reason in invalid_reasons:
                 with self.subTest(product=product_name, reason=reason):
                     projection = full_projection()
@@ -555,7 +566,7 @@ class ComparisonTest(unittest.TestCase):
                     **metadata,
                     "products": {},
                     "unavailable_products": {
-                        "full_game_total": "full_game_total_threshold_missing"
+                        "first_five_handicap": "first_five_handicap_threshold_missing"
                     },
                 }
                 with self.assertRaisesRegex(
@@ -573,7 +584,6 @@ class ComparisonTest(unittest.TestCase):
             "",
             "   ",
             "future_product",
-            "first_five_handicap",
             ProductKeySubclass("full_game_total"),
             HostileProductKey(),
         )
@@ -591,6 +601,42 @@ class ComparisonTest(unittest.TestCase):
                     r"supported product ID$",
                 ):
                     compare_v1_v2(None, projection)
+
+    def test_known_undisplayed_market_product_is_validated_then_ignored(self):
+        projection = full_projection()
+        projection["market_evaluation"] = {
+            "status": "partial",
+            "products": {},
+            "unavailable_products": {
+                "first_five_handicap": "  first_five_handicap_threshold_missing  "
+            },
+        }
+
+        compared = compare_v1_v2(None, projection)
+
+        self.assertNotIn("first_five_handicap", compared["products"])
+        self.assertNotIn(
+            "first_five_handicap",
+            [row["product"] for row in compared["v2_diagnostic_priority"]],
+        )
+
+    def test_real_no_threshold_projection_accepts_known_undisplayed_product(self):
+        pregame = json.loads(SIMULATION_FIXTURE.read_text(encoding="utf-8"))
+        fitted = json.loads(FITTED_FIXTURE.read_text(encoding="utf-8"))
+        projection = run_projection(pregame, fitted).to_dict()
+        self.assertEqual(projection["market_evaluation"]["status"], "unavailable")
+        self.assertIn(
+            "first_five_handicap",
+            projection["market_evaluation"]["unavailable_products"],
+        )
+
+        compared = compare_v1_v2(None, projection)
+
+        self.assertNotIn("first_five_handicap", compared["products"])
+        self.assertTrue(
+            all(not product["available"] for product in compared["products"].values())
+        )
+        self.assertEqual(compared["v2_diagnostic_priority"], [])
 
     def test_partial_and_unavailable_statuses_accept_supported_unavailability(self):
         for status in ("partial", "unavailable"):

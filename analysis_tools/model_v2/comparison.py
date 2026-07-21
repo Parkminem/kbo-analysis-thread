@@ -18,6 +18,7 @@ _PRODUCT_ORDER = (
     "first_five_side",
     "first_five_total",
 )
+_KNOWN_MARKET_PRODUCT_IDS = frozenset((*_PRODUCT_ORDER, "first_five_handicap"))
 _PRODUCT_KIND = {
     "full_game_side": "side",
     "full_game_total": "total",
@@ -489,7 +490,7 @@ def _market_unavailable_products(market: Mapping) -> dict[Any, str]:
 
     normalized = {}
     for name, reason in unavailable.items():
-        if type(name) is not str or name not in _PRODUCT_ORDER:
+        if type(name) is not str or name not in _KNOWN_MARKET_PRODUCT_IDS:
             raise ComparisonError(
                 "market_evaluation.unavailable_products key must be an exact "
                 "supported product ID"
