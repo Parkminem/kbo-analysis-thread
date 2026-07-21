@@ -229,6 +229,7 @@ def _normalize_reliever(reliever: Mapping[str, Any]) -> dict[str, Any]:
         recent = ()
     if not isinstance(recent, Sequence) or isinstance(recent, (str, bytes)):
         raise ValueError("recent_appearances must be a list")
+    explicit_availability = reliever.get("availability_probability")
     return {
         "player_id": str(reliever.get("player_id", reliever.get("pitcher_id", "unknown"))),
         "role": _ROLE_ALIASES.get(_text(reliever.get("role")), _text(reliever.get("role"))),
@@ -239,6 +240,11 @@ def _normalize_reliever(reliever: Mapping[str, Any]) -> dict[str, Any]:
         "average_entry_inning": _number(reliever.get("average_entry_inning"), 6.0),
         "inherited_runners": max(0, _integer(reliever.get("inherited_runners"))),
         "component_quality": _rate(reliever.get("component_quality"), 0.60),
+        "availability_probability": (
+            None
+            if explicit_availability is None
+            else _rate(explicit_availability, 0.0)
+        ),
         "recent_appearances": tuple(_normalize_appearance(item) for item in recent),
         "recent_missing": recent_missing,
     }
@@ -309,7 +315,8 @@ def _assess_reliever(reliever: Mapping[str, Any], effective_date: str | None) ->
 
 
 def _availability(reliever: Mapping[str, Any], tier: str) -> tuple[float, float]:
-    value = _TIER_BASE_AVAILABILITY[tier]
+    explicit = reliever.get("availability_probability")
+    value = _TIER_BASE_AVAILABILITY[tier] if explicit is None else float(explicit)
     recent = tuple(reliever.get("recent_appearances", ()))
     days = {max(1, _integer(item.get("days_ago"), 1)) for item in recent}
     consecutive = 0
@@ -341,7 +348,8 @@ def _availability(reliever: Mapping[str, Any], tier: str) -> tuple[float, float]
         uncertainty = 0.08 + 0.04 * min(3, consecutive) + 0.03 * (1.0 if day_one else 0.0)
     appearances = max(0, _integer(reliever.get("appearances")))
     uncertainty += 0.30 / math.sqrt(max(1, appearances))
-    return max(0.05, min(0.98, value)), min(0.60, uncertainty)
+    lower, upper = (0.05, 0.98) if explicit is None else (0.0, 1.0)
+    return max(lower, min(upper, value)), min(0.60, uncertainty)
 
 
 def _tier_availability(

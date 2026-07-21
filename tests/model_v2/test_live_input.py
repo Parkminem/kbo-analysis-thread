@@ -60,6 +60,21 @@ def _compiled_game_bundle(
     evidence_captured_at="2026-07-21T17:15:00+09:00",
     crosswire_home_hitters=False,
     evidence_reference_game_id=None,
+    evidence_kind="baseball_evidence",
+    batting_cycle_as_of=None,
+    bullpen_as_of=None,
+    hitter_generated_at=None,
+    evidence_generated_at=None,
+    context_generated_at=None,
+    market_generated_at=None,
+    context=None,
+    context_game_id=None,
+    market_thresholds=None,
+    market_has_teams=False,
+    extra_evidence=False,
+    extra_market=False,
+    unknown_source=False,
+    evidence_mutator=None,
 ):
     snapshot = copy.deepcopy(requested_game or game())
     evidence = baseball_evidence()
@@ -69,11 +84,10 @@ def _compiled_game_bundle(
     snapshot.setdefault(
         "home_starter", copy.deepcopy(evidence["home"]["starter"]["identity"])
     )
-    snapshot["referenced_source_ids"] = ["evidence"]
+    snapshot["referenced_source_ids"] = ["evidence", "market"]
     final_payload = {
         "schema_version": "kbo-pregame-snapshot.v1",
         "games": [snapshot],
-        "thresholds": copy.deepcopy(snapshot["market"]),
     }
     evidence_payload = {
         "schema_version": "baseball-evidence.v1",
@@ -82,10 +96,36 @@ def _compiled_game_bundle(
         "home_team_id": snapshot["home_team_id"],
         "away": copy.deepcopy(evidence["away"]),
         "home": copy.deepcopy(evidence["home"]),
-        "context": None,
     }
     if crosswire_home_hitters:
         evidence_payload["home"]["hitters"]["team_id"] = "AWAY"
+    if batting_cycle_as_of is not None:
+        evidence_payload["away"]["batting_cycle"]["as_of"] = batting_cycle_as_of
+    if bullpen_as_of is not None:
+        evidence_payload["home"]["bullpen"]["as_of"] = bullpen_as_of
+    if hitter_generated_at is not None:
+        evidence_payload["away"]["hitters"]["generated_at"] = hitter_generated_at
+    if evidence_generated_at is not None:
+        evidence_payload["generated_at"] = evidence_generated_at
+    if evidence_mutator is not None:
+        evidence_mutator(evidence_payload)
+
+    market_payload = {
+        "schema_version": "market-thresholds.v1",
+        "game_id": snapshot["game_id"],
+        "thresholds": copy.deepcopy(
+            snapshot["market"] if market_thresholds is None else market_thresholds
+        ),
+    }
+    if market_has_teams:
+        market_payload.update(
+            {
+                "away": {"team_id": snapshot["away_team_id"]},
+                "home": {"team_id": snapshot["home_team_id"]},
+            }
+        )
+    if market_generated_at is not None:
+        market_payload["generated_at"] = market_generated_at
     priors = fitted_priors()
     references = {
         "final": LiveSourceReference.model_validate(
@@ -101,14 +141,89 @@ def _compiled_game_bundle(
         "evidence": LiveSourceReference.model_validate(
             {
                 "source_id": "evidence",
-                "kind": "baseball_evidence",
+                "kind": evidence_kind,
                 "path": "evidence.json",
                 "sha256": SHA_D,
                 "captured_at": datetime.fromisoformat(evidence_captured_at),
                 "game_id": evidence_reference_game_id or snapshot["game_id"],
             }
         ),
+        "market": LiveSourceReference.model_validate(
+            {
+                "source_id": "market",
+                "kind": "market_thresholds",
+                "path": "market.json",
+                "sha256": SHA_A,
+                "captured_at": datetime.fromisoformat(evidence_captured_at),
+                "game_id": snapshot["game_id"],
+            }
+        ),
     }
+    payloads = {
+        "final": final_payload,
+        "evidence": evidence_payload,
+        "market": market_payload,
+    }
+    if context is not None or context_game_id is not None:
+        snapshot["referenced_source_ids"].append("context")
+        references["context"] = LiveSourceReference.model_validate(
+            {
+                "source_id": "context",
+                "kind": "game_context",
+                "path": "context.json",
+                "sha256": SHA_C,
+                "captured_at": datetime.fromisoformat(evidence_captured_at),
+                "game_id": snapshot["game_id"],
+            }
+        )
+        payloads["context"] = {
+            "schema_version": "game-context.v1",
+            "game_id": context_game_id or snapshot["game_id"],
+            "away_team_id": snapshot["away_team_id"],
+            "home_team_id": snapshot["home_team_id"],
+            "context": copy.deepcopy(context or {"venue_id": "SEOUL-01"}),
+        }
+        if context_generated_at is not None:
+            payloads["context"]["generated_at"] = context_generated_at
+    if extra_evidence:
+        snapshot["referenced_source_ids"].append("evidence-copy")
+        references["evidence-copy"] = LiveSourceReference.model_validate(
+            {
+                "source_id": "evidence-copy",
+                "kind": "baseball_evidence",
+                "path": "evidence-copy.json",
+                "sha256": SHA_D,
+                "captured_at": datetime.fromisoformat(evidence_captured_at),
+                "game_id": snapshot["game_id"],
+            }
+        )
+        payloads["evidence-copy"] = copy.deepcopy(evidence_payload)
+    if extra_market:
+        snapshot["referenced_source_ids"].append("market-copy")
+        references["market-copy"] = LiveSourceReference.model_validate(
+            {
+                "source_id": "market-copy",
+                "kind": "market_thresholds",
+                "path": "market-copy.json",
+                "sha256": SHA_A,
+                "captured_at": datetime.fromisoformat(evidence_captured_at),
+                "game_id": snapshot["game_id"],
+            }
+        )
+        payloads["market-copy"] = copy.deepcopy(market_payload)
+    if unknown_source:
+        snapshot["referenced_source_ids"].append("unknown")
+        references["unknown"] = LiveSourceReference.model_validate(
+            {
+                "source_id": "unknown",
+                "kind": "unknown_lane",
+                "path": "unknown.json",
+                "sha256": SHA_C,
+                "captured_at": datetime.fromisoformat(evidence_captured_at),
+                "game_id": snapshot["game_id"],
+            }
+        )
+        payloads["unknown"] = {"game_id": snapshot["game_id"]}
     manifest = LiveSourceManifest.model_validate(
         {
             "schema_version": "live-source-manifest.v1",
@@ -128,7 +243,7 @@ def _compiled_game_bundle(
         manifest=manifest,
         repository_root=Path(".").resolve(),
         references=references,
-        payloads={"final": final_payload, "evidence": evidence_payload},
+        payloads=payloads,
     )
 
 
@@ -980,6 +1095,66 @@ class LiveBullpenInputTest(unittest.TestCase):
                 live_config(),
             )
 
+    def test_authoritative_tier_missing_sample_and_availability_stay_distinct(self):
+        def profile(availability):
+            return {
+                "team_id": "HOME",
+                "as_of": "2026-07-21T17:00:00+09:00",
+                "relievers": [
+                    {
+                        "player_id": "HOME-RP-A",
+                        "role_tier": "A",
+                        "availability": availability,
+                        "component_quality": 0.83,
+                        "recent_appearances": [],
+                    }
+                ],
+            }
+
+        unavailable = compile_bullpen(
+            profile(0.0), _starter_projection(), fitted_priors(), live_config()
+        )
+        available = compile_bullpen(
+            profile(1.0), _starter_projection(), fitted_priors(), live_config()
+        )
+        unavailable_arm = unavailable.detail["relievers"]["HOME-RP-A"]
+        available_arm = available.detail["relievers"]["HOME-RP-A"]
+
+        self.assertEqual(unavailable_arm["tier"], "A")
+        self.assertIn("insufficient_sample", unavailable_arm["evidence"])
+        self.assertEqual(unavailable_arm["availability_probability"], 0.0)
+        self.assertEqual(available_arm["availability_probability"], 1.0)
+        self.assertEqual(unavailable_arm["component_quality"], 0.83)
+        self.assertGreater(unavailable_arm["uncertainty"], 0.0)
+
+    def test_explicit_role_precedes_tier_and_invalid_tier_is_rejected(self):
+        explicit_role = {
+            "team_id": "HOME",
+            "relievers": [
+                {
+                    "player_id": "HOME-RP-C",
+                    "role": "middle",
+                    "role_tier": "A",
+                    "appearances": 20,
+                    "availability": 1.0,
+                    "component_quality": 0.70,
+                    "recent_appearances": [],
+                }
+            ],
+        }
+        result = compile_bullpen(
+            explicit_role, _starter_projection(), fitted_priors(), live_config()
+        )
+        self.assertEqual(result.detail["relievers"]["HOME-RP-C"]["tier"], "C")
+
+        invalid = copy.deepcopy(explicit_role)
+        invalid["relievers"][0].pop("role")
+        invalid["relievers"][0]["role_tier"] = "E"
+        with self.assertRaisesRegex(LiveInputError, "role_tier"):
+            compile_bullpen(
+                invalid, _starter_projection(), fitted_priors(), live_config()
+            )
+
 
 class LiveContextInputTest(unittest.TestCase):
     def test_missing_context_is_neutral_with_visible_uncertainty(self):
@@ -1142,6 +1317,152 @@ class CompiledLiveGameTest(unittest.TestCase):
                         "prospective",
                     )
 
+    def test_prospective_rejects_late_or_non_kst_component_freshness(self):
+        cases = (
+            {"batting_cycle_as_of": "2026-07-21T20:00:00+09:00"},
+            {"bullpen_as_of": "2026-07-21T20:00:00+09:00"},
+            {"hitter_generated_at": "2026-07-21T20:00:00+09:00"},
+            {"evidence_generated_at": "2026-07-21T20:00:00+09:00"},
+            {"market_generated_at": "2026-07-21T20:00:00+09:00"},
+            {
+                "context": {"venue_id": "SEOUL-01"},
+                "context_generated_at": "2026-07-21T20:00:00+09:00",
+            },
+            {"batting_cycle_as_of": "2026-07-21T17:00:00"},
+        )
+        for timestamps in cases:
+            with self.subTest(timestamps=timestamps):
+                with self.assertRaisesRegex(
+                    LiveInputError, "component.*(before first pitch|KST)"
+                ):
+                    compile_live_game(
+                        game(),
+                        _compiled_game_bundle(**timestamps),
+                        fitted_priors(),
+                        repository_config(),
+                        "prospective",
+                    )
+
+    def test_component_freshness_is_retained_without_scanning_historical_dates(self):
+        def add_historical_date(evidence):
+            evidence["away"]["hitters"]["players"][0]["date_of_birth"] = (
+                "2099-01-01T00:00:00+09:00"
+            )
+
+        result = compile_live_game(
+            game(),
+            _compiled_game_bundle(evidence_mutator=add_historical_date),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+
+        key = "component:away.batting_cycle.as_of"
+        self.assertEqual(
+            result.source_timestamps[key], "2026-07-20T18:00:00+09:00"
+        )
+        self.assertEqual(
+            result.quality["component_timestamps"][key],
+            "2026-07-20T18:00:00+09:00",
+        )
+        self.assertNotIn("date_of_birth", repr(result.source_timestamps))
+
+    def test_prospective_requires_confirmed_final_lineups(self):
+        projected = game()
+        projected["away_lineup"]["status"] = "projected"
+        not_final = game()
+        not_final["home_lineup"]["final_lineup"] = False
+
+        for requested in (projected, not_final):
+            with self.subTest(lineup=requested):
+                with self.assertRaisesRegex(LiveInputError, "final lineup"):
+                    compile_live_game(
+                        requested,
+                        _compiled_game_bundle(requested),
+                        fitted_priors(),
+                        repository_config(),
+                        "prospective",
+                    )
+
+    def test_source_lanes_are_selected_by_reference_kind(self):
+        shaped_market = compile_live_game(
+            game(),
+            _compiled_game_bundle(market_has_teams=True),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+        self.assertEqual(shaped_market.baseball_input["away_team"], "AWAY")
+
+        with self.assertRaisesRegex(LiveInputError, "baseball_evidence"):
+            compile_live_game(
+                game(),
+                _compiled_game_bundle(evidence_kind="market_thresholds"),
+                fitted_priors(),
+                repository_config(),
+                "prospective",
+            )
+        with self.assertRaisesRegex(LiveInputError, "unknown source kind"):
+            compile_live_game(
+                game(),
+                _compiled_game_bundle(unknown_source=True),
+                fitted_priors(),
+                repository_config(),
+                "prospective",
+            )
+        for duplicate in ({"extra_evidence": True}, {"extra_market": True}):
+            with self.subTest(duplicate=duplicate):
+                with self.assertRaisesRegex(LiveInputError, "duplicate source kind"):
+                    compile_live_game(
+                        game(),
+                        _compiled_game_bundle(**duplicate),
+                        fitted_priors(),
+                        repository_config(),
+                        "prospective",
+                    )
+
+    def test_hostile_source_payload_materialization_uses_domain_error(self):
+        source_bundle = _compiled_game_bundle()
+        hostile_payloads = dict(source_bundle.payloads)
+        hostile_payloads["evidence"] = _BrokenMapping()
+        object.__setattr__(source_bundle, "payloads", hostile_payloads)
+
+        with self.assertRaisesRegex(LiveInputError, "invalid live game input"):
+            compile_live_game(
+                game(),
+                source_bundle,
+                fitted_priors(),
+                repository_config(),
+                "prospective",
+            )
+
+    def test_context_payload_game_identity_must_match_before_consumption(self):
+        with self.assertRaisesRegex(LiveInputError, "context.*game identity"):
+            compile_live_game(
+                game(),
+                _compiled_game_bundle(
+                    context={"venue_id": "SEOUL-01"},
+                    context_game_id="OTHER-GAME",
+                ),
+                fitted_priors(),
+                repository_config(),
+                "prospective",
+            )
+
+    def test_only_market_source_populates_thresholds(self):
+        result = compile_live_game(
+            game(total=8.5),
+            _compiled_game_bundle(
+                game(total=8.5),
+                market_thresholds={"total": 9.5, "odds": {"home": 1.7}},
+            ),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+
+        self.assertEqual(result.thresholds["total"], 9.5)
+
     def test_market_metadata_is_separate_and_cannot_change_baseball_input(self):
         baseline_game = game(total=8.5, odds={"away": 1.95, "home": 1.85})
         changed_game = game(total=11.5, odds={"away": 9.99, "home": 1.01})
@@ -1174,6 +1495,83 @@ class CompiledLiveGameTest(unittest.TestCase):
                 repository_config(),
                 "prospective",
             )
+
+    def test_explicit_identity_name_and_global_id_must_match_evidence(self):
+        wrong_name = game()
+        wrong_name["away_lineup"]["players"][0]["name"] = "AWAY Hitter 2"
+        with self.assertRaisesRegex(LiveInputError, "player identity.*name"):
+            compile_live_game(
+                wrong_name,
+                _compiled_game_bundle(wrong_name),
+                fitted_priors(),
+                repository_config(),
+                "prospective",
+            )
+
+        wrong_starter_name = game()
+        wrong_starter_name["away_starter"] = {
+            "player_id": "AWAY-SP",
+            "name": "Different Starter",
+            "team_id": "AWAY",
+        }
+        with self.assertRaisesRegex(LiveInputError, "starter.*name"):
+            compile_live_game(
+                wrong_starter_name,
+                _compiled_game_bundle(wrong_starter_name),
+                fitted_priors(),
+                repository_config(),
+                "prospective",
+            )
+
+        duplicate = game()
+        duplicate["home_lineup"]["players"][0]["player_id"] = "AWAY-H1"
+
+        def duplicate_global_id(evidence):
+            evidence["home"]["hitters"]["players"][0]["player_id"] = "AWAY-H1"
+
+        with self.assertRaisesRegex(LiveInputError, "global player identities"):
+            compile_live_game(
+                duplicate,
+                _compiled_game_bundle(
+                    duplicate, evidence_mutator=duplicate_global_id
+                ),
+                fitted_priors(),
+                repository_config(),
+                "prospective",
+            )
+
+    def test_lineup_reporting_uses_identity_allowlist(self):
+        baseline_game = game()
+        injected_game = game()
+        injected_game["away_lineup"]["players"][0].update(
+            {
+                "odds": 9.99,
+                "price": 1200,
+                "line": -1.5,
+                "metadata": {"secret": "market"},
+            }
+        )
+        baseline = compile_live_game(
+            baseline_game,
+            _compiled_game_bundle(baseline_game),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+        injected = compile_live_game(
+            injected_game,
+            _compiled_game_bundle(injected_game),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+
+        self.assertEqual(baseline.baseball_input, injected.baseball_input)
+        self.assertEqual(baseline.response_detail, injected.response_detail)
+        self.assertEqual(
+            set(injected.response_detail["away"]["lineup"][0]),
+            {"slot", "player_id", "name"},
+        )
 
     def test_team_cross_wiring_and_unknown_mode_are_blocked(self):
         requested = game()
@@ -1218,7 +1616,7 @@ class CompiledLiveGameTest(unittest.TestCase):
             "prospective",
         )
 
-        copied_payload = source_bundle.payload("final")
+        copied_payload = source_bundle.payload("market")
         copied_payload["thresholds"]["total"] = 99.0
         with self.assertRaises(TypeError):
             result.baseball_input["home_team"] = "CHANGED"
@@ -1226,7 +1624,7 @@ class CompiledLiveGameTest(unittest.TestCase):
             result.response_detail["home"]["lineup"][0]["player_id"] = "CHANGED"
         self.assertEqual(result.thresholds["total"], 8.5)
         self.assertEqual(result.fitted_provenance["fitted_artifact_hash"], SHA_C)
-        self.assertEqual(result.source_hashes, tuple(sorted((SHA_B, SHA_D))))
+        self.assertEqual(result.source_hashes, tuple(sorted((SHA_A, SHA_B, SHA_D))))
         self.assertTrue(result.prospective_eligible)
 
 
