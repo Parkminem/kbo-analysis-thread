@@ -54,6 +54,46 @@ _GFM_TEXT_ENTITIES = {
 }
 
 
+class PinnedReportRoot:
+    """Hold and verify one report-root directory identity."""
+
+    __slots__ = ("fd", "identity", "path")
+
+    def __init__(self, path):
+        self.path = Path(os.path.abspath(os.fspath(path)))
+        self.fd = -1
+        self.identity = None
+        self.path.mkdir(parents=True, exist_ok=True)
+        try:
+            self.fd = _open_directory(self.path, "report root")
+            opened = os.fstat(self.fd)
+            self.identity = (opened.st_dev, opened.st_ino)
+            self.verify()
+        except BaseException:
+            self.close()
+            raise
+
+    def verify(self):
+        if self.fd < 0:
+            raise OSError("report root descriptor is closed")
+        _verify_directory(self.path, self.fd, "report root")
+        opened = os.fstat(self.fd)
+        if (opened.st_dev, opened.st_ino) != self.identity:
+            raise OSError("report root was replaced")
+
+    def close(self):
+        if self.fd >= 0:
+            descriptor = self.fd
+            self.fd = -1
+            os.close(descriptor)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, _error_type, _error, _traceback):
+        self.close()
+
+
 def render_live_game_report(game_artifact) -> str:
     """Render one projected or blocked game as Korean Markdown."""
 
@@ -84,14 +124,21 @@ def render_live_slate_report(slate_artifact) -> str:
     games = _slate_games(slate)
     mode = _text(slate.get("mode"), "unknown")
     counts = _optional_mapping(slate.get("counts"))
+    projected_count = _validated_count(
+        counts.get("projected", 0), "projected"
+    )
+    blocked_count = _validated_count(counts.get("blocked", 0), "blocked")
+    partial_count = _validated_count(
+        counts.get("market_partial", 0), "market_partial"
+    )
     lines = [
         "# KBO 전 경기 정밀분석",
         "",
         f"- 실행 모드: {_cell(mode)}",
         "- 처리 결과: "
-        f"예측 {counts.get('projected', 0)}경기, "
-        f"차단 {counts.get('blocked', 0)}경기, "
-        f"시장 일부 미확보 {counts.get('market_partial', 0)}경기",
+        f"예측 {_inline(projected_count)}경기, "
+        f"차단 {_inline(blocked_count)}경기, "
+        f"시장 일부 미확보 {_inline(partial_count)}경기",
     ]
     lines.extend(_matchup_section(games))
     lines.extend(_review_section(games))
@@ -102,17 +149,25 @@ def render_live_slate_report(slate_artifact) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def write_live_reports(slate_artifact, report_root) -> dict[str, Any]:
+def write_live_reports(
+    slate_artifact, report_root, *, pinned_root=None
+) -> dict[str, Any]:
     """Write deterministic immutable game and slate reports below one date."""
 
     slate = _mapping(slate_artifact, "slate artifact")
     games = _slate_game_items(slate)
     game_date = _validated_slate_date(slate, games)
     _safe_component(game_date, "game date")
-    root = Path(report_root)
+    root = Path(os.path.abspath(os.fspath(report_root)))
     date_root = root / game_date
-    root.mkdir(parents=True, exist_ok=True)
-    root_fd = _open_directory(root, "report root")
+    owns_root = pinned_root is None
+    root_store = pinned_root if pinned_root is not None else PinnedReportRoot(root)
+    if not isinstance(root_store, PinnedReportRoot):
+        raise TypeError("pinned_root must be a PinnedReportRoot")
+    if root_store.path != root:
+        raise ValueError("pinned report root does not match report_root")
+    root_store.verify()
+    root_fd = root_store.fd
     date_fd = -1
     try:
         date_fd = _open_child_directory(root_fd, game_date)
@@ -137,9 +192,11 @@ def write_live_reports(slate_artifact, report_root) -> dict[str, Any]:
         _verify_directory(root, root_fd, "report root")
         _verify_child_directory(root_fd, game_date, date_fd)
     finally:
-        if date_fd >= 0:
-            os.close(date_fd)
-        os.close(root_fd)
+        root_to_close = -1
+        if owns_root and root_store.fd >= 0:
+            root_to_close = root_store.fd
+            root_store.fd = -1
+        _close_owned_fds(date_fd, root_to_close)
     return {
         "report_path": str(slate_path),
         "game_report_paths": game_paths,
@@ -559,10 +616,7 @@ def _load_bound_game_artifact(
     except (OSError, FileExistsError) as error:
         raise LiveInputError("cannot read bound game artifact safely") from error
     finally:
-        if file_fd >= 0:
-            os.close(file_fd)
-        if date_fd >= 0:
-            os.close(date_fd)
+        _close_owned_fds(file_fd, date_fd)
 
     if "sha256:" + hashlib.sha256(encoded).hexdigest() != artifact_hash:
         raise LiveInputError("game artifact hash does not match slate binding")
@@ -738,14 +792,25 @@ def _raw_probabilities(raw):
         "fail": "핸디 패",
     }
     ordered = ("home", "away", "tie", "over", "under", "push", "cover", "fail")
+    if any(type(key) is not str or not key.strip() for key in raw):
+        raise ValueError("raw probability keys must be non-empty strings")
     values = []
     for key in (*ordered, *sorted(set(raw).difference(ordered))):
         if key not in raw:
             continue
         probability = _finite(raw[key])
         if probability is not None:
-            values.append(f"{labels.get(key, key)} {_probability(probability)}")
+            values.append(
+                f"{_inline(labels.get(key, key))} "
+                f"{_inline(_probability(probability))}"
+            )
     return ", ".join(values) or "미확보"
+
+
+def _validated_count(value, label):
+    if type(value) is not int or value < 0:
+        raise ValueError(f"slate count {label} must be a non-negative integer")
+    return value
 
 
 def _mapping(value, label):
@@ -894,6 +959,21 @@ def _safe_component(value, label):
         raise ValueError(f"{label} is not a safe path component")
 
 
+def _close_owned_fds(*descriptors):
+    errors = []
+    for descriptor in descriptors:
+        if descriptor < 0:
+            continue
+        try:
+            os.close(descriptor)
+        except Exception as error:
+            errors.append(error)
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        raise ExceptionGroup("file descriptor cleanup failures", errors)
+
+
 def _open_directory(path, label):
     try:
         lexical = os.lstat(path)
@@ -979,6 +1059,7 @@ def _write_immutable_text_at(directory_fd, filename, text):
     temporary_fd = -1
     temporary_name = None
     temporary_identity = None
+    final_identity = None
     try:
         flags = (
             os.O_WRONLY
@@ -1027,22 +1108,23 @@ def _write_immutable_text_at(directory_fd, filename, text):
                 follow_symlinks=False,
             )
         except FileExistsError:
-            _verify_existing_report(directory_fd, filename, encoded)
-            return
-
-        _verify_published_report(
-            directory_fd,
-            filename,
-            encoded,
-            expected_identity=temporary_identity,
-        )
-        os.fsync(directory_fd)
-        _verify_published_report(
-            directory_fd,
-            filename,
-            encoded,
-            expected_identity=temporary_identity,
-        )
+            final_identity = _verify_existing_report(
+                directory_fd, filename, encoded
+            )
+        else:
+            final_identity = _verify_published_report(
+                directory_fd,
+                filename,
+                encoded,
+                expected_identity=temporary_identity,
+            )
+            os.fsync(directory_fd)
+            _verify_published_report(
+                directory_fd,
+                filename,
+                encoded,
+                expected_identity=final_identity,
+            )
     finally:
         cleanup_errors = []
         if temporary_fd >= 0:
@@ -1080,11 +1162,17 @@ def _write_immutable_text_at(directory_fd, filename, text):
             raise ExceptionGroup(
                 "immutable report cleanup failures", cleanup_errors
             )
+    _verify_published_report(
+        directory_fd,
+        filename,
+        encoded,
+        expected_identity=final_identity,
+    )
 
 
 def _verify_existing_report(directory_fd, filename, encoded):
     try:
-        _verify_published_report(directory_fd, filename, encoded)
+        return _verify_published_report(directory_fd, filename, encoded)
     except OSError as error:
         raise FileExistsError(
             f"immutable report cannot be verified: {filename}"
@@ -1117,9 +1205,11 @@ def _verify_published_report(
         or existing != encoded
     ):
         raise FileExistsError(f"immutable report already exists: {filename}")
+    return identity
 
 
 __all__ = [
+    "PinnedReportRoot",
     "render_live_game_report",
     "render_live_slate_report",
     "write_live_reports",

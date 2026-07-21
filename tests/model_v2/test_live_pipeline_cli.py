@@ -306,6 +306,65 @@ class LiveReportTest(unittest.TestCase):
         )
         self.assertIn("&lt;img src=x&gt; &#35; 제목", review)
 
+    def test_report_neutralizes_raw_probability_mapping_keys(self):
+        artifact = _game_artifact()
+        attack = (
+            "![원격](https://remote.invalid/pixel.png)\n"
+            "**강조** `코드` mail@remote.invalid"
+        )
+        artifact["comparison"]["products"]["full_game_side"][
+            "raw_probabilities"
+        ][attack] = 0.123
+
+        report = render_live_game_report(artifact)
+        raw_line = next(
+            line for line in report.splitlines() if "보조 원시 확률:" in line
+        )
+
+        for active_gfm in (
+            "![원격]",
+            "https://remote.invalid",
+            "**강조**",
+            "`코드`",
+            "mail@remote.invalid",
+        ):
+            with self.subTest(active_gfm=active_gfm):
+                self.assertNotIn(active_gfm, raw_line)
+        self.assertIn("&#33;&#91;원격&#93;&#40;", raw_line)
+        self.assertIn("&#42;&#42;강조&#42;&#42;", raw_line)
+
+    def test_report_rejects_non_string_raw_probability_mapping_keys(self):
+        artifact = _game_artifact()
+        artifact["comparison"]["products"]["full_game_side"][
+            "raw_probabilities"
+        ][1] = 0.123
+
+        with self.assertRaisesRegex(ValueError, "raw probability keys"):
+            render_live_game_report(artifact)
+
+    def test_slate_report_validates_counts_before_rendering(self):
+        artifact = _game_artifact()
+        for invalid_count in (
+            "0\n![원격](https://remote.invalid/pixel.png)",
+            True,
+            -1,
+        ):
+            with self.subTest(invalid_count=invalid_count):
+                slate = {
+                    "schema_version": "v2-live-slate.v1",
+                    "game_date": "2026-07-21",
+                    "mode": "replay",
+                    "counts": {
+                        "projected": invalid_count,
+                        "blocked": 0,
+                        "market_partial": 0,
+                    },
+                    "games": {artifact["game_id"]: artifact},
+                }
+
+                with self.assertRaisesRegex(ValueError, "slate count"):
+                    render_live_slate_report(slate)
+
     def test_slate_report_neutralizes_gfm_in_blocked_reason(self):
         attack = (
             "차단 ![원격](https://remote.invalid/pixel.png) "
@@ -504,6 +563,54 @@ class LiveReportTest(unittest.TestCase):
         with self.assertRaisesRegex(LiveInputError, "invalid JSON"):
             write_live_reports(slate, fixture.report_root)
 
+    def test_bound_artifact_cleanup_attempts_every_owned_fd_close(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        slate = project_live_slate(**fixture.arguments())
+        real_open = os.open
+        real_close = os.close
+        opened_fds = []
+        directory_close_attempts = []
+        failed_regular_close = False
+
+        def track_open(path, flags, mode=0o777, *, dir_fd=None):
+            descriptor = real_open(path, flags, mode, dir_fd=dir_fd)
+            opened_fds.append(descriptor)
+            return descriptor
+
+        def fail_first_regular_close(descriptor):
+            nonlocal failed_regular_close
+            opened = os.fstat(descriptor)
+            is_directory = stat.S_ISDIR(opened.st_mode)
+            if is_directory:
+                directory_close_attempts.append(descriptor)
+            real_close(descriptor)
+            if not is_directory and not failed_regular_close:
+                failed_regular_close = True
+                raise OSError("first artifact close failure")
+
+        try:
+            with patch(
+                "analysis_tools.model_v2.live_report.os.open",
+                side_effect=track_open,
+            ), patch(
+                "analysis_tools.model_v2.live_report.os.close",
+                side_effect=fail_first_regular_close,
+            ):
+                with self.assertRaisesRegex(
+                    OSError, "first artifact close failure"
+                ):
+                    write_live_reports(slate, fixture.report_root)
+        finally:
+            for descriptor in opened_fds:
+                try:
+                    os.fstat(descriptor)
+                except OSError:
+                    continue
+                real_close(descriptor)
+
+        self.assertGreaterEqual(len(directory_close_attempts), 2)
+
     def test_renderer_maps_non_object_bound_json_to_live_input_error(self):
         fixture = _SlateFixture(mode="replay")
         self.addCleanup(fixture.cleanup)
@@ -629,6 +736,60 @@ class LiveReportTest(unittest.TestCase):
                 os.close(directory_fd)
             self.assertEqual(list(root.iterdir()), [])
 
+    def test_report_writer_cleanup_attempts_every_owned_fd_close(self):
+        artifact = _game_artifact()
+        slate = {
+            "game_date": "2026-07-21",
+            "mode": "replay",
+            "counts": {"projected": 1, "blocked": 0, "market_partial": 0},
+            "games": {artifact["game_id"]: artifact},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            report_root = Path(directory) / "reports"
+            real_open = os.open
+            real_close = os.close
+            opened_fds = []
+            directory_close_attempts = []
+            failed_directory_close = False
+
+            def track_open(path, flags, mode=0o777, *, dir_fd=None):
+                descriptor = real_open(path, flags, mode, dir_fd=dir_fd)
+                opened_fds.append(descriptor)
+                return descriptor
+
+            def fail_first_directory_close(descriptor):
+                nonlocal failed_directory_close
+                opened = os.fstat(descriptor)
+                is_directory = stat.S_ISDIR(opened.st_mode)
+                if is_directory:
+                    directory_close_attempts.append(descriptor)
+                real_close(descriptor)
+                if is_directory and not failed_directory_close:
+                    failed_directory_close = True
+                    raise OSError("first report close failure")
+
+            try:
+                with patch(
+                    "analysis_tools.model_v2.live_report.os.open",
+                    side_effect=track_open,
+                ), patch(
+                    "analysis_tools.model_v2.live_report.os.close",
+                    side_effect=fail_first_directory_close,
+                ):
+                    with self.assertRaisesRegex(
+                        OSError, "first report close failure"
+                    ):
+                        write_live_reports(slate, report_root)
+            finally:
+                for descriptor in opened_fds:
+                    try:
+                        os.fstat(descriptor)
+                    except OSError:
+                        continue
+                    real_close(descriptor)
+
+            self.assertEqual(len(directory_close_attempts), 2)
+
     def test_report_writer_fails_closed_on_post_fsync_name_replacement(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -665,6 +826,61 @@ class LiveReportTest(unittest.TestCase):
             self.assertFalse(
                 any(path.name.endswith(".tmp") for path in root.iterdir())
             )
+
+    def test_report_writer_rechecks_after_final_cleanup_fsync(self):
+        for preexisting in (False, True):
+            with self.subTest(
+                preexisting=preexisting
+            ), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                target = root / "report.md"
+                expected = "동일 보고서\n"
+                if preexisting:
+                    target.write_text(expected, encoding="utf-8")
+                replacement = root / "replacement.md"
+                replacement.write_text("교체된 파일\n", encoding="utf-8")
+                directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                real_unlink = os.unlink
+                real_fsync = os.fsync
+                cleanup_unlinked = False
+                replaced = False
+
+                def track_temp_cleanup(name, *, dir_fd=None):
+                    nonlocal cleanup_unlinked
+                    result = real_unlink(name, dir_fd=dir_fd)
+                    if str(name).startswith(".report.md."):
+                        cleanup_unlinked = True
+                    return result
+
+                def replace_after_final_fsync(file_descriptor):
+                    nonlocal replaced
+                    result = real_fsync(file_descriptor)
+                    if (
+                        cleanup_unlinked
+                        and not replaced
+                        and stat.S_ISDIR(os.fstat(file_descriptor).st_mode)
+                    ):
+                        replaced = True
+                        os.replace(replacement, target)
+                    return result
+
+                try:
+                    with patch(
+                        "analysis_tools.model_v2.live_report.os.unlink",
+                        side_effect=track_temp_cleanup,
+                    ), patch(
+                        "analysis_tools.model_v2.live_report.os.fsync",
+                        side_effect=replace_after_final_fsync,
+                    ):
+                        with self.assertRaises(FileExistsError):
+                            _write_immutable_text_at(
+                                directory_fd, "report.md", expected
+                            )
+                finally:
+                    os.close(directory_fd)
+                self.assertEqual(
+                    target.read_text(encoding="utf-8"), "교체된 파일\n"
+                )
 
 
 class LivePipelineCliTest(unittest.TestCase):
@@ -719,6 +935,48 @@ class LivePipelineCliTest(unittest.TestCase):
         )
         self.assertTrue(game_report.is_file())
         self.assertIn("구종·구속 대응", game_report.read_text(encoding="utf-8"))
+
+    def test_project_slate_cli_pins_report_root_across_pipeline_and_writer(self):
+        for replacement_kind in ("directory", "symlink"):
+            with self.subTest(replacement_kind=replacement_kind):
+                fixture = _SlateFixture(mode="replay")
+                self.addCleanup(fixture.cleanup)
+                original_root = fixture.root / "reports-original"
+                outside = fixture.root / "outside"
+                outside.mkdir()
+
+                def replace_report_root(**arguments):
+                    result = project_live_slate(**arguments)
+                    fixture.report_root.rename(original_root)
+                    if replacement_kind == "directory":
+                        fixture.report_root.mkdir()
+                    else:
+                        fixture.report_root.symlink_to(
+                            outside, target_is_directory=True
+                        )
+                    return result
+
+                with patch(
+                    "analysis_tools.model_v2.cli.project_live_slate",
+                    side_effect=replace_report_root,
+                ):
+                    code, summary, error = self._run_cli(
+                        "project-slate",
+                        "--manifest", str(fixture.manifest_path),
+                        "--fitted", str(fixture.fitted_path),
+                        "--config", str(fixture.config_path),
+                        "--repository-root", str(fixture.repository_root),
+                        "--mode", "replay",
+                        "--output-root", str(fixture.output_root),
+                        "--report-root", str(fixture.report_root),
+                    )
+
+                self.assertNotEqual(code, 0)
+                self.assertIsNone(summary)
+                self.assertIn("report root", error)
+                self.assertEqual(list(outside.iterdir()), [])
+                if replacement_kind == "directory":
+                    self.assertEqual(list(fixture.report_root.iterdir()), [])
 
     def test_project_slate_subprocess_publishes_openable_slate_and_reports(self):
         fixture = _SlateFixture(mode="replay")
@@ -866,28 +1124,32 @@ class LivePipelineCliTest(unittest.TestCase):
         self.assertEqual(Path(summary["report_path"]).parent.name, "2026-07-21")
 
     def test_project_slate_cli_maps_live_source_and_input_errors(self):
-        required = {
-            "manifest": "manifest.json",
-            "fitted": "fitted.json",
-            "config": "config.yaml",
-            "repository-root": ".",
-            "mode": "replay",
-            "output-root": "output",
-            "report-root": "report",
-        }
-        arguments = ["project-slate"]
-        for name, value in required.items():
-            arguments.extend((f"--{name}", value))
+        with tempfile.TemporaryDirectory() as directory:
+            required = {
+                "manifest": "manifest.json",
+                "fitted": "fitted.json",
+                "config": "config.yaml",
+                "repository-root": ".",
+                "mode": "replay",
+                "output-root": "output",
+                "report-root": str(Path(directory) / "reports"),
+            }
+            arguments = ["project-slate"]
+            for name, value in required.items():
+                arguments.extend((f"--{name}", value))
 
-        for error in (LiveSourceError("bad source"), LiveInputError("bad input")):
-            with self.subTest(error=type(error).__name__), patch(
-                "analysis_tools.model_v2.cli.project_live_slate",
-                side_effect=error,
+            for error in (
+                LiveSourceError("bad source"),
+                LiveInputError("bad input"),
             ):
-                code, payload, stderr = self._run_cli(*arguments)
-                self.assertEqual(code, EXIT_SOURCE_ERROR)
-                self.assertIsNone(payload)
-                self.assertIn(str(error), stderr)
+                with self.subTest(error=type(error).__name__), patch(
+                    "analysis_tools.model_v2.cli.project_live_slate",
+                    side_effect=error,
+                ):
+                    code, payload, stderr = self._run_cli(*arguments)
+                    self.assertEqual(code, EXIT_SOURCE_ERROR)
+                    self.assertIsNone(payload)
+                    self.assertIn(str(error), stderr)
 
     def test_repository_command_registry_includes_project_slate(self):
         self.assertIn("project-slate", COMMANDS)

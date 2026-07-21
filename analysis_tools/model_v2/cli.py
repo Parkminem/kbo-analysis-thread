@@ -40,7 +40,7 @@ from analysis_tools.model_v2.evaluate import evaluate_games, load_evaluation_gam
 from analysis_tools.model_v2.fit import fit_model, load_training_rows, serialize_fitted_artifact
 from analysis_tools.model_v2.live_input import LiveInputError
 from analysis_tools.model_v2.live_pipeline import project_live_slate
-from analysis_tools.model_v2.live_report import write_live_reports
+from analysis_tools.model_v2.live_report import PinnedReportRoot, write_live_reports
 from analysis_tools.model_v2.live_sources import LiveSourceError
 from analysis_tools.model_v2.v1_shadow import (
     ShadowValidationError,
@@ -560,18 +560,22 @@ def _project(args: argparse.Namespace) -> int:
 
 
 def _project_slate(args: argparse.Namespace) -> int:
-    result = project_live_slate(
-        manifest_path=args.manifest,
-        fitted_path=args.fitted,
-        config_path=args.config,
-        repository_root=args.repository_root,
-        mode=args.mode,
-        output_root=args.output_root,
-        report_root=args.report_root,
-        v1_root=args.v1_root,
-        shadow_start_path=args.shadow_start,
-    )
-    reports = write_live_reports(result, args.report_root)
+    with PinnedReportRoot(args.report_root) as report_store:
+        result = project_live_slate(
+            manifest_path=args.manifest,
+            fitted_path=args.fitted,
+            config_path=args.config,
+            repository_root=args.repository_root,
+            mode=args.mode,
+            output_root=args.output_root,
+            report_root=args.report_root,
+            v1_root=args.v1_root,
+            shadow_start_path=args.shadow_start,
+        )
+        report_store.verify()
+        reports = write_live_reports(
+            result, args.report_root, pinned_root=report_store
+        )
     summary = {
         "schema_version": result["schema_version"],
         "game_date": result["game_date"],
