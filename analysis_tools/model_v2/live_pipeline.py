@@ -11,14 +11,15 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 from typing import Any
 
 from .comparison import compare_v1_v2
-from .config import load_config
+from .config import load_config_bytes
 from .identities import IdentityError
 from .live_input import LiveInputError, compile_live_game
 from .live_priors import LivePriorError, load_live_prior_snapshot
-from .live_sources import LiveSourceError, load_live_source_manifest
+from .live_sources import LiveSourceError, load_live_source_manifest_bytes
 from .market import (
     MarketThresholdError,
     canonical_json_hash as threshold_snapshot_hash,
@@ -41,15 +42,45 @@ _GAME_ERRORS = (LiveSourceError, LiveInputError, IdentityError, MarketThresholdE
 
 
 class _PinnedRoot:
-    __slots__ = ("fd", "label", "path")
+    __slots__ = ("fd", "identity", "label", "path")
 
     def __init__(self, path: Path, label: str):
         self.path = path
         self.label = label
-        self.fd = os.open(
-            path,
-            os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
-        )
+        self.fd = -1
+        lexical = os.lstat(path)
+        if stat.S_ISLNK(lexical.st_mode):
+            raise ValueError(f"{label} itself must not be a symlink")
+        try:
+            self.fd = os.open(
+                path,
+                os.O_RDONLY
+                | os.O_DIRECTORY
+                | getattr(os, "O_NOFOLLOW", 0),
+            )
+            opened = os.fstat(self.fd)
+            self.identity = (opened.st_dev, opened.st_ino)
+            if (lexical.st_dev, lexical.st_ino) != self.identity:
+                raise OSError(f"{label} was replaced while pinning")
+        except BaseException:
+            self.close()
+            raise
+
+    def verify(self) -> None:
+        if self.fd < 0:
+            raise OSError(f"{self.label} descriptor is closed")
+        opened = os.fstat(self.fd)
+        try:
+            lexical = os.lstat(self.path)
+        except FileNotFoundError as error:
+            raise OSError(f"{self.label} root was replaced") from error
+        if (
+            stat.S_ISLNK(lexical.st_mode)
+            or not stat.S_ISDIR(lexical.st_mode)
+            or (opened.st_dev, opened.st_ino) != self.identity
+            or (lexical.st_dev, lexical.st_ino) != self.identity
+        ):
+            raise OSError(f"{self.label} root was replaced")
 
     def close(self) -> None:
         if self.fd >= 0:
@@ -74,16 +105,30 @@ def project_live_slate(
     if mode not in {"prospective", "replay"}:
         raise ValueError("mode must be prospective or replay")
 
-    config = load_config(Path(config_path))
+    try:
+        config_bytes = Path(config_path).read_bytes()
+    except (OSError, TypeError) as error:
+        raise ValueError("cannot read configuration snapshot") from error
+    config = load_config_bytes(config_bytes, source=str(config_path))
     try:
         fitted_bytes = Path(fitted_path).read_bytes()
     except (OSError, TypeError) as error:
         raise LivePriorError("cannot read fitted artifact snapshot") from error
     priors, fitted_payload = load_live_prior_snapshot(fitted_bytes, config)
-    bundle = load_live_source_manifest(manifest_path, repository_root)
+    try:
+        manifest_bytes = Path(manifest_path).read_bytes()
+    except (OSError, TypeError) as error:
+        raise LiveSourceError("cannot read live source manifest snapshot") from error
+    bundle = load_live_source_manifest_bytes(manifest_bytes, repository_root)
     _verify_fitted_contract(priors, bundle.manifest.fitted_contract)
     games = _discover_games(bundle)
 
+    _reject_lexical_root_symlink(output_root, "output root")
+    _reject_lexical_root_symlink(report_root, "report root")
+    if shadow_start_path is not None:
+        _reject_lexical_root_symlink(
+            Path(shadow_start_path).parent, "shadow root"
+        )
     planned_roots = [
         ("output root", _planned_root(output_root, "output root")),
         ("report root", _planned_root(report_root, "report root")),
@@ -102,17 +147,24 @@ def project_live_slate(
     planned = dict(planned_roots)
     planned_output = planned["output root"]
     planned_reports = planned["report root"]
-    output = _root(planned_output, "output root", create=True)
-    reports = _root(planned_reports, "report root", create=True)
-    actual_roots = [("output root", output), ("report root", reports)]
+    output = _root(output_root, "output root", create=True, reject_symlink=True)
+    reports = _root(report_root, "report root", create=True, reject_symlink=True)
+    actual_roots = [
+        ("output root", output.resolve(strict=True)),
+        ("report root", reports.resolve(strict=True)),
+    ]
     resolved_v1_root = None
     if v1_root is not None:
-        resolved_v1_root = _root(planned["V1 root"], "V1 root")
-        actual_roots.append(("V1 root", resolved_v1_root))
+        resolved_v1_root = _root(v1_root, "V1 root")
+        actual_roots.append(("V1 root", resolved_v1_root.resolve(strict=True)))
     shadow_root = None
     if shadow_start_path is not None:
-        shadow_root = _root(planned["shadow root"], "shadow root")
-        actual_roots.append(("shadow root", shadow_root))
+        shadow_root = _root(
+            Path(shadow_start_path).parent,
+            "shadow root",
+            reject_symlink=True,
+        )
+        actual_roots.append(("shadow root", shadow_root.resolve(strict=True)))
     _validate_separate_roots(actual_roots)
 
     pinned_roots = []
@@ -125,9 +177,9 @@ def project_live_slate(
         if shadow_root is not None:
             shadow_store = _PinnedRoot(shadow_root, "shadow root")
             pinned_roots.append(shadow_store)
-        return _project_pinned_slate(
-            manifest_path=manifest_path,
-            config_path=config_path,
+        result = _project_pinned_slate(
+            manifest_bytes=manifest_bytes,
+            config_bytes=config_bytes,
             config=config,
             fitted_bytes=fitted_bytes,
             fitted_payload=fitted_payload,
@@ -141,6 +193,9 @@ def project_live_slate(
             shadow_start_path=shadow_start_path,
             shadow_store=shadow_store,
         )
+        for pinned_root in pinned_roots:
+            pinned_root.verify()
+        return result
     finally:
         for pinned_root in reversed(pinned_roots):
             pinned_root.close()
@@ -148,8 +203,8 @@ def project_live_slate(
 
 def _project_pinned_slate(
     *,
-    manifest_path,
-    config_path,
+    manifest_bytes,
+    config_bytes,
     config,
     fitted_bytes,
     fitted_payload,
@@ -163,8 +218,6 @@ def _project_pinned_slate(
     shadow_start_path,
     shadow_store,
 ):
-    config_bytes = Path(config_path).read_bytes()
-    manifest_bytes = Path(manifest_path).read_bytes()
     global_provenance = {
         "manifest_hash": _hash_bytes(manifest_bytes),
         "config_hash": _hash_bytes(config_bytes),
@@ -179,10 +232,12 @@ def _project_pinned_slate(
 
     shadow_epoch = None
     if mode == "prospective" and shadow_start_path is not None:
+        shadow_store.verify()
         shadow_epoch = load_shadow_start(
             Path(shadow_start_path).name,
             root_fd=shadow_store.fd,
         )
+        shadow_store.verify()
         _verify_shadow_epoch(shadow_epoch, global_provenance)
 
     rows: list[dict[str, Any]] = []
@@ -518,12 +573,14 @@ def _shadow_status(
     shadow_name = f"{game_id}.shadow.json"
     shadow_path = _artifact_path(output_root, game_date, shadow_name)
     _write_immutable(output_store, game_date, shadow_name, shadow_artifact)
+    shadow_store.verify()
     _enroll_idempotently(
         v1_artifact,
         shadow_artifact,
         epoch,
         shadow_store.fd,
     )
+    shadow_store.verify()
     return {
         "eligible": True,
         "enrolled": True,
@@ -628,17 +685,28 @@ def _slate_shadow_status(mode, epoch, rows):
     }
 
 
-def _root(value, label, create=False):
+def _reject_lexical_root_symlink(value, label):
     try:
-        path = Path(value)
+        path = Path(value).absolute()
+        if path.is_symlink():
+            raise ValueError(f"{label} itself must not be a symlink")
+    except (OSError, RuntimeError, TypeError) as error:
+        raise ValueError(f"{label} cannot be inspected") from error
+
+
+def _root(value, label, create=False, reject_symlink=False):
+    try:
+        path = Path(value).absolute()
         if create:
             path.mkdir(parents=True, exist_ok=True)
-        resolved = path.resolve(strict=True)
+        lexical = os.lstat(path)
     except (OSError, RuntimeError, TypeError, ValueError) as error:
         raise ValueError(f"{label} cannot be resolved") from error
-    if not resolved.is_dir():
+    if reject_symlink and stat.S_ISLNK(lexical.st_mode):
+        raise ValueError(f"{label} itself must not be a symlink")
+    if not stat.S_ISDIR(lexical.st_mode):
         raise ValueError(f"{label} must be a directory")
-    return resolved
+    return path
 
 
 def _planned_root(value, label):
@@ -690,6 +758,7 @@ def _write_immutable(
     temporary_name = None
     temporary_identity = None
     try:
+        root_store.verify()
         try:
             os.mkdir(directory, mode=0o755, dir_fd=root_fd)
         except FileExistsError:
@@ -741,13 +810,26 @@ def _write_immutable(
                 dir_fd=directory_fd,
             )
             try:
+                opened = os.fstat(existing_fd)
                 existing = _read_fd(existing_fd)
+                named = os.stat(
+                    filename,
+                    dir_fd=directory_fd,
+                    follow_symlinks=False,
+                )
             finally:
                 os.close(existing_fd)
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or (named.st_dev, named.st_ino)
+                != (opened.st_dev, opened.st_ino)
+            ):
+                raise OSError("existing immutable artifact was replaced")
             if existing != encoded:
                 raise FileExistsError(
                     f"artifact already contains different content: {target_path}"
                 )
+            root_store.verify()
             return target_path
         published_fd = os.open(
             filename,
@@ -771,10 +853,16 @@ def _write_immutable(
                 "published artifact does not match trusted temp inode"
             )
         os.fsync(directory_fd)
+        root_store.verify()
         return target_path
     finally:
+        cleanup_errors = []
         if temporary_fd is not None:
-            os.close(temporary_fd)
+            try:
+                os.close(temporary_fd)
+            except Exception as error:
+                cleanup_errors.append(error)
+        retained_owned_temp = False
         if (
             directory_fd is not None
             and temporary_name is not None
@@ -786,15 +874,42 @@ def _write_immutable(
                     dir_fd=directory_fd,
                     follow_symlinks=False,
                 )
-                if (retained.st_dev, retained.st_ino) == temporary_identity:
-                    os.unlink(temporary_name, dir_fd=directory_fd)
-                    os.fsync(directory_fd)
+                retained_owned_temp = (
+                    retained.st_dev,
+                    retained.st_ino,
+                ) == temporary_identity
             except FileNotFoundError:
                 pass
+            except Exception as error:
+                cleanup_errors.append(error)
+        if retained_owned_temp:
+            try:
+                os.unlink(temporary_name, dir_fd=directory_fd)
+            except FileNotFoundError:
+                pass
+            except Exception as error:
+                cleanup_errors.append(error)
+            else:
+                try:
+                    os.fsync(directory_fd)
+                except Exception as error:
+                    cleanup_errors.append(error)
         if directory_fd is not None:
-            os.close(directory_fd)
+            try:
+                os.close(directory_fd)
+            except Exception as error:
+                cleanup_errors.append(error)
         if owned_root is not None:
-            owned_root.close()
+            try:
+                owned_root.close()
+            except Exception as error:
+                cleanup_errors.append(error)
+        if cleanup_errors:
+            if len(cleanup_errors) == 1:
+                raise cleanup_errors[0]
+            raise ExceptionGroup(
+                "immutable artifact cleanup failures", cleanup_errors
+            )
 
 
 def _read_fd(file_descriptor: int) -> bytes:

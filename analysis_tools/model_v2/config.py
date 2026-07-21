@@ -229,16 +229,22 @@ DuplicateKeySafeLoader.add_constructor(
 )
 
 
-def load_config(path: Path) -> ModelConfig:
-    """Load and validate a V2 model configuration file."""
+def load_config_bytes(value: bytes, *, source: str = "configuration") -> ModelConfig:
+    """Validate one immutable V2 configuration byte snapshot."""
+    if type(value) is not bytes:
+        raise TypeError("configuration snapshot must be bytes")
     try:
-        config_data = yaml.load(
-            path.read_text(encoding="utf-8"), Loader=DuplicateKeySafeLoader
-        )
-    except yaml.YAMLError as error:
-        raise ValueError(f"invalid configuration YAML in {path}: {error}") from error
+        text = value.decode("utf-8")
+        config_data = yaml.load(text, Loader=DuplicateKeySafeLoader)
+    except (UnicodeDecodeError, yaml.YAMLError) as error:
+        raise ValueError(f"invalid configuration YAML in {source}: {error}") from error
     if config_data is None:
         raise ValueError("configuration YAML must not be empty")
     if not isinstance(config_data, dict):
         raise ValueError("configuration YAML root must be a mapping")
     return ModelConfig.model_validate(config_data)
+
+
+def load_config(path: Path) -> ModelConfig:
+    """Load and validate a V2 model configuration file."""
+    return load_config_bytes(path.read_bytes(), source=str(path))

@@ -131,22 +131,38 @@ def load_live_source_manifest(
     """Load a live source manifest and verify each referenced payload."""
 
     try:
-        return _load_live_source_manifest(path, repository_root)
+        manifest_path = _path(path, "manifest path")
+        manifest_bytes = _read_bytes(manifest_path, "live source manifest")
+        return load_live_source_manifest_bytes(manifest_bytes, repository_root)
     except LiveSourceError:
         raise
     except Exception as error:
         raise LiveSourceError("failed to load live source manifest") from error
 
 
-def _load_live_source_manifest(
-    path: str | Path, repository_root: str | Path
+def load_live_source_manifest_bytes(
+    manifest_bytes: bytes, repository_root: str | Path
+) -> LiveSourceBundle:
+    """Load a live bundle from one immutable manifest byte snapshot."""
+    if type(manifest_bytes) is not bytes:
+        raise LiveSourceError("live source manifest snapshot must be bytes")
+    try:
+        return _load_live_source_manifest_bytes(manifest_bytes, repository_root)
+    except LiveSourceError:
+        raise
+    except Exception as error:
+        raise LiveSourceError("failed to load live source manifest") from error
+
+
+def _load_live_source_manifest_bytes(
+    manifest_bytes: bytes, repository_root: str | Path
 ) -> LiveSourceBundle:
     root = _repository_root(repository_root)
-    manifest_path = _path(path, "manifest path")
-    manifest_bytes = _read_bytes(manifest_path, "live source manifest")
-    _parse_json(manifest_bytes, "live source manifest")
+    manifest_payload = _parse_json(manifest_bytes, "live source manifest")
     try:
-        manifest = LiveSourceManifest.model_validate_json(manifest_bytes)
+        manifest = LiveSourceManifest.model_validate(
+            manifest_payload, strict=False
+        )
     except ValidationError as error:
         raise LiveSourceError(f"invalid live source manifest: {error}") from error
 

@@ -10,10 +10,21 @@ from pathlib import Path
 import yaml
 from pydantic import ValidationError
 
-from analysis_tools.model_v2.config import ModelConfig, load_config
+from analysis_tools.model_v2.config import (
+    ModelConfig,
+    load_config,
+    load_config_bytes,
+)
 
 
 class ModelConfigTest(unittest.TestCase):
+    def test_bytes_loader_validates_the_supplied_snapshot(self):
+        path = Path("config/model_v2.yaml")
+        self.assertEqual(
+            load_config_bytes(path.read_bytes(), source=str(path)),
+            load_config(path),
+        )
+
     def test_repository_config_matches_approved_contract(self):
         config = load_config(Path("config/model_v2.yaml"))
 

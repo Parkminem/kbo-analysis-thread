@@ -440,6 +440,38 @@ class LivePipelineTest(unittest.TestCase):
             self.assertTrue(substituted)
             self.assertEqual(target.read_bytes(), attacker)
 
+    def test_immutable_writer_rejects_same_content_existing_file_replacement(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            value = {"schema_version": "test.v1", "value": 1}
+            target = _write_immutable(
+                root, "2026-07-21", "artifact.json", value
+            )
+            attacker = b"attacker-controlled\n"
+            real_read = live_pipeline._read_fd
+            swapped = False
+
+            def replace_after_read(descriptor):
+                nonlocal swapped
+                encoded = real_read(descriptor)
+                if not swapped:
+                    swapped = True
+                    target.unlink()
+                    target.write_bytes(attacker)
+                return encoded
+
+            with patch(
+                "analysis_tools.model_v2.live_pipeline._read_fd",
+                replace_after_read,
+            ):
+                with self.assertRaisesRegex(OSError, "replaced"):
+                    _write_immutable(
+                        root, "2026-07-21", "artifact.json", value
+                    )
+
+            self.assertTrue(swapped)
+            self.assertEqual(target.read_bytes(), attacker)
+
     def test_immutable_writer_closes_owned_root_on_component_error(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
@@ -464,6 +496,64 @@ class LivePipelineTest(unittest.TestCase):
             if root_descriptor is not None:
                 with self.assertRaises(OSError):
                     os.fstat(root_descriptor)
+
+    def test_immutable_writer_cleanup_failures_close_every_descriptor(self):
+        for failure in ("stat", "unlink", "fsync"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                opened = []
+                unlinked = False
+                real_open = os.open
+                real_stat = os.stat
+                real_unlink = os.unlink
+                real_fsync = os.fsync
+
+                def record_open(*args, **kwargs):
+                    descriptor = real_open(*args, **kwargs)
+                    opened.append(descriptor)
+                    return descriptor
+
+                def fail_stat(path, *args, **kwargs):
+                    if failure == "stat" and str(path).endswith(".tmp"):
+                        raise OSError("injected cleanup stat failure")
+                    return real_stat(path, *args, **kwargs)
+
+                def fail_unlink(path, *args, **kwargs):
+                    nonlocal unlinked
+                    if str(path).endswith(".tmp"):
+                        if failure == "unlink":
+                            raise OSError("injected cleanup unlink failure")
+                        result = real_unlink(path, *args, **kwargs)
+                        unlinked = True
+                        return result
+                    return real_unlink(path, *args, **kwargs)
+
+                def fail_fsync(descriptor):
+                    if failure == "fsync" and unlinked:
+                        raise OSError("injected cleanup fsync failure")
+                    return real_fsync(descriptor)
+
+                with patch(
+                    "analysis_tools.model_v2.live_pipeline.os.open", record_open
+                ), patch(
+                    "analysis_tools.model_v2.live_pipeline.os.stat", fail_stat
+                ), patch(
+                    "analysis_tools.model_v2.live_pipeline.os.unlink", fail_unlink
+                ), patch(
+                    "analysis_tools.model_v2.live_pipeline.os.fsync", fail_fsync
+                ):
+                    with self.assertRaisesRegex(OSError, "cleanup"):
+                        _write_immutable(
+                            root,
+                            "2026-07-21",
+                            "artifact.json",
+                            {"value": failure},
+                        )
+
+                self.assertGreaterEqual(len(opened), 3)
+                for descriptor in set(opened):
+                    with self.assertRaises(OSError):
+                        os.fstat(descriptor)
 
     def test_one_invalid_game_is_blocked_without_discarding_good_game(self):
         fixture = _SlateFixture(invalid_game=True)
@@ -804,6 +894,46 @@ class LivePipelineTest(unittest.TestCase):
             artifact["provenance"]["fitted_artifact_revision"], _sha256(first)
         )
 
+    def test_manifest_and_config_each_use_one_bytes_snapshot_for_parse_and_hash(self):
+        fixture = _SlateFixture()
+        self.addCleanup(fixture.cleanup)
+        original_read_bytes = Path.read_bytes
+        original_read_text = Path.read_text
+        snapshots = {
+            fixture.manifest_path: fixture.manifest_path.read_bytes(),
+            fixture.config_path: fixture.config_path.read_bytes(),
+        }
+        reads = {path: 0 for path in snapshots}
+
+        def snapshot_once(path):
+            if path in snapshots:
+                reads[path] += 1
+                if reads[path] > 1:
+                    return b"not valid after replacement"
+                return snapshots[path]
+            return original_read_bytes(path)
+
+        def forbid_text_reread(path, *args, **kwargs):
+            if path == fixture.config_path:
+                raise AssertionError("config must load from its bytes snapshot")
+            return original_read_text(path, *args, **kwargs)
+
+        with patch.object(Path, "read_bytes", snapshot_once), patch.object(
+            Path, "read_text", forbid_text_reread
+        ):
+            result = project_live_slate(**fixture.arguments())
+
+        artifact = json.loads(Path(result["games"][0]["artifact_path"]).read_text())
+        self.assertEqual(reads, {path: 1 for path in snapshots})
+        self.assertEqual(
+            artifact["provenance"]["manifest_hash"],
+            _sha256(snapshots[fixture.manifest_path]),
+        )
+        self.assertEqual(
+            artifact["provenance"]["config_hash"],
+            _sha256(snapshots[fixture.config_path]),
+        )
+
     def test_output_and_report_roots_must_not_overlap(self):
         fixture = _SlateFixture()
         self.addCleanup(fixture.cleanup)
@@ -842,6 +972,30 @@ class LivePipelineTest(unittest.TestCase):
 
         self.assertEqual(list(fixture.output_root.iterdir()), [])
 
+    def test_writable_lexical_roots_reject_symlinks(self):
+        for root_name in ("output", "report", "shadow"):
+            with self.subTest(root=root_name):
+                fixture = _SlateFixture(with_shadow_start=root_name == "shadow")
+                self.addCleanup(fixture.cleanup)
+                arguments = fixture.arguments()
+                if root_name == "shadow":
+                    real_root = fixture.shadow_start_path.parent
+                    alias = fixture.root / "shadow-alias"
+                    alias.symlink_to(real_root, target_is_directory=True)
+                    arguments["shadow_start_path"] = alias / "shadow-start.json"
+                else:
+                    real_root = (
+                        fixture.output_root
+                        if root_name == "output"
+                        else fixture.report_root
+                    )
+                    alias = fixture.root / f"{root_name}-alias"
+                    alias.symlink_to(real_root, target_is_directory=True)
+                    arguments[f"{root_name}_root"] = alias
+
+                with self.assertRaisesRegex(ValueError, "symlink"):
+                    project_live_slate(**arguments)
+
     def test_output_root_replacement_after_pin_cannot_redirect_artifacts(self):
         fixture = _SlateFixture()
         self.addCleanup(fixture.cleanup)
@@ -863,13 +1017,11 @@ class LivePipelineTest(unittest.TestCase):
             "analysis_tools.model_v2.live_pipeline._write_immutable",
             swap_then_write,
         ):
-            project_live_slate(**fixture.arguments())
+            with self.assertRaisesRegex(OSError, "root.*replaced"):
+                project_live_slate(**fixture.arguments())
 
         self.assertTrue(swapped)
         self.assertFalse((outside / "2026-07-21").exists())
-        self.assertTrue(
-            (pinned_output / "2026-07-21" / "20260721-AWAY-HOME-01.json").is_file()
-        )
 
     def test_shadow_root_replacement_after_pin_cannot_redirect_epoch_or_ledger(self):
         fixture = _SlateFixture(with_shadow_start=True)
@@ -896,11 +1048,10 @@ class LivePipelineTest(unittest.TestCase):
             "analysis_tools.model_v2.live_pipeline.load_shadow_start",
             swap_then_load,
         ):
-            result = project_live_slate(**fixture.arguments())
+            with self.assertRaisesRegex(OSError, "root.*replaced"):
+                project_live_slate(**fixture.arguments())
 
-        self.assertTrue(result["shadow"]["enrolled"])
         self.assertFalse((outside / "enrollment.jsonl").exists())
-        self.assertTrue((pinned_shadow / "enrollment.jsonl").is_file())
         self.assertFalse(list(outside.glob("*.shadow.json")))
 
     def test_symlinked_output_descendant_is_rejected_without_outside_write(self):

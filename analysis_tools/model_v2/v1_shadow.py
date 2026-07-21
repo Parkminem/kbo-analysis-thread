@@ -32,6 +32,21 @@ _EPOCH_PINS = (
     "fitted_artifact_revision",
     "parameter_hash",
 )
+_ENROLLMENT_FIELDS = {
+    "schema_version",
+    "game_id",
+    "shadow_start",
+    "scheduled_first_pitch",
+    "threshold_snapshot_hash",
+    "v1_artifact_hash",
+    "v2_artifact_hash",
+    "v1_store_revision",
+    "v2_store_revision",
+    "v1_stored_at",
+    "v2_stored_at",
+    "stored_at",
+    "epoch_pins",
+}
 
 
 class ShadowValidationError(ValueError):
@@ -97,6 +112,41 @@ def _load_json(value: str | Path | Mapping[str, Any], label: str) -> dict[str, A
     if not isinstance(loaded, dict):
         raise ShadowValidationError(f"{label} must contain an object")
     return loaded
+
+
+def _strict_json_bytes(value: bytes, label: str) -> Any:
+    def reject_constant(constant: str):
+        raise ShadowValidationError(
+            f"non-finite JSON number in {label}: {constant}"
+        )
+
+    def finite_float(number: str) -> float:
+        parsed = float(number)
+        if not math.isfinite(parsed):
+            reject_constant(number)
+        return parsed
+
+    def without_duplicate_keys(pairs):
+        result = {}
+        for key, item in pairs:
+            if key in result:
+                raise ShadowValidationError(
+                    f"duplicate JSON key in {label}: {key}"
+                )
+            result[key] = item
+        return result
+
+    try:
+        return json.loads(
+            value,
+            parse_constant=reject_constant,
+            parse_float=finite_float,
+            object_pairs_hook=without_duplicate_keys,
+        )
+    except ShadowValidationError:
+        raise
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ShadowValidationError(f"invalid JSON in {label}") from error
 
 
 def _artifact_store(artifact: Mapping[str, Any], label: str) -> Mapping[str, Any]:
@@ -180,12 +230,7 @@ def load_shadow_start(
             os.O_RDONLY,
             "shadow start",
         )
-        try:
-            payload = json.loads(_read_fd(descriptor))
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ShadowValidationError(
-                f"cannot read shadow start: {path}"
-            ) from error
+        payload = _strict_json_bytes(_read_fd(descriptor), "shadow start")
         if not isinstance(payload, dict):
             raise ShadowValidationError("shadow start must contain an object")
         return _validate_shadow_start_payload(payload)
@@ -429,6 +474,10 @@ def validate_v2_epoch(
 
 def _parse_ledger(raw: bytes, target: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    if raw and not raw.endswith(b"\n"):
+        raise ShadowValidationError(
+            f"enrollment ledger has a truncated final row: {target}"
+        )
     try:
         lines = raw.decode("utf-8").splitlines()
     except UnicodeDecodeError as error:
@@ -436,39 +485,80 @@ def _parse_ledger(raw: bytes, target: Path) -> list[dict[str, Any]]:
     for line_number, line in enumerate(lines, 1):
         if not line.strip():
             continue
-        try:
-            row = json.loads(
-                line,
-                parse_constant=lambda value: _reject_ledger_constant(
-                    value, line_number
-                ),
-                object_pairs_hook=lambda pairs: _ledger_mapping(
-                    pairs, line_number
-                ),
+        row = _strict_json_bytes(
+            line.encode("utf-8"),
+            f"enrollment ledger line {line_number}",
+        )
+        rows.append(_validate_enrollment_row(row, line_number))
+    seen = set()
+    for row in rows:
+        game_id = row["game_id"]
+        if game_id in seen:
+            raise ShadowValidationError(
+                f"duplicate game ID in enrollment ledger: {game_id}"
             )
-        except json.JSONDecodeError as error:
-            raise ShadowValidationError(f"invalid enrollment ledger line {line_number}") from error
-        if not isinstance(row, dict) or row.get("schema_version") != ENROLLMENT_SCHEMA_VERSION:
-            raise ShadowValidationError(f"invalid enrollment ledger row {line_number}")
-        rows.append(row)
+        seen.add(game_id)
     return rows
 
 
-def _reject_ledger_constant(value: str, line_number: int):
-    raise ShadowValidationError(
-        f"non-finite enrollment ledger value on line {line_number}: {value}"
+def _validate_enrollment_row(value: Any, line_number: int) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != _ENROLLMENT_FIELDS:
+        raise ShadowValidationError(
+            f"invalid enrollment ledger row {line_number}: fields mismatch"
+        )
+    if value["schema_version"] != ENROLLMENT_SCHEMA_VERSION:
+        raise ShadowValidationError(
+            f"invalid enrollment ledger row {line_number}: schema version"
+        )
+    _text(value["game_id"], f"enrollment row {line_number}.game_id")
+    shadow_start = _kst(
+        value["shadow_start"], f"enrollment row {line_number}.shadow_start"
     )
-
-
-def _ledger_mapping(pairs, line_number: int):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ShadowValidationError(
-                f"duplicate enrollment ledger key on line {line_number}: {key}"
-            )
-        result[key] = value
-    return result
+    first_pitch = _kst(
+        value["scheduled_first_pitch"],
+        f"enrollment row {line_number}.scheduled_first_pitch",
+    )
+    v1_stored = _kst(
+        value["v1_stored_at"], f"enrollment row {line_number}.v1_stored_at"
+    )
+    v2_stored = _kst(
+        value["v2_stored_at"], f"enrollment row {line_number}.v2_stored_at"
+    )
+    stored = _kst(value["stored_at"], f"enrollment row {line_number}.stored_at")
+    if v1_stored >= first_pitch or v2_stored >= first_pitch:
+        raise ShadowValidationError(
+            f"invalid enrollment ledger row {line_number}: post-pitch store"
+        )
+    if v1_stored < shadow_start or v2_stored < shadow_start:
+        raise ShadowValidationError(
+            f"invalid enrollment ledger row {line_number}: predates shadow start"
+        )
+    if stored != max(v1_stored, v2_stored):
+        raise ShadowValidationError(
+            f"invalid enrollment ledger row {line_number}: stored_at mismatch"
+        )
+    for key in (
+        "threshold_snapshot_hash",
+        "v1_artifact_hash",
+        "v2_artifact_hash",
+        "v1_store_revision",
+        "v2_store_revision",
+    ):
+        _hash(value[key], f"enrollment row {line_number}.{key}")
+    pins = _mapping(
+        value["epoch_pins"], f"enrollment row {line_number}.epoch_pins"
+    )
+    if set(pins) != set(_EPOCH_PINS):
+        raise ShadowValidationError(
+            f"invalid enrollment ledger row {line_number}: epoch pins"
+        )
+    _commit(
+        pins["implementation_commit"],
+        f"enrollment row {line_number}.epoch_pins.implementation_commit",
+    )
+    for key in set(_EPOCH_PINS) - {"implementation_commit"}:
+        _hash(pins[key], f"enrollment row {line_number}.epoch_pins.{key}")
+    return value
 
 
 def _read_fd(file_descriptor: int) -> bytes:
@@ -630,9 +720,22 @@ def _write_immutable_file(
                 target, directory_fd, os.O_RDONLY, label
             )
             try:
+                opened = os.fstat(existing_fd)
                 existing = _read_fd(existing_fd)
+                named = os.stat(
+                    target.name,
+                    dir_fd=directory_fd,
+                    follow_symlinks=False,
+                )
             finally:
                 os.close(existing_fd)
+            if (
+                (named.st_dev, named.st_ino)
+                != (opened.st_dev, opened.st_ino)
+            ):
+                raise ShadowValidationError(
+                    f"existing {label} was replaced after open"
+                )
             if existing != encoded:
                 raise FileExistsError(
                     f"{label} already contains different content: {target}"
@@ -648,8 +751,13 @@ def _write_immutable_file(
         os.fsync(directory_fd)
         return target
     finally:
+        cleanup_errors = []
         if temporary_fd is not None:
-            os.close(temporary_fd)
+            try:
+                os.close(temporary_fd)
+            except Exception as error:
+                cleanup_errors.append(error)
+        retained_owned_temp = False
         if temporary_name is not None and temporary_identity is not None:
             try:
                 retained = os.stat(
@@ -657,12 +765,34 @@ def _write_immutable_file(
                     dir_fd=directory_fd,
                     follow_symlinks=False,
                 )
-                if (retained.st_dev, retained.st_ino) == temporary_identity:
-                    os.unlink(temporary_name, dir_fd=directory_fd)
-                    os.fsync(directory_fd)
+                retained_owned_temp = (
+                    retained.st_dev,
+                    retained.st_ino,
+                ) == temporary_identity
             except FileNotFoundError:
                 pass
-        os.close(directory_fd)
+            except Exception as error:
+                cleanup_errors.append(error)
+        if retained_owned_temp:
+            try:
+                os.unlink(temporary_name, dir_fd=directory_fd)
+            except FileNotFoundError:
+                pass
+            except Exception as error:
+                cleanup_errors.append(error)
+            else:
+                try:
+                    os.fsync(directory_fd)
+                except Exception as error:
+                    cleanup_errors.append(error)
+        try:
+            os.close(directory_fd)
+        except Exception as error:
+            cleanup_errors.append(error)
+        if cleanup_errors:
+            if len(cleanup_errors) == 1:
+                raise cleanup_errors[0]
+            raise ExceptionGroup(f"{label} cleanup failures", cleanup_errors)
 
 
 def _ledger_directory(
@@ -716,20 +846,88 @@ def _open_ledger(target: Path, directory_fd: int, *, create: bool) -> int | None
     flags = os.O_RDWR | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
     if create:
         flags |= os.O_CREAT
-    try:
-        descriptor = os.open(target.name, flags, 0o644, dir_fd=directory_fd)
-    except FileNotFoundError:
-        if not create:
-            return None
-        raise
-    except OSError as error:
-        raise ShadowValidationError(
-            f"cannot open enrollment ledger: {target}"
-        ) from error
+    descriptor = None
+    for attempt in range(32 if create else 1):
+        try:
+            descriptor = os.open(
+                target.name, flags, 0o644, dir_fd=directory_fd
+            )
+            break
+        except FileNotFoundError:
+            if not create:
+                return None
+            if attempt == 31:
+                raise ShadowValidationError(
+                    f"cannot open enrollment ledger: {target}"
+                )
+        except OSError as error:
+            raise ShadowValidationError(
+                f"cannot open enrollment ledger: {target}"
+            ) from error
+    if descriptor is None:
+        raise ShadowValidationError(f"cannot open enrollment ledger: {target}")
     if not stat.S_ISREG(os.fstat(descriptor).st_mode):
         os.close(descriptor)
         raise ShadowValidationError("enrollment ledger must be a regular file")
     return descriptor
+
+
+def _verify_open_entry(
+    target: Path,
+    directory_fd: int,
+    descriptor: int,
+    label: str,
+) -> None:
+    opened = os.fstat(descriptor)
+    try:
+        named = os.stat(
+            target.name,
+            dir_fd=directory_fd,
+            follow_symlinks=False,
+        )
+    except FileNotFoundError as error:
+        raise ShadowValidationError(f"{label} was replaced after open") from error
+    if (
+        not stat.S_ISREG(named.st_mode)
+        or (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino)
+    ):
+        raise ShadowValidationError(f"{label} was replaced after open")
+
+
+def _validate_ledger_epoch(
+    rows: list[dict[str, Any]], epoch: Mapping[str, Any]
+) -> None:
+    expected_pins = {key: epoch[key] for key in _EPOCH_PINS}
+    for index, row in enumerate(rows, 1):
+        if row["shadow_start"] != epoch["shadow_start"]:
+            raise ShadowValidationError(
+                f"enrollment ledger row {index} shadow epoch mismatch"
+            )
+        if row["epoch_pins"] != expected_pins:
+            raise ShadowValidationError(
+                f"enrollment ledger row {index} epoch pins mismatch"
+            )
+        if (
+            row["v1_store_revision"] != epoch["artifact_store_revision"]
+            or row["v2_store_revision"] != epoch["artifact_store_revision"]
+        ):
+            raise ShadowValidationError(
+                f"enrollment ledger row {index} artifact store epoch mismatch"
+            )
+
+
+def _write_all(descriptor: int, encoded: bytes) -> None:
+    view = memoryview(encoded)
+    while view:
+        written = os.write(descriptor, view)
+        if written <= 0:
+            raise OSError("short enrollment ledger append")
+        view = view[written:]
+
+
+def _rollback_append(descriptor: int, original_size: int) -> None:
+    os.ftruncate(descriptor, original_size)
+    os.fsync(descriptor)
 
 
 def _read_ledger(
@@ -745,17 +943,24 @@ def _read_ledger(
             return []
         raise
     descriptor = None
+    locked = False
     try:
         descriptor = _open_ledger(target, directory_fd, create=False)
         if descriptor is None:
             return []
         fcntl.flock(descriptor, fcntl.LOCK_SH)
+        locked = True
         return _parse_ledger(_read_fd(descriptor), target)
     finally:
-        if descriptor is not None:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-            os.close(descriptor)
-        os.close(directory_fd)
+        try:
+            if descriptor is not None and locked:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            try:
+                if descriptor is not None:
+                    os.close(descriptor)
+            finally:
+                os.close(directory_fd)
 
 
 def load_enrollment_ledger(
@@ -803,38 +1008,67 @@ def enroll_shadow_game(
     target = Path(ledger)
     directory_fd = _ledger_directory(target, create=True, root_fd=root_fd)
     descriptor = None
+    locked = False
     try:
         descriptor = _open_ledger(target, directory_fd, create=True)
         fcntl.flock(descriptor, fcntl.LOCK_EX)
-        rows = _parse_ledger(_read_fd(descriptor), target)
-        existing = [row for row in rows if row.get("game_id") == game_id]
-        if existing:
-            if idempotent and len(existing) == 1 and existing[0] == record:
-                return existing[0]
-            raise ShadowValidationError(
-                f"append-only enrollment cannot replace game ID: {game_id}"
+        locked = True
+        original_size = os.fstat(descriptor).st_size
+        try:
+            _verify_open_entry(
+                target, directory_fd, descriptor, "enrollment ledger"
             )
-        encoded = _canonical_bytes(record)
-        view = memoryview(encoded)
-        while view:
-            written = os.write(descriptor, view)
-            if written <= 0:
-                raise OSError("short enrollment ledger write")
-            view = view[written:]
-        os.fsync(descriptor)
-        os.fsync(directory_fd)
-        return record
-    except ShadowValidationError:
-        raise
-    except OSError as error:
-        raise ShadowValidationError(
-            f"cannot append enrollment ledger: {target}"
-        ) from error
+            rows = _parse_ledger(_read_fd(descriptor), target)
+            _validate_ledger_epoch(rows, epoch)
+            existing = [row for row in rows if row["game_id"] == game_id]
+            if existing:
+                if idempotent and existing[0] == record:
+                    _verify_open_entry(
+                        target,
+                        directory_fd,
+                        descriptor,
+                        "enrollment ledger",
+                    )
+                    return existing[0]
+                raise ShadowValidationError(
+                    f"append-only enrollment cannot replace game ID: {game_id}"
+                )
+            os.lseek(descriptor, 0, os.SEEK_END)
+            _write_all(descriptor, _canonical_bytes(record))
+            os.fsync(descriptor)
+            _verify_open_entry(
+                target, directory_fd, descriptor, "enrollment ledger"
+            )
+            os.fsync(directory_fd)
+            _verify_open_entry(
+                target, directory_fd, descriptor, "enrollment ledger"
+            )
+            return record
+        except Exception as error:
+            try:
+                _rollback_append(descriptor, original_size)
+            except Exception as rollback_error:
+                raise ShadowValidationError(
+                    "enrollment append failed and rollback failed"
+                ) from ExceptionGroup(
+                    "enrollment transaction failures",
+                    [error, rollback_error],
+                )
+            if isinstance(error, ShadowValidationError):
+                raise
+            raise ShadowValidationError(
+                f"cannot append enrollment ledger: {target}"
+            ) from error
     finally:
-        if descriptor is not None:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-            os.close(descriptor)
-        os.close(directory_fd)
+        try:
+            if descriptor is not None and locked:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            try:
+                if descriptor is not None:
+                    os.close(descriptor)
+            finally:
+                os.close(directory_fd)
 
 
 def shadow_start_time(value: str | Path | Mapping[str, Any]) -> datetime:

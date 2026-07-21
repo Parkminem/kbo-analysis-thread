@@ -1,9 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 import threading
 import unittest
@@ -86,6 +88,26 @@ def v2_payload(v1, **changes):
 
 
 class ShadowStartTest(unittest.TestCase):
+    def test_shadow_start_strictly_rejects_duplicate_keys_and_nonfinite_json(self):
+        payload = shadow_start_payload()
+        encoded = json.dumps(payload, separators=(",", ":"))
+        duplicate = encoded.replace(
+            '"config_hash":"sha256:',
+            '"config_hash":"sha256:' + "5" * 64 + '","config_hash":"sha256:',
+            1,
+        )
+        invalid = [(duplicate, "duplicate")]
+        invalid.extend(
+            (encoded[:-1] + f',"unexpected":{constant}}}', "non-finite")
+            for constant in ("NaN", "Infinity", "-Infinity")
+        )
+        for body, message in invalid:
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "shadow-start.json"
+                path.write_text(body, encoding="utf-8")
+                with self.assertRaisesRegex(ShadowValidationError, message):
+                    load_shadow_start(path)
+
     def test_shadow_start_is_immutable_and_validates_epoch_pins(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "shadow-start.json"
@@ -93,6 +115,89 @@ class ShadowStartTest(unittest.TestCase):
             self.assertEqual(load_shadow_start(path)["shadow_start"], "2026-07-18T00:00:00+09:00")
             with self.assertRaises(FileExistsError):
                 write_shadow_start(path, {**shadow_start_payload(), "parameter_hash": "sha256:" + "f" * 64})
+
+    def test_immutable_writer_rejects_same_content_existing_file_replacement(self):
+        payload = shadow_start_payload()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "shadow-start.json"
+            write_shadow_start(path, payload)
+            attacker = b"attacker-controlled\n"
+            from analysis_tools.model_v2 import v1_shadow
+
+            real_read = v1_shadow._read_fd
+            swapped = False
+
+            def replace_after_read(descriptor):
+                nonlocal swapped
+                encoded = real_read(descriptor)
+                if not swapped:
+                    swapped = True
+                    path.unlink()
+                    path.write_bytes(attacker)
+                return encoded
+
+            with patch(
+                "analysis_tools.model_v2.v1_shadow._read_fd",
+                replace_after_read,
+            ):
+                with self.assertRaisesRegex(ShadowValidationError, "replaced"):
+                    write_shadow_start(path, payload)
+
+            self.assertTrue(swapped)
+            self.assertEqual(path.read_bytes(), attacker)
+
+    def test_immutable_writer_cleanup_failures_close_every_descriptor(self):
+        for failure in ("stat", "unlink", "fsync"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "shadow-start.json"
+                opened = []
+                unlinked = False
+                real_open = os.open
+                real_stat = os.stat
+                real_unlink = os.unlink
+                real_fsync = os.fsync
+
+                def record_open(*args, **kwargs):
+                    descriptor = real_open(*args, **kwargs)
+                    opened.append(descriptor)
+                    return descriptor
+
+                def fail_stat(target, *args, **kwargs):
+                    if failure == "stat" and str(target).endswith(".tmp"):
+                        raise OSError("injected cleanup stat failure")
+                    return real_stat(target, *args, **kwargs)
+
+                def fail_unlink(target, *args, **kwargs):
+                    nonlocal unlinked
+                    if str(target).endswith(".tmp"):
+                        if failure == "unlink":
+                            raise OSError("injected cleanup unlink failure")
+                        result = real_unlink(target, *args, **kwargs)
+                        unlinked = True
+                        return result
+                    return real_unlink(target, *args, **kwargs)
+
+                def fail_fsync(descriptor):
+                    if failure == "fsync" and unlinked:
+                        raise OSError("injected cleanup fsync failure")
+                    return real_fsync(descriptor)
+
+                with patch(
+                    "analysis_tools.model_v2.v1_shadow.os.open", record_open
+                ), patch(
+                    "analysis_tools.model_v2.v1_shadow.os.stat", fail_stat
+                ), patch(
+                    "analysis_tools.model_v2.v1_shadow.os.unlink", fail_unlink
+                ), patch(
+                    "analysis_tools.model_v2.v1_shadow.os.fsync", fail_fsync
+                ):
+                    with self.assertRaisesRegex(OSError, "cleanup"):
+                        write_shadow_start(path, shadow_start_payload())
+
+                self.assertGreaterEqual(len(opened), 2)
+                for descriptor in set(opened):
+                    with self.assertRaises(OSError):
+                        os.fstat(descriptor)
 
 
 class V1CaptureTest(unittest.TestCase):
@@ -164,6 +269,290 @@ class V1CaptureTest(unittest.TestCase):
 
 
 class EnrollmentTest(unittest.TestCase):
+    def test_identical_concurrent_enrollment_is_stable_for_one_hundred_rounds(self):
+        v1 = capture_v1_artifact(load_fixture(), shadow_start_payload())
+        v2 = v2_payload(v1)
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(
+            max_workers=8
+        ) as executor:
+            root = Path(tmp)
+            for round_index in range(100):
+                ledger = root / f"round-{round_index}" / "enrollment.jsonl"
+                barrier = threading.Barrier(8)
+
+                def enroll(_index):
+                    barrier.wait()
+                    return enroll_shadow_game(
+                        v1,
+                        v2,
+                        shadow_start_payload(),
+                        ledger,
+                        idempotent=True,
+                    )
+
+                rows = list(executor.map(enroll, range(8)))
+                self.assertEqual(len(rows), 8)
+                self.assertEqual(len(load_enrollment_ledger(ledger)), 1)
+
+    def test_enrollment_retries_transient_create_open_race(self):
+        v1 = capture_v1_artifact(load_fixture(), shadow_start_payload())
+        v2 = v2_payload(v1)
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "enrollment.jsonl"
+            real_open = os.open
+            failures = 3
+
+            def transient_missing(path, flags, *args, dir_fd=None, **kwargs):
+                nonlocal failures
+                if path == ledger.name and flags & os.O_CREAT and failures:
+                    failures -= 1
+                    raise FileNotFoundError("injected create/open race")
+                return real_open(path, flags, *args, dir_fd=dir_fd, **kwargs)
+
+            with patch(
+                "analysis_tools.model_v2.v1_shadow.os.open", transient_missing
+            ):
+                enroll_shadow_game(
+                    v1,
+                    v2,
+                    shadow_start_payload(),
+                    ledger,
+                    idempotent=True,
+                )
+
+            self.assertEqual(failures, 0)
+            self.assertEqual(len(load_enrollment_ledger(ledger)), 1)
+
+    def test_failed_append_rolls_back_before_next_enrollment(self):
+        v1 = capture_v1_artifact(load_fixture(), shadow_start_payload())
+        v2 = v2_payload(v1)
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "enrollment.jsonl"
+            real_write = os.write
+            writes = 0
+
+            def partial_then_fail(descriptor, value):
+                nonlocal writes
+                writes += 1
+                if writes == 1:
+                    return real_write(descriptor, value[: len(value) // 2])
+                raise OSError("injected append failure")
+
+            with patch(
+                "analysis_tools.model_v2.v1_shadow.os.write", partial_then_fail
+            ):
+                with self.assertRaisesRegex(ShadowValidationError, "append"):
+                    enroll_shadow_game(
+                        v1,
+                        v2,
+                        shadow_start_payload(),
+                        ledger,
+                        idempotent=True,
+                    )
+
+            self.assertEqual(ledger.read_bytes(), b"")
+            enroll_shadow_game(
+                v1,
+                v2,
+                shadow_start_payload(),
+                ledger,
+                idempotent=True,
+            )
+            self.assertEqual(len(load_enrollment_ledger(ledger)), 1)
+
+    def test_post_open_ledger_replacement_never_reports_success(self):
+        v1 = capture_v1_artifact(load_fixture(), shadow_start_payload())
+        v2 = v2_payload(v1)
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "enrollment.jsonl"
+            displaced = Path(tmp) / "displaced-ledger"
+            attacker = b'{"attacker":true}\n'
+            ledger.write_bytes(b"")
+            real_flock = fcntl.flock
+            swapped = False
+
+            def swap_after_lock(descriptor, operation):
+                nonlocal swapped
+                result = real_flock(descriptor, operation)
+                if operation == fcntl.LOCK_EX and not swapped:
+                    swapped = True
+                    ledger.rename(displaced)
+                    ledger.write_bytes(attacker)
+                return result
+
+            with patch(
+                "analysis_tools.model_v2.v1_shadow.fcntl.flock",
+                swap_after_lock,
+            ):
+                with self.assertRaisesRegex(ShadowValidationError, "replaced"):
+                    enroll_shadow_game(
+                        v1,
+                        v2,
+                        shadow_start_payload(),
+                        ledger,
+                        idempotent=True,
+                    )
+
+            self.assertTrue(swapped)
+            self.assertEqual(ledger.read_bytes(), attacker)
+            self.assertEqual(displaced.read_bytes(), b"")
+
+    def test_ledger_replacement_during_final_directory_fsync_fails_closed(self):
+        v1 = capture_v1_artifact(load_fixture(), shadow_start_payload())
+        v2 = v2_payload(v1)
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "enrollment.jsonl"
+            displaced = Path(tmp) / "displaced-ledger"
+            attacker = b'{"attacker":true}\n'
+            real_fsync = os.fsync
+            swapped = False
+
+            def swap_after_directory_fsync(descriptor):
+                nonlocal swapped
+                result = real_fsync(descriptor)
+                if (
+                    not swapped
+                    and stat.S_ISDIR(os.fstat(descriptor).st_mode)
+                    and ledger.exists()
+                ):
+                    swapped = True
+                    ledger.rename(displaced)
+                    ledger.write_bytes(attacker)
+                return result
+
+            with patch(
+                "analysis_tools.model_v2.v1_shadow.os.fsync",
+                swap_after_directory_fsync,
+            ):
+                with self.assertRaisesRegex(ShadowValidationError, "replaced"):
+                    enroll_shadow_game(
+                        v1,
+                        v2,
+                        shadow_start_payload(),
+                        ledger,
+                        idempotent=True,
+                    )
+
+            self.assertTrue(swapped)
+            self.assertEqual(ledger.read_bytes(), attacker)
+            self.assertEqual(displaced.read_bytes(), b"")
+
+    def test_rollback_cleanup_failure_still_closes_ledger_descriptors(self):
+        v1 = capture_v1_artifact(load_fixture(), shadow_start_payload())
+        v2 = v2_payload(v1)
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "enrollment.jsonl"
+            opened = []
+            rolled_back = False
+            real_open = os.open
+            real_ftruncate = os.ftruncate
+            real_fsync = os.fsync
+
+            def record_open(*args, **kwargs):
+                descriptor = real_open(*args, **kwargs)
+                opened.append(descriptor)
+                return descriptor
+
+            def fail_append(_descriptor, _value):
+                raise OSError("injected append failure")
+
+            def record_rollback(descriptor, size):
+                nonlocal rolled_back
+                result = real_ftruncate(descriptor, size)
+                rolled_back = True
+                return result
+
+            def fail_rollback_fsync(descriptor):
+                if rolled_back:
+                    raise OSError("injected rollback fsync failure")
+                return real_fsync(descriptor)
+
+            with patch(
+                "analysis_tools.model_v2.v1_shadow.os.open", record_open
+            ), patch(
+                "analysis_tools.model_v2.v1_shadow.os.write", fail_append
+            ), patch(
+                "analysis_tools.model_v2.v1_shadow.os.ftruncate",
+                record_rollback,
+            ), patch(
+                "analysis_tools.model_v2.v1_shadow.os.fsync",
+                fail_rollback_fsync,
+            ):
+                with self.assertRaisesRegex(ShadowValidationError, "rollback"):
+                    enroll_shadow_game(
+                        v1,
+                        v2,
+                        shadow_start_payload(),
+                        ledger,
+                        idempotent=True,
+                    )
+
+            self.assertTrue(rolled_back)
+            for descriptor in set(opened):
+                with self.assertRaises(OSError):
+                    os.fstat(descriptor)
+
+    def test_existing_rows_require_full_schema_hashes_and_global_unique_game(self):
+        v1 = capture_v1_artifact(load_fixture(), shadow_start_payload())
+        v2 = v2_payload(v1)
+        corruptions = (
+            {"schema_version": "shadow-enrollment.v1"},
+            {
+                "schema_version": "shadow-enrollment.v1",
+                "game_id": "OTHER-GAME",
+                "v1_artifact_hash": "not-a-hash",
+            },
+        )
+        for row in corruptions:
+            with self.subTest(row=row), tempfile.TemporaryDirectory() as tmp:
+                ledger = Path(tmp) / "enrollment.jsonl"
+                ledger.write_text(json.dumps(row) + "\n", encoding="utf-8")
+                with self.assertRaises(ShadowValidationError):
+                    enroll_shadow_game(
+                        v1,
+                        v2,
+                        shadow_start_payload(),
+                        ledger,
+                        idempotent=True,
+                    )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "enrollment.jsonl"
+            enroll_shadow_game(v1, v2, shadow_start_payload(), ledger)
+            row = json.loads(ledger.read_text(encoding="utf-8"))
+            row["game_id"] = "OTHER-GAME"
+            encoded = json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n"
+            ledger.write_text(encoded + encoded, encoding="utf-8")
+
+            with self.assertRaisesRegex(ShadowValidationError, "duplicate game"):
+                enroll_shadow_game(
+                    v1,
+                    v2,
+                    shadow_start_payload(),
+                    ledger,
+                    idempotent=True,
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "enrollment.jsonl"
+            enroll_shadow_game(v1, v2, shadow_start_payload(), ledger)
+            row = json.loads(ledger.read_text(encoding="utf-8"))
+            row["game_id"] = "OTHER-GAME"
+            row["epoch_pins"]["config_hash"] = "sha256:" + "f" * 64
+            ledger.write_text(
+                json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(ShadowValidationError, "epoch pins"):
+                enroll_shadow_game(
+                    v1,
+                    v2,
+                    shadow_start_payload(),
+                    ledger,
+                    idempotent=True,
+                )
+
     def test_pinned_api_closes_internal_duplicates_on_success_and_error(self):
         v1 = capture_v1_artifact(load_fixture(), shadow_start_payload())
         v2 = v2_payload(v1)

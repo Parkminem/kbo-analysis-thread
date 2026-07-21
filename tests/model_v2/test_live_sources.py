@@ -6,6 +6,7 @@ import unittest
 from analysis_tools.model_v2.live_sources import (
     LiveSourceError,
     load_live_source_manifest,
+    load_live_source_manifest_bytes,
 )
 from tests.model_v2.live_test_support import temporary_manifest
 
@@ -30,6 +31,16 @@ def _replace_source(fixture, payload_bytes):
 
 
 class LiveSourceManifestTest(unittest.TestCase):
+    def test_bytes_loader_uses_the_supplied_manifest_snapshot(self):
+        with temporary_manifest() as fixture:
+            expected = load_live_source_manifest(fixture.manifest, fixture.root)
+            actual = load_live_source_manifest_bytes(
+                fixture.manifest.read_bytes(), fixture.root
+            )
+
+        self.assertEqual(actual.manifest, expected.manifest)
+        self.assertEqual(actual.payload("final"), expected.payload("final"))
+
     def test_bundle_retains_final_payload_after_fixture_cleanup(self):
         with temporary_manifest() as fixture:
             bundle = load_live_source_manifest(fixture.manifest, fixture.root)
