@@ -60,10 +60,15 @@ def _compiled_game_bundle(
     evidence_captured_at="2026-07-21T17:15:00+09:00",
     crosswire_home_hitters=False,
     evidence_reference_game_id=None,
+    evidence_source_id="evidence",
     evidence_kind="baseball_evidence",
     batting_cycle_as_of=None,
     bullpen_as_of=None,
     hitter_generated_at=None,
+    hitter_row_updated_at=None,
+    visual_row_captured_at=None,
+    reliever_row_as_of=None,
+    bullpen_effective_date=None,
     evidence_generated_at=None,
     context_generated_at=None,
     market_generated_at=None,
@@ -84,7 +89,7 @@ def _compiled_game_bundle(
     snapshot.setdefault(
         "home_starter", copy.deepcopy(evidence["home"]["starter"]["identity"])
     )
-    snapshot["referenced_source_ids"] = ["evidence", "market"]
+    snapshot["referenced_source_ids"] = [evidence_source_id, "market"]
     final_payload = {
         "schema_version": "kbo-pregame-snapshot.v1",
         "games": [snapshot],
@@ -105,6 +110,22 @@ def _compiled_game_bundle(
         evidence_payload["home"]["bullpen"]["as_of"] = bullpen_as_of
     if hitter_generated_at is not None:
         evidence_payload["away"]["hitters"]["generated_at"] = hitter_generated_at
+    if hitter_row_updated_at is not None:
+        evidence_payload["away"]["hitters"]["players"][0]["updated_at"] = (
+            hitter_row_updated_at
+        )
+    if visual_row_captured_at is not None:
+        evidence_payload["home"]["visual"]["players"][0]["captured_at"] = (
+            visual_row_captured_at
+        )
+    if reliever_row_as_of is not None:
+        evidence_payload["away"]["bullpen"]["relievers"][0]["as_of"] = (
+            reliever_row_as_of
+        )
+    if bullpen_effective_date is not None:
+        evidence_payload["home"]["bullpen"]["effective_date"] = (
+            bullpen_effective_date
+        )
     if evidence_generated_at is not None:
         evidence_payload["generated_at"] = evidence_generated_at
     if evidence_mutator is not None:
@@ -138,9 +159,9 @@ def _compiled_game_bundle(
                 "game_id": snapshot["game_id"],
             }
         ),
-        "evidence": LiveSourceReference.model_validate(
+        evidence_source_id: LiveSourceReference.model_validate(
             {
-                "source_id": "evidence",
+                "source_id": evidence_source_id,
                 "kind": evidence_kind,
                 "path": "evidence.json",
                 "sha256": SHA_D,
@@ -161,7 +182,7 @@ def _compiled_game_bundle(
     }
     payloads = {
         "final": final_payload,
-        "evidence": evidence_payload,
+        evidence_source_id: evidence_payload,
         "market": market_payload,
     }
     if context is not None or context_game_id is not None:
@@ -1155,6 +1176,27 @@ class LiveBullpenInputTest(unittest.TestCase):
                 invalid, _starter_projection(), fitted_priors(), live_config()
             )
 
+    def test_explicit_reliever_role_requires_a_known_role_or_alias(self):
+        for role in ("A", "ninth_inning_mystery"):
+            with self.subTest(role=role):
+                profile = bullpen_profile()
+                profile["relievers"][0]["role"] = role
+                with self.assertRaisesRegex(LiveInputError, "reliever role"):
+                    compile_bullpen(
+                        profile,
+                        _starter_projection(),
+                        fitted_priors(),
+                        live_config(),
+                    )
+
+        known = bullpen_profile()
+        known["relievers"][0]["role"] = "closer_setup"
+        known["relievers"][0]["role_tier"] = "D"
+        result = compile_bullpen(
+            known, _starter_projection(), fitted_priors(), live_config()
+        )
+        self.assertEqual(result.detail["relievers"]["HOME-RP1"]["tier"], "A")
+
 
 class LiveContextInputTest(unittest.TestCase):
     def test_missing_context_is_neutral_with_visible_uncertainty(self):
@@ -1215,15 +1257,15 @@ class CompiledLiveGameTest(unittest.TestCase):
         self.assertFalse(replay.prospective_eligible)
         self.assertIn("retrospective_replay", replay.quality["flags"])
         self.assertEqual(
-            replay.source_timestamps["manifest_generated_at"],
+            replay.source_timestamps["manifest"]["generated_at"],
             "2026-07-21T19:00:00+09:00",
         )
         self.assertEqual(
-            replay.source_timestamps["evidence"],
+            replay.source_timestamps["sources"]["evidence"]["captured_at"],
             "2026-07-21T18:45:00+09:00",
         )
         self.assertEqual(
-            replay.source_timestamps["snapshot_source_captured_at"],
+            replay.source_timestamps["snapshot"]["source_captured_at"],
             "2026-07-21T17:30:00+09:00",
         )
 
@@ -1391,6 +1433,10 @@ class CompiledLiveGameTest(unittest.TestCase):
             {"batting_cycle_as_of": "2026-07-21T20:00:00+09:00"},
             {"bullpen_as_of": "2026-07-21T20:00:00+09:00"},
             {"hitter_generated_at": "2026-07-21T20:00:00+09:00"},
+            {"hitter_row_updated_at": "2026-07-21T20:00:00+09:00"},
+            {"visual_row_captured_at": "2026-07-21T20:00:00+09:00"},
+            {"reliever_row_as_of": "2026-07-21T20:00:00+09:00"},
+            {"bullpen_effective_date": "2026-07-21T20:00:00+09:00"},
             {"evidence_generated_at": "2026-07-21T20:00:00+09:00"},
             {"market_generated_at": "2026-07-21T20:00:00+09:00"},
             {
@@ -1420,21 +1466,74 @@ class CompiledLiveGameTest(unittest.TestCase):
 
         result = compile_live_game(
             game(),
-            _compiled_game_bundle(evidence_mutator=add_historical_date),
+            _compiled_game_bundle(
+                hitter_row_updated_at="2026-07-21T17:01:00+09:00",
+                visual_row_captured_at="2026-07-21T17:02:00+09:00",
+                reliever_row_as_of="2026-07-21T17:03:00+09:00",
+                bullpen_effective_date="2026-07-21T17:04:00+09:00",
+                evidence_mutator=add_historical_date,
+            ),
             fitted_priors(),
             repository_config(),
             "prospective",
         )
 
-        key = "component:away.batting_cycle.as_of"
+        components = result.source_timestamps["components"]
         self.assertEqual(
-            result.source_timestamps[key], "2026-07-20T18:00:00+09:00"
-        )
-        self.assertEqual(
-            result.quality["component_timestamps"][key],
+            components["away.batting_cycle"]["as_of"],
             "2026-07-20T18:00:00+09:00",
         )
+        expected_rows = {
+            ("away.hitters.players[0]", "updated_at"): "2026-07-21T17:01:00+09:00",
+            ("home.visual.players[0]", "captured_at"): "2026-07-21T17:02:00+09:00",
+            ("away.bullpen.relievers[0]", "as_of"): "2026-07-21T17:03:00+09:00",
+            ("home.bullpen", "effective_date"): "2026-07-21T17:04:00+09:00",
+        }
+        for (path, field), timestamp in expected_rows.items():
+            with self.subTest(path=path, field=field):
+                self.assertEqual(components[path][field], timestamp)
+        self.assertEqual(
+            result.quality["component_timestamps"],
+            result.source_timestamps["components"],
+        )
         self.assertNotIn("date_of_birth", repr(result.source_timestamps))
+
+    def test_timestamp_audit_namespaces_prevent_source_and_component_collisions(self):
+        result = compile_live_game(
+            game(),
+            _compiled_game_bundle(
+                evidence_source_id="manifest_generated_at",
+                hitter_row_updated_at="2026-07-21T17:05:00+09:00",
+                context={
+                    "venue_id": "SEOUL-01",
+                    "source_timestamps": {
+                        "away.hitters.players[0]": "2026-07-21T17:06:00+09:00"
+                    },
+                },
+            ),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+
+        audit = result.source_timestamps
+        self.assertEqual(
+            audit["manifest"]["generated_at"], "2026-07-21T17:30:00+09:00"
+        )
+        self.assertEqual(
+            audit["sources"]["manifest_generated_at"]["captured_at"],
+            "2026-07-21T17:15:00+09:00",
+        )
+        self.assertEqual(
+            audit["components"]["away.hitters.players[0]"]["updated_at"],
+            "2026-07-21T17:05:00+09:00",
+        )
+        self.assertEqual(
+            audit["components"]["context.source_timestamps"][
+                "away.hitters.players[0]"
+            ],
+            "2026-07-21T17:06:00+09:00",
+        )
 
     def test_prospective_requires_confirmed_final_lineups(self):
         projected = game()
@@ -1640,6 +1739,37 @@ class CompiledLiveGameTest(unittest.TestCase):
         self.assertEqual(
             set(injected.response_detail["away"]["lineup"][0]),
             {"slot", "player_id", "name"},
+        )
+
+    def test_lineup_reporting_rejects_non_scalar_allowed_fields(self):
+        for invalid_position in ({"odds": 9.99}, ["CF"], True):
+            with self.subTest(position=invalid_position):
+                requested = game()
+                requested["away_lineup"]["players"][0]["position"] = (
+                    invalid_position
+                )
+                with self.assertRaisesRegex(
+                    LiveInputError, "lineup reporting position"
+                ):
+                    compile_live_game(
+                        requested,
+                        _compiled_game_bundle(requested),
+                        fitted_priors(),
+                        repository_config(),
+                        "prospective",
+                    )
+
+        valid = game()
+        valid["away_lineup"]["players"][0]["position"] = "CF"
+        result = compile_live_game(
+            valid,
+            _compiled_game_bundle(valid),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+        self.assertEqual(
+            result.response_detail["away"]["lineup"][0]["position"], "CF"
         )
 
     def test_team_cross_wiring_and_unknown_mode_are_blocked(self):

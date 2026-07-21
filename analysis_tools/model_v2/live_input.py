@@ -13,7 +13,7 @@ import unicodedata
 
 from pydantic import ValidationError
 
-from .bullpen import fit_bullpen_model, project_bullpen
+from .bullpen import fit_bullpen_model, normalize_reliever_role, project_bullpen
 from .context import GameContextInput, project_game_context
 from .features import build_recency_features
 from .live_sources import LiveSourceBundle, LiveSourceError
@@ -27,7 +27,8 @@ _KST_OFFSET = timedelta(hours=9)
 _SOURCE_KINDS = frozenset(
     {"baseball_evidence", "game_context", "market_thresholds"}
 )
-_FRESHNESS_FIELDS = ("as_of", "generated_at", "captured_at")
+_FRESHNESS_FIELDS = ("as_of", "generated_at", "captured_at", "updated_at")
+_BULLPEN_FRESHNESS_FIELDS = (*_FRESHNESS_FIELDS, "effective_date")
 _LINEUP_REPORT_FIELDS = ("slot", "player_id", "name", "position")
 
 
@@ -56,7 +57,7 @@ class CompiledLiveGame:
     thresholds: Mapping[str, Any] | None
     fitted_provenance: Mapping[str, str]
     source_hashes: tuple[str, ...]
-    source_timestamps: Mapping[str, str]
+    source_timestamps: Mapping[str, Any]
     quality: Mapping[str, Any]
     response_detail: Mapping[str, Any]
     prospective_eligible: bool
@@ -347,17 +348,20 @@ def _compile_live_game(
         _validate_lane_game(context_payload, snapshot, "context")
     if market_payload is not None:
         _validate_lane_game(market_payload, snapshot, "market")
-    source_timestamps = {
-        "manifest_generated_at": bundle.manifest.generated_at.isoformat(),
-        **{
-            source_id: reference.captured_at.isoformat()
-            for source_id, reference in references.items()
+    source_timestamps: dict[str, Any] = {
+        "manifest": {"generated_at": bundle.manifest.generated_at.isoformat()},
+        "sources": {
+            source_id: {"captured_at": references[source_id].captured_at.isoformat()}
+            for source_id in sorted(references)
         },
+        "snapshot": {},
     }
     if snapshot.get("source_captured_at") is not None:
-        source_timestamps["snapshot_source_captured_at"] = _kst_datetime(
-            snapshot.get("source_captured_at"), "source_captured_at"
-        ).isoformat()
+        source_timestamps["snapshot"]["source_captured_at"] = (
+            _kst_datetime(
+                snapshot.get("source_captured_at"), "source_captured_at"
+            ).isoformat()
+        )
     if mode == "prospective":
         _validate_prospective_times(
             snapshot, bundle.manifest.generated_at, references, first_pitch
@@ -404,7 +408,7 @@ def _compile_live_game(
         first_pitch,
         mode,
     )
-    source_timestamps.update(component_timestamps)
+    source_timestamps["components"] = component_timestamps
 
     live_config = _live_config(config)
     away_offense = compile_offense(
@@ -561,7 +565,10 @@ def _adapt_bullpen_profile(profile: Any) -> dict[str, Any]:
             role = tier_role
         if not isinstance(role, str) or not role.strip():
             raise LiveInputError("bullpen reliever role evidence is required")
-        role = role.strip()
+        try:
+            role = normalize_reliever_role(role)
+        except ValueError as error:
+            raise LiveInputError("bullpen reliever role is invalid") from error
         availability = None
         if "availability" in raw:
             availability = _rate(
@@ -842,66 +849,108 @@ def _component_timestamps(
     raw_context: Any,
     first_pitch: datetime,
     mode: str,
-) -> dict[str, str]:
-    targets: list[tuple[str, Mapping[str, Any]]] = [
-        ("baseball_evidence", evidence)
+) -> dict[str, dict[str, str]]:
+    targets: list[tuple[str, Mapping[str, Any], tuple[str, ...]]] = [
+        ("baseball_evidence", evidence, _FRESHNESS_FIELDS)
     ]
     if context_payload is not None:
-        targets.append(("game_context", context_payload))
+        targets.append(("game_context", context_payload, _FRESHNESS_FIELDS))
     if market_payload is not None:
-        targets.append(("market_thresholds", market_payload))
+        targets.append(("market_thresholds", market_payload, _FRESHNESS_FIELDS))
     for side, team in (("away", away), ("home", home)):
         for component in ("hitters", "visual", "batting_cycle", "bullpen"):
             value = team.get(component)
             if isinstance(value, Mapping):
-                targets.append((f"{side}.{component}", value))
+                fields = (
+                    _BULLPEN_FRESHNESS_FIELDS
+                    if component == "bullpen"
+                    else _FRESHNESS_FIELDS
+                )
+                targets.append((f"{side}.{component}", value, fields))
+                row_key = "relievers" if component == "bullpen" else "players"
+                rows = value.get(row_key, ())
+                if isinstance(rows, Sequence) and not isinstance(
+                    rows, (str, bytes, bytearray)
+                ):
+                    for index, row in enumerate(rows):
+                        if isinstance(row, Mapping):
+                            targets.append(
+                                (
+                                    f"{side}.{component}.{row_key}[{index}]",
+                                    row,
+                                    _FRESHNESS_FIELDS,
+                                )
+                            )
         starter = team.get("starter")
         if isinstance(starter, Mapping):
-            targets.append((f"{side}.starter", starter))
+            targets.append((f"{side}.starter", starter, _FRESHNESS_FIELDS))
             for component in ("identity", "profile"):
                 value = starter.get(component)
                 if isinstance(value, Mapping):
-                    targets.append((f"{side}.starter.{component}", value))
+                    targets.append(
+                        (f"{side}.starter.{component}", value, _FRESHNESS_FIELDS)
+                    )
     if isinstance(raw_context, Mapping):
-        targets.append(("context", raw_context))
+        targets.append(("context", raw_context, _FRESHNESS_FIELDS))
 
-    result: dict[str, str] = {}
-    for path, component in targets:
-        for field in _FRESHNESS_FIELDS:
+    result: dict[str, dict[str, str]] = {}
+    for path, component, fields in targets:
+        for field in fields:
             if field not in component:
                 continue
-            label = f"component {path}.{field}"
-            timestamp = _kst_datetime(component[field], label)
-            if mode == "prospective" and timestamp >= first_pitch:
-                raise LiveInputError(f"{label} must be before first pitch")
-            result[f"component:{path}.{field}"] = timestamp.isoformat()
+            _record_component_timestamp(
+                result, path, field, component[field], first_pitch, mode
+            )
 
     if isinstance(raw_context, Mapping):
         source_timestamps = raw_context.get("source_timestamps", {})
         if not isinstance(source_timestamps, Mapping):
             raise LiveInputError("component context source_timestamps must be a mapping")
-        for name, value in source_timestamps.items():
+        for name in sorted(source_timestamps):
             if not isinstance(name, str) or not name:
                 raise LiveInputError(
                     "component context source timestamp names must be strings"
                 )
-            label = f"component context.source_timestamps.{name}"
-            timestamp = _kst_datetime(value, label)
-            if mode == "prospective" and timestamp >= first_pitch:
-                raise LiveInputError(f"{label} must be before first pitch")
-            result[f"component:context.source_timestamps.{name}"] = (
-                timestamp.isoformat()
+            _record_component_timestamp(
+                result,
+                "context.source_timestamps",
+                name,
+                source_timestamps[name],
+                first_pitch,
+                mode,
             )
         park = raw_context.get("park_factor")
         if isinstance(park, Mapping) and "effective_at" in park:
-            label = "component context.park_factor.effective_at"
-            timestamp = _kst_datetime(park["effective_at"], label)
-            if mode == "prospective" and timestamp >= first_pitch:
-                raise LiveInputError(f"{label} must be before first pitch")
-            result["component:context.park_factor.effective_at"] = (
-                timestamp.isoformat()
+            _record_component_timestamp(
+                result,
+                "context.park_factor",
+                "effective_at",
+                park["effective_at"],
+                first_pitch,
+                mode,
             )
-    return result
+    return {
+        path: dict(sorted(fields.items()))
+        for path, fields in sorted(result.items())
+    }
+
+
+def _record_component_timestamp(
+    result: dict[str, dict[str, str]],
+    path: str,
+    field: str,
+    value: Any,
+    first_pitch: datetime,
+    mode: str,
+) -> None:
+    label = f"component {path}.{field}"
+    timestamp = _kst_datetime(value, label)
+    if mode == "prospective" and timestamp >= first_pitch:
+        raise LiveInputError(f"{label} must be before first pitch")
+    fields = result.setdefault(path, {})
+    if field in fields:
+        raise LiveInputError(f"duplicate component timestamp: {path}.{field}")
+    fields[field] = timestamp.isoformat()
 
 
 def _validate_global_player_ids(
@@ -921,10 +970,24 @@ def _validate_global_player_ids(
 
 
 def _lineup_report(players: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    return [
-        {field: row[field] for field in _LINEUP_REPORT_FIELDS if field in row}
-        for row in players
-    ]
+    report = []
+    for row in players:
+        slot = row.get("slot")
+        if type(slot) is not int or not 1 <= slot <= _LINEUP_SIZE:
+            raise LiveInputError("lineup reporting slot must be an integer 1 through 9")
+        player_id = row.get("player_id")
+        if type(player_id) is not str or not player_id.strip():
+            raise LiveInputError("lineup reporting player_id must be a string")
+        item: dict[str, Any] = {"slot": slot, "player_id": player_id.strip()}
+        for field in _LINEUP_REPORT_FIELDS[2:]:
+            if field not in row:
+                continue
+            value = row[field]
+            if type(value) is not str or not value.strip():
+                raise LiveInputError(f"lineup reporting {field} must be a string")
+            item[field] = " ".join(value.split())
+        report.append(item)
+    return report
 
 
 def _team_evidence(

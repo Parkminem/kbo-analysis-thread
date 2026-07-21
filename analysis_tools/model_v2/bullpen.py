@@ -200,6 +200,18 @@ def classify_reliever_tier(reliever: Mapping[str, Any]) -> tuple[str, tuple[str,
     return _classify_tier(_normalize_reliever(reliever))
 
 
+def normalize_reliever_role(role: Any) -> str:
+    """Return the canonical form of a supported reliever role or alias."""
+
+    if type(role) is not str:
+        raise ValueError("reliever role must be text")
+    normalized = _text(role)
+    try:
+        return _ROLE_ALIASES[normalized]
+    except KeyError as error:
+        raise ValueError(f"unknown reliever role: {role!r}") from error
+
+
 def _normalize_team(team: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(team, Mapping):
         raise ValueError("each bullpen usage row must be an object")
@@ -509,5 +521,6 @@ __all__ = [
     "classify_reliever_tier",
     "fit_bullpen_model",
     "load_bullpen_usage",
+    "normalize_reliever_role",
     "project_bullpen",
 ]
