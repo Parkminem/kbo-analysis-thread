@@ -31,6 +31,8 @@ _FRESHNESS_FIELDS = frozenset(
     {"as_of", "generated_at", "captured_at", "updated_at", "effective_date"}
 )
 _MAX_COMPONENT_TIMESTAMP_DEPTH = 64
+_CONTEXT_SOURCE_TIMESTAMPS_PATH = "/game_context/context/source_timestamps"
+_CONTEXT_PARK_FACTOR_PATH = "/game_context/context/park_factor"
 _LINEUP_REPORT_FIELDS = ("slot", "player_id", "name", "position")
 
 
@@ -401,12 +403,10 @@ def _compile_live_game(
         context_payload.get("context") if context_payload is not None else None
     )
     component_timestamps = _component_timestamps(
+        snapshot,
         evidence,
-        away_evidence,
-        home_evidence,
         context_payload,
         market_payload,
-        raw_context,
         first_pitch,
         mode,
     )
@@ -843,79 +843,31 @@ def _require_final_lineup(raw_lineup: Any, side: str) -> None:
 
 
 def _component_timestamps(
+    snapshot: Mapping[str, Any],
     evidence: Mapping[str, Any],
-    away: Mapping[str, Any],
-    home: Mapping[str, Any],
     context_payload: Mapping[str, Any] | None,
     market_payload: Mapping[str, Any] | None,
-    raw_context: Any,
     first_pitch: datetime,
     mode: str,
 ) -> dict[str, dict[str, str]]:
     result: dict[str, dict[str, str]] = {}
-    _record_mapping_freshness(
-        result, "/baseball_evidence", evidence, first_pitch, mode
-    )
+    roots: list[tuple[str, Any]] = [
+        ("/final_snapshot", snapshot),
+        ("/baseball_evidence", evidence),
+    ]
     if context_payload is not None:
-        _record_mapping_freshness(
-            result, "/game_context", context_payload, first_pitch, mode
-        )
+        roots.append(("/game_context", context_payload))
     if market_payload is not None:
+        roots.append(("/market_thresholds", market_payload))
+
+    for path, payload in roots:
         _walk_component_timestamps(
             result,
-            "/market_thresholds",
-            market_payload,
+            path,
+            payload,
             first_pitch,
             mode,
         )
-
-    targets: list[tuple[str, Any]] = []
-    for side, team in (("away", away), ("home", home)):
-        for component in ("hitters", "visual", "batting_cycle", "bullpen"):
-            if component in team:
-                targets.append((f"/{side}/{component}", team[component]))
-        starter = team.get("starter")
-        if starter is not None:
-            targets.append((f"/{side}/starter", starter))
-    if isinstance(raw_context, Mapping):
-        context_evidence = dict(raw_context)
-        context_evidence.pop("source_timestamps", None)
-        targets.append(("/context", context_evidence))
-    elif raw_context is not None:
-        targets.append(("/context", raw_context))
-
-    for path, component in targets:
-        _walk_component_timestamps(
-            result, path, component, first_pitch, mode
-        )
-
-    if isinstance(raw_context, Mapping):
-        source_timestamps = raw_context.get("source_timestamps", {})
-        if not isinstance(source_timestamps, Mapping):
-            raise LiveInputError("component context source_timestamps must be a mapping")
-        for name in sorted(source_timestamps):
-            if not isinstance(name, str) or not name:
-                raise LiveInputError(
-                    "component context source timestamp names must be strings"
-                )
-            _record_component_timestamp(
-                result,
-                "/context/source_timestamps",
-                name,
-                source_timestamps[name],
-                first_pitch,
-                mode,
-            )
-        park = raw_context.get("park_factor")
-        if isinstance(park, Mapping) and "effective_at" in park:
-            _record_component_timestamp(
-                result,
-                "/context/park_factor",
-                "effective_at",
-                park["effective_at"],
-                first_pitch,
-                mode,
-            )
     return {
         path: dict(sorted(fields.items()))
         for path, fields in sorted(result.items())
@@ -938,6 +890,8 @@ def _walk_component_timestamps(
     is_sequence = isinstance(value, Sequence) and not isinstance(
         value, (str, bytes, bytearray)
     )
+    if path == _CONTEXT_SOURCE_TIMESTAMPS_PATH and not is_mapping:
+        raise LiveInputError("component context source_timestamps must be a mapping")
     if not is_mapping and not is_sequence:
         return
 
@@ -951,11 +905,27 @@ def _walk_component_timestamps(
             keys = list(value)
             if any(type(key) is not str for key in keys):
                 raise LiveInputError("component mappings must use string keys")
+            if path == _CONTEXT_SOURCE_TIMESTAMPS_PATH:
+                _record_named_context_timestamps(
+                    result, path, value, first_pitch, mode
+                )
+                return
             _record_mapping_freshness(
                 result, path, value, first_pitch, mode
             )
+            if path == _CONTEXT_PARK_FACTOR_PATH and "effective_at" in value:
+                _record_component_timestamp(
+                    result,
+                    path,
+                    "effective_at",
+                    value["effective_at"],
+                    first_pitch,
+                    mode,
+                )
             for key in sorted(keys):
-                if key in _FRESHNESS_FIELDS:
+                if key in _FRESHNESS_FIELDS or (
+                    path == _CONTEXT_PARK_FACTOR_PATH and key == "effective_at"
+                ):
                     continue
                 _walk_component_timestamps(
                     result,
@@ -979,6 +949,24 @@ def _walk_component_timestamps(
                 )
     finally:
         active.remove(marker)
+
+
+def _record_named_context_timestamps(
+    result: dict[str, dict[str, str]],
+    path: str,
+    value: Mapping[str, Any],
+    first_pitch: datetime,
+    mode: str,
+) -> None:
+    names = list(value)
+    if any(type(name) is not str or not name for name in names):
+        raise LiveInputError(
+            "component context source timestamp names must be strings"
+        )
+    for name in sorted(names):
+        _record_component_timestamp(
+            result, path, name, value[name], first_pitch, mode
+        )
 
 
 def _record_mapping_freshness(
