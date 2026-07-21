@@ -638,9 +638,12 @@ def _optional_mapping(value: Any, label: str) -> Mapping:
 
 
 def _number(value: Any, label: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if type(value) not in (int, float):
         raise ComparisonError(f"{label} must be numeric")
-    result = float(value)
+    try:
+        result = float(value)
+    except (OverflowError, TypeError, ValueError) as error:
+        raise ComparisonError(f"{label} must be finite") from error
     if not math.isfinite(result):
         raise ComparisonError(f"{label} must be finite")
     return result

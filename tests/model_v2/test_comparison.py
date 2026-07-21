@@ -18,6 +18,11 @@ class HostileMapping(Mapping):
         return 1
 
 
+class HostileFloat(float):
+    def __float__(self):
+        raise RuntimeError("hostile float conversion")
+
+
 def full_projection():
     value = v2_projection(home=0.60, away=0.30, tie=0.10)
     value.update(
@@ -330,6 +335,41 @@ class ComparisonTest(unittest.TestCase):
         }
         with self.assertRaises(ComparisonError):
             compare_v1_v2(None, unknown_block)
+
+    def test_oversized_probability_uses_field_specific_comparison_error(self):
+        projection = v2_projection()
+        projection["home_win_probability"] = 10**10000
+
+        with self.assertRaisesRegex(
+            ComparisonError,
+            r"^v2\.home_win_probability must be finite$",
+        ):
+            compare_v1_v2(None, projection)
+
+    def test_oversized_market_lines_use_field_specific_comparison_errors(self):
+        cases = (
+            ("total", "full_game_total.line"),
+            ("handicap", "full_game_handicap.line"),
+        )
+        for product, field in cases:
+            with self.subTest(product=product):
+                projection = full_projection()
+                projection["products"][product]["line"] = 10**10000
+                with self.assertRaisesRegex(
+                    ComparisonError,
+                    rf"^{field} must be finite$",
+                ):
+                    compare_v1_v2(None, projection)
+
+    def test_hostile_float_subclass_is_rejected_before_conversion(self):
+        projection = v2_projection()
+        projection["home_win_probability"] = HostileFloat(0.6)
+
+        with self.assertRaisesRegex(
+            ComparisonError,
+            r"^v2\.home_win_probability must be numeric$",
+        ):
+            compare_v1_v2(None, projection)
 
     def test_inputs_cannot_mutate_output_and_output_is_json_serializable(self):
         v1 = v1_pick()
