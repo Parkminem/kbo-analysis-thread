@@ -269,6 +269,88 @@ class LiveReportTest(unittest.TestCase):
         self.assertIn("www&#46;remote.invalid", table_row)
         self.assertIn("mail&#64;remote.invalid", table_row)
 
+    def test_game_report_neutralizes_gfm_in_heading_and_review(self):
+        artifact = _game_artifact()
+        artifact["baseball_projection"]["full_game"]["away_team"] = (
+            "악성팀 ![원격](https://remote.invalid/pixel.png) "
+            "[링크](https://remote.invalid/) **강조** _밑줄_ `코드` ~~취소~~ "
+            "www.remote.invalid mail@remote.invalid <img src=x>\n# 제목"
+        )
+
+        report = render_live_game_report(artifact)
+        heading = report.splitlines()[0]
+        review = next(
+            line for line in report.splitlines() if "예상 득점" in line
+        )
+
+        for rendered_line in (heading, review):
+            for active_gfm in (
+                "![원격]",
+                "[링크](",
+                "**강조**",
+                "_밑줄_",
+                "`코드`",
+                "~~취소~~",
+                "https://remote.invalid",
+                "www.remote.invalid",
+                "mail@remote.invalid",
+                "<img",
+                "# 제목",
+            ):
+                with self.subTest(line=rendered_line, active_gfm=active_gfm):
+                    self.assertNotIn(active_gfm, rendered_line)
+        self.assertIn(
+            "악성팀 &#33;&#91;원격&#93;&#40;"
+            "https&#58;//remote.invalid/pixel.png&#41;",
+            heading,
+        )
+        self.assertIn("&lt;img src=x&gt; &#35; 제목", review)
+
+    def test_slate_report_neutralizes_gfm_in_blocked_reason(self):
+        attack = (
+            "차단 ![원격](https://remote.invalid/pixel.png) "
+            "[링크](https://remote.invalid/) **강조** _밑줄_ `코드` ~~취소~~ "
+            "www.remote.invalid mail@remote.invalid <img src=x>\n- 목록"
+        )
+        blocked = {
+            "game_id": "20260721-BLOCKED-01",
+            "game_date": "2026-07-21",
+            "status": "blocked",
+            "market_status": "not_evaluated",
+            "error": {"type": "BadInput", "message": attack},
+            "shadow": {"reason": attack},
+        }
+        slate = {
+            "schema_version": "v2-live-slate.v1",
+            "game_date": "2026-07-21",
+            "mode": "replay",
+            "counts": {"projected": 0, "blocked": 1, "market_partial": 0},
+            "games": {blocked["game_id"]: blocked},
+        }
+
+        report = render_live_slate_report(slate)
+        blocked_review = next(
+            line for line in report.splitlines() if "분석 차단" in line
+        )
+
+        for active_gfm in (
+            "![원격]",
+            "[링크](",
+            "**강조**",
+            "_밑줄_",
+            "`코드`",
+            "~~취소~~",
+            "https://remote.invalid",
+            "www.remote.invalid",
+            "mail@remote.invalid",
+            "<img",
+            "- 목록",
+        ):
+            with self.subTest(active_gfm=active_gfm):
+                self.assertNotIn(active_gfm, blocked_review)
+        self.assertIn("&#42;&#42;강조&#42;&#42;", blocked_review)
+        self.assertIn("&lt;img src=x&gt; &#45; 목록", blocked_review)
+
     def test_report_writer_rejects_symlinked_date_directory(self):
         artifact = _game_artifact()
         slate = {

@@ -40,7 +40,7 @@ _AGREEMENT_LABELS = {
 _SAFE_COMPONENT = re.compile(
     r"^(?:[A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._:-]{0,126}[A-Za-z0-9])$"
 )
-_GFM_CELL_ENTITIES = {
+_GFM_TEXT_ENTITIES = {
     "!": "&#33;",
     "#": "&#35;",
     "*": "&#42;",
@@ -814,13 +814,21 @@ def _text_list(value):
 
 
 def _cell(value):
+    return _escape_gfm_text(value, table_cell=True)
+
+
+def _inline(value):
+    return _escape_gfm_text(value, table_cell=False)
+
+
+def _escape_gfm_text(value, *, table_cell):
     normalized = str(value).replace("\r", " ").replace("\n", " ").strip()
     link_parentheses = _gfm_link_parentheses(normalized)
     rendered = []
     for index, character in enumerate(normalized):
         if character == "\\":
             rendered.append("\\\\")
-        elif character == "|":
+        elif character == "|" and table_cell:
             rendered.append("\\|")
         elif character == ":" and _is_url_scheme_colon(normalized, index):
             rendered.append("&#58;")
@@ -830,11 +838,29 @@ def _cell(value):
             rendered.append("&#64;")
         elif character in "()" and index in link_parentheses:
             rendered.append("&#40;" if character == "(" else "&#41;")
-        elif character in _GFM_CELL_ENTITIES:
-            rendered.append(_GFM_CELL_ENTITIES[character])
+        elif character in _GFM_TEXT_ENTITIES and _is_active_gfm_meta(
+            normalized, index, table_cell=table_cell
+        ):
+            rendered.append(_GFM_TEXT_ENTITIES[character])
         else:
             rendered.append(html.escape(character, quote=True))
     return "".join(rendered)
+
+
+def _is_active_gfm_meta(value, index, *, table_cell):
+    if table_cell:
+        return True
+    character = value[index]
+    previous = value[index - 1] if index > 0 else ""
+    following = value[index + 1] if index + 1 < len(value) else ""
+    if character == "_":
+        return not (previous.isalnum() and following.isalnum())
+    if character in {"-", "+"}:
+        return (
+            (not previous or previous.isspace())
+            and (not following or following.isspace())
+        )
+    return True
 
 
 def _gfm_link_parentheses(value):
@@ -861,11 +887,6 @@ def _is_www_autolink_dot(value, index):
     if value[max(0, index - 3) : index].casefold() != "www":
         return False
     return index == 3 or not value[index - 4].isalnum()
-
-
-def _inline(value):
-    normalized = str(value).replace("\r", " ").replace("\n", " ").strip()
-    return html.escape(normalized, quote=True).replace("\\", "\\\\")
 
 
 def _safe_component(value, label):
