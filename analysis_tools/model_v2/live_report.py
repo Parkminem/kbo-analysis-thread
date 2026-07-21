@@ -162,14 +162,14 @@ def write_live_reports(
     date_root = root / game_date
     owns_root = pinned_root is None
     root_store = pinned_root if pinned_root is not None else PinnedReportRoot(root)
-    if not isinstance(root_store, PinnedReportRoot):
-        raise TypeError("pinned_root must be a PinnedReportRoot")
-    if root_store.path != root:
-        raise ValueError("pinned report root does not match report_root")
-    root_store.verify()
-    root_fd = root_store.fd
     date_fd = -1
     try:
+        if not isinstance(root_store, PinnedReportRoot):
+            raise TypeError("pinned_root must be a PinnedReportRoot")
+        if root_store.path != root:
+            raise ValueError("pinned report root does not match report_root")
+        root_store.verify()
+        root_fd = root_store.fd
         date_fd = _open_child_directory(root_fd, game_date)
         _verify_directory(root, root_fd, "report root")
         _verify_child_directory(root_fd, game_date, date_fd)
@@ -983,10 +983,16 @@ def _open_directory(path, label):
             path,
             os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
         )
-        opened = os.fstat(descriptor)
-        if (opened.st_dev, opened.st_ino) != (lexical.st_dev, lexical.st_ino):
-            os.close(descriptor)
-            raise OSError(f"{label} was replaced while opening")
+        try:
+            opened = os.fstat(descriptor)
+            if (opened.st_dev, opened.st_ino) != (
+                lexical.st_dev,
+                lexical.st_ino,
+            ):
+                raise OSError(f"{label} was replaced while opening")
+        except BaseException:
+            _close_owned_fds(descriptor)
+            raise
         return descriptor
     except FileExistsError:
         raise
@@ -1021,10 +1027,16 @@ def _open_existing_child_directory(root_fd, name):
             os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
             dir_fd=root_fd,
         )
-        opened = os.fstat(descriptor)
-        if (opened.st_dev, opened.st_ino) != (lexical.st_dev, lexical.st_ino):
-            os.close(descriptor)
-            raise LiveInputError("artifact date directory was replaced")
+        try:
+            opened = os.fstat(descriptor)
+            if (opened.st_dev, opened.st_ino) != (
+                lexical.st_dev,
+                lexical.st_ino,
+            ):
+                raise LiveInputError("artifact date directory was replaced")
+        except BaseException:
+            _close_owned_fds(descriptor)
+            raise
         return descriptor
     except LiveInputError:
         raise

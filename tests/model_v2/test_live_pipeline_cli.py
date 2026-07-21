@@ -17,6 +17,9 @@ from analysis_tools.model_v2.cli import EXIT_SOURCE_ERROR, main
 from analysis_tools.model_v2.live_input import LiveInputError
 from analysis_tools.model_v2.live_pipeline import project_live_slate
 from analysis_tools.model_v2.live_report import (
+    PinnedReportRoot,
+    _open_directory,
+    _open_existing_child_directory,
     _write_immutable_text_at,
     render_live_game_report,
     render_live_slate_report,
@@ -449,6 +452,181 @@ class LiveReportTest(unittest.TestCase):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
                 with self.assertRaises(LiveInputError):
                     write_live_reports(slate, Path(directory) / "reports")
+
+    def test_report_writer_closes_owned_root_when_second_verify_fails(self):
+        artifact = _game_artifact()
+        slate = {
+            "game_date": "2026-07-21",
+            "mode": "replay",
+            "counts": {"projected": 1, "blocked": 0, "market_partial": 0},
+            "games": {artifact["game_id"]: artifact},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            report_root = Path(directory) / "reports"
+            real_open = os.open
+            real_close = os.close
+            real_verify = PinnedReportRoot.verify
+            opened_fds = set()
+            verify_calls = 0
+
+            def track_open(path, flags, mode=0o777, *, dir_fd=None):
+                descriptor = real_open(path, flags, mode, dir_fd=dir_fd)
+                opened_fds.add(descriptor)
+                return descriptor
+
+            def track_close(descriptor):
+                try:
+                    return real_close(descriptor)
+                finally:
+                    opened_fds.discard(descriptor)
+
+            def fail_second_verify(store):
+                nonlocal verify_calls
+                verify_calls += 1
+                real_verify(store)
+                if verify_calls % 2 == 0:
+                    raise OSError("injected second verify failure")
+
+            try:
+                with patch(
+                    "analysis_tools.model_v2.live_report.os.open",
+                    side_effect=track_open,
+                ), patch(
+                    "analysis_tools.model_v2.live_report.os.close",
+                    side_effect=track_close,
+                ), patch.object(
+                    PinnedReportRoot,
+                    "verify",
+                    autospec=True,
+                    side_effect=fail_second_verify,
+                ):
+                    for _attempt in range(12):
+                        with self.assertRaisesRegex(
+                            OSError, "second verify"
+                        ):
+                            write_live_reports(slate, report_root)
+                        self.assertEqual(opened_fds, set())
+            finally:
+                for descriptor in tuple(opened_fds):
+                    real_close(descriptor)
+
+    def test_open_directory_closes_local_fd_after_post_open_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            real_open = os.open
+            real_close = os.close
+            real_fstat = os.fstat
+            opened_fds = set()
+            fstat_calls = 0
+
+            def track_open(path, flags, mode=0o777, *, dir_fd=None):
+                descriptor = real_open(path, flags, mode, dir_fd=dir_fd)
+                opened_fds.add(descriptor)
+                return descriptor
+
+            def fail_opened_fstat(descriptor):
+                nonlocal fstat_calls
+                if descriptor in opened_fds:
+                    fstat_calls += 1
+                    if fstat_calls % 2:
+                        raise OSError("injected directory fstat failure")
+                    raise RuntimeError("injected directory validation failure")
+                return real_fstat(descriptor)
+
+            def track_close(descriptor):
+                try:
+                    return real_close(descriptor)
+                finally:
+                    opened_fds.discard(descriptor)
+
+            try:
+                with patch(
+                    "analysis_tools.model_v2.live_report.os.open",
+                    side_effect=track_open,
+                ), patch(
+                    "analysis_tools.model_v2.live_report.os.fstat",
+                    side_effect=fail_opened_fstat,
+                ), patch(
+                    "analysis_tools.model_v2.live_report.os.close",
+                    side_effect=track_close,
+                ):
+                    for attempt in range(12):
+                        error_type = OSError if attempt % 2 == 0 else RuntimeError
+                        message = (
+                            "cannot open"
+                            if error_type is OSError
+                            else "validation failure"
+                        )
+                        with self.assertRaisesRegex(error_type, message):
+                            _open_directory(root, "faulted directory")
+                self.assertEqual(opened_fds, set())
+            finally:
+                for descriptor in tuple(opened_fds):
+                    real_close(descriptor)
+
+    def test_open_existing_child_closes_local_fd_after_post_open_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            child = root / "2026-07-21"
+            child.mkdir()
+            root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            real_open = os.open
+            real_close = os.close
+            real_fstat = os.fstat
+            opened_fds = set()
+            fstat_calls = 0
+
+            def track_open(path, flags, mode=0o777, *, dir_fd=None):
+                descriptor = real_open(path, flags, mode, dir_fd=dir_fd)
+                opened_fds.add(descriptor)
+                return descriptor
+
+            def fail_opened_fstat(descriptor):
+                nonlocal fstat_calls
+                if descriptor in opened_fds:
+                    fstat_calls += 1
+                    if fstat_calls % 2:
+                        raise OSError("injected child fstat failure")
+                    raise RuntimeError("injected child validation failure")
+                return real_fstat(descriptor)
+
+            def track_close(descriptor):
+                try:
+                    return real_close(descriptor)
+                finally:
+                    opened_fds.discard(descriptor)
+
+            try:
+                with patch(
+                    "analysis_tools.model_v2.live_report.os.open",
+                    side_effect=track_open,
+                ), patch(
+                    "analysis_tools.model_v2.live_report.os.fstat",
+                    side_effect=fail_opened_fstat,
+                ), patch(
+                    "analysis_tools.model_v2.live_report.os.close",
+                    side_effect=track_close,
+                ):
+                    for attempt in range(12):
+                        error_type = (
+                            LiveInputError
+                            if attempt % 2 == 0
+                            else RuntimeError
+                        )
+                        message = (
+                            "cannot be opened safely"
+                            if error_type is LiveInputError
+                            else "validation failure"
+                        )
+                        with self.assertRaisesRegex(error_type, message):
+                            _open_existing_child_directory(
+                                root_fd, "2026-07-21"
+                            )
+                self.assertEqual(opened_fds, set())
+            finally:
+                for descriptor in tuple(opened_fds):
+                    real_close(descriptor)
+                real_close(root_fd)
 
     def test_pipeline_rows_bind_renderer_to_immutable_game_artifacts(self):
         fixture = _SlateFixture(mode="replay")
