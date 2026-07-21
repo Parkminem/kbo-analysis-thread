@@ -1184,6 +1184,46 @@ class LiveBullpenInputTest(unittest.TestCase):
 
         self.assertEqual(result.detail["relievers"]["core-a"]["tier"], "A")
 
+    def test_trusted_bullpen_runtime_errors_remain_visible(self):
+        targets = (
+            "_materialize_live_value",
+            "_adapt_bullpen_profile",
+            "fit_bullpen_model",
+            "project_bullpen",
+        )
+        for target in targets:
+            with self.subTest(target=target):
+                message = f"trusted {target} failure"
+                with patch(
+                    f"analysis_tools.model_v2.live_input.{target}",
+                    side_effect=RuntimeError(message),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        compile_bullpen(
+                            bullpen_profile(),
+                            _starter_projection(),
+                            fitted_priors(),
+                            live_config(),
+                        )
+
+    def test_hostile_nested_bullpen_mapping_uses_domain_error_with_cause(self):
+        profile = bullpen_profile()
+        profile["relievers"][0]["hostile_nested"] = _BrokenMapping()
+
+        with self.assertRaisesRegex(
+            LiveInputError, "could not materialize live bullpen input"
+        ) as captured:
+            compile_bullpen(
+                profile,
+                _starter_projection(),
+                fitted_priors(),
+                live_config(),
+            )
+
+        chain = _exception_type_chain(captured.exception)
+        self.assertIn("_MaterializationError", chain)
+        self.assertEqual(chain[-1], "RuntimeError")
+
     def test_invalid_priors_and_nonfinite_profiles_use_domain_errors(self):
         bad_priors = fitted_priors()
         object.__setattr__(
@@ -1512,6 +1552,45 @@ class CompiledLiveGameTest(unittest.TestCase):
                             "replay",
                         )
                 self.assertEqual(requested_completed, [True])
+
+    def test_nested_bullpen_runtime_error_follows_game_materialization(self):
+        requested = game()
+
+        def add_probe(evidence):
+            evidence["away"]["bullpen"]["relievers"][0][
+                "trusted_runtime_probe"
+            ] = _TrustedRuntimeProbe()
+
+        source_bundle = _compiled_game_bundle(
+            requested_game=requested,
+            evidence_mutator=add_probe,
+        )
+        original = live_input_module._materialize_live_value
+        requested_completed = []
+
+        def fail_only_nested_probe(value):
+            if isinstance(value, _TrustedRuntimeProbe):
+                raise RuntimeError("trusted bullpen nested failure")
+            result = original(value)
+            if value is requested:
+                requested_completed.append(True)
+            return result
+
+        with patch(
+            "analysis_tools.model_v2.live_input._materialize_live_value",
+            side_effect=fail_only_nested_probe,
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "trusted bullpen nested failure"
+            ):
+                compile_live_game(
+                    requested,
+                    source_bundle,
+                    fitted_priors(),
+                    repository_config(),
+                    "replay",
+                )
+        self.assertEqual(requested_completed, [True])
 
     def test_trusted_input_boundary_runtime_errors_remain_visible(self):
         targets = (

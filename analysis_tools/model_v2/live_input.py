@@ -117,87 +117,96 @@ def compile_bullpen(
     try:
         profile = _materialize_live_value(team_profile)
         config = _materialize_live_value(live_config)
-        adapted = _adapt_bullpen_profile(profile)
-        labels = _prior_family(priors, "bullpen-segment")
-        innings = _positive_number(
-            labels.get("innings"), "bullpen-segment innings"
-        )
-        runs = _finite_number(labels.get("runs"), "bullpen-segment runs")
-        if runs < 0:
-            raise LiveInputError("bullpen-segment runs must be nonnegative")
-        expected_outs = _finite_number(
-            getattr(starter_projection, "expected_outs", None),
-            "starter_projection expected_outs",
-        )
-        if not 0.0 <= expected_outs <= 27.0:
-            raise LiveInputError(
-                "starter_projection expected_outs must be between 0 and 27"
-            )
+    except _MaterializationError as error:
+        raise LiveInputError(
+            "could not materialize live bullpen input"
+        ) from error
+    return _compile_bullpen(profile, starter_projection, priors, config)
 
-        model = fit_bullpen_model([adapted])
-        projection = project_bullpen(
-            model,
-            adapted,
-            starter_exit={
-                "before_5": _projection_rate(starter_projection, "exit_before_5"),
-                "before_6": _projection_rate(starter_projection, "exit_before_6"),
-                "before_7": _projection_rate(starter_projection, "exit_before_6"),
-            },
+
+def _compile_bullpen(
+    profile: Any,
+    starter_projection: Any,
+    priors: Any,
+    config: Any,
+) -> CompiledComponent:
+    adapted = _adapt_bullpen_profile(profile)
+    labels = _prior_family(priors, "bullpen-segment")
+    innings = _positive_number(
+        labels.get("innings"), "bullpen-segment innings"
+    )
+    runs = _finite_number(labels.get("runs"), "bullpen-segment runs")
+    if runs < 0:
+        raise LiveInputError("bullpen-segment runs must be nonnegative")
+    expected_outs = _finite_number(
+        getattr(starter_projection, "expected_outs", None),
+        "starter_projection expected_outs",
+    )
+    if not 0.0 <= expected_outs <= 27.0:
+        raise LiveInputError(
+            "starter_projection expected_outs must be between 0 and 27"
         )
-        weight = _config_number(
-            config,
-            ("bullpen_quality_run_weight",),
-            "bullpen_quality_run_weight",
-            nonnegative=True,
-        )
-        bridge_innings = _config_number(
-            config,
-            ("bullpen_bridge_innings",),
-            "bullpen_bridge_innings",
-            positive=True,
-        )
-        late_innings = _config_number(
-            config,
-            ("bullpen_late_innings",),
-            "bullpen_late_innings",
-            positive=True,
-        )
-        league_runs_per_inning = runs / innings
-        bridge_factor = (
-            1.0
-            + projection.team_penalty
-            - (projection.bridge_quality - 0.5) * weight
-        )
-        late_factor = (
-            1.0
-            + projection.team_penalty
-            - (projection.late_quality - 0.5) * weight
-        )
-        simulation = {
-            "bridge_runs": max(
-                0.0, league_runs_per_inning * bridge_innings * bridge_factor
-            ),
-            "late_runs": max(
-                0.0, league_runs_per_inning * late_innings * late_factor
-            ),
-            "uncertainty": projection.uncertainty,
-            "entry_band": entry_band_from_outs(expected_outs),
-        }
-        if not all(
-            math.isfinite(float(simulation[name]))
-            for name in ("bridge_runs", "late_runs", "uncertainty")
-        ):
-            raise LiveInputError("compiled bullpen simulation must be finite")
-        return CompiledComponent(
-            simulation=simulation,
-            detail=projection.to_dict(),
-            quality_flags=(),
-            confidence=_bounded(1.0 - projection.uncertainty),
-        )
-    except LiveInputError:
-        raise
-    except Exception as error:
-        raise LiveInputError("invalid live bullpen input") from error
+
+    model = fit_bullpen_model([adapted])
+    projection = project_bullpen(
+        model,
+        adapted,
+        starter_exit={
+            "before_5": _projection_rate(starter_projection, "exit_before_5"),
+            "before_6": _projection_rate(starter_projection, "exit_before_6"),
+            "before_7": _projection_rate(starter_projection, "exit_before_6"),
+        },
+    )
+    weight = _config_number(
+        config,
+        ("bullpen_quality_run_weight",),
+        "bullpen_quality_run_weight",
+        nonnegative=True,
+    )
+    bridge_innings = _config_number(
+        config,
+        ("bullpen_bridge_innings",),
+        "bullpen_bridge_innings",
+        positive=True,
+    )
+    late_innings = _config_number(
+        config,
+        ("bullpen_late_innings",),
+        "bullpen_late_innings",
+        positive=True,
+    )
+    league_runs_per_inning = runs / innings
+    bridge_factor = (
+        1.0
+        + projection.team_penalty
+        - (projection.bridge_quality - 0.5) * weight
+    )
+    late_factor = (
+        1.0
+        + projection.team_penalty
+        - (projection.late_quality - 0.5) * weight
+    )
+    simulation = {
+        "bridge_runs": max(
+            0.0, league_runs_per_inning * bridge_innings * bridge_factor
+        ),
+        "late_runs": max(
+            0.0, league_runs_per_inning * late_innings * late_factor
+        ),
+        "uncertainty": projection.uncertainty,
+        "entry_band": entry_band_from_outs(expected_outs),
+    }
+    if not all(
+        math.isfinite(float(simulation[name]))
+        for name in ("bridge_runs", "late_runs", "uncertainty")
+    ):
+        raise LiveInputError("compiled bullpen simulation must be finite")
+    return CompiledComponent(
+        simulation=simulation,
+        detail=projection.to_dict(),
+        quality_flags=(),
+        confidence=_bounded(1.0 - projection.uncertainty),
+    )
 
 
 def entry_band_from_outs(expected_outs: float) -> str:
