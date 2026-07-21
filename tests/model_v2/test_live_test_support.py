@@ -2,9 +2,11 @@ import hashlib
 import json
 import subprocess
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
+from analysis_tools.model_v2.v1_shadow import validate_shadow_start
 from tests.model_v2 import live_test_support as support
 
 
@@ -45,6 +47,15 @@ class LiveTestSupportContractTest(unittest.TestCase):
         try:
             self.assertEqual(set(values), BASE_SLATE_KEYS)
             self.assertEqual(project_live_slate(**values), dict(values))
+            self.assertEqual(values["mode"], "prospective")
+            manifest = json.loads(
+                values["manifest_path"].read_text(encoding="utf-8")
+            )
+            source = json.loads(
+                (values["repository_root"] / manifest["sources"][0]["path"])
+                .read_text(encoding="utf-8")
+            )
+            self.assertIn("thresholds", source)
             for key in (
                 "manifest_path",
                 "fitted_path",
@@ -90,9 +101,13 @@ class LiveTestSupportContractTest(unittest.TestCase):
                     encoding="utf-8"
                 )
             )
-            self.assertEqual(fitted["parameter_hash"], parameter_hash)
+            self.assertEqual(fitted["parameter_hash"], support.SHA_B)
             self.assertEqual(
                 manifest["fitted_contract"]["parameter_hash"], parameter_hash
+            )
+            self.assertNotEqual(
+                fitted["parameter_hash"],
+                manifest["fitted_contract"]["parameter_hash"],
             )
             self.assertEqual(len(source["games"]), 2)
             self.assertEqual(source["games"][0]["market"]["total"], 9.5)
@@ -106,22 +121,63 @@ class LiveTestSupportContractTest(unittest.TestCase):
             values.cleanup()
 
     def test_cli_helpers_return_exit_code_and_parsed_summary(self):
-        completed = subprocess.CompletedProcess(
-            args=["model-v2"],
-            returncode=7,
-            stdout='{"status":"rejected","games":1}\n',
-            stderr="",
-        )
-        with patch.object(support.subprocess, "run", return_value=completed):
-            result = support.run_cli("project-live-slate")
+        captured = {}
 
-        self.assertEqual(result, (7, {"status": "rejected", "games": 1}))
+        def inspect_replay(command, **options):
+            captured["command"] = command
+            captured["options"] = options
+            self.assertEqual(command[3], "project-slate")
+            arguments = dict(zip(command[4::2], command[5::2]))
+            expected_options = {
+                "--manifest",
+                "--fitted",
+                "--config",
+                "--repository-root",
+                "--mode",
+                "--output-root",
+                "--report-root",
+                "--v1-root",
+                "--shadow-start",
+            }
+            self.assertEqual(set(arguments), expected_options)
+            self.assertEqual(arguments["--mode"], "replay")
+            for option in ("--manifest", "--fitted", "--config"):
+                self.assertTrue(Path(arguments[option]).is_file())
+            for option in (
+                "--repository-root",
+                "--output-root",
+                "--report-root",
+                "--v1-root",
+            ):
+                self.assertTrue(Path(arguments[option]).is_dir())
+            shadow_start = validate_shadow_start(arguments["--shadow-start"])
+            self.assertEqual(
+                set(shadow_start),
+                {
+                    "schema_version",
+                    "shadow_start",
+                    "created_at",
+                    "implementation_commit",
+                    "config_hash",
+                    "feature_schema_hash",
+                    "fitted_artifact_revision",
+                    "parameter_hash",
+                    "v1_freeze_hash",
+                    "artifact_store_revision",
+                },
+            )
+            return subprocess.CompletedProcess(
+                args=command,
+                returncode=0,
+                stdout='{"status":"replayed"}\n',
+                stderr="",
+            )
 
-        with patch.object(
-            support, "run_cli", return_value=(0, {"status": "replayed"})
-        ):
-            replay = support.run_replay_fixture()
-        self.assertEqual(replay, (0, {"status": "replayed"}))
+        with patch.object(support.subprocess, "run", side_effect=inspect_replay):
+            result = support.run_replay_fixture()
+
+        self.assertEqual(result, (0, {"status": "replayed"}))
+        self.assertEqual(captured["options"]["cwd"], support.ROOT)
 
     def test_builders_support_planned_variants_and_return_independent_objects(self):
         ordinary_visual = support.visual_players()
@@ -162,6 +218,19 @@ class LiveTestSupportContractTest(unittest.TestCase):
             support.game_hashes(),
         )
 
+        result = {
+            "baseball": {"runs": {"away": 3.4, "home": 4.1}},
+            "market": {"side": "HOME", "total": "UNDER"},
+        }
+        baseball = support.baseball_projection(result)
+        market = support.market_evaluation(result)
+        self.assertEqual(baseball, result["baseball"])
+        self.assertEqual(market, result["market"])
+        baseball["runs"]["home"] = 99.0
+        market["side"] = "AWAY"
+        self.assertEqual(result["baseball"]["runs"]["home"], 4.1)
+        self.assertEqual(result["market"]["side"], "HOME")
+
         first = support.game()
         second = support.game()
         first["home_lineup"]["players"][0]["name"] = "changed"
@@ -179,8 +248,24 @@ class TemporaryManifestContractTest(unittest.TestCase):
             self.assertIsInstance(fixture.source, Path)
             manifest = json.loads(fixture.manifest.read_text(encoding="utf-8"))
             reference = manifest["sources"][0]
+            source = json.loads(fixture.source.read_text(encoding="utf-8"))
 
             self.assertEqual(manifest["schema_version"], "live-source-manifest.v1")
+            self.assertEqual(
+                set(manifest),
+                {
+                    "schema_version",
+                    "game_date",
+                    "generated_at",
+                    "phase",
+                    "final_snapshot_source_id",
+                    "fitted_contract",
+                    "sources",
+                },
+            )
+            self.assertEqual(manifest["game_date"], "2026-07-21")
+            generated_at = datetime.fromisoformat(manifest["generated_at"])
+            self.assertIsNotNone(generated_at.utcoffset())
             self.assertEqual(manifest["phase"], "FINAL")
             self.assertEqual(
                 manifest["final_snapshot_source_id"], reference["source_id"]
@@ -213,6 +298,12 @@ class TemporaryManifestContractTest(unittest.TestCase):
                 reference["sha256"],
                 "sha256:" + hashlib.sha256(fixture.source.read_bytes()).hexdigest(),
             )
+            self.assertEqual(
+                source["schema_version"], "kbo-pregame-snapshot.v1"
+            )
+            self.assertEqual(set(source), {"schema_version", "games"})
+            self.assertIsInstance(source["games"], list)
+            self.assertTrue(source["games"])
 
     def test_manifest_supports_an_outside_relative_source_variant(self):
         with support.temporary_manifest(source_path="../outside.json") as fixture:

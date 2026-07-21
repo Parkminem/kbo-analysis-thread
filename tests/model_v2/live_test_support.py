@@ -470,7 +470,10 @@ def temporary_manifest(source_path: str | Path | None = None) -> dict[str, Any]:
     manifest_path, resolved_source = _write_live_manifest(
         root,
         source_path=source_path,
-        source_payload={"games": [game()]},
+        source_payload={
+            "schema_version": "kbo-pregame-snapshot.v1",
+            "games": [game()],
+        },
         artifact=artifact,
     )
     return _TemporaryFixture(
@@ -487,6 +490,7 @@ def _write_live_manifest(
     source_path: str | Path | None,
     source_payload: dict[str, Any],
     artifact: dict[str, Any],
+    fitted_contract_parameter_hash: str | None = None,
 ) -> tuple[Path, Path]:
     source_reference = Path(source_path or "sources/live-source.json")
     resolved_source = root / source_reference
@@ -498,11 +502,15 @@ def _write_live_manifest(
     first_game = source_payload["games"][0]
     manifest = {
         "schema_version": "live-source-manifest.v1",
+        "game_date": first_game["game_date"],
+        "generated_at": first_game["source_captured_at"],
         "phase": "FINAL",
         "final_snapshot_source_id": source_id,
         "fitted_contract": {
             "feature_schema_hash": artifact["feature_schema_hash"],
-            "parameter_hash": artifact["parameter_hash"],
+            "parameter_hash": (
+                fitted_contract_parameter_hash or artifact["parameter_hash"]
+            ),
             "fitted_artifact_hash": _sha256_bytes(artifact_bytes),
         },
         "sources": [
@@ -532,17 +540,18 @@ def slate_args(
     fitted_parameter_hash: str = SHA_B,
     total: float = 8.5,
     odds: dict[str, float] | None = None,
-    mode: str = "write",
+    mode: str = "prospective",
     with_shadow_start: bool = False,
-    with_thresholds: bool = False,
+    with_thresholds: bool = True,
 ) -> dict[str, Any]:
     temporary_directory = tempfile.TemporaryDirectory()
     repository_root = Path(temporary_directory.name) / "repository"
     repository_root.mkdir()
 
-    artifact = fitted_artifact(parameter_hash=fitted_parameter_hash)
+    artifact = fitted_artifact()
     fitted_path = write_artifact(repository_root / "fitted.json", artifact)
     source_payload: dict[str, Any] = {
+        "schema_version": "kbo-pregame-snapshot.v1",
         "games": [game(total=total, odds=odds)],
     }
     if one_invalid_game:
@@ -561,6 +570,7 @@ def slate_args(
         source_path=None,
         source_payload=source_payload,
         artifact=artifact,
+        fitted_contract_parameter_hash=fitted_parameter_hash,
     )
 
     config_path = repository_root / "model_v2.yaml"
@@ -586,8 +596,18 @@ def slate_args(
         shadow_start_path.write_bytes(
             _json_bytes(
                 {
+                    "schema_version": "shadow-start.v1",
                     "shadow_start": "2026-07-21T00:00:00+09:00",
-                    "parameter_hash": fitted_parameter_hash,
+                    "created_at": "2026-07-20T23:59:00+09:00",
+                    "implementation_commit": "a" * 40,
+                    "config_hash": SHA_A,
+                    "feature_schema_hash": artifact["feature_schema_hash"],
+                    "fitted_artifact_revision": _sha256_bytes(
+                        fitted_path.read_bytes()
+                    ),
+                    "parameter_hash": artifact["parameter_hash"],
+                    "v1_freeze_hash": SHA_C,
+                    "artifact_store_revision": SHA_D,
                 }
             )
         )
@@ -609,21 +629,12 @@ def game_hashes(result: dict[str, Any] | None = None) -> dict[str, str]:
     return {name: str(source.get(name, value)) for name, value in defaults.items()}
 
 
-def baseball_projection() -> dict[str, Any]:
-    value = v2_projection()
-    value["projection_kind"] = "baseball"
-    value["team_runs"] = {"away": 3.8, "home": 4.6}
-    return value
+def baseball_projection(result: dict[str, Any]) -> dict[str, Any]:
+    return deepcopy(result["baseball"])
 
 
-def market_evaluation() -> dict[str, Any]:
-    return {
-        "game_id": game()["game_id"],
-        "projection_kind": "market",
-        "baseball_projection_hash": SHA_D,
-        "status": "available",
-        "products": deepcopy(full_product_projection()["products"]),
-    }
+def market_evaluation(result: dict[str, Any]) -> dict[str, Any]:
+    return deepcopy(result["market"])
 
 
 def run_cli(*arguments: str) -> tuple[int, dict[str, Any]]:
@@ -650,7 +661,7 @@ def run_replay_fixture() -> tuple[int, dict[str, Any]]:
     values = slate_args(mode="replay", with_shadow_start=True)
     try:
         arguments = [
-            "project-live-slate",
+            "project-slate",
             "--manifest",
             str(values["manifest_path"]),
             "--fitted",
