@@ -882,6 +882,20 @@ def _write_immutable(
                 "published artifact does not match trusted temp inode"
             )
         os.fsync(directory_fd)
+        trusted = os.fstat(temporary_fd)
+        named = os.stat(
+            filename,
+            dir_fd=directory_fd,
+            follow_symlinks=False,
+        )
+        if (
+            not stat.S_ISREG(named.st_mode)
+            or (named.st_dev, named.st_ino)
+            != (trusted.st_dev, trusted.st_ino)
+        ):
+            raise OSError(
+                "published artifact was replaced during directory fsync"
+            )
         root_store.verify()
         return target_path
     finally:

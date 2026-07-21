@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 import threading
 import unittest
@@ -524,6 +525,42 @@ class LivePipelineTest(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, "replaced"):
                     _write_immutable(
                         root, "2026-07-21", "artifact.json", value
+                    )
+
+            self.assertTrue(swapped)
+            self.assertEqual(target.read_bytes(), attacker)
+
+    def test_immutable_writer_rechecks_destination_after_directory_fsync(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            target = root / "2026-07-21" / "artifact.json"
+            attacker = b"attacker-controlled\n"
+            real_fsync = os.fsync
+            swapped = False
+
+            def swap_after_directory_fsync(descriptor):
+                nonlocal swapped
+                result = real_fsync(descriptor)
+                if (
+                    not swapped
+                    and stat.S_ISDIR(os.fstat(descriptor).st_mode)
+                    and target.exists()
+                ):
+                    swapped = True
+                    target.unlink()
+                    target.write_bytes(attacker)
+                return result
+
+            with patch(
+                "analysis_tools.model_v2.live_pipeline.os.fsync",
+                swap_after_directory_fsync,
+            ):
+                with self.assertRaisesRegex(OSError, "replaced"):
+                    _write_immutable(
+                        root,
+                        "2026-07-21",
+                        "artifact.json",
+                        {"value": 1},
                     )
 
             self.assertTrue(swapped)

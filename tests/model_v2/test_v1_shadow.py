@@ -1,7 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -146,6 +148,36 @@ class ShadowStartTest(unittest.TestCase):
             self.assertTrue(swapped)
             self.assertEqual(path.read_bytes(), attacker)
 
+    def test_immutable_writer_rechecks_destination_after_directory_fsync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "shadow-start.json"
+            attacker = b"attacker-controlled\n"
+            real_fsync = os.fsync
+            swapped = False
+
+            def swap_after_directory_fsync(descriptor):
+                nonlocal swapped
+                result = real_fsync(descriptor)
+                if (
+                    not swapped
+                    and stat.S_ISDIR(os.fstat(descriptor).st_mode)
+                    and path.exists()
+                ):
+                    swapped = True
+                    path.unlink()
+                    path.write_bytes(attacker)
+                return result
+
+            with patch(
+                "analysis_tools.model_v2.v1_shadow.os.fsync",
+                swap_after_directory_fsync,
+            ):
+                with self.assertRaisesRegex(OSError, "replaced"):
+                    write_shadow_start(path, shadow_start_payload())
+
+            self.assertTrue(swapped)
+            self.assertEqual(path.read_bytes(), attacker)
+
     def test_immutable_writer_cleanup_failures_close_every_descriptor(self):
         for failure in ("stat", "unlink", "fsync"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
@@ -201,6 +233,62 @@ class ShadowStartTest(unittest.TestCase):
 
 
 class V1CaptureTest(unittest.TestCase):
+    def test_capture_strictly_rejects_duplicate_and_nonfinite_v1_json(self):
+        source = load_fixture()
+        encoded = json.dumps(source, separators=(",", ":"))
+        marker = f'"game_id":"{source["game_id"]}"'
+        invalid = [encoded.replace(marker, marker + "," + marker, 1)]
+        invalid.extend(
+            encoded[:-1] + f',"poison":{constant}}}'
+            for constant in ("NaN", "Infinity", "-Infinity")
+        )
+        for body in invalid:
+            with self.subTest(body=body[-40:]), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "v1.json"
+                path.write_text(body, encoding="utf-8")
+                with self.assertRaises(ShadowValidationError):
+                    capture_v1_artifact(path, shadow_start_payload())
+
+    def test_canonical_hash_rejects_every_nonfinite_value(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                ShadowValidationError, "finite"
+            ):
+                canonical_json_hash({"value": value})
+
+    def test_write_and_enroll_cannot_bypass_nonfinite_v1_validation(self):
+        clean = capture_v1_artifact(load_fixture(), shadow_start_payload())
+        artifact = deepcopy(clean)
+        artifact["numeric"]["win_probability"] = float("nan")
+        unsigned = dict(artifact)
+        unsigned.pop("artifact_hash")
+        permissive = (
+            json.dumps(
+                unsigned,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            + "\n"
+        ).encode("utf-8")
+        artifact["artifact_hash"] = "sha256:" + hashlib.sha256(
+            permissive
+        ).hexdigest()
+        v2 = v2_payload(clean)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(ShadowValidationError, "finite"):
+                write_v1_capture(root / "capture.json", artifact)
+            with self.assertRaisesRegex(ShadowValidationError, "finite"):
+                enroll_shadow_game(
+                    artifact,
+                    v2,
+                    shadow_start_payload(),
+                    root / "enrollment.jsonl",
+                )
+            self.assertEqual(list(root.iterdir()), [])
+
     def test_artifact_writer_uses_pinned_root_for_nested_destination(self):
         artifact = capture_v1_artifact(load_fixture(), shadow_start_payload())
         with tempfile.TemporaryDirectory() as tmp:
@@ -269,6 +357,75 @@ class V1CaptureTest(unittest.TestCase):
 
 
 class EnrollmentTest(unittest.TestCase):
+    def test_open_helpers_close_descriptors_when_fstat_repeatedly_fails(self):
+        from analysis_tools.model_v2 import v1_shadow
+
+        for helper_name in ("regular", "ledger"):
+            with self.subTest(helper=helper_name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                target = root / f"{helper_name}.json"
+                target.write_bytes(b"{}\n")
+                directory_fd = os.open(
+                    root,
+                    os.O_RDONLY
+                    | os.O_DIRECTORY
+                    | getattr(os, "O_NOFOLLOW", 0),
+                )
+                real_open = os.open
+                real_fstat = os.fstat
+                opened = []
+
+                def record_open(path, flags, *args, dir_fd=None, **kwargs):
+                    descriptor = real_open(
+                        path, flags, *args, dir_fd=dir_fd, **kwargs
+                    )
+                    if dir_fd == directory_fd and path == target.name:
+                        opened.append(descriptor)
+                    return descriptor
+
+                def fail_target_fstat(descriptor):
+                    if descriptor in opened:
+                        raise OSError("injected fstat failure")
+                    return real_fstat(descriptor)
+
+                try:
+                    with patch(
+                        "analysis_tools.model_v2.v1_shadow.os.open",
+                        record_open,
+                    ), patch(
+                        "analysis_tools.model_v2.v1_shadow.os.fstat",
+                        fail_target_fstat,
+                    ):
+                        for _attempt in range(64):
+                            with self.assertRaises(
+                                (OSError, ShadowValidationError)
+                            ):
+                                if helper_name == "regular":
+                                    v1_shadow._open_regular_file(
+                                        Path(target.name),
+                                        directory_fd,
+                                        os.O_RDONLY,
+                                        "test artifact",
+                                    )
+                                else:
+                                    v1_shadow._open_ledger(
+                                        Path(target.name),
+                                        directory_fd,
+                                        create=False,
+                                    )
+
+                    leaked = []
+                    for descriptor in set(opened):
+                        try:
+                            real_fstat(descriptor)
+                        except OSError:
+                            continue
+                        leaked.append(descriptor)
+                        os.close(descriptor)
+                    self.assertEqual(leaked, [])
+                finally:
+                    os.close(directory_fd)
+
     def test_identical_concurrent_enrollment_is_stable_for_one_hundred_rounds(self):
         v1 = capture_v1_artifact(load_fixture(), shadow_start_payload())
         v2 = v2_payload(v1)

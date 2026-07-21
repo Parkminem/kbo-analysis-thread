@@ -54,10 +54,22 @@ class ShadowValidationError(ValueError):
 
 
 def _canonical_bytes(value: Any) -> bytes:
-    return (
-        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        + "\n"
-    ).encode("utf-8")
+    _validate_finite_json(value, "canonical JSON")
+    try:
+        return (
+            json.dumps(
+                value,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+            + "\n"
+        ).encode("utf-8")
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ShadowValidationError(
+            "canonical JSON is not serializable"
+        ) from error
 
 
 def canonical_json_hash(value: Any) -> str:
@@ -104,11 +116,14 @@ def _kst(value: Any, label: str) -> datetime:
 
 def _load_json(value: str | Path | Mapping[str, Any], label: str) -> dict[str, Any]:
     if isinstance(value, Mapping):
-        return deepcopy(dict(value))
+        loaded = deepcopy(dict(value))
+        _validate_finite_json(loaded, label)
+        return loaded
     try:
-        loaded = json.loads(Path(value).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        raw = Path(value).read_bytes()
+    except (OSError, TypeError, ValueError) as error:
         raise ShadowValidationError(f"cannot read {label}: {value}") from error
+    loaded = _strict_json_bytes(raw, label)
     if not isinstance(loaded, dict):
         raise ShadowValidationError(f"{label} must contain an object")
     return loaded
@@ -326,9 +341,9 @@ def capture_v1_artifact(
         },
         "v1_freeze_hash": source["v1_freeze_hash"],
         "threshold_snapshot_hash": source["threshold_snapshot_hash"],
-        "categorical": json.loads(json.dumps(source["categorical"], ensure_ascii=False)),
+        "categorical": deepcopy(source["categorical"]),
         "numeric": {key: numeric_source.get(key) for key in _NUMERIC_FIELDS},
-        "narrative": json.loads(json.dumps(source["narrative"], ensure_ascii=False)),
+        "narrative": deepcopy(source["narrative"]),
     }
     artifact["artifact_hash"] = canonical_json_hash(artifact)
     return artifact
@@ -401,7 +416,7 @@ def _validate_finite_json(value: Any, label: str) -> None:
             if type(key) is not str:
                 raise ShadowValidationError(f"{label} keys must be strings")
             _validate_finite_json(item, label)
-    elif isinstance(value, list):
+    elif isinstance(value, (list, tuple)):
         for item in value:
             _validate_finite_json(item, label)
     elif isinstance(value, float) and not math.isfinite(value):
@@ -749,6 +764,18 @@ def _write_immutable_file(
         if (published.st_dev, published.st_ino) != temporary_identity:
             raise OSError(f"published {label} does not match trusted temp inode")
         os.fsync(directory_fd)
+        trusted = os.fstat(temporary_fd)
+        named = os.stat(
+            target.name,
+            dir_fd=directory_fd,
+            follow_symlinks=False,
+        )
+        if (
+            not stat.S_ISREG(named.st_mode)
+            or (named.st_dev, named.st_ino)
+            != (trusted.st_dev, trusted.st_ino)
+        ):
+            raise OSError(f"published {label} was replaced during directory fsync")
         return target
     finally:
         cleanup_errors = []
@@ -836,7 +863,14 @@ def _open_regular_file(
         )
     except OSError as error:
         raise ShadowValidationError(f"cannot open {label}: {target}") from error
-    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+    try:
+        opened = os.fstat(descriptor)
+    except OSError as error:
+        os.close(descriptor)
+        raise ShadowValidationError(
+            f"cannot inspect {label}: {target}"
+        ) from error
+    if not stat.S_ISREG(opened.st_mode):
         os.close(descriptor)
         raise ShadowValidationError(f"{label} must be a regular file")
     return descriptor
@@ -866,7 +900,14 @@ def _open_ledger(target: Path, directory_fd: int, *, create: bool) -> int | None
             ) from error
     if descriptor is None:
         raise ShadowValidationError(f"cannot open enrollment ledger: {target}")
-    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+    try:
+        opened = os.fstat(descriptor)
+    except OSError as error:
+        os.close(descriptor)
+        raise ShadowValidationError(
+            f"cannot inspect enrollment ledger: {target}"
+        ) from error
+    if not stat.S_ISREG(opened.st_mode):
         os.close(descriptor)
         raise ShadowValidationError("enrollment ledger must be a regular file")
     return descriptor
