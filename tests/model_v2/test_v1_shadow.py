@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from collections import UserDict
 from copy import deepcopy
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
@@ -330,6 +331,62 @@ class V1CaptureTest(unittest.TestCase):
         self.assertIsNone(artifact["numeric"]["starter_ip"])
         self.assertIsNone(artifact["numeric"]["run_interval"])
         self.assertIsNone(artifact["numeric"]["score"])
+
+    def test_capture_normalizes_json_structures_before_hashing_and_writing(self):
+        source = load_fixture()
+        source["categorical"]["explicit_score"] = (3, 4)
+        source["categorical"]["totals"] = UserDict(
+            source["categorical"]["totals"]
+        )
+        source["narrative"]["metadata"] = UserDict(
+            {"channels": ("editorial", "feed")}
+        )
+
+        artifact = capture_v1_artifact(source, shadow_start_payload())
+
+        self.assertIs(type(artifact["categorical"]["explicit_score"]), list)
+        self.assertIs(type(artifact["categorical"]["totals"]), dict)
+        self.assertIs(type(artifact["narrative"]["metadata"]), dict)
+        self.assertIs(type(artifact["narrative"]["metadata"]["channels"]), list)
+        strict_round_trip = json.loads(
+            json.dumps(artifact, allow_nan=False, sort_keys=True)
+        )
+        self.assertEqual(artifact, strict_round_trip)
+
+        source["categorical"]["explicit_score"] = (9, 9)
+        source["categorical"]["totals"]["full_game"] = "over"
+        source["narrative"]["metadata"]["channels"] = ("mutated",)
+        self.assertEqual(artifact["categorical"]["explicit_score"], [3, 4])
+        self.assertEqual(artifact["categorical"]["totals"]["full_game"], "under")
+        self.assertEqual(
+            artifact["narrative"]["metadata"]["channels"],
+            ["editorial", "feed"],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "capture.json"
+            write_v1_capture(path, artifact)
+            stored = json.loads(
+                path.read_text(encoding="utf-8"),
+                parse_constant=lambda value: self.fail(
+                    f"non-finite constant in stored artifact: {value}"
+                ),
+            )
+        self.assertEqual(stored, artifact)
+
+    def test_capture_normalization_rejects_nonfinite_and_unsupported_values(self):
+        invalid_values = (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            {"not", "json"},
+        )
+        for value in invalid_values:
+            with self.subTest(value=value):
+                source = load_fixture()
+                source["categorical"]["unsupported"] = value
+                with self.assertRaises(ShadowValidationError):
+                    capture_v1_artifact(source, shadow_start_payload())
 
     def test_capture_at_or_after_first_pitch_is_rejected(self):
         fixture = load_fixture()

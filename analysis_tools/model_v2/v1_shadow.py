@@ -55,6 +55,12 @@ class ShadowValidationError(ValueError):
 
 def _canonical_bytes(value: Any) -> bytes:
     _validate_finite_json(value, "canonical JSON")
+
+    def mapping_default(item: Any) -> dict[str, Any]:
+        if isinstance(item, Mapping):
+            return dict(item)
+        raise TypeError(f"{type(item).__name__} is not JSON serializable")
+
     try:
         return (
             json.dumps(
@@ -63,6 +69,7 @@ def _canonical_bytes(value: Any) -> bytes:
                 sort_keys=True,
                 separators=(",", ":"),
                 allow_nan=False,
+                default=mapping_default,
             )
             + "\n"
         ).encode("utf-8")
@@ -345,6 +352,10 @@ def capture_v1_artifact(
         "numeric": {key: numeric_source.get(key) for key in _NUMERIC_FIELDS},
         "narrative": deepcopy(source["narrative"]),
     }
+    artifact = _strict_json_bytes(
+        _canonical_bytes(artifact),
+        "V1 capture artifact",
+    )
     artifact["artifact_hash"] = canonical_json_hash(artifact)
     return artifact
 
