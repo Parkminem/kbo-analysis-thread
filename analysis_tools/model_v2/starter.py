@@ -66,6 +66,10 @@ _DEFAULT_LEAGUE = {
 }
 
 
+class StarterProjectionError(ValueError):
+    """Raised when a live starter projection input is not trustworthy."""
+
+
 @dataclass(frozen=True)
 class StarterProjection:
     starter_id: str
@@ -386,6 +390,203 @@ def project_starter(
     opponent: Mapping[str, Any] | None = None,
 ) -> StarterProjection:
     return model.project(starter, opponent=opponent)
+
+
+def project_live_starter(
+    profile: Mapping[str, Any],
+    prior_means: Mapping[str, Any],
+    prior_strength: float,
+    opponent: Mapping[str, Any],
+) -> StarterProjection:
+    """Project one live starter from aggregate counts and fitted priors."""
+
+    try:
+        return _project_live_starter(profile, prior_means, prior_strength, opponent)
+    except StarterProjectionError:
+        raise
+    except (ArithmeticError, KeyError, TypeError, ValueError) as error:
+        raise StarterProjectionError("invalid live starter projection input") from error
+
+
+def _project_live_starter(
+    profile: Mapping[str, Any],
+    prior_means: Mapping[str, Any],
+    prior_strength: float,
+    opponent: Mapping[str, Any],
+) -> StarterProjection:
+    if not isinstance(profile, Mapping):
+        raise StarterProjectionError("profile must be a mapping")
+    if not isinstance(prior_means, Mapping):
+        raise StarterProjectionError("prior_means must be a mapping")
+    if not isinstance(opponent, Mapping):
+        raise StarterProjectionError("opponent must be a mapping")
+
+    strength = _live_positive_number(prior_strength, "prior_strength")
+    appearances = profile.get("appearances")
+    if type(appearances) is not int or appearances <= 0:
+        raise StarterProjectionError("appearances must be a positive integer")
+
+    required_targets = (
+        *COUNT_TARGETS,
+        *(f"exit_before_{inning}" for inning in EXIT_THRESHOLDS),
+    )
+    priors = {
+        target: _live_nonnegative_number(
+            prior_means.get(target), f"prior_means.{target}"
+        )
+        for target in required_targets
+    }
+    observed = {
+        target: _live_nonnegative_number(profile.get(target), f"profile.{target}")
+        for target in COUNT_TARGETS
+    }
+
+    def posterior(target: str, observed_total: float) -> float:
+        return _stable_count_posterior(
+            observed_total=observed_total,
+            opportunities=float(appearances),
+            prior_mean=priors[target],
+            prior_strength=strength,
+        )
+
+    predicted = {
+        target: posterior(target, observed[target]) for target in COUNT_TARGETS
+    }
+    expected_outs = min(27.0, predicted["outs"])
+    expected_bf = max(expected_outs, predicted["batters_faced"])
+    expected_hits = min(expected_bf, predicted["hits"])
+    expected_walks_hbp = min(expected_bf, predicted["walks_hbp"])
+    expected_home_runs = min(expected_hits, predicted["home_runs"])
+    expected_strikeouts = min(expected_bf, predicted["strikeouts"])
+    expected_runs = predicted["runs"]
+
+    exit_values = []
+    for inning in EXIT_THRESHOLDS:
+        target = f"exit_before_{inning}"
+        raw_count = profile.get(target)
+        if raw_count is None:
+            raw_count = appearances * priors[target]
+        count = _live_nonnegative_number(raw_count, f"profile.{target}")
+        if count > appearances:
+            raise StarterProjectionError(
+                f"profile.{target} cannot exceed appearances"
+            )
+        exit_values.append(posterior(target, count))
+    exit_before_4, exit_before_5, exit_before_6 = _monotonic(exit_values)
+
+    opponent_values = {
+        "traffic_rate": _live_rate(
+            opponent.get("traffic_rate"), "opponent.traffic_rate"
+        ),
+        "damage_rate": _live_rate(
+            opponent.get("damage_rate"), "opponent.damage_rate"
+        ),
+    }
+    traffic = (expected_hits + expected_walks_hbp) / max(expected_bf, 1.0)
+    damage = expected_runs / max(expected_hits + expected_walks_hbp, 1.0)
+    if not all(math.isfinite(value) for value in (traffic, damage)):
+        raise StarterProjectionError("starter traffic and damage rates must be finite")
+    collapse_paths, collapse_probability, command_suppression, traffic_survivor = (
+        _collapse_paths(
+            expected_runs=expected_runs,
+            expected_outs=expected_outs,
+            expected_bf=expected_bf,
+            expected_hits=expected_hits,
+            expected_walks_hbp=expected_walks_hbp,
+            expected_home_runs=expected_home_runs,
+            expected_strikeouts=expected_strikeouts,
+            opponent=opponent_values,
+            component_hit_rate=expected_hits / max(expected_bf, 1.0),
+            component_walk_rate=expected_walks_hbp / max(expected_bf, 1.0),
+            component_hr_rate=expected_home_runs / max(expected_bf, 1.0),
+            component_k_rate=expected_strikeouts / max(expected_bf, 1.0),
+        )
+    )
+    collapse_paths["command_suppression"] = command_suppression
+    collapse_paths["traffic_survivor"] = traffic_survivor
+
+    starter_id = profile.get("starter_id", profile.get("pitcher_id"))
+    if not isinstance(starter_id, str) or not starter_id.strip():
+        raise StarterProjectionError("profile starter_id must be a non-empty string")
+    role = _canonical_role(profile.get("role", "unknown_starter"))
+    pitch_mix_opportunities = profile.get("pitch_mix_opportunities", 0)
+    if type(pitch_mix_opportunities) is not int or pitch_mix_opportunities < 0:
+        raise StarterProjectionError(
+            "profile.pitch_mix_opportunities must be a nonnegative integer"
+        )
+    confidence = appearances / (appearances + strength)
+    pitch_mix_uncertainty = (
+        1.0 / math.sqrt(pitch_mix_opportunities)
+        if pitch_mix_opportunities
+        else 1.0
+    )
+    uncertainty = (1.0 - confidence) + 0.35 * pitch_mix_uncertainty
+
+    return StarterProjection(
+        starter_id=starter_id.strip(),
+        role=role,
+        expected_outs=expected_outs,
+        expected_batters_faced=expected_bf,
+        expected_hits=expected_hits,
+        expected_walks_hbp=expected_walks_hbp,
+        expected_home_runs=expected_home_runs,
+        expected_strikeouts=expected_strikeouts,
+        expected_runs=expected_runs,
+        exit_before_4=exit_before_4,
+        exit_before_5=exit_before_5,
+        exit_before_6=exit_before_6,
+        collapse_paths=collapse_paths,
+        collapse_probability=collapse_probability,
+        command_suppression=command_suppression,
+        traffic_survivor=traffic_survivor,
+        uncertainty=uncertainty,
+        pitch_mix_adjustment=0.0,
+        pitch_mix_uncertainty=pitch_mix_uncertainty,
+        role_prior_expected_outs=priors["outs"],
+    )
+
+
+def _stable_count_posterior(
+    *,
+    observed_total: float,
+    opportunities: float,
+    prior_mean: float,
+    prior_strength: float,
+) -> float:
+    scale = max(opportunities, prior_strength)
+    denominator = opportunities / scale + prior_strength / scale
+    posterior = math.fsum(
+        (
+            observed_total / scale / denominator,
+            prior_mean * (prior_strength / scale) / denominator,
+        )
+    )
+    if not math.isfinite(posterior):
+        raise StarterProjectionError("starter posterior must be finite")
+    return posterior
+
+
+def _live_positive_number(value: Any, name: str) -> float:
+    number = _live_nonnegative_number(value, name)
+    if number <= 0:
+        raise StarterProjectionError(f"{name} must be positive")
+    return number
+
+
+def _live_nonnegative_number(value: Any, name: str) -> float:
+    if type(value) not in (int, float):
+        raise StarterProjectionError(f"{name} must be a finite nonnegative number")
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise StarterProjectionError(f"{name} must be a finite nonnegative number")
+    return number
+
+
+def _live_rate(value: Any, name: str) -> float:
+    rate = _live_nonnegative_number(value, name)
+    if rate > 1:
+        raise StarterProjectionError(f"{name} must be between 0 and 1")
+    return rate
 
 
 def _normalize_row(row: Mapping[str, Any] | Any, *, starter_index: int) -> dict[str, Any]:

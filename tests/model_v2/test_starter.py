@@ -1,14 +1,18 @@
 import csv
+import math
 from pathlib import Path
 import unittest
 
 from analysis_tools.model_v2.starter import (
     COLLAPSE_PATHS,
+    StarterProjectionError,
     _collapse_paths,
     fit_starter_model,
     load_starter_training,
+    project_live_starter,
     project_starter,
 )
+from tests.model_v2.live_test_support import starter_prior_means, starter_profile
 
 
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "model_v2" / "starter_training.csv"
@@ -45,6 +49,41 @@ class StarterProjectionTest(unittest.TestCase):
             <= projection.exit_before_6
             <= 1.0
         )
+
+    def test_live_starter_uses_fitted_count_priors(self):
+        profile = starter_profile()
+        profile.update({"appearances": 2, "outs": 36})
+
+        projection = project_live_starter(
+            profile,
+            prior_means=starter_prior_means(),
+            prior_strength=40.0,
+            opponent={"traffic_rate": 0.34, "damage_rate": 0.39},
+        )
+
+        self.assertAlmostEqual(projection.expected_outs, (36 + 40 * 15) / 42)
+        self.assertLessEqual(projection.exit_before_4, projection.exit_before_6)
+
+    def test_live_starter_rejects_invalid_domain_inputs_cleanly(self):
+        profile = starter_profile()
+        profile["appearances"] = 0
+        with self.assertRaisesRegex(StarterProjectionError, "appearances"):
+            project_live_starter(
+                profile,
+                starter_prior_means(),
+                40.0,
+                {"traffic_rate": 0.34, "damage_rate": 0.39},
+            )
+
+        profile = starter_profile()
+        profile["hits"] = math.nan
+        with self.assertRaises(StarterProjectionError):
+            project_live_starter(
+                profile,
+                starter_prior_means(),
+                40.0,
+                {"traffic_rate": 0.34, "damage_rate": 0.39},
+            )
 
     def test_short_sample_stays_near_role_prior_and_has_wider_uncertainty(self):
         stable = project_starter(self.model, "stable-sp")
