@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import date
+import hashlib
+import html
 import json
 import math
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 from typing import Any
 
@@ -46,7 +49,11 @@ def render_live_game_report(game_artifact) -> str:
     game_id = _text(game.get("game_id"), "확인되지 않은 경기")
     matchup = _matchup(game)
     comparison = _optional_mapping(game.get("comparison"))
-    lines = [f"# {matchup} 정밀분석", "", f"- 경기 ID: {_cell(game_id)}"]
+    lines = [
+        f"# {_inline(matchup)} 정밀분석",
+        "",
+        f"- 경기 ID: {_cell(game_id)}",
+    ]
     lines.extend(_matchup_section((game,)))
     lines.extend(_review_section((game,)))
     lines.extend(_comparison_section((game,)))
@@ -173,8 +180,8 @@ def _review_section(games):
             continue
         projection = _optional_mapping(game.get("baseball_projection"))
         full = _optional_mapping(projection.get("full_game"))
-        away = _text(full.get("away_team"), "원정")
-        home = _text(full.get("home_team"), "홈")
+        away = _inline(_text(full.get("away_team"), "원정"))
+        home = _inline(_text(full.get("home_team"), "홈"))
         away_mean = _nested_number(full, "away", "mean")
         home_mean = _nested_number(full, "home", "mean")
         score = (
@@ -385,19 +392,80 @@ def _validated_slate_date(slate, games):
 
 def _slate_game_items(slate):
     raw_games = _mapping(slate.get("games"), "slate games")
+    _verify_slate_binding(slate, raw_games)
     games = []
-    for game_key in sorted(raw_games):
-        if not isinstance(game_key, str):
-            raise ValueError("slate game keys must be strings")
-        row = _mapping(raw_games[game_key], f"slate games.{game_key}")
-        game = _resolve_game_artifact(row)
-        if not game.get("game_id"):
-            game = {**game, "game_id": game_key}
-        games.append((game_key, game))
+    artifact_root = slate.get("artifact_root")
+    root_path = None
+    root_fd = -1
+    if artifact_root is not None:
+        if not isinstance(artifact_root, str) or not artifact_root:
+            raise LiveInputError("live slate artifact_root must be a path")
+        root_path = Path(artifact_root)
+        if not root_path.is_absolute():
+            raise LiveInputError("live slate artifact_root must be absolute")
+        try:
+            root_fd = _open_directory(root_path, "artifact root")
+        except (OSError, FileExistsError) as error:
+            raise LiveInputError("live slate artifact_root is not trusted") from error
+    try:
+        for game_key in sorted(raw_games):
+            if not isinstance(game_key, str):
+                raise ValueError("slate game keys must be strings")
+            row = _mapping(raw_games[game_key], f"slate games.{game_key}")
+            game = _resolve_game_artifact(
+                row,
+                game_key=game_key,
+                game_date=slate.get("game_date"),
+                artifact_root=root_path,
+                root_fd=root_fd,
+            )
+            if not game.get("game_id"):
+                game = {**game, "game_id": game_key}
+            games.append((game_key, game))
+    finally:
+        if root_fd >= 0:
+            os.close(root_fd)
     return tuple(games)
 
 
-def _resolve_game_artifact(row):
+def _verify_slate_binding(slate, raw_games):
+    claimed = slate.get("slate_hash")
+    has_bound_artifact = any(
+        isinstance(row, Mapping) and bool(row.get("artifact_path"))
+        for row in raw_games.values()
+    )
+    if claimed is None:
+        if has_bound_artifact:
+            raise LiveInputError("bound artifacts require a slate hash")
+        return
+    if not isinstance(claimed, str) or re.fullmatch(
+        r"sha256:[0-9a-f]{64}", claimed
+    ) is None:
+        raise LiveInputError("live slate hash binding is invalid")
+    payload = dict(slate)
+    payload.pop("slate_hash", None)
+    payload.pop("slate_path", None)
+    try:
+        encoded = (
+            json.dumps(
+                payload,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+            + "\n"
+        ).encode("utf-8")
+    except (TypeError, ValueError, OverflowError) as error:
+        raise LiveInputError("live slate hash input is not canonical JSON") from error
+    actual = "sha256:" + hashlib.sha256(encoded).hexdigest()
+    if actual != claimed:
+        raise LiveInputError("live slate hash does not match its contents")
+
+
+def _resolve_game_artifact(
+    row, *, game_key=None, game_date=None, artifact_root=None, root_fd=-1
+):
     if row.get("schema_version") == "v2-live-game.v1":
         return dict(row)
     embedded = row.get("artifact")
@@ -405,12 +473,129 @@ def _resolve_game_artifact(row):
         return dict(embedded)
     path = row.get("artifact_path")
     if path:
-        try:
-            payload = json.loads(Path(path).read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ValueError(f"cannot read game artifact: {path}") from error
-        return {**row, **dict(_mapping(payload, "game artifact"))}
+        if artifact_root is None or root_fd < 0:
+            raise LiveInputError("bound game artifact requires artifact_root")
+        payload = _load_bound_game_artifact(
+            row,
+            game_key=game_key,
+            game_date=game_date,
+            artifact_root=artifact_root,
+            root_fd=root_fd,
+        )
+        return {**payload, **row}
     return dict(row)
+
+
+def _load_bound_game_artifact(
+    row, *, game_key, game_date, artifact_root, root_fd
+):
+    try:
+        _safe_component(game_key, "game result key")
+        _safe_component(game_date, "game date")
+        game_id = row.get("game_id")
+        _safe_component(game_id, "game id")
+    except ValueError as error:
+        raise LiveInputError("game artifact identity is not safe") from error
+    if game_id != game_key:
+        raise LiveInputError("game artifact row key and game_id do not match")
+    schema = row.get("artifact_schema_version")
+    artifact_hash = row.get("artifact_hash")
+    if schema != "v2-live-game.v1":
+        raise LiveInputError("game artifact schema binding is invalid")
+    if not isinstance(artifact_hash, str) or re.fullmatch(
+        r"sha256:[0-9a-f]{64}", artifact_hash
+    ) is None:
+        raise LiveInputError("game artifact hash binding is invalid")
+    expected = artifact_root / game_date / f"{game_id}.json"
+    try:
+        supplied = Path(row.get("artifact_path"))
+    except TypeError as error:
+        raise LiveInputError("game artifact path is invalid") from error
+    if not supplied.is_absolute() or supplied != expected:
+        raise LiveInputError("game artifact path escapes artifact_root")
+
+    date_fd = file_fd = -1
+    try:
+        _verify_directory(artifact_root, root_fd, "artifact root")
+        date_fd = _open_existing_child_directory(root_fd, game_date)
+        _verify_child_directory(root_fd, game_date, date_fd)
+        file_fd = os.open(
+            f"{game_id}.json",
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=date_fd,
+        )
+        before = os.fstat(file_fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise LiveInputError("game artifact must be a regular file")
+        encoded = _read_fd(file_fd)
+        after = os.fstat(file_fd)
+        named = os.stat(
+            f"{game_id}.json", dir_fd=date_fd, follow_symlinks=False
+        )
+        identity = (before.st_dev, before.st_ino)
+        if (
+            identity != (after.st_dev, after.st_ino)
+            or identity != (named.st_dev, named.st_ino)
+            or before.st_size != after.st_size
+            or not stat.S_ISREG(named.st_mode)
+        ):
+            raise LiveInputError("game artifact was replaced while reading")
+        _verify_child_directory(root_fd, game_date, date_fd)
+        _verify_directory(artifact_root, root_fd, "artifact root")
+    except LiveInputError:
+        raise
+    except (OSError, FileExistsError) as error:
+        raise LiveInputError("cannot read bound game artifact safely") from error
+    finally:
+        if file_fd >= 0:
+            os.close(file_fd)
+        if date_fd >= 0:
+            os.close(date_fd)
+
+    if "sha256:" + hashlib.sha256(encoded).hexdigest() != artifact_hash:
+        raise LiveInputError("game artifact hash does not match slate binding")
+    try:
+        payload = json.loads(
+            encoded,
+            object_pairs_hook=_strict_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, LiveInputError) as error:
+        raise LiveInputError("bound game artifact is invalid JSON") from error
+    if not isinstance(payload, Mapping):
+        raise LiveInputError("bound game artifact must be an object")
+    artifact = payload
+    if artifact.get("schema_version") != schema:
+        raise LiveInputError("game artifact schema does not match slate binding")
+    if artifact.get("game_id") != game_id:
+        raise LiveInputError("game artifact identity does not match slate binding")
+    if artifact.get("game_date") != game_date:
+        raise LiveInputError("game artifact date does not match slate binding")
+    if artifact.get("status") != row.get("status"):
+        raise LiveInputError("game artifact status does not match slate binding")
+    return dict(artifact)
+
+
+def _strict_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise LiveInputError(f"duplicate game artifact JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value):
+    raise LiveInputError(f"non-finite game artifact JSON number: {value}")
+
+
+def _read_fd(file_descriptor):
+    chunks = []
+    while True:
+        chunk = os.read(file_descriptor, 1024 * 1024)
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
 
 
 def _blocked_reason(game):
@@ -446,7 +631,7 @@ def _opponent_starters(game, response):
         throws = _handedness(detail)
         pitches = _main_pitches(detail)
         values.append(f"{label}: {name} ({throws} · {pitches})")
-    return "<br>".join(values)
+    return " / ".join(values)
 
 
 def _handedness(detail):
@@ -492,7 +677,7 @@ def _response_pair(response, key):
         values.append(
             f"{label} {_avg_pair(summary.get('pitch_avg'), summary.get('velocity_avg'))}"
         )
-    return "<br>".join(values)
+    return " / ".join(values)
 
 
 def _good_hitters(response):
@@ -511,7 +696,7 @@ def _good_hitters(response):
             for row in hitters
         ]
         values.append(f"{label}: " + (", ".join(rendered) if rendered else "미확보"))
-    return "<br>".join(values)
+    return " / ".join(values)
 
 
 def _quality(game):
@@ -621,7 +806,8 @@ def _cell(value):
 
 
 def _inline(value):
-    return str(value).replace("\r", " ").replace("\n", " ").strip()
+    normalized = str(value).replace("\r", " ").replace("\n", " ").strip()
+    return html.escape(normalized, quote=True).replace("\\", "\\\\")
 
 
 def _safe_component(value, label):
@@ -666,6 +852,27 @@ def _open_child_directory(root_fd, name):
         raise FileExistsError("report date directory cannot be opened safely") from error
 
 
+def _open_existing_child_directory(root_fd, name):
+    try:
+        lexical = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        if stat.S_ISLNK(lexical.st_mode) or not stat.S_ISDIR(lexical.st_mode):
+            raise LiveInputError("artifact date path must be a real directory")
+        descriptor = os.open(
+            name,
+            os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=root_fd,
+        )
+        opened = os.fstat(descriptor)
+        if (opened.st_dev, opened.st_ino) != (lexical.st_dev, lexical.st_ino):
+            os.close(descriptor)
+            raise LiveInputError("artifact date directory was replaced")
+        return descriptor
+    except LiveInputError:
+        raise
+    except OSError as error:
+        raise LiveInputError("artifact date directory cannot be opened safely") from error
+
+
 def _verify_directory(path, descriptor, label):
     opened = os.fstat(descriptor)
     lexical = os.lstat(path)
@@ -690,81 +897,147 @@ def _verify_child_directory(root_fd, name, descriptor):
 
 def _write_immutable_text_at(directory_fd, filename, text):
     encoded = text.encode("utf-8")
+    temporary_fd = -1
+    temporary_name = None
+    temporary_identity = None
     try:
-        descriptor = os.open(
-            filename,
+        flags = (
             os.O_WRONLY
             | os.O_CREAT
             | os.O_EXCL
-            | getattr(os, "O_NOFOLLOW", 0),
-            0o644,
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        for _attempt in range(32):
+            temporary_name = f".{filename}.{secrets.token_hex(16)}.tmp"
+            try:
+                temporary_fd = os.open(
+                    temporary_name,
+                    flags,
+                    0o600,
+                    dir_fd=directory_fd,
+                )
+                break
+            except FileExistsError:
+                continue
+        if temporary_fd < 0:
+            raise FileExistsError("cannot allocate private report temp file")
+        temporary = os.fstat(temporary_fd)
+        temporary_identity = (temporary.st_dev, temporary.st_ino)
+        view = memoryview(encoded)
+        while view:
+            written = os.write(temporary_fd, view)
+            if written <= 0:
+                raise OSError("short immutable report write")
+            view = view[written:]
+        os.fchmod(temporary_fd, 0o644)
+        os.fsync(temporary_fd)
+        named_temp = os.stat(
+            temporary_name, dir_fd=directory_fd, follow_symlinks=False
+        )
+        if (
+            not stat.S_ISREG(named_temp.st_mode)
+            or (named_temp.st_dev, named_temp.st_ino) != temporary_identity
+        ):
+            raise OSError("immutable report temp file was replaced")
+        try:
+            os.link(
+                temporary_name,
+                filename,
+                src_dir_fd=directory_fd,
+                dst_dir_fd=directory_fd,
+                follow_symlinks=False,
+            )
+        except FileExistsError:
+            _verify_existing_report(directory_fd, filename, encoded)
+            return
+
+        _verify_published_report(
+            directory_fd,
+            filename,
+            encoded,
+            expected_identity=temporary_identity,
+        )
+        os.fsync(directory_fd)
+        _verify_published_report(
+            directory_fd,
+            filename,
+            encoded,
+            expected_identity=temporary_identity,
+        )
+    finally:
+        cleanup_errors = []
+        if temporary_fd >= 0:
+            try:
+                os.close(temporary_fd)
+            except Exception as error:
+                cleanup_errors.append(error)
+        retained_owned_temp = False
+        if temporary_name is not None and temporary_identity is not None:
+            try:
+                retained = os.stat(
+                    temporary_name,
+                    dir_fd=directory_fd,
+                    follow_symlinks=False,
+                )
+                retained_owned_temp = (
+                    retained.st_dev,
+                    retained.st_ino,
+                ) == temporary_identity
+            except FileNotFoundError:
+                pass
+            except Exception as error:
+                cleanup_errors.append(error)
+        if retained_owned_temp:
+            try:
+                os.unlink(temporary_name, dir_fd=directory_fd)
+                os.fsync(directory_fd)
+            except FileNotFoundError:
+                pass
+            except Exception as error:
+                cleanup_errors.append(error)
+        if cleanup_errors:
+            if len(cleanup_errors) == 1:
+                raise cleanup_errors[0]
+            raise ExceptionGroup(
+                "immutable report cleanup failures", cleanup_errors
+            )
+
+
+def _verify_existing_report(directory_fd, filename, encoded):
+    try:
+        _verify_published_report(directory_fd, filename, encoded)
+    except OSError as error:
+        raise FileExistsError(
+            f"immutable report cannot be verified: {filename}"
+        ) from error
+
+
+def _verify_published_report(
+    directory_fd, filename, encoded, *, expected_identity=None
+):
+    descriptor = -1
+    try:
+        descriptor = os.open(
+            filename,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
             dir_fd=directory_fd,
         )
-    except FileExistsError:
-        descriptor = -1
-        try:
-            descriptor = os.open(
-                filename,
-                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
-                dir_fd=directory_fd,
-            )
-            opened = os.fstat(descriptor)
-            if not stat.S_ISREG(opened.st_mode):
-                raise FileExistsError(
-                    f"immutable report is not a regular file: {filename}"
-                )
-            with os.fdopen(descriptor, "rb") as stream:
-                descriptor = -1
-                existing = stream.read()
-                opened = os.fstat(stream.fileno())
-            lexical = os.stat(
-                filename, dir_fd=directory_fd, follow_symlinks=False
-            )
-            if (
-                not stat.S_ISREG(lexical.st_mode)
-                or (opened.st_dev, opened.st_ino)
-                != (lexical.st_dev, lexical.st_ino)
-                or existing != encoded
-            ):
-                raise FileExistsError(
-                    f"immutable report already exists: {filename}"
-                )
-        except OSError as error:
-            raise FileExistsError(
-                f"immutable report cannot be verified: {filename}"
-            ) from error
-        finally:
-            if descriptor >= 0:
-                os.close(descriptor)
-        return
-    created_identity = None
-    try:
-        created = os.fstat(descriptor)
-        created_identity = (created.st_dev, created.st_ino)
-        with os.fdopen(descriptor, "wb") as stream:
-            descriptor = -1
-            stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
-        lexical = os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)
-        if (
-            not stat.S_ISREG(lexical.st_mode)
-            or (lexical.st_dev, lexical.st_ino) != created_identity
-        ):
-            raise OSError("immutable report destination was replaced")
-    except BaseException:
-        try:
-            lexical = os.stat(
-                filename, dir_fd=directory_fd, follow_symlinks=False
-            )
-            if (lexical.st_dev, lexical.st_ino) == created_identity:
-                os.unlink(filename, dir_fd=directory_fd)
-        except OSError:
-            pass
-        raise
+        opened_before = os.fstat(descriptor)
+        existing = _read_fd(descriptor)
+        opened_after = os.fstat(descriptor)
+        named = os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)
     finally:
         if descriptor >= 0:
             os.close(descriptor)
+    identity = (opened_before.st_dev, opened_before.st_ino)
+    if (
+        not stat.S_ISREG(opened_before.st_mode)
+        or identity != (opened_after.st_dev, opened_after.st_ino)
+        or identity != (named.st_dev, named.st_ino)
+        or (expected_identity is not None and identity != expected_identity)
+        or existing != encoded
+    ):
+        raise FileExistsError(f"immutable report already exists: {filename}")
 
 
 __all__ = [

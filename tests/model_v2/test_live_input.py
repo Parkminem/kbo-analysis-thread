@@ -1258,6 +1258,60 @@ class LiveContextInputTest(unittest.TestCase):
 
 
 class CompiledLiveGameTest(unittest.TestCase):
+    def test_starter_report_normalizes_korean_handedness_aliases(self):
+        def aliases(evidence):
+            evidence["away"]["starter"]["profile"]["handedness"] = "좌투"
+            evidence["home"]["starter"]["profile"]["handedness"] = "우완"
+
+        result = compile_live_game(
+            game(),
+            _compiled_game_bundle(evidence_mutator=aliases),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+
+        self.assertEqual(
+            result.response_detail["home"]["opponent_starter"]["handedness"],
+            "L",
+        )
+        self.assertEqual(
+            result.response_detail["away"]["opponent_starter"]["handedness"],
+            "R",
+        )
+
+    def test_invalid_or_conflicting_report_handedness_degrades_without_blocking(self):
+        def invalid_report_fields(evidence):
+            away = evidence["away"]["starter"]
+            away["profile"]["handedness"] = "switch"
+            away["identity"]["handedness"] = "L"
+            home = evidence["home"]["starter"]
+            home["profile"]["handedness"] = "R"
+            home["identity"]["handedness"] = "L"
+
+        result = compile_live_game(
+            game(),
+            _compiled_game_bundle(evidence_mutator=invalid_report_fields),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+
+        self.assertIsNone(
+            result.response_detail["home"]["opponent_starter"]["handedness"]
+        )
+        self.assertIsNone(
+            result.response_detail["away"]["opponent_starter"]["handedness"]
+        )
+        self.assertIn(
+            "home_response:opponent_starter_invalid_handedness",
+            result.quality["flags"],
+        )
+        self.assertIn(
+            "away_response:opponent_starter_conflicting_handedness",
+            result.quality["flags"],
+        )
+
     def test_replay_is_ineligible_and_preserves_original_timestamps(self):
         replay = compile_live_game(
             game(),

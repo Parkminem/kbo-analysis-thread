@@ -578,6 +578,7 @@ def _project_slate(args: argparse.Namespace) -> int:
         "mode": result["mode"],
         "counts": result["counts"],
         "shadow": result["shadow"],
+        "slate_path": result["slate_path"],
         **reports,
     }
     print(

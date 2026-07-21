@@ -1,6 +1,13 @@
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
+import os
 from pathlib import Path
+import stat
+import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
@@ -8,7 +15,9 @@ from unittest.mock import patch
 
 from analysis_tools.model_v2.cli import EXIT_SOURCE_ERROR, main
 from analysis_tools.model_v2.live_input import LiveInputError
+from analysis_tools.model_v2.live_pipeline import project_live_slate
 from analysis_tools.model_v2.live_report import (
+    _write_immutable_text_at,
     render_live_game_report,
     render_live_slate_report,
     write_live_reports,
@@ -26,6 +35,23 @@ HEADINGS = (
     "최종 V1 우선순위",
     "V2 진단 우선순위",
 )
+
+
+def _rehash_slate(slate):
+    payload = dict(slate)
+    payload.pop("slate_hash", None)
+    payload.pop("slate_path", None)
+    encoded = (
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        + "\n"
+    ).encode("utf-8")
+    slate["slate_hash"] = "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
 def _game_artifact():
@@ -187,11 +213,19 @@ class LiveReportTest(unittest.TestCase):
 
     def test_report_escapes_markdown_table_values(self):
         artifact = _game_artifact()
-        artifact["response_detail"]["away"]["lineup"][0]["name"] = "A|B\n타자"
+        artifact["response_detail"]["away"]["lineup"][0]["name"] = (
+            'A\\|B\n<img src="x" onerror="alert(1)">& 타자'
+        )
 
         report = render_live_game_report(artifact)
 
-        self.assertIn("A\\|B 타자", report)
+        self.assertIn(
+            r"A\\\|B &lt;img src=&quot;x&quot; "
+            r"onerror=&quot;alert(1)&quot;&gt;&amp; 타자",
+            report,
+        )
+        self.assertNotIn("<img", report)
+        self.assertNotIn("B\n", report)
 
     def test_report_writer_rejects_symlinked_date_directory(self):
         artifact = _game_artifact()
@@ -233,6 +267,281 @@ class LiveReportTest(unittest.TestCase):
                 with self.assertRaises(LiveInputError):
                     write_live_reports(slate, Path(directory) / "reports")
 
+    def test_pipeline_rows_bind_renderer_to_immutable_game_artifacts(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        slate = project_live_slate(**fixture.arguments())
+        game_id = "20260721-AWAY-HOME-01"
+        row = slate["games"][game_id]
+        artifact_path = Path(row["artifact_path"])
+
+        self.assertEqual(slate["artifact_root"], str(fixture.output_root))
+        self.assertEqual(row["artifact_schema_version"], "v2-live-game.v1")
+        self.assertEqual(
+            row["artifact_hash"],
+            "sha256:" + hashlib.sha256(artifact_path.read_bytes()).hexdigest(),
+        )
+
+        evil = fixture.root / "evil.json"
+        evil.write_text(
+            json.dumps(
+                {
+                    "schema_version": "v2-live-game.v1",
+                    "game_id": "EVIL",
+                    "game_date": "2026-07-21",
+                    "status": "projected",
+                }
+            ),
+            encoding="utf-8",
+        )
+        row["artifact_path"] = str(evil)
+        _rehash_slate(slate)
+        with self.assertRaises(LiveInputError):
+            write_live_reports(slate, fixture.report_root)
+
+    def test_renderer_rejects_bound_artifact_content_or_identity_replacement(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        slate = project_live_slate(**fixture.arguments())
+        game_id = "20260721-AWAY-HOME-01"
+        artifact_path = Path(slate["games"][game_id]["artifact_path"])
+        artifact_path.unlink()
+        artifact_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": "v2-live-game.v1",
+                    "game_id": "EVIL",
+                    "game_date": "2026-07-21",
+                    "status": "projected",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with self.assertRaises(LiveInputError):
+            write_live_reports(slate, fixture.report_root)
+
+    def test_renderer_rejects_mutated_slate_row_binding(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        slate = project_live_slate(**fixture.arguments())
+        slate["games"]["20260721-AWAY-HOME-01"][
+            "prospective_eligible"
+        ] = True
+
+        with self.assertRaisesRegex(LiveInputError, "slate hash"):
+            write_live_reports(slate, fixture.report_root)
+
+    def test_renderer_rejects_artifact_toctou_replacement(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        slate = project_live_slate(**fixture.arguments())
+        game_id = "20260721-AWAY-HOME-01"
+        artifact_path = Path(slate["games"][game_id]["artifact_path"])
+        real_read = os.read
+        replaced = False
+
+        def replace_after_read(file_descriptor, size):
+            nonlocal replaced
+            chunk = real_read(file_descriptor, size)
+            if chunk and not replaced:
+                replaced = True
+                artifact_path.unlink()
+                artifact_path.write_bytes(b'{"game_id":"EVIL"}\n')
+            return chunk
+
+        with patch(
+            "analysis_tools.model_v2.live_report.os.read",
+            side_effect=replace_after_read,
+        ):
+            with self.assertRaisesRegex(LiveInputError, "replaced"):
+                write_live_reports(slate, fixture.report_root)
+
+    def test_renderer_rejects_duplicate_key_json_even_with_matching_hash(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        slate = project_live_slate(**fixture.arguments())
+        game_id = "20260721-AWAY-HOME-01"
+        row = slate["games"][game_id]
+        artifact_path = Path(row["artifact_path"])
+        encoded = (
+            b'{"schema_version":"v2-live-game.v1",'
+            b'"schema_version":"v2-live-game.v1",'
+            b'"game_id":"20260721-AWAY-HOME-01",'
+            b'"game_date":"2026-07-21","status":"projected"}\n'
+        )
+        artifact_path.unlink()
+        artifact_path.write_bytes(encoded)
+        row["artifact_hash"] = (
+            "sha256:" + hashlib.sha256(encoded).hexdigest()
+        )
+        _rehash_slate(slate)
+
+        with self.assertRaisesRegex(LiveInputError, "invalid JSON"):
+            write_live_reports(slate, fixture.report_root)
+
+    def test_renderer_maps_non_object_bound_json_to_live_input_error(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        slate = project_live_slate(**fixture.arguments())
+        game_id = "20260721-AWAY-HOME-01"
+        row = slate["games"][game_id]
+        artifact_path = Path(row["artifact_path"])
+        encoded = b"[]\n"
+        artifact_path.unlink()
+        artifact_path.write_bytes(encoded)
+        row["artifact_hash"] = (
+            "sha256:" + hashlib.sha256(encoded).hexdigest()
+        )
+        _rehash_slate(slate)
+
+        with self.assertRaisesRegex(LiveInputError, "must be an object"):
+            write_live_reports(slate, fixture.report_root)
+
+    def test_report_writer_never_exposes_partial_final_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            target = root / "report.md"
+            entered_fsync = threading.Event()
+            release_fsync = threading.Event()
+            real_fsync = os.fsync
+            calls = 0
+
+            def stalled_fsync(file_descriptor):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    entered_fsync.set()
+                    release_fsync.wait(5)
+                return real_fsync(file_descriptor)
+
+            try:
+                with patch(
+                    "analysis_tools.model_v2.live_report.os.fsync",
+                    side_effect=stalled_fsync,
+                ), ThreadPoolExecutor(max_workers=1) as executor:
+                    future = executor.submit(
+                        _write_immutable_text_at,
+                        directory_fd,
+                        "report.md",
+                        "완전한 보고서\n" * 1024,
+                    )
+                    self.assertTrue(entered_fsync.wait(5))
+                    try:
+                        self.assertFalse(target.exists())
+                    finally:
+                        release_fsync.set()
+                    future.result()
+            finally:
+                os.close(directory_fd)
+            self.assertTrue(target.is_file())
+
+    def test_report_writer_is_concurrently_idempotent_and_conflict_safe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with ThreadPoolExecutor(max_workers=8) as executor:
+                    outcomes = list(
+                        executor.map(
+                            lambda _index: _write_immutable_text_at(
+                                directory_fd, "same.md", "같은 내용\n"
+                            ),
+                            range(8),
+                        )
+                    )
+                self.assertEqual(outcomes, [None] * 8)
+                self.assertEqual(
+                    (root / "same.md").read_text(encoding="utf-8"),
+                    "같은 내용\n",
+                )
+
+                barrier = threading.Barrier(2)
+
+                def publish(text):
+                    barrier.wait()
+                    return _write_immutable_text_at(
+                        directory_fd, "different.md", text
+                    )
+
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    futures = [
+                        executor.submit(publish, text)
+                        for text in ("첫 내용\n", "둘째 내용\n")
+                    ]
+                    results = []
+                    for future in futures:
+                        try:
+                            results.append(future.result())
+                        except FileExistsError as error:
+                            results.append(error)
+                self.assertEqual(results.count(None), 1)
+                self.assertEqual(
+                    sum(isinstance(item, FileExistsError) for item in results),
+                    1,
+                )
+                self.assertIn(
+                    (root / "different.md").read_text(encoding="utf-8"),
+                    {"첫 내용\n", "둘째 내용\n"},
+                )
+            finally:
+                os.close(directory_fd)
+
+    def test_report_writer_cleans_temp_after_write_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with patch(
+                    "analysis_tools.model_v2.live_report.os.write",
+                    side_effect=OSError("injected write failure"),
+                ):
+                    with self.assertRaisesRegex(OSError, "injected"):
+                        _write_immutable_text_at(
+                            directory_fd, "report.md", "보고서\n"
+                        )
+            finally:
+                os.close(directory_fd)
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_report_writer_fails_closed_on_post_fsync_name_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            target = root / "report.md"
+            sentinel = "교체된 파일\n"
+            real_fsync = os.fsync
+            replaced = False
+
+            def replace_at_directory_fsync(file_descriptor):
+                nonlocal replaced
+                if (
+                    not replaced
+                    and stat.S_ISDIR(os.fstat(file_descriptor).st_mode)
+                    and target.exists()
+                ):
+                    replaced = True
+                    target.unlink()
+                    target.write_text(sentinel, encoding="utf-8")
+                return real_fsync(file_descriptor)
+
+            try:
+                with patch(
+                    "analysis_tools.model_v2.live_report.os.fsync",
+                    side_effect=replace_at_directory_fsync,
+                ):
+                    with self.assertRaises(FileExistsError):
+                        _write_immutable_text_at(
+                            directory_fd, "report.md", "원본 보고서\n"
+                        )
+            finally:
+                os.close(directory_fd)
+            self.assertEqual(target.read_text(encoding="utf-8"), sentinel)
+            self.assertFalse(
+                any(path.name.endswith(".tmp") for path in root.iterdir())
+            )
+
 
 class LivePipelineCliTest(unittest.TestCase):
     def _run_cli(self, *arguments):
@@ -263,6 +572,19 @@ class LivePipelineCliTest(unittest.TestCase):
         self.assertEqual((code, error), (0, ""))
         self.assertEqual(summary["mode"], "replay")
         self.assertEqual(summary["counts"]["projected"], 1)
+        slate_path = Path(summary["slate_path"])
+        self.assertTrue(slate_path.is_file())
+        slate = json.loads(slate_path.read_text(encoding="utf-8"))
+        self.assertEqual(slate["schema_version"], "v2-live-slate.v1")
+        self.assertEqual(slate["game_date"], "2026-07-21")
+        self.assertEqual(slate["mode"], "replay")
+        self.assertEqual(slate["counts"], summary["counts"])
+        self.assertRegex(slate["slate_hash"], r"^sha256:[0-9a-f]{64}$")
+        self.assertFalse(
+            slate["games"]["20260721-AWAY-HOME-01"][
+                "prospective_eligible"
+            ]
+        )
         report_path = Path(summary["report_path"])
         self.assertTrue(report_path.is_file())
         report = report_path.read_text(encoding="utf-8")
@@ -273,6 +595,51 @@ class LivePipelineCliTest(unittest.TestCase):
         )
         self.assertTrue(game_report.is_file())
         self.assertIn("구종·구속 대응", game_report.read_text(encoding="utf-8"))
+
+    def test_project_slate_subprocess_publishes_openable_slate_and_reports(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        command = [
+            sys.executable,
+            "tools/model_v2.py",
+            "project-slate",
+            "--manifest",
+            str(fixture.manifest_path),
+            "--fitted",
+            str(fixture.fitted_path),
+            "--config",
+            str(fixture.config_path),
+            "--repository-root",
+            str(fixture.repository_root),
+            "--mode",
+            "replay",
+            "--output-root",
+            str(fixture.output_root),
+            "--report-root",
+            str(fixture.report_root),
+        ]
+
+        completed = subprocess.run(
+            command,
+            cwd=Path(__file__).resolve().parents[2],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        summary = json.loads(completed.stdout)
+        slate = json.loads(
+            Path(summary["slate_path"]).read_text(encoding="utf-8")
+        )
+        self.assertEqual(slate["counts"]["projected"], 1)
+        self.assertFalse(
+            slate["games"]["20260721-AWAY-HOME-01"][
+                "prospective_eligible"
+            ]
+        )
+        self.assertTrue(Path(summary["report_path"]).is_file())
 
     def test_project_slate_report_preserves_real_starter_metadata(self):
         fixture = _SlateFixture(mode="replay")

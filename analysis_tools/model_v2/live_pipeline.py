@@ -315,6 +315,7 @@ def _project_pinned_slate(
                 "quality": _jsonable(compiled.quality),
                 "response_detail": _jsonable(compiled.response_detail),
             }
+            artifact_hash = _hash_json(artifact)
             _write_immutable(
                 output_store, game_date, f"{game_id}.json", artifact
             )
@@ -342,7 +343,10 @@ def _project_pinned_slate(
                 "game_id": game_id,
                 "status": "projected",
                 "market_status": market_status,
+                "prospective_eligible": compiled.prospective_eligible,
                 "artifact_path": str(artifact_path),
+                "artifact_hash": artifact_hash,
+                "artifact_schema_version": artifact["schema_version"],
                 "baseball_hash": baseball_hash,
                 "draw_hash": draw_hash,
                 "shadow": shadow_status,
@@ -353,6 +357,7 @@ def _project_pinned_slate(
                 "game_id": raw_game_id,
                 "status": "blocked",
                 "market_status": "not_evaluated",
+                "prospective_eligible": False,
                 "artifact_path": None,
                 "error": {
                     "type": type(error).__name__,
@@ -386,12 +391,17 @@ def _project_pinned_slate(
                     blocked_artifact,
                 )
                 blocked_row["artifact_path"] = str(blocked_path)
+                blocked_row["artifact_hash"] = _hash_json(blocked_artifact)
+                blocked_row["artifact_schema_version"] = blocked_artifact[
+                    "schema_version"
+                ]
             rows[result_game_key] = blocked_row
 
-    return {
+    slate = {
         "schema_version": "v2-live-slate.v1",
         "game_date": game_date,
         "mode": mode,
+        "artifact_root": str(output),
         "projected": projected,
         "blocked": blocked,
         "market_partial": market_partial,
@@ -403,6 +413,10 @@ def _project_pinned_slate(
         "games": {key: rows[key] for key in sorted(rows)},
         "shadow": _slate_shadow_status(mode, shadow_epoch, shadow_rows),
     }
+    slate["slate_hash"] = _hash_json(slate)
+    slate_path = _artifact_path(output, game_date, "slate.json")
+    _write_immutable(output_store, game_date, "slate.json", slate)
+    return {**slate, "slate_path": str(slate_path)}
 
 
 def _verify_fitted_contract(priors, contract) -> None:

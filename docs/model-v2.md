@@ -113,7 +113,9 @@ Betman totals are the U/O threshold source. OddsPortal supplies the moneyline pr
 
 For a retrospective run, use `--mode replay`; `--v1-root` remains optional for a historical V1/V2 comparison and `--shadow-start` is ignored for enrollment.
 
-The command writes immutable game JSON artifacts below `<output-root>/<game-date>/`, individual Korean Markdown reports below `<report-root>/<game-date>/<game-id>.md`, and the full-slate report to `<report-root>/<game-date>/slate.md`. Re-running with identical inputs accepts identical files; conflicting existing output is not overwritten.
+The command writes immutable game JSON artifacts below `<output-root>/<game-date>/`, an immutable slate JSON artifact to `<output-root>/<game-date>/slate.json`, individual Korean Markdown reports below `<report-root>/<game-date>/<game-id>.md`, and the full-slate report to `<report-root>/<game-date>/slate.md`. Re-running with identical inputs accepts identical files; conflicting existing output is not overwritten. JSON and Markdown publication completes a private temporary file and file `fsync` before the final name is atomically published without overwrite.
+
+The slate JSON contains `schema_version`, `slate_hash`, `game_date`, `mode`, `counts`, `artifact_root`, and a game-ID keyed `games` mapping. Every persisted game row carries `prospective_eligible`; replay rows are always `false`. Rows with a game artifact also bind its canonical bytes and identity through `artifact_hash`, `artifact_schema_version`, `game_id`, and `artifact_path`. Report loading accepts that path only below `artifact_root` and verifies the no-follow single-FD snapshot against all bindings.
 
 Successful stdout is one JSON object with this contract:
 
@@ -124,6 +126,7 @@ Successful stdout is one JSON object with this contract:
   "mode": "prospective",
   "counts": {"projected": 5, "blocked": 0, "market_partial": 1},
   "shadow": {"eligible": true, "enrolled": true, "reason": "enrolled"},
+  "slate_path": "data/predictions/2026-07-21/slate.json",
   "report_path": "reports/model_v2/live/2026-07-21/slate.md",
   "game_report_paths": {
     "20260721-AWAY-HOME-01": "reports/model_v2/live/2026-07-21/20260721-AWAY-HOME-01.md"
