@@ -61,6 +61,7 @@ class _SlateFixture:
         with_v1_root=False,
         synthetic_evidence=False,
         nested_synthetic_marker_only=False,
+        visual_nested_synthetic_marker_only=False,
     ):
         self._temporary = tempfile.TemporaryDirectory()
         self.root = Path(self._temporary.name).resolve()
@@ -140,6 +141,33 @@ class _SlateFixture:
                 evidence_payload["away"]["hitters"]["players"][0][
                     "fixture_profile"
                 ] = "synthetic-minimum-v1"
+            if visual_nested_synthetic_marker_only:
+                visual_id = f"visual-{index:02d}"
+                snapshot["referenced_source_ids"].append(visual_id)
+                visual_payload = {
+                    "schema_version": "visual-response.v1",
+                    "game_id": snapshot["game_id"],
+                    "away_team_id": snapshot["away_team_id"],
+                    "home_team_id": snapshot["home_team_id"],
+                    "away": evidence_payload["away"].pop("visual"),
+                    "home": evidence_payload["home"].pop("visual"),
+                }
+                visual_payload["away"]["players"][0][
+                    "fixture_profile"
+                ] = "synthetic-minimum-v1"
+                visual_path = f"sources/{visual_id}.json"
+                source_bytes[visual_path] = _json_bytes(visual_payload)
+                source_rows.append(
+                    self._source_row(
+                        visual_id,
+                        "visual_response",
+                        visual_path,
+                        source_bytes[visual_path],
+                        captured_at,
+                        snapshot["game_id"],
+                    )
+                )
+
             evidence_path = f"sources/{evidence_id}.json"
             source_bytes[evidence_path] = _json_bytes(evidence_payload)
             source_rows.append(
@@ -885,6 +913,30 @@ class LivePipelineTest(unittest.TestCase):
             game_result["error"]["message"],
         )
         self.assertFalse(game_result["prospective_eligible"])
+        self.assertFalse(tuple(fixture.output_root.rglob("*.shadow.json")))
+        self.assertFalse(
+            (fixture.shadow_start_path.parent / "enrollment.jsonl").exists()
+        )
+
+    def test_visual_synthetic_marker_attack_creates_no_shadow_files(self):
+        fixture = _SlateFixture(
+            with_shadow_start=True,
+            visual_nested_synthetic_marker_only=True,
+        )
+        self.addCleanup(fixture.cleanup)
+        fixture.write_v1_input()
+
+        result = project_live_slate(**fixture.arguments())
+
+        game_result = result["games"]["20260721-AWAY-HOME-01"]
+        self.assertEqual((result["projected"], result["blocked"]), (0, 1))
+        self.assertEqual(game_result["status"], "blocked")
+        self.assertEqual(game_result["error"]["type"], "LiveInputError")
+        self.assertIn("source_id=visual-01", game_result["error"]["message"])
+        self.assertIn(
+            "nested synthetic marker conflicts with top-level classification",
+            game_result["error"]["message"],
+        )
         self.assertFalse(tuple(fixture.output_root.rglob("*.shadow.json")))
         self.assertFalse(
             (fixture.shadow_start_path.parent / "enrollment.jsonl").exists()

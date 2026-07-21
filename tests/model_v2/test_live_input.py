@@ -371,6 +371,35 @@ def _multigame_compiled_bundle(
     )
 
 
+def _with_synthetic_source(bundle, source_id):
+    payloads = {
+        retained_source_id: bundle.payload(retained_source_id)
+        for retained_source_id in bundle.references
+    }
+    payloads[source_id].update(
+        {
+            "data_classification": "synthetic-minimum-v1",
+            "fixture_profile_contract": {
+                "historical_player_rates": False,
+                "name": "synthetic-minimum-v1",
+            },
+            "provenance": {
+                "data_classification": "synthetic-minimum-v1",
+                "original_source_hashes": {
+                    "final_snapshot": "sha256:" + "a" * 64,
+                    "visual_response": "sha256:" + "b" * 64,
+                },
+            },
+        }
+    )
+    return LiveSourceBundle(
+        manifest=bundle.manifest,
+        repository_root=bundle.repository_root,
+        references=bundle.references,
+        payloads=payloads,
+    )
+
+
 class _HostileGetMapping(Mapping):
     def __init__(self, values):
         self._values = values
@@ -1528,6 +1557,49 @@ class CompiledLiveGameTest(unittest.TestCase):
         self.assertNotIn(
             "synthetic-minimum-v1", repr(result.data_quality)
         )
+
+    def test_consumed_non_evidence_synthetic_lane_marks_whole_input(self):
+        cases = (
+            (
+                "visual_response",
+                _multigame_compiled_bundle(),
+                "visual",
+            ),
+            (
+                "game_context",
+                _compiled_game_bundle(
+                    context={"venue_id": "SEOUL-01"}
+                ),
+                "context",
+            ),
+            (
+                "market_thresholds",
+                _compiled_game_bundle(),
+                "market",
+            ),
+        )
+        for lane, bundle, source_id in cases:
+            with self.subTest(lane=lane):
+                result = compile_live_game(
+                    game(),
+                    _with_synthetic_source(bundle, source_id),
+                    fitted_priors(),
+                    repository_config(),
+                    "prospective",
+                )
+
+                self.assertEqual(
+                    result.data_quality["classification"],
+                    "synthetic-minimum-v1",
+                )
+                self.assertTrue(result.data_quality["synthetic"])
+                self.assertEqual(
+                    result.data_quality["source_id"], source_id
+                )
+                self.assertFalse(result.prospective_eligible)
+                self.assertIn(
+                    "synthetic_minimum_input", result.quality["flags"]
+                )
 
     def test_nested_synthetic_marker_requires_complete_top_level_contract(self):
         for classification in (None, "source-backed"):

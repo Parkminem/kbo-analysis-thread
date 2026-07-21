@@ -401,6 +401,7 @@ def _compile_live_game(
     if not isinstance(requested, Mapping):
         raise LiveInputError("game must be a mapping")
     game_id = _required_text(requested, "game_id", "game")
+    source_data_quality = {}
 
     final_source_id = bundle.manifest.final_snapshot_source_id
     with _source_lane_context(final_source_id, "final_snapshot"):
@@ -410,6 +411,11 @@ def _compile_live_game(
         _validate_requested_game(requested, snapshot, bundle, final_reference)
         first_pitch = _kst_datetime(
             snapshot.get("scheduled_first_pitch"), "scheduled_first_pitch"
+        )
+        source_data_quality["final_snapshot"] = _source_data_quality(
+            final_payload,
+            final_source_id,
+            "final snapshot",
         )
 
         referenced_ids = snapshot.get("referenced_source_ids", ())
@@ -451,10 +457,10 @@ def _compile_live_game(
             final_game_ids,
         )
         _validate_evidence_game(baseball_evidence, snapshot)
-        data_quality = _evidence_data_quality(
-            baseball_evidence,
-            evidence_source_id,
+        source_data_quality["baseball_evidence"] = _source_data_quality(
             evidence_source_payload,
+            evidence_source_id,
+            "baseball-evidence",
         )
     evidence = baseball_evidence
     context_source_id = lanes["game_context"]
@@ -468,6 +474,11 @@ def _compile_live_game(
                 final_game_ids,
             )
             _validate_lane_game(context_payload, snapshot, "context")
+            source_data_quality["game_context"] = _source_data_quality(
+                payloads[context_source_id],
+                context_source_id,
+                "context",
+            )
     market_source_id = lanes["market_thresholds"]
     market_payload = None
     if market_source_id is not None:
@@ -479,6 +490,11 @@ def _compile_live_game(
                 final_game_ids,
             )
             _validate_lane_game(market_payload, snapshot, "market")
+            source_data_quality["market_thresholds"] = _source_data_quality(
+                payloads[market_source_id],
+                market_source_id,
+                "market",
+            )
     visual_source_id = lanes["visual_response"]
     visual_payload = None
     if visual_source_id is not None:
@@ -490,9 +506,15 @@ def _compile_live_game(
                 final_game_ids,
             )
             _validate_lane_game(visual_payload, snapshot, "visual")
+            source_data_quality["visual_response"] = _source_data_quality(
+                payloads[visual_source_id],
+                visual_source_id,
+                "visual",
+            )
             evidence = _merge_visual_evidence(
                 evidence, visual_payload, snapshot
             )
+    data_quality = _aggregate_source_data_quality(source_data_quality)
     source_timestamps: dict[str, Any] = {
         "manifest": {"generated_at": bundle.manifest.generated_at.isoformat()},
         "sources": {
@@ -1115,21 +1137,21 @@ def _validate_evidence_game(
             raise LiveInputError(f"baseball-evidence {field} identity mismatch")
 
 
-def _evidence_data_quality(
-    evidence: Mapping[str, Any],
-    source_id: str,
+def _source_data_quality(
     source_payload: Mapping[str, Any],
+    source_id: str,
+    label: str,
 ) -> dict[str, Any]:
-    classification = evidence.get("data_classification")
-    provenance = evidence.get("provenance")
-    fixture_contract = evidence.get("fixture_profile_contract")
+    classification = source_payload.get("data_classification")
+    provenance = source_payload.get("provenance")
+    fixture_contract = source_payload.get("fixture_profile_contract")
     if (
         _contains_synthetic_marker(source_payload)
         and classification != _SYNTHETIC_MINIMUM_CLASSIFICATION
     ):
         raise LiveInputError(
-            "baseball-evidence nested synthetic marker conflicts with "
-            "top-level classification"
+            f"{label} nested synthetic marker conflicts with top-level "
+            "classification"
         )
     if classification is None:
         if fixture_contract is not None or (
@@ -1137,7 +1159,7 @@ def _evidence_data_quality(
             and provenance.get("data_classification") is not None
         ):
             raise LiveInputError(
-                "baseball-evidence synthetic classification is incomplete"
+                f"{label} synthetic classification is incomplete"
             )
         return {
             "classification": "source-backed",
@@ -1147,19 +1169,19 @@ def _evidence_data_quality(
         }
     if classification != _SYNTHETIC_MINIMUM_CLASSIFICATION:
         raise LiveInputError(
-            "baseball-evidence data_classification is unsupported"
+            f"{label} data_classification is unsupported"
         )
     if not isinstance(provenance, Mapping) or provenance.get(
         "data_classification"
     ) != classification:
         raise LiveInputError(
-            "baseball-evidence synthetic provenance is invalid"
+            f"{label} synthetic provenance is invalid"
         )
     if not isinstance(fixture_contract, Mapping) or fixture_contract.get(
         "name"
     ) != classification or fixture_contract.get("historical_player_rates") is not False:
         raise LiveInputError(
-            "baseball-evidence fixture profile contract is invalid"
+            f"{label} fixture profile contract is invalid"
         )
     original_hashes = provenance.get("original_source_hashes")
     if not isinstance(original_hashes, Mapping) or set(original_hashes) != {
@@ -1167,13 +1189,13 @@ def _evidence_data_quality(
         "visual_response",
     }:
         raise LiveInputError(
-            "baseball-evidence original_source_hashes are invalid"
+            f"{label} original_source_hashes are invalid"
         )
     normalized_hashes = {}
     for name, value in original_hashes.items():
         if type(value) is not str or _SHA256.fullmatch(value) is None:
             raise LiveInputError(
-                "baseball-evidence original_source_hashes are invalid"
+                f"{label} original_source_hashes are invalid"
             )
         normalized_hashes[name] = value
     return {
@@ -1183,6 +1205,30 @@ def _evidence_data_quality(
         "limitations": _SYNTHETIC_MINIMUM_LIMITATIONS,
         "original_source_hashes": dict(sorted(normalized_hashes.items())),
     }
+
+
+def _aggregate_source_data_quality(
+    source_qualities: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    synthetic = [
+        quality
+        for quality in source_qualities.values()
+        if quality["synthetic"]
+    ]
+    if not synthetic:
+        return dict(source_qualities["baseball_evidence"])
+
+    baseline = synthetic[0]
+    for quality in synthetic[1:]:
+        if (
+            quality["classification"] != baseline["classification"]
+            or quality.get("original_source_hashes")
+            != baseline.get("original_source_hashes")
+        ):
+            raise LiveInputError(
+                "synthetic source provenance conflicts across consumed lanes"
+            )
+    return dict(baseline)
 
 
 def _contains_synthetic_marker(value: Any) -> bool:
