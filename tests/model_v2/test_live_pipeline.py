@@ -569,7 +569,13 @@ class LivePipelineTest(unittest.TestCase):
             result["counts"],
             {"projected": 1, "blocked": 1, "market_partial": 0},
         )
-        games = {row["game_id"]: row for row in result["games"]}
+        games = result["games"]
+        self.assertEqual(
+            list(games),
+            ["20260721-AWAY-HOME-01", "20260721-AWAY-HOME-02"],
+        )
+        serialized = json.loads(json.dumps(result, allow_nan=False))
+        self.assertEqual(list(serialized["games"]), list(games))
         self.assertEqual(games["20260721-AWAY-HOME-02"]["status"], "blocked")
         self.assertTrue(Path(games["20260721-AWAY-HOME-01"]["artifact_path"]).is_file())
 
@@ -587,8 +593,8 @@ class LivePipelineTest(unittest.TestCase):
             )
         )
 
-        first_game = first["games"][0]
-        second_game = second["games"][0]
+        first_game = first["games"]["20260721-AWAY-HOME-01"]
+        second_game = second["games"]["20260721-AWAY-HOME-01"]
         self.assertEqual(first_game["baseball_hash"], second_game["baseball_hash"])
         self.assertEqual(first_game["draw_hash"], second_game["draw_hash"])
 
@@ -612,8 +618,12 @@ class LivePipelineTest(unittest.TestCase):
 
         first = project_live_slate(**first_fixture.arguments())
         second = project_live_slate(**second_fixture.arguments())
-        first_artifact = json.loads(Path(first["games"][0]["artifact_path"]).read_text())
-        second_artifact = json.loads(Path(second["games"][0]["artifact_path"]).read_text())
+        first_artifact = json.loads(
+            Path(first["games"]["20260721-AWAY-HOME-01"]["artifact_path"]).read_text()
+        )
+        second_artifact = json.loads(
+            Path(second["games"]["20260721-AWAY-HOME-01"]["artifact_path"]).read_text()
+        )
 
         self.assertEqual(
             first_artifact["baseball_projection"],
@@ -648,7 +658,9 @@ class LivePipelineTest(unittest.TestCase):
         result = project_live_slate(**fixture.arguments())
 
         artifact = json.loads(
-            Path(result["games"][0]["artifact_path"]).read_text(encoding="utf-8")
+            Path(
+                result["games"]["20260721-AWAY-HOME-01"]["artifact_path"]
+            ).read_text(encoding="utf-8")
         )
         self.assertEqual(artifact["comparison"]["authority"]["production"], "V1")
         self.assertEqual(result["shadow"]["reason"], "retrospective_replay")
@@ -661,7 +673,9 @@ class LivePipelineTest(unittest.TestCase):
         result = project_live_slate(**fixture.arguments())
 
         artifact = json.loads(
-            Path(result["games"][0]["artifact_path"]).read_text(encoding="utf-8")
+            Path(
+                result["games"]["20260721-AWAY-HOME-01"]["artifact_path"]
+            ).read_text(encoding="utf-8")
         )
         self.assertEqual(artifact["comparison"]["authority"]["production"], "V1")
         self.assertEqual(result["shadow"]["reason"], "shadow_start_unavailable")
@@ -673,7 +687,9 @@ class LivePipelineTest(unittest.TestCase):
         result = project_live_slate(**fixture.arguments())
 
         artifact = json.loads(
-            Path(result["games"][0]["artifact_path"]).read_text(encoding="utf-8")
+            Path(
+                result["games"]["20260721-AWAY-HOME-01"]["artifact_path"]
+            ).read_text(encoding="utf-8")
         )
         self.assertEqual(
             artifact["comparison"]["authority"]["production"], "unavailable"
@@ -707,8 +723,8 @@ class LivePipelineTest(unittest.TestCase):
             )
         )
 
-        first_shadow = first["games"][0]["shadow"]
-        second_shadow = second["games"][0]["shadow"]
+        first_shadow = first["games"]["20260721-AWAY-HOME-01"]["shadow"]
+        second_shadow = second["games"]["20260721-AWAY-HOME-01"]["shadow"]
         self.assertEqual(first_shadow["artifact_hash"], second_shadow["artifact_hash"])
         self.assertNotEqual(
             first_shadow["v2_artifact_path"], second_shadow["v2_artifact_path"]
@@ -722,7 +738,9 @@ class LivePipelineTest(unittest.TestCase):
                 artifact["projection_artifact_id"],
                 "2026-07-21/20260721-AWAY-HOME-01.json",
             )
-            projection_path = Path(result["games"][0]["artifact_path"])
+            projection_path = Path(
+                result["games"]["20260721-AWAY-HOME-01"]["artifact_path"]
+            )
             self.assertEqual(
                 artifact["projection_artifact_hash"],
                 _sha256(projection_path.read_bytes()),
@@ -738,7 +756,11 @@ class LivePipelineTest(unittest.TestCase):
         result = project_live_slate(**fixture.arguments())
 
         shadow = json.loads(
-            Path(result["games"][0]["shadow"]["v2_artifact_path"]).read_text()
+            Path(
+                result["games"]["20260721-AWAY-HOME-01"]["shadow"][
+                    "v2_artifact_path"
+                ]
+            ).read_text()
         )
         self.assertEqual(
             shadow["threshold_snapshot_hash"], threshold_hash(fixture.thresholds)
@@ -763,7 +785,11 @@ class LivePipelineTest(unittest.TestCase):
         result = project_live_slate(**fixture.arguments())
 
         shadow = json.loads(
-            Path(result["games"][0]["shadow"]["v2_artifact_path"]).read_text()
+            Path(
+                result["games"]["20260721-AWAY-HOME-01"]["shadow"][
+                    "v2_artifact_path"
+                ]
+            ).read_text()
         )
         self.assertEqual(shadow["threshold_snapshot_hash"], threshold_hash(None))
         self.assertTrue(result["shadow"]["enrolled"])
@@ -779,7 +805,10 @@ class LivePipelineTest(unittest.TestCase):
         result = project_live_slate(**fixture.arguments())
 
         self.assertEqual((result["projected"], result["blocked"]), (0, 1))
-        self.assertEqual(result["games"][0]["error"]["type"], "LiveInputError")
+        self.assertEqual(
+            result["games"]["20260721-AWAY-HOME-01"]["error"]["type"],
+            "LiveInputError",
+        )
 
     def test_all_v1_freshness_timestamps_are_strictly_pregame_kst(self):
         cases = (
@@ -810,7 +839,8 @@ class LivePipelineTest(unittest.TestCase):
                     (0, 1),
                 )
                 self.assertEqual(
-                    result["games"][0]["error"]["type"], "LiveInputError"
+                    result["games"]["20260721-AWAY-HOME-01"]["error"]["type"],
+                    "LiveInputError",
                 )
 
     def test_replay_strictly_rejects_nonfinite_and_duplicate_v1_json(self):
@@ -843,7 +873,10 @@ class LivePipelineTest(unittest.TestCase):
         result = project_live_slate(**fixture.arguments())
 
         self.assertEqual((result["projected"], result["blocked"]), (0, 1))
-        self.assertEqual(result["games"][0]["error"]["type"], "IdentityError")
+        self.assertEqual(
+            result["games"]["20260721-AWAY-HOME-01"]["error"]["type"],
+            "IdentityError",
+        )
 
     def test_bad_v1_capture_blocks_one_game_while_good_game_enrolls(self):
         fixture = _SlateFixture(second_game=True, with_shadow_start=True)
@@ -888,7 +921,11 @@ class LivePipelineTest(unittest.TestCase):
         with patch.object(Path, "read_bytes", replace_after_first):
             result = project_live_slate(**fixture.arguments())
 
-        artifact = json.loads(Path(result["games"][0]["artifact_path"]).read_text())
+        artifact = json.loads(
+            Path(
+                result["games"]["20260721-AWAY-HOME-01"]["artifact_path"]
+            ).read_text()
+        )
         self.assertEqual(reads, 1)
         self.assertEqual(
             artifact["provenance"]["fitted_artifact_revision"], _sha256(first)
@@ -923,7 +960,11 @@ class LivePipelineTest(unittest.TestCase):
         ):
             result = project_live_slate(**fixture.arguments())
 
-        artifact = json.loads(Path(result["games"][0]["artifact_path"]).read_text())
+        artifact = json.loads(
+            Path(
+                result["games"]["20260721-AWAY-HOME-01"]["artifact_path"]
+            ).read_text()
+        )
         self.assertEqual(reads, {path: 1 for path in snapshots})
         self.assertEqual(
             artifact["provenance"]["manifest_hash"],
@@ -1125,7 +1166,9 @@ class LivePipelineTest(unittest.TestCase):
 
         self.assertEqual((result["projected"], result["blocked"]), (0, 1))
         artifact = json.loads(
-            Path(result["games"][0]["artifact_path"]).read_text(encoding="utf-8")
+            Path(
+                result["games"]["20260721-AWAY-HOME-01"]["artifact_path"]
+            ).read_text(encoding="utf-8")
         )
         self.assertEqual(artifact["status"], "blocked")
         self.assertFalse((fixture.shadow_start_path.parent / "enrollment.jsonl").exists())
@@ -1140,8 +1183,15 @@ class LivePipelineTest(unittest.TestCase):
             (result["projected"], result["blocked"], result["market_partial"]),
             (1, 0, 1),
         )
-        self.assertEqual(result["games"][0]["market_status"], "unavailable")
-        self.assertTrue(Path(result["games"][0]["artifact_path"]).is_file())
+        self.assertEqual(
+            result["games"]["20260721-AWAY-HOME-01"]["market_status"],
+            "unavailable",
+        )
+        self.assertTrue(
+            Path(
+                result["games"]["20260721-AWAY-HOME-01"]["artifact_path"]
+            ).is_file()
+        )
 
 
 if __name__ == "__main__":

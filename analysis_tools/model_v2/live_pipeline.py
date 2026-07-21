@@ -240,7 +240,7 @@ def _project_pinned_slate(
         shadow_store.verify()
         _verify_shadow_epoch(shadow_epoch, global_provenance)
 
-    rows: list[dict[str, Any]] = []
+    rows: dict[str, dict[str, Any]] = {}
     shadow_rows: list[dict[str, Any]] = []
     projected = 0
     blocked = 0
@@ -336,17 +336,15 @@ def _project_pinned_slate(
             projected += 1
             if market_status != "available":
                 market_partial += 1
-            rows.append(
-                {
-                    "game_id": game_id,
-                    "status": "projected",
-                    "market_status": market_status,
-                    "artifact_path": str(artifact_path),
-                    "baseball_hash": baseball_hash,
-                    "draw_hash": draw_hash,
-                    "shadow": shadow_status,
-                }
-            )
+            rows[game_id] = {
+                "game_id": game_id,
+                "status": "projected",
+                "market_status": market_status,
+                "artifact_path": str(artifact_path),
+                "baseball_hash": baseball_hash,
+                "draw_hash": draw_hash,
+                "shadow": shadow_status,
+            }
         except _GAME_ERRORS as error:
             blocked += 1
             blocked_row = {
@@ -386,7 +384,7 @@ def _project_pinned_slate(
                     blocked_artifact,
                 )
                 blocked_row["artifact_path"] = str(blocked_path)
-            rows.append(blocked_row)
+            rows[raw_game_id] = blocked_row
 
     return {
         "schema_version": "v2-live-slate.v1",
