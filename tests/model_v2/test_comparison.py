@@ -554,27 +554,21 @@ class ComparisonTest(unittest.TestCase):
         self.assertIn("full_game_total_threshold_missing", limitations)
         self.assertNotIn("  full_game_total_threshold_missing  ", limitations)
 
-    def test_nonempty_unavailable_products_require_coherent_market_status(self):
-        cases = (
-            ({}, "status is required"),
-            ({"status": "available"}, "status must be partial or unavailable"),
-        )
-        for metadata, message in cases:
-            with self.subTest(metadata=metadata):
-                projection = full_projection()
-                projection["market_evaluation"] = {
-                    **metadata,
-                    "products": {},
-                    "unavailable_products": {
-                        "first_five_handicap": "first_five_handicap_threshold_missing"
-                    },
-                }
-                with self.assertRaisesRegex(
-                    ComparisonError,
-                    rf"^v2\.market_evaluation\.{message} when unavailable_products "
-                    r"are present$",
-                ):
-                    compare_v1_v2(None, projection)
+    def test_nonempty_unavailable_products_require_explicit_market_status(self):
+        projection = full_projection()
+        projection["market_evaluation"] = {
+            "products": {},
+            "unavailable_products": {
+                "first_five_handicap": "first_five_handicap_threshold_missing"
+            },
+        }
+
+        with self.assertRaisesRegex(
+            ComparisonError,
+            r"^v2\.market_evaluation\.status is required when "
+            r"unavailable_products are present$",
+        ):
+            compare_v1_v2(None, projection)
 
     def test_unavailable_product_keys_are_exact_supported_product_ids(self):
         invalid_keys = (
@@ -638,8 +632,60 @@ class ComparisonTest(unittest.TestCase):
         )
         self.assertEqual(compared["v2_diagnostic_priority"], [])
 
-    def test_partial_and_unavailable_statuses_accept_supported_unavailability(self):
-        for status in ("partial", "unavailable"):
+    def test_real_available_projections_rank_only_available_market_products(self):
+        pregame = json.loads(SIMULATION_FIXTURE.read_text(encoding="utf-8"))
+        fitted = json.loads(FITTED_FIXTURE.read_text(encoding="utf-8"))
+        cases = (
+            (
+                {
+                    "thresholds": {
+                        "full_game_total": 8.5,
+                        "first_five_total": 4.5,
+                    }
+                },
+                {"full_game_total", "first_five_total"},
+                {"full_game_side", "full_game_handicap"},
+            ),
+            (
+                {
+                    "thresholds": {
+                        "full_game_total": 8.5,
+                        "first_five_handicap": {
+                            "team_id": "LG",
+                            "line": -1.5,
+                        },
+                    }
+                },
+                {"full_game_total"},
+                {"full_game_side", "full_game_handicap", "first_five_total"},
+            ),
+        )
+        for thresholds, available, unavailable in cases:
+            with self.subTest(products=sorted(available)):
+                projection = run_projection(pregame, fitted, thresholds).to_dict()
+                market = projection["market_evaluation"]
+                self.assertEqual(market["status"], "available")
+                self.assertTrue(market["unavailable_products"])
+
+                compared = compare_v1_v2(None, projection)
+
+                ranked = {
+                    row["product"] for row in compared["v2_diagnostic_priority"]
+                }
+                for product_name in available:
+                    self.assertTrue(compared["products"][product_name]["available"])
+                    self.assertIn(product_name, ranked)
+                for product_name in unavailable:
+                    self.assertFalse(compared["products"][product_name]["available"])
+                    self.assertNotIn(product_name, ranked)
+                    self.assertIn(
+                        market["unavailable_products"][product_name],
+                        compared["products"][product_name]["limitations"],
+                    )
+                self.assertNotIn("first_five_handicap", compared["products"])
+
+    def test_all_market_statuses_accept_supported_unavailability(self):
+        for status in ("available", "partial", "unavailable"):
             with self.subTest(status=status):
                 projection = full_projection()
                 projection["market_evaluation"] = {
@@ -664,6 +710,14 @@ class ComparisonTest(unittest.TestCase):
                             not product["available"]
                             for product in compared["products"].values()
                         )
+                    )
+                else:
+                    self.assertIn(
+                        "full_game_total",
+                        [
+                            row["product"]
+                            for row in compared["v2_diagnostic_priority"]
+                        ],
                     )
 
     def test_market_products_require_upstream_market_status(self):

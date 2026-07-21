@@ -32,7 +32,6 @@ _FLOAT_ROUNDOFF_CUSHION = 1e-12
 _MARKET_STATUSES = {"available", "partial", "unavailable"}
 _PRODUCT_STATUSES = {"available", "unavailable"}
 _SUPPORTED_SEGMENTS = {"full_game", "first_five"}
-_UNAVAILABLE_PRODUCT_MARKET_STATUSES = {"partial", "unavailable"}
 _UNAVAILABLE_REASON_KEY = "_comparison_unavailable_reason"
 
 
@@ -93,11 +92,6 @@ def _v2_sections(v2: Mapping) -> tuple[Mapping, Mapping]:
         if status is None:
             raise ComparisonError(
                 "v2.market_evaluation.status is required when "
-                "unavailable_products are present"
-            )
-        if status not in _UNAVAILABLE_PRODUCT_MARKET_STATUSES:
-            raise ComparisonError(
-                "v2.market_evaluation.status must be partial or unavailable when "
                 "unavailable_products are present"
             )
         market["unavailable_products"] = unavailable_products
