@@ -390,6 +390,17 @@ class _BrokenMapping(Mapping):
         return 1
 
 
+def _exception_type_chain(error):
+    names = []
+    seen = set()
+    current = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        names.append(type(current).__name__)
+        current = current.__cause__
+    return names
+
+
 class LiveOffenseInputTest(unittest.TestCase):
     def test_matchup_response_is_owned_once_by_offense(self):
         result = compile_offense(
@@ -1442,6 +1453,25 @@ class CompiledLiveGameTest(unittest.TestCase):
                             "replay",
                         )
 
+    def test_trusted_input_boundary_runtime_errors_remain_visible(self):
+        targets = (
+            "analysis_tools.model_v2.live_input._materialize_live_value",
+            "analysis_tools.model_v2.live_input.LiveSourceBundle.reference",
+            "analysis_tools.model_v2.live_input.LiveSourceBundle.payload",
+        )
+        for target in targets:
+            with self.subTest(target=target):
+                message = f"trusted failure in {target.rsplit('.', 1)[-1]}"
+                with patch(target, side_effect=RuntimeError(message)):
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        compile_live_game(
+                            game(),
+                            _compiled_game_bundle(),
+                            fitted_priors(),
+                            repository_config(),
+                            "replay",
+                        )
+
     def test_component_timestamp_error_preserves_source_context(self):
         with self.assertRaisesRegex(
             LiveInputError,
@@ -2269,7 +2299,7 @@ class CompiledLiveGameTest(unittest.TestCase):
             LiveInputError,
             "source_id=evidence; lane=baseball_evidence; "
             "could not materialize source payload",
-        ):
+        ) as captured:
             compile_live_game(
                 game(),
                 source_bundle,
@@ -2277,6 +2307,12 @@ class CompiledLiveGameTest(unittest.TestCase):
                 repository_config(),
                 "prospective",
             )
+        self.assertIn(
+            "_MaterializationError", _exception_type_chain(captured.exception)
+        )
+        self.assertEqual(
+            _exception_type_chain(captured.exception)[-1], "RuntimeError"
+        )
 
     def test_hostile_source_reference_validation_uses_domain_error(self):
         source_bundle = _compiled_game_bundle()
@@ -2286,7 +2322,7 @@ class CompiledLiveGameTest(unittest.TestCase):
             LiveInputError,
             "source_id=final; lane=final_snapshot; "
             "could not validate source reference",
-        ):
+        ) as captured:
             compile_live_game(
                 game(),
                 source_bundle,
@@ -2294,6 +2330,12 @@ class CompiledLiveGameTest(unittest.TestCase):
                 repository_config(),
                 "replay",
             )
+        self.assertIn(
+            "_MaterializationError", _exception_type_chain(captured.exception)
+        )
+        self.assertEqual(
+            _exception_type_chain(captured.exception)[-1], "RuntimeError"
+        )
 
     def test_hostile_requested_game_materialization_uses_domain_error(self):
         result = compile_live_game(
@@ -2307,7 +2349,7 @@ class CompiledLiveGameTest(unittest.TestCase):
 
         with self.assertRaisesRegex(
             LiveInputError, "could not materialize requested game"
-        ):
+        ) as captured:
             compile_live_game(
                 _BrokenMapping(),
                 _compiled_game_bundle(),
@@ -2315,6 +2357,12 @@ class CompiledLiveGameTest(unittest.TestCase):
                 repository_config(),
                 "replay",
             )
+        self.assertIn(
+            "_MaterializationError", _exception_type_chain(captured.exception)
+        )
+        self.assertEqual(
+            _exception_type_chain(captured.exception)[-1], "RuntimeError"
+        )
 
     def test_context_payload_game_identity_must_match_before_consumption(self):
         with self.assertRaisesRegex(LiveInputError, "context.*game identity"):

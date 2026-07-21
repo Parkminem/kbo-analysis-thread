@@ -157,10 +157,13 @@ Source-backed compile failures retain stable lane provenance in the error
 message as `source_id=<id>; lane=<kind>; <reason>`. This context is added only
 to validated domain errors. Expected failures while materializing a requested
 game or source payload, or validating a source reference backed by an external
-`Mapping`, are converted at those boundaries. Internal `RuntimeError`,
-`TypeError`, `KeyError`, and `AssertionError` exceptions remain visible to
-developers instead of being converted into generic input failures. Blocked
-slate rows and Korean game and slate reports preserve the same message.
+`Mapping`, are first converted at the exact iteration or item-access operation
+to an internal `_MaterializationError` that retains the original cause. Only
+that exception is converted into a live-input domain error. A `RuntimeError`
+raised by the trusted materializer or source bundle methods themselves remains
+visible, as do internal `TypeError`, `KeyError`, and `AssertionError`
+exceptions. Blocked slate rows and Korean game and slate reports preserve the
+same message.
 
 `tests/fixtures/model_v2/live_slate/actual_profile_gap/` is the negative
 counterpart to the projected fixture. It is deterministically derived from the

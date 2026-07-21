@@ -17,7 +17,12 @@ from pydantic import ValidationError
 from .bullpen import fit_bullpen_model, normalize_reliever_role, project_bullpen
 from .context import GameContextInput, project_game_context
 from .features import build_recency_features
-from .live_sources import LiveSourceBundle, LiveSourceError
+from .live_sources import (
+    LiveSourceBundle,
+    LiveSourceError,
+    _MaterializationError,
+    _mapping_items,
+)
 from .offense import _DEFAULT_LEAGUE, _RATE_FIELDS, project_lineup
 from .starter import StarterProjectionError, project_live_starter
 
@@ -43,12 +48,6 @@ _FRESHNESS_FIELDS = frozenset(
     {"as_of", "generated_at", "captured_at", "updated_at", "effective_date"}
 )
 _MAX_COMPONENT_TIMESTAMP_DEPTH = 64
-_EXPECTED_EXTERNAL_MAPPING_ERRORS = (
-    LookupError,
-    RuntimeError,
-    TypeError,
-    ValueError,
-)
 _CONTEXT_SOURCE_TIMESTAMPS_PATH = "/game_context/context/source_timestamps"
 _CONTEXT_PARK_FACTOR_PATH = "/game_context/context/park_factor"
 _LINEUP_REPORT_FIELDS = ("slot", "player_id", "name", "position")
@@ -311,7 +310,7 @@ def compile_live_game(
 def _materialize_requested_game(game: Mapping[str, Any]) -> Any:
     try:
         return _materialize_live_value(game)
-    except _EXPECTED_EXTERNAL_MAPPING_ERRORS as error:
+    except _MaterializationError as error:
         raise LiveInputError(
             "could not materialize requested game"
         ) from error
@@ -324,7 +323,7 @@ def _source_reference(
         return bundle.reference(source_id)
     except LiveSourceError:
         raise
-    except _EXPECTED_EXTERNAL_MAPPING_ERRORS as error:
+    except _MaterializationError as error:
         raise LiveInputError(
             "could not validate source reference"
         ) from error
@@ -337,7 +336,7 @@ def _source_payload(
         return bundle.payload(source_id)
     except LiveSourceError:
         raise
-    except _EXPECTED_EXTERNAL_MAPPING_ERRORS as error:
+    except _MaterializationError as error:
         raise LiveInputError(
             "could not materialize source payload"
         ) from error
@@ -1649,8 +1648,8 @@ def compile_offense(
 def _materialize_live_value(value: Any) -> Any:
     if isinstance(value, Mapping):
         return {
-            key: _materialize_live_value(value[key])
-            for key in value
+            key: _materialize_live_value(item)
+            for key, item in _mapping_items(value)
         }
     if isinstance(value, Sequence) and not isinstance(
         value, (str, bytes, bytearray)

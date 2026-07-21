@@ -25,6 +25,29 @@ class LiveSourceError(ValueError):
     """Raised when a live source manifest or payload cannot be trusted."""
 
 
+class _MaterializationError(Exception):
+    """Raised only when an external Mapping cannot be safely read."""
+
+
+_MAPPING_ACCESS_ERRORS = (LookupError, RuntimeError, TypeError, ValueError)
+
+
+def _mapping_items(value: Mapping[Any, Any]) -> tuple[tuple[Any, Any], ...]:
+    try:
+        keys = tuple(value)
+    except _MAPPING_ACCESS_ERRORS as error:
+        raise _MaterializationError("mapping iteration failed") from error
+
+    items = []
+    for key in keys:
+        try:
+            item = value[key]
+        except _MAPPING_ACCESS_ERRORS as error:
+            raise _MaterializationError("mapping item access failed") from error
+        items.append((key, item))
+    return tuple(items)
+
+
 class LiveSourceReference(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
@@ -106,6 +129,10 @@ class LiveSourceBundle:
             return self.references[source_id]
         except (KeyError, TypeError) as error:
             raise LiveSourceError(f"unknown source_id: {source_id!r}") from error
+        except (RuntimeError, ValueError) as error:
+            raise _MaterializationError(
+                "source reference access failed"
+            ) from error
 
     def payload(self, source_id: str) -> dict[str, Any]:
         source_id = _exact_source_id(source_id)
@@ -113,6 +140,10 @@ class LiveSourceBundle:
             retained = self.payloads[source_id]
         except (KeyError, TypeError) as error:
             raise LiveSourceError(f"unknown source_id: {source_id!r}") from error
+        except (RuntimeError, ValueError) as error:
+            raise _MaterializationError(
+                "source payload access failed"
+            ) from error
         copied = _thaw_json(retained)
         if not isinstance(copied, dict):  # Guard construction outside the loader.
             raise LiveSourceError(f"payload for source_id {source_id!r} is invalid")
@@ -308,7 +339,7 @@ def _parse_json(value: bytes, description: str) -> Any:
 def _freeze_json(value: Any) -> Any:
     if isinstance(value, Mapping):
         return MappingProxyType(
-            {key: _freeze_json(item) for key, item in value.items()}
+            {key: _freeze_json(item) for key, item in _mapping_items(value)}
         )
     if isinstance(value, (list, tuple)):
         return tuple(_freeze_json(item) for item in value)
@@ -317,7 +348,7 @@ def _freeze_json(value: Any) -> Any:
 
 def _thaw_json(value: Any) -> Any:
     if isinstance(value, Mapping):
-        return {key: _thaw_json(item) for key, item in value.items()}
+        return {key: _thaw_json(item) for key, item in _mapping_items(value)}
     if isinstance(value, tuple):
         return [_thaw_json(item) for item in value]
     return value
