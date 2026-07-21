@@ -27,8 +27,10 @@ _KST_OFFSET = timedelta(hours=9)
 _SOURCE_KINDS = frozenset(
     {"baseball_evidence", "game_context", "market_thresholds"}
 )
-_FRESHNESS_FIELDS = ("as_of", "generated_at", "captured_at", "updated_at")
-_BULLPEN_FRESHNESS_FIELDS = (*_FRESHNESS_FIELDS, "effective_date")
+_FRESHNESS_FIELDS = frozenset(
+    {"as_of", "generated_at", "captured_at", "updated_at", "effective_date"}
+)
+_MAX_COMPONENT_TIMESTAMP_DEPTH = 64
 _LINEUP_REPORT_FIELDS = ("slot", "player_id", "name", "position")
 
 
@@ -850,57 +852,42 @@ def _component_timestamps(
     first_pitch: datetime,
     mode: str,
 ) -> dict[str, dict[str, str]]:
-    targets: list[tuple[str, Mapping[str, Any], tuple[str, ...]]] = [
-        ("baseball_evidence", evidence, _FRESHNESS_FIELDS)
-    ]
+    result: dict[str, dict[str, str]] = {}
+    _record_mapping_freshness(
+        result, "/baseball_evidence", evidence, first_pitch, mode
+    )
     if context_payload is not None:
-        targets.append(("game_context", context_payload, _FRESHNESS_FIELDS))
+        _record_mapping_freshness(
+            result, "/game_context", context_payload, first_pitch, mode
+        )
     if market_payload is not None:
-        targets.append(("market_thresholds", market_payload, _FRESHNESS_FIELDS))
+        _walk_component_timestamps(
+            result,
+            "/market_thresholds",
+            market_payload,
+            first_pitch,
+            mode,
+        )
+
+    targets: list[tuple[str, Any]] = []
     for side, team in (("away", away), ("home", home)):
         for component in ("hitters", "visual", "batting_cycle", "bullpen"):
-            value = team.get(component)
-            if isinstance(value, Mapping):
-                fields = (
-                    _BULLPEN_FRESHNESS_FIELDS
-                    if component == "bullpen"
-                    else _FRESHNESS_FIELDS
-                )
-                targets.append((f"{side}.{component}", value, fields))
-                row_key = "relievers" if component == "bullpen" else "players"
-                rows = value.get(row_key, ())
-                if isinstance(rows, Sequence) and not isinstance(
-                    rows, (str, bytes, bytearray)
-                ):
-                    for index, row in enumerate(rows):
-                        if isinstance(row, Mapping):
-                            targets.append(
-                                (
-                                    f"{side}.{component}.{row_key}[{index}]",
-                                    row,
-                                    _FRESHNESS_FIELDS,
-                                )
-                            )
+            if component in team:
+                targets.append((f"/{side}/{component}", team[component]))
         starter = team.get("starter")
-        if isinstance(starter, Mapping):
-            targets.append((f"{side}.starter", starter, _FRESHNESS_FIELDS))
-            for component in ("identity", "profile"):
-                value = starter.get(component)
-                if isinstance(value, Mapping):
-                    targets.append(
-                        (f"{side}.starter.{component}", value, _FRESHNESS_FIELDS)
-                    )
+        if starter is not None:
+            targets.append((f"/{side}/starter", starter))
     if isinstance(raw_context, Mapping):
-        targets.append(("context", raw_context, _FRESHNESS_FIELDS))
+        context_evidence = dict(raw_context)
+        context_evidence.pop("source_timestamps", None)
+        targets.append(("/context", context_evidence))
+    elif raw_context is not None:
+        targets.append(("/context", raw_context))
 
-    result: dict[str, dict[str, str]] = {}
-    for path, component, fields in targets:
-        for field in fields:
-            if field not in component:
-                continue
-            _record_component_timestamp(
-                result, path, field, component[field], first_pitch, mode
-            )
+    for path, component in targets:
+        _walk_component_timestamps(
+            result, path, component, first_pitch, mode
+        )
 
     if isinstance(raw_context, Mapping):
         source_timestamps = raw_context.get("source_timestamps", {})
@@ -913,7 +900,7 @@ def _component_timestamps(
                 )
             _record_component_timestamp(
                 result,
-                "context.source_timestamps",
+                "/context/source_timestamps",
                 name,
                 source_timestamps[name],
                 first_pitch,
@@ -923,7 +910,7 @@ def _component_timestamps(
         if isinstance(park, Mapping) and "effective_at" in park:
             _record_component_timestamp(
                 result,
-                "context.park_factor",
+                "/context/park_factor",
                 "effective_at",
                 park["effective_at"],
                 first_pitch,
@@ -933,6 +920,83 @@ def _component_timestamps(
         path: dict(sorted(fields.items()))
         for path, fields in sorted(result.items())
     }
+
+
+def _walk_component_timestamps(
+    result: dict[str, dict[str, str]],
+    path: str,
+    value: Any,
+    first_pitch: datetime,
+    mode: str,
+    *,
+    depth: int = 0,
+    ancestors: set[int] | None = None,
+) -> None:
+    if depth > _MAX_COMPONENT_TIMESTAMP_DEPTH:
+        raise LiveInputError("component timestamp structure exceeds maximum depth")
+    is_mapping = isinstance(value, Mapping)
+    is_sequence = isinstance(value, Sequence) and not isinstance(
+        value, (str, bytes, bytearray)
+    )
+    if not is_mapping and not is_sequence:
+        return
+
+    active = set() if ancestors is None else ancestors
+    marker = id(value)
+    if marker in active:
+        raise LiveInputError("component timestamp structure must be acyclic")
+    active.add(marker)
+    try:
+        if is_mapping:
+            keys = list(value)
+            if any(type(key) is not str for key in keys):
+                raise LiveInputError("component mappings must use string keys")
+            _record_mapping_freshness(
+                result, path, value, first_pitch, mode
+            )
+            for key in sorted(keys):
+                if key in _FRESHNESS_FIELDS:
+                    continue
+                _walk_component_timestamps(
+                    result,
+                    _pointer_child(path, key),
+                    value[key],
+                    first_pitch,
+                    mode,
+                    depth=depth + 1,
+                    ancestors=active,
+                )
+        else:
+            for index, item in enumerate(value):
+                _walk_component_timestamps(
+                    result,
+                    _pointer_child(path, str(index)),
+                    item,
+                    first_pitch,
+                    mode,
+                    depth=depth + 1,
+                    ancestors=active,
+                )
+    finally:
+        active.remove(marker)
+
+
+def _record_mapping_freshness(
+    result: dict[str, dict[str, str]],
+    path: str,
+    value: Mapping[str, Any],
+    first_pitch: datetime,
+    mode: str,
+) -> None:
+    for field in sorted(_FRESHNESS_FIELDS.intersection(value)):
+        _record_component_timestamp(
+            result, path, field, value[field], first_pitch, mode
+        )
+
+
+def _pointer_child(path: str, segment: str) -> str:
+    escaped = segment.replace("~", "~0").replace("/", "~1")
+    return f"{path}/{escaped}"
 
 
 def _record_component_timestamp(

@@ -1480,14 +1480,14 @@ class CompiledLiveGameTest(unittest.TestCase):
 
         components = result.source_timestamps["components"]
         self.assertEqual(
-            components["away.batting_cycle"]["as_of"],
+            components["/away/batting_cycle"]["as_of"],
             "2026-07-20T18:00:00+09:00",
         )
         expected_rows = {
-            ("away.hitters.players[0]", "updated_at"): "2026-07-21T17:01:00+09:00",
-            ("home.visual.players[0]", "captured_at"): "2026-07-21T17:02:00+09:00",
-            ("away.bullpen.relievers[0]", "as_of"): "2026-07-21T17:03:00+09:00",
-            ("home.bullpen", "effective_date"): "2026-07-21T17:04:00+09:00",
+            ("/away/hitters/players/0", "updated_at"): "2026-07-21T17:01:00+09:00",
+            ("/home/visual/players/0", "captured_at"): "2026-07-21T17:02:00+09:00",
+            ("/away/bullpen/relievers/0", "as_of"): "2026-07-21T17:03:00+09:00",
+            ("/home/bullpen", "effective_date"): "2026-07-21T17:04:00+09:00",
         }
         for (path, field), timestamp in expected_rows.items():
             with self.subTest(path=path, field=field):
@@ -1507,7 +1507,7 @@ class CompiledLiveGameTest(unittest.TestCase):
                 context={
                     "venue_id": "SEOUL-01",
                     "source_timestamps": {
-                        "away.hitters.players[0]": "2026-07-21T17:06:00+09:00"
+                        "/away/hitters/players/0": "2026-07-21T17:06:00+09:00"
                     },
                 },
             ),
@@ -1525,15 +1525,201 @@ class CompiledLiveGameTest(unittest.TestCase):
             "2026-07-21T17:15:00+09:00",
         )
         self.assertEqual(
-            audit["components"]["away.hitters.players[0]"]["updated_at"],
+            audit["components"]["/away/hitters/players/0"]["updated_at"],
             "2026-07-21T17:05:00+09:00",
         )
         self.assertEqual(
-            audit["components"]["context.source_timestamps"][
-                "away.hitters.players[0]"
+            audit["components"]["/context/source_timestamps"][
+                "/away/hitters/players/0"
             ],
             "2026-07-21T17:06:00+09:00",
         )
+
+    def test_top_level_visual_sequence_freshness_is_consumed_and_audited(self):
+        baseline = compile_live_game(
+            game(),
+            _compiled_game_bundle(),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+
+        def visual_sequence(timestamp):
+            def mutate(evidence):
+                rows = evidence["away"]["visual"]["players"]
+                rows[0]["pitch_responses"][0]["avg"] = 0.49
+                rows[0]["as_of"] = timestamp
+                evidence["away"]["visual"] = rows
+
+            return mutate
+
+        accepted = compile_live_game(
+            game(),
+            _compiled_game_bundle(
+                evidence_mutator=visual_sequence("2026-07-21T17:10:00+09:00")
+            ),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+        self.assertNotEqual(
+            accepted.baseball_input["away_offense"],
+            baseline.baseball_input["away_offense"],
+        )
+
+        for timestamp in ("2026-07-21T20:00:00+09:00", "not-a-timestamp"):
+            with self.subTest(timestamp=timestamp):
+                with self.assertRaisesRegex(LiveInputError, "component.*(before|KST)"):
+                    compile_live_game(
+                        game(),
+                        _compiled_game_bundle(
+                            evidence_mutator=visual_sequence(timestamp)
+                        ),
+                        fitted_priors(),
+                        repository_config(),
+                        "prospective",
+                    )
+        with self.subTest(timestamp="accepted audit"):
+            self.assertEqual(
+                accepted.source_timestamps["components"]["/away/visual/0"][
+                    "as_of"
+                ],
+                "2026-07-21T17:10:00+09:00",
+            )
+
+    def test_nested_visual_response_freshness_is_consumed_and_audited(self):
+        baseline = compile_live_game(
+            game(),
+            _compiled_game_bundle(),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+
+        def nested_visual(timestamp):
+            def mutate(evidence):
+                response = evidence["away"]["visual"]["players"][0][
+                    "pitch_responses"
+                ][0]
+                response["avg"] = 0.49
+                response["captured_at"] = timestamp
+
+            return mutate
+
+        accepted = compile_live_game(
+            game(),
+            _compiled_game_bundle(
+                evidence_mutator=nested_visual("2026-07-21T17:11:00+09:00")
+            ),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+        self.assertNotEqual(
+            accepted.baseball_input["away_offense"],
+            baseline.baseball_input["away_offense"],
+        )
+
+        with self.subTest(timestamp="late"):
+            with self.assertRaisesRegex(
+                LiveInputError, "component.*before first pitch"
+            ):
+                compile_live_game(
+                    game(),
+                    _compiled_game_bundle(
+                        evidence_mutator=nested_visual(
+                            "2026-07-21T20:00:00+09:00"
+                        )
+                    ),
+                    fitted_priors(),
+                    repository_config(),
+                    "prospective",
+                )
+        with self.subTest(timestamp="accepted audit"):
+            path = "/away/visual/players/0/pitch_responses/0"
+            self.assertEqual(
+                accepted.source_timestamps["components"][path]["captured_at"],
+                "2026-07-21T17:11:00+09:00",
+            )
+
+    def test_nested_reliever_appearance_freshness_is_consumed_and_audited(self):
+        baseline = compile_live_game(
+            game(),
+            _compiled_game_bundle(),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+
+        def tired_reliever(timestamp):
+            def mutate(evidence):
+                evidence["away"]["bullpen"]["relievers"][0][
+                    "recent_appearances"
+                ] = [
+                    {
+                        "days_ago": 1,
+                        "pitches": 30,
+                        "runs": 0,
+                        "as_of": timestamp,
+                    },
+                    {"days_ago": 2, "pitches": 24, "runs": 0},
+                ]
+
+            return mutate
+
+        accepted = compile_live_game(
+            game(),
+            _compiled_game_bundle(
+                evidence_mutator=tired_reliever("2026-07-21T17:12:00+09:00")
+            ),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+        self.assertGreater(
+            accepted.baseball_input["bullpen"]["away"]["late_runs"],
+            baseline.baseball_input["bullpen"]["away"]["late_runs"],
+        )
+
+        with self.subTest(timestamp="late"):
+            with self.assertRaisesRegex(
+                LiveInputError, "component.*before first pitch"
+            ):
+                compile_live_game(
+                    game(),
+                    _compiled_game_bundle(
+                        evidence_mutator=tired_reliever(
+                            "2026-07-21T20:00:00+09:00"
+                        )
+                    ),
+                    fitted_priors(),
+                    repository_config(),
+                    "prospective",
+                )
+        with self.subTest(timestamp="accepted audit"):
+            path = "/away/bullpen/relievers/0/recent_appearances/0"
+            self.assertEqual(
+                accepted.source_timestamps["components"][path]["as_of"],
+                "2026-07-21T17:12:00+09:00",
+            )
+
+    def test_recursive_freshness_ignores_unrelated_nested_date_fields(self):
+        def historical_dates(evidence):
+            player = evidence["away"]["visual"]["players"][0]
+            player["birth_date"] = "2099-01-01T00:00:00+09:00"
+            player["pitch_responses"][0]["game_date"] = (
+                "2099-01-01T00:00:00+09:00"
+            )
+
+        result = compile_live_game(
+            game(),
+            _compiled_game_bundle(evidence_mutator=historical_dates),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+        self.assertNotIn("birth_date", repr(result.source_timestamps))
+        self.assertNotIn("game_date", repr(result.source_timestamps))
 
     def test_prospective_requires_confirmed_final_lineups(self):
         projected = game()
