@@ -6,6 +6,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+import analysis_tools.model_v2.live_input as live_input_module
 from analysis_tools.model_v2.live_input import (
     LiveInputError,
     compile_bullpen,
@@ -388,6 +389,10 @@ class _BrokenMapping(Mapping):
 
     def __len__(self):
         return 1
+
+
+class _TrustedRuntimeProbe:
+    pass
 
 
 def _exception_type_chain(error):
@@ -1452,6 +1457,61 @@ class CompiledLiveGameTest(unittest.TestCase):
                             repository_config(),
                             "replay",
                         )
+
+    def test_nested_component_runtime_errors_follow_successful_game_materialization(
+        self,
+    ):
+        cases = ("offense", "context")
+        for component in cases:
+            with self.subTest(component=component):
+                requested = game()
+                if component == "offense":
+                    def add_probe(evidence):
+                        evidence["away"]["hitters"]["players"][0][
+                            "trusted_runtime_probe"
+                        ] = _TrustedRuntimeProbe()
+
+                    source_bundle = _compiled_game_bundle(
+                        requested_game=requested,
+                        evidence_mutator=add_probe,
+                    )
+                else:
+                    source_bundle = _compiled_game_bundle(
+                        requested_game=requested,
+                        context={
+                            "venue_id": "SEOUL-01",
+                            "trusted_runtime_probe": _TrustedRuntimeProbe(),
+                        },
+                    )
+
+                original = live_input_module._materialize_live_value
+                requested_completed = []
+
+                def fail_only_nested_probe(value):
+                    if isinstance(value, _TrustedRuntimeProbe):
+                        raise RuntimeError(
+                            f"trusted {component} nested failure"
+                        )
+                    result = original(value)
+                    if value is requested:
+                        requested_completed.append(True)
+                    return result
+
+                with patch(
+                    "analysis_tools.model_v2.live_input._materialize_live_value",
+                    side_effect=fail_only_nested_probe,
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError, f"trusted {component} nested failure"
+                    ):
+                        compile_live_game(
+                            requested,
+                            source_bundle,
+                            fitted_priors(),
+                            repository_config(),
+                            "replay",
+                        )
+                self.assertEqual(requested_completed, [True])
 
     def test_trusted_input_boundary_runtime_errors_remain_visible(self):
         targets = (

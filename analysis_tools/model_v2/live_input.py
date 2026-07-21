@@ -226,7 +226,7 @@ def compile_context(
             if raw_context is None
             else _materialize_live_value(raw_context)
         )
-    except Exception as error:
+    except _MaterializationError as error:
         raise LiveInputError(
             "could not materialize live context input"
         ) from error
@@ -1640,7 +1640,7 @@ def compile_offense(
                 live_config,
             )
         )
-    except Exception as error:
+    except _MaterializationError as error:
         raise LiveInputError("could not materialize live offense input") from error
     return _compile_offense(*normalized)
 
