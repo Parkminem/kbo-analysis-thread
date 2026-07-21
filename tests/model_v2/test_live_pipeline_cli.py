@@ -227,6 +227,48 @@ class LiveReportTest(unittest.TestCase):
         self.assertNotIn("<img", report)
         self.assertNotIn("B\n", report)
 
+    def test_report_neutralizes_active_gfm_constructs_in_table_cells(self):
+        artifact = _game_artifact()
+        artifact["response_detail"]["away"]["lineup"][0]["name"] = (
+            "외부입력 ![이미지](https://remote.invalid/pixel.png) "
+            "[링크](https://remote.invalid/) **강조** _밑줄_ `코드` "
+            "#제목 -목록 +항목 ~~취소~~ [괄호](값) "
+            "www.remote.invalid mail@remote.invalid"
+        )
+
+        report = render_live_game_report(artifact)
+        table_row = next(
+            line for line in report.splitlines() if "외부입력" in line
+        )
+
+        for active_gfm in (
+            "![이미지]",
+            "[링크](",
+            "**강조**",
+            "_밑줄_",
+            "`코드`",
+            "#제목",
+            "-목록",
+            "+항목",
+            "~~취소~~",
+            "[괄호](값)",
+            "https://remote.invalid",
+            "www.remote.invalid",
+            "mail@remote.invalid",
+        ):
+            with self.subTest(active_gfm=active_gfm):
+                self.assertNotIn(active_gfm, table_row)
+        self.assertIn(
+            "외부입력 &#33;&#91;이미지&#93;&#40;"
+            "https&#58;//remote.invalid/pixel.png&#41;",
+            table_row,
+        )
+        self.assertIn("&#42;&#42;강조&#42;&#42;", table_row)
+        self.assertIn("&#96;코드&#96;", table_row)
+        self.assertIn("&#126;&#126;취소&#126;&#126;", table_row)
+        self.assertIn("www&#46;remote.invalid", table_row)
+        self.assertIn("mail&#64;remote.invalid", table_row)
+
     def test_report_writer_rejects_symlinked_date_directory(self):
         artifact = _game_artifact()
         slate = {

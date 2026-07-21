@@ -40,6 +40,18 @@ _AGREEMENT_LABELS = {
 _SAFE_COMPONENT = re.compile(
     r"^(?:[A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._:-]{0,126}[A-Za-z0-9])$"
 )
+_GFM_CELL_ENTITIES = {
+    "!": "&#33;",
+    "#": "&#35;",
+    "*": "&#42;",
+    "+": "&#43;",
+    "-": "&#45;",
+    "[": "&#91;",
+    "]": "&#93;",
+    "_": "&#95;",
+    "`": "&#96;",
+    "~": "&#126;",
+}
 
 
 def render_live_game_report(game_artifact) -> str:
@@ -802,7 +814,53 @@ def _text_list(value):
 
 
 def _cell(value):
-    return _inline(str(value)).replace("|", "\\|")
+    normalized = str(value).replace("\r", " ").replace("\n", " ").strip()
+    link_parentheses = _gfm_link_parentheses(normalized)
+    rendered = []
+    for index, character in enumerate(normalized):
+        if character == "\\":
+            rendered.append("\\\\")
+        elif character == "|":
+            rendered.append("\\|")
+        elif character == ":" and _is_url_scheme_colon(normalized, index):
+            rendered.append("&#58;")
+        elif character == "." and _is_www_autolink_dot(normalized, index):
+            rendered.append("&#46;")
+        elif character == "@":
+            rendered.append("&#64;")
+        elif character in "()" and index in link_parentheses:
+            rendered.append("&#40;" if character == "(" else "&#41;")
+        elif character in _GFM_CELL_ENTITIES:
+            rendered.append(_GFM_CELL_ENTITIES[character])
+        else:
+            rendered.append(html.escape(character, quote=True))
+    return "".join(rendered)
+
+
+def _gfm_link_parentheses(value):
+    indexes = set()
+    depth = 0
+    for index, character in enumerate(value):
+        if character == "(" and (depth > 0 or value[index - 1 : index] == "]"):
+            depth += 1
+            indexes.add(index)
+        elif character == ")" and depth > 0:
+            indexes.add(index)
+            depth -= 1
+    return indexes
+
+
+def _is_url_scheme_colon(value, index):
+    if value[index + 1 : index + 3] != "//":
+        return False
+    prefix = value[max(0, index - 5) : index].casefold()
+    return prefix.endswith("http") or prefix.endswith("https")
+
+
+def _is_www_autolink_dot(value, index):
+    if value[max(0, index - 3) : index].casefold() != "www":
+        return False
+    return index == 3 or not value[index - 4].isalnum()
 
 
 def _inline(value):
