@@ -1,0 +1,225 @@
+import hashlib
+import json
+from pathlib import Path
+import unittest
+
+from analysis_tools.model_v2.live_sources import (
+    LiveSourceError,
+    load_live_source_manifest,
+)
+from tests.model_v2.live_test_support import temporary_manifest
+
+
+def _manifest_data(fixture):
+    return json.loads(fixture.manifest.read_text(encoding="utf-8"))
+
+
+def _write_manifest(fixture, manifest):
+    fixture.manifest.write_text(
+        json.dumps(manifest, separators=(",", ":")), encoding="utf-8"
+    )
+
+
+def _replace_source(fixture, payload_bytes):
+    fixture.source.write_bytes(payload_bytes)
+    manifest = _manifest_data(fixture)
+    manifest["sources"][0]["sha256"] = (
+        "sha256:" + hashlib.sha256(payload_bytes).hexdigest()
+    )
+    _write_manifest(fixture, manifest)
+
+
+class LiveSourceManifestTest(unittest.TestCase):
+    def test_bundle_retains_final_payload_after_fixture_cleanup(self):
+        with temporary_manifest() as fixture:
+            bundle = load_live_source_manifest(fixture.manifest, fixture.root)
+
+        self.assertEqual(bundle.phase, "FINAL")
+        self.assertEqual(
+            bundle.payload("final")["schema_version"],
+            "kbo-pregame-snapshot.v1",
+        )
+
+    def test_rejects_source_hash_mismatch(self):
+        with temporary_manifest() as fixture:
+            fixture.source.write_text("{}", encoding="utf-8")
+
+            with self.assertRaisesRegex(LiveSourceError, "hash mismatch"):
+                load_live_source_manifest(fixture.manifest, fixture.root)
+
+    def test_rejects_source_outside_repository_root(self):
+        with temporary_manifest(source_path="../outside.json") as fixture:
+            with self.assertRaisesRegex(
+                LiveSourceError, "outside repository root"
+            ):
+                load_live_source_manifest(fixture.manifest, fixture.root)
+
+    def test_rejects_absolute_source_path(self):
+        with temporary_manifest() as fixture:
+            manifest = _manifest_data(fixture)
+            manifest["sources"][0]["path"] = str(fixture.source)
+            _write_manifest(fixture, manifest)
+
+            with self.assertRaisesRegex(LiveSourceError, "absolute source path"):
+                load_live_source_manifest(fixture.manifest, fixture.root)
+
+    def test_rejects_symlink_escape(self):
+        with temporary_manifest() as fixture:
+            source_bytes = fixture.source.read_bytes()
+            outside = fixture.root.parent / "outside-via-symlink.json"
+            outside.write_bytes(source_bytes)
+            fixture.source.unlink()
+            fixture.source.symlink_to(outside)
+
+            with self.assertRaisesRegex(
+                LiveSourceError, "outside repository root"
+            ):
+                load_live_source_manifest(fixture.manifest, fixture.root)
+
+    def test_rejects_duplicate_manifest_key(self):
+        with temporary_manifest() as fixture:
+            fixture.manifest.write_text(
+                '{"schema_version":"live-source-manifest.v1",'
+                '"schema_version":"live-source-manifest.v1"}',
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(LiveSourceError, "duplicate JSON key"):
+                load_live_source_manifest(fixture.manifest, fixture.root)
+
+    def test_rejects_duplicate_source_payload_key(self):
+        with temporary_manifest() as fixture:
+            _replace_source(fixture, b'{"schema_version":"a","schema_version":"b"}')
+
+            with self.assertRaisesRegex(LiveSourceError, "duplicate JSON key"):
+                load_live_source_manifest(fixture.manifest, fixture.root)
+
+    def test_rejects_duplicate_source_id(self):
+        with temporary_manifest() as fixture:
+            manifest = _manifest_data(fixture)
+            manifest["sources"].append(dict(manifest["sources"][0]))
+            _write_manifest(fixture, manifest)
+
+            with self.assertRaisesRegex(LiveSourceError, "duplicate source_id"):
+                load_live_source_manifest(fixture.manifest, fixture.root)
+
+    def test_rejects_non_object_source_payload(self):
+        with temporary_manifest() as fixture:
+            _replace_source(fixture, b"[]\n")
+
+            with self.assertRaisesRegex(LiveSourceError, "JSON object"):
+                load_live_source_manifest(fixture.manifest, fixture.root)
+
+    def test_rejects_invalid_hash_contracts(self):
+        cases = (
+            ("source", lambda value: value["sources"][0].__setitem__("sha256", "A" * 64)),
+            (
+                "feature",
+                lambda value: value["fitted_contract"].__setitem__(
+                    "feature_schema_hash", "sha256:" + "A" * 64
+                ),
+            ),
+            (
+                "parameter",
+                lambda value: value["fitted_contract"].__setitem__(
+                    "parameter_hash", "sha256:1234"
+                ),
+            ),
+            (
+                "artifact",
+                lambda value: value["fitted_contract"].__setitem__(
+                    "fitted_artifact_hash", "f" * 64
+                ),
+            ),
+        )
+        for label, mutate in cases:
+            with self.subTest(label=label), temporary_manifest() as fixture:
+                manifest = _manifest_data(fixture)
+                mutate(manifest)
+                _write_manifest(fixture, manifest)
+
+                with self.assertRaisesRegex(LiveSourceError, "lowercase sha256"):
+                    load_live_source_manifest(fixture.manifest, fixture.root)
+
+    def test_rejects_non_kst_timestamps(self):
+        cases = (
+            ("generated-naive", "generated_at", "2026-07-21T12:00:00"),
+            ("generated-utc", "generated_at", "2026-07-21T03:00:00+00:00"),
+            ("captured-naive", "captured_at", "2026-07-21T12:00:00"),
+            ("captured-utc", "captured_at", "2026-07-21T03:00:00+00:00"),
+        )
+        for label, field, timestamp in cases:
+            with self.subTest(label=label), temporary_manifest() as fixture:
+                manifest = _manifest_data(fixture)
+                target = (
+                    manifest
+                    if field == "generated_at"
+                    else manifest["sources"][0]
+                )
+                target[field] = timestamp
+                _write_manifest(fixture, manifest)
+
+                with self.assertRaisesRegex(LiveSourceError, "KST"):
+                    load_live_source_manifest(fixture.manifest, fixture.root)
+
+    def test_rejects_missing_or_wrong_final_snapshot_reference(self):
+        cases = (
+            ("missing", lambda value: value.__setitem__("final_snapshot_source_id", "missing")),
+            (
+                "wrong-kind",
+                lambda value: value["sources"][0].__setitem__("kind", "pregame"),
+            ),
+        )
+        for label, mutate in cases:
+            with self.subTest(label=label), temporary_manifest() as fixture:
+                manifest = _manifest_data(fixture)
+                mutate(manifest)
+                _write_manifest(fixture, manifest)
+
+                with self.assertRaisesRegex(LiveSourceError, "final snapshot"):
+                    load_live_source_manifest(fixture.manifest, fixture.root)
+
+    def test_strict_models_reject_extra_and_coerced_fields(self):
+        cases = (
+            ("extra", lambda value: value.__setitem__("unexpected", True)),
+            (
+                "coerced-source-id",
+                lambda value: value["sources"][0].__setitem__("source_id", 1),
+            ),
+            ("coerced-date", lambda value: value.__setitem__("game_date", 20260721)),
+        )
+        for label, mutate in cases:
+            with self.subTest(label=label), temporary_manifest() as fixture:
+                manifest = _manifest_data(fixture)
+                mutate(manifest)
+                _write_manifest(fixture, manifest)
+
+                with self.assertRaises(LiveSourceError):
+                    load_live_source_manifest(fixture.manifest, fixture.root)
+
+    def test_bundle_mappings_are_immutable_and_payloads_are_defensive_copies(self):
+        with temporary_manifest() as fixture:
+            bundle = load_live_source_manifest(fixture.manifest, fixture.root)
+
+        with self.assertRaises(TypeError):
+            bundle.references["other"] = bundle.reference("final")
+        with self.assertRaises(TypeError):
+            bundle.payloads["final"]["games"] = ()
+
+        first = bundle.payload("final")
+        first["games"][0]["game_id"] = "changed"
+        second = bundle.payload("final")
+        self.assertNotEqual(second["games"][0]["game_id"], "changed")
+
+    def test_lookup_misses_raise_live_source_error(self):
+        with temporary_manifest() as fixture:
+            bundle = load_live_source_manifest(fixture.manifest, fixture.root)
+
+        for lookup in (bundle.reference, bundle.payload):
+            with self.subTest(lookup=lookup.__name__):
+                with self.assertRaisesRegex(LiveSourceError, "unknown source_id"):
+                    lookup("missing")
+
+
+if __name__ == "__main__":
+    unittest.main()

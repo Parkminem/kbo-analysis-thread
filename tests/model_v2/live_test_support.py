@@ -580,7 +580,7 @@ def _write_live_manifest(
     source_bytes = _json_bytes(source_payload)
     resolved_source.write_bytes(source_bytes)
     artifact_bytes = _json_bytes(artifact)
-    source_id = "final-snapshot"
+    source_id = "final"
     first_game = source_payload["games"][0]
     manifest = {
         "schema_version": "live-source-manifest.v1",
