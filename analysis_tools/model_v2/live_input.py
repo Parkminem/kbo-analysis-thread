@@ -5,15 +5,25 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 import math
+from types import MappingProxyType
 from typing import Any
+import unicodedata
 
+from pydantic import ValidationError
+
+from .bullpen import fit_bullpen_model, project_bullpen
+from .context import GameContextInput, project_game_context
 from .features import build_recency_features
+from .live_sources import LiveSourceBundle, LiveSourceError
 from .offense import _DEFAULT_LEAGUE, _RATE_FIELDS, project_lineup
+from .starter import StarterProjectionError, project_live_starter
 
 
 _LINEUP_SIZE = 9
 _EWMA_HALF_LIFE_DAYS = 14.0
+_KST_OFFSET = timedelta(hours=9)
 
 
 class LiveInputError(ValueError):
@@ -33,6 +43,936 @@ class CompiledComponent:
         object.__setattr__(self, "detail", deepcopy(self.detail))
         object.__setattr__(self, "quality_flags", tuple(self.quality_flags))
         object.__setattr__(self, "confidence", confidence)
+
+
+@dataclass(frozen=True)
+class CompiledLiveGame:
+    baseball_input: Mapping[str, Any]
+    thresholds: Mapping[str, Any] | None
+    fitted_provenance: Mapping[str, str]
+    source_hashes: tuple[str, ...]
+    source_timestamps: Mapping[str, str]
+    quality: Mapping[str, Any]
+    response_detail: Mapping[str, Any]
+    prospective_eligible: bool
+
+    def __post_init__(self):
+        object.__setattr__(self, "baseball_input", _freeze_contract(self.baseball_input))
+        object.__setattr__(
+            self,
+            "thresholds",
+            None if self.thresholds is None else _freeze_contract(self.thresholds),
+        )
+        object.__setattr__(
+            self, "fitted_provenance", _freeze_contract(self.fitted_provenance)
+        )
+        object.__setattr__(self, "source_hashes", tuple(self.source_hashes))
+        object.__setattr__(
+            self, "source_timestamps", _freeze_contract(self.source_timestamps)
+        )
+        object.__setattr__(self, "quality", _freeze_contract(self.quality))
+        object.__setattr__(
+            self, "response_detail", _freeze_contract(self.response_detail)
+        )
+        object.__setattr__(
+            self, "prospective_eligible", bool(self.prospective_eligible)
+        )
+
+
+def compile_bullpen(
+    team_profile: Mapping[str, Any],
+    starter_projection: Any,
+    priors: Any,
+    live_config: Any,
+) -> CompiledComponent:
+    """Compile stable bullpen roles and current workload into run inputs."""
+
+    try:
+        profile = _materialize_live_value(team_profile)
+        config = _materialize_live_value(live_config)
+        adapted = _adapt_bullpen_profile(profile)
+        labels = _prior_family(priors, "bullpen-segment")
+        innings = _positive_number(
+            labels.get("innings"), "bullpen-segment innings"
+        )
+        runs = _finite_number(labels.get("runs"), "bullpen-segment runs")
+        if runs < 0:
+            raise LiveInputError("bullpen-segment runs must be nonnegative")
+        expected_outs = _finite_number(
+            getattr(starter_projection, "expected_outs", None),
+            "starter_projection expected_outs",
+        )
+        if not 0.0 <= expected_outs <= 27.0:
+            raise LiveInputError(
+                "starter_projection expected_outs must be between 0 and 27"
+            )
+
+        model = fit_bullpen_model([adapted])
+        projection = project_bullpen(
+            model,
+            adapted,
+            starter_exit={
+                "before_5": _projection_rate(starter_projection, "exit_before_5"),
+                "before_6": _projection_rate(starter_projection, "exit_before_6"),
+                "before_7": _projection_rate(starter_projection, "exit_before_6"),
+            },
+        )
+        weight = _config_number(
+            config,
+            ("bullpen_quality_run_weight",),
+            "bullpen_quality_run_weight",
+            nonnegative=True,
+        )
+        bridge_innings = _config_number(
+            config,
+            ("bullpen_bridge_innings",),
+            "bullpen_bridge_innings",
+            positive=True,
+        )
+        late_innings = _config_number(
+            config,
+            ("bullpen_late_innings",),
+            "bullpen_late_innings",
+            positive=True,
+        )
+        league_runs_per_inning = runs / innings
+        bridge_factor = (
+            1.0
+            + projection.team_penalty
+            - (projection.bridge_quality - 0.5) * weight
+        )
+        late_factor = (
+            1.0
+            + projection.team_penalty
+            - (projection.late_quality - 0.5) * weight
+        )
+        simulation = {
+            "bridge_runs": max(
+                0.0, league_runs_per_inning * bridge_innings * bridge_factor
+            ),
+            "late_runs": max(
+                0.0, league_runs_per_inning * late_innings * late_factor
+            ),
+            "uncertainty": projection.uncertainty,
+            "entry_band": entry_band_from_outs(expected_outs),
+        }
+        if not all(
+            math.isfinite(float(simulation[name]))
+            for name in ("bridge_runs", "late_runs", "uncertainty")
+        ):
+            raise LiveInputError("compiled bullpen simulation must be finite")
+        return CompiledComponent(
+            simulation=simulation,
+            detail=projection.to_dict(),
+            quality_flags=(),
+            confidence=_bounded(1.0 - projection.uncertainty),
+        )
+    except LiveInputError:
+        raise
+    except Exception as error:
+        raise LiveInputError("invalid live bullpen input") from error
+
+
+def entry_band_from_outs(expected_outs: float) -> str:
+    outs = _finite_number(expected_outs, "expected_outs")
+    if not 0.0 <= outs <= 27.0:
+        raise LiveInputError("expected_outs must be between 0 and 27")
+    if outs < 15.0:
+        return "early"
+    if outs <= 18.0:
+        return "normal"
+    return "late"
+
+
+def compile_context(
+    raw_context: Mapping[str, Any] | None,
+    first_pitch: datetime | str,
+    live_config: Any,
+) -> CompiledComponent:
+    """Compile game environment evidence without inventing missing values."""
+
+    try:
+        pitch = _kst_datetime(first_pitch, "first_pitch")
+        config = _materialize_live_value(live_config)
+        if raw_context is None:
+            payload: dict[str, Any] = {
+                "venue_id": "unknown",
+                "roof_state": "unknown",
+                "first_pitch": pitch,
+            }
+        else:
+            payload = _materialize_live_value(raw_context)
+            if not isinstance(payload, Mapping):
+                raise LiveInputError("raw_context must be a mapping or None")
+            payload = dict(payload)
+            supplied_pitch = payload.get(
+                "first_pitch", payload.get("scheduled_first_pitch")
+            )
+            if supplied_pitch is not None and _kst_datetime(
+                supplied_pitch, "context first_pitch"
+            ) != pitch:
+                raise LiveInputError("context first_pitch does not match game")
+            payload.pop("scheduled_first_pitch", None)
+            payload["first_pitch"] = pitch
+        projection = project_game_context(
+            GameContextInput.model_validate(payload),
+            base_confidence=_config_number(
+                config,
+                ("context_base_confidence",),
+                "context_base_confidence",
+                nonnegative=True,
+            ),
+        )
+        detail = projection.to_dict()
+        simulation = {
+            "traffic_multiplier": projection.traffic_multiplier,
+            "damage_multiplier": math.fsum(
+                (
+                    projection.xbh_multiplier,
+                    projection.hr_multiplier,
+                    projection.runner_conversion_multiplier,
+                )
+            )
+            / 3.0,
+            "uncertainty": projection.uncertainty,
+        }
+        if not all(math.isfinite(float(value)) for value in simulation.values()):
+            raise LiveInputError("compiled context simulation must be finite")
+        return CompiledComponent(
+            simulation=simulation,
+            detail=detail,
+            quality_flags=projection.uncertainty_flags,
+            confidence=_bounded(
+                projection.confidence * (1.0 - projection.uncertainty)
+            ),
+        )
+    except LiveInputError:
+        raise
+    except (ValidationError, ArithmeticError, TypeError, ValueError) as error:
+        raise LiveInputError(f"invalid live context input: {error}") from error
+
+
+def compile_live_game(
+    game: Mapping[str, Any],
+    bundle: LiveSourceBundle,
+    priors: Any,
+    config: Any,
+    mode: str,
+) -> CompiledLiveGame:
+    """Compile one final snapshot into isolated baseball and market inputs."""
+
+    try:
+        return _compile_live_game(game, bundle, priors, config, mode)
+    except LiveInputError:
+        raise
+    except (LiveSourceError, StarterProjectionError) as error:
+        raise LiveInputError(f"invalid live game input: {error}") from error
+    except Exception as error:
+        raise LiveInputError("invalid live game input") from error
+
+
+def _compile_live_game(
+    requested_game: Mapping[str, Any],
+    bundle: LiveSourceBundle,
+    priors: Any,
+    config: Any,
+    mode: str,
+) -> CompiledLiveGame:
+    if mode not in {"prospective", "replay"}:
+        raise LiveInputError("mode must be prospective or replay")
+    if not isinstance(bundle, LiveSourceBundle):
+        raise LiveInputError("bundle must be a LiveSourceBundle")
+    requested = _materialize_live_value(requested_game)
+    if not isinstance(requested, Mapping):
+        raise LiveInputError("game must be a mapping")
+    game_id = _required_text(requested, "game_id", "game")
+
+    final_source_id = bundle.manifest.final_snapshot_source_id
+    final_reference = bundle.reference(final_source_id)
+    final_payload = bundle.payload(final_source_id)
+    snapshot = _snapshot_game(final_payload, game_id)
+    _validate_requested_game(requested, snapshot, bundle, final_reference)
+    first_pitch = _kst_datetime(
+        snapshot.get("scheduled_first_pitch"), "scheduled_first_pitch"
+    )
+
+    referenced_ids = snapshot.get("referenced_source_ids", ())
+    if not isinstance(referenced_ids, Sequence) or isinstance(
+        referenced_ids, (str, bytes, bytearray)
+    ):
+        raise LiveInputError("referenced_source_ids must be a sequence")
+    if any(type(source_id) is not str or not source_id for source_id in referenced_ids):
+        raise LiveInputError("referenced_source_ids must contain source IDs")
+    if len(set(referenced_ids)) != len(referenced_ids):
+        raise LiveInputError("referenced_source_ids must be unique")
+
+    source_ids = (final_source_id, *tuple(referenced_ids))
+    references = {source_id: bundle.reference(source_id) for source_id in source_ids}
+    for source_id, reference in references.items():
+        if reference.game_id is not None and reference.game_id != game_id:
+            raise LiveInputError(
+                f"source {source_id} game identity does not match requested game"
+            )
+    payloads = {source_id: bundle.payload(source_id) for source_id in source_ids}
+    source_timestamps = {
+        "manifest_generated_at": bundle.manifest.generated_at.isoformat(),
+        **{
+            source_id: reference.captured_at.isoformat()
+            for source_id, reference in references.items()
+        },
+    }
+    if snapshot.get("source_captured_at") is not None:
+        source_timestamps["snapshot_source_captured_at"] = _kst_datetime(
+            snapshot.get("source_captured_at"), "source_captured_at"
+        ).isoformat()
+    if mode == "prospective":
+        _validate_prospective_times(
+            snapshot, bundle.manifest.generated_at, references, first_pitch
+        )
+
+    evidence_candidates = [
+        payloads[source_id]
+        for source_id in referenced_ids
+        if _is_baseball_evidence(payloads[source_id])
+    ]
+    if len(evidence_candidates) != 1:
+        raise LiveInputError("game must reference exactly one baseball-evidence source")
+    evidence = evidence_candidates[0]
+    _validate_evidence_game(evidence, snapshot)
+
+    away_team = _required_text(snapshot, "away_team_id", "game")
+    home_team = _required_text(snapshot, "home_team_id", "game")
+    if away_team == home_team:
+        raise LiveInputError("home and away team identity must differ")
+    away_evidence = _team_evidence(evidence, "away", away_team)
+    home_evidence = _team_evidence(evidence, "home", home_team)
+    away_lineup = _resolve_lineup(
+        snapshot.get("away_lineup"), away_evidence, away_team
+    )
+    home_lineup = _resolve_lineup(
+        snapshot.get("home_lineup"), home_evidence, home_team
+    )
+    away_starter_profile = _resolve_starter_profile(
+        snapshot.get("away_starter"), away_evidence, away_team
+    )
+    home_starter_profile = _resolve_starter_profile(
+        snapshot.get("home_starter"), home_evidence, home_team
+    )
+
+    live_config = _live_config(config)
+    away_offense = compile_offense(
+        away_lineup,
+        away_evidence["hitters"],
+        away_evidence.get("visual", {}),
+        away_evidence.get("batting_cycle"),
+        priors,
+        live_config,
+    )
+    home_offense = compile_offense(
+        home_lineup,
+        home_evidence["hitters"],
+        home_evidence.get("visual", {}),
+        home_evidence.get("batting_cycle"),
+        priors,
+        live_config,
+    )
+    prior_strength = _positive_number(
+        getattr(priors, "response_prior_strength", None),
+        "response_prior_strength",
+    )
+    starter_priors = _prior_family(priors, "starter-appearance")
+    away_starter = project_live_starter(
+        away_starter_profile,
+        starter_priors,
+        prior_strength,
+        home_offense.detail["starter_opponent_baseline"],
+    )
+    home_starter = project_live_starter(
+        home_starter_profile,
+        starter_priors,
+        prior_strength,
+        away_offense.detail["starter_opponent_baseline"],
+    )
+    away_bullpen = compile_bullpen(
+        away_evidence["bullpen"], away_starter, priors, live_config
+    )
+    home_bullpen = compile_bullpen(
+        home_evidence["bullpen"], home_starter, priors, live_config
+    )
+
+    raw_context = evidence.get("context")
+    for source_id in referenced_ids:
+        candidate = payloads[source_id]
+        if candidate is evidence:
+            continue
+        if candidate.get("context") is not None:
+            if raw_context is not None:
+                raise LiveInputError("multiple referenced context payloads")
+            raw_context = candidate["context"]
+    context = compile_context(raw_context, first_pitch, live_config)
+
+    fitted_provenance = _fitted_provenance(priors, bundle)
+    quality_flags = [
+        *(f"away_offense:{flag}" for flag in away_offense.quality_flags),
+        *(f"home_offense:{flag}" for flag in home_offense.quality_flags),
+        *(f"away_bullpen:{flag}" for flag in away_bullpen.quality_flags),
+        *(f"home_bullpen:{flag}" for flag in home_bullpen.quality_flags),
+        *(f"context:{flag}" for flag in context.quality_flags),
+    ]
+    prospective_eligible = mode == "prospective"
+    if not prospective_eligible:
+        quality_flags.append("retrospective_replay")
+
+    thresholds = final_payload.get("thresholds", snapshot.get("market"))
+    if thresholds is not None and not isinstance(thresholds, Mapping):
+        raise LiveInputError("thresholds must be a mapping")
+    if thresholds is not None:
+        _validate_finite_contract(thresholds, "thresholds")
+    baseball_input = {
+        "home_team": home_team,
+        "away_team": away_team,
+        "home_starter": home_starter.to_dict(),
+        "away_starter": away_starter.to_dict(),
+        "home_offense": home_offense.simulation,
+        "away_offense": away_offense.simulation,
+        "bullpen": {
+            "home": home_bullpen.simulation,
+            "away": away_bullpen.simulation,
+        },
+        "context": context.simulation,
+    }
+    response_detail = {
+        "home": {
+            "lineup": home_lineup["players"],
+            "pitch_velocity": home_offense.detail["response_summary"],
+        },
+        "away": {
+            "lineup": away_lineup["players"],
+            "pitch_velocity": away_offense.detail["response_summary"],
+        },
+    }
+    return CompiledLiveGame(
+        baseball_input=baseball_input,
+        thresholds=None if thresholds is None else dict(thresholds),
+        fitted_provenance=fitted_provenance,
+        source_hashes=tuple(
+            sorted({reference.sha256 for reference in references.values()})
+        ),
+        source_timestamps=source_timestamps,
+        quality={
+            "flags": tuple(dict.fromkeys(quality_flags)),
+            "component_confidence": {
+                "away_offense": away_offense.confidence,
+                "home_offense": home_offense.confidence,
+                "away_bullpen": away_bullpen.confidence,
+                "home_bullpen": home_bullpen.confidence,
+                "context": context.confidence,
+            },
+        },
+        response_detail=response_detail,
+        prospective_eligible=prospective_eligible,
+    )
+
+
+def _adapt_bullpen_profile(profile: Any) -> dict[str, Any]:
+    if not isinstance(profile, Mapping):
+        raise LiveInputError("bullpen team profile must be a mapping")
+    team_id = _required_text(profile, "team_id", "bullpen profile")
+    raw_relievers = profile.get("relievers")
+    if not isinstance(raw_relievers, Sequence) or isinstance(
+        raw_relievers, (str, bytes, bytearray)
+    ) or not raw_relievers:
+        raise LiveInputError("bullpen profile relievers must be a non-empty sequence")
+    role_map = {
+        "core": "closer",
+        "bridge": "trusted_bridge",
+        "middle": "middle",
+        "low": "low_leverage",
+    }
+    relievers = []
+    seen = set()
+    for raw in raw_relievers:
+        if not isinstance(raw, Mapping):
+            raise LiveInputError("bullpen reliever rows must be mappings")
+        player_id = _required_text(raw, "player_id", "bullpen reliever")
+        if player_id in seen:
+            raise LiveInputError("bullpen reliever player IDs must be unique")
+        seen.add(player_id)
+        role = raw.get("role", role_map.get(raw.get("role_tier"), raw.get("role_tier")))
+        if not isinstance(role, str) or not role:
+            raise LiveInputError("bullpen reliever role evidence is required")
+        availability = _rate(
+            raw.get("availability", raw.get("component_quality", 0.6)),
+            f"bullpen reliever {player_id} availability",
+        )
+        appearances = raw.get("appearances")
+        if appearances is None:
+            prior_outs = _finite_number(
+                raw.get("prior_outs", 24),
+                f"bullpen reliever {player_id} prior_outs",
+            )
+            if prior_outs < 0:
+                raise LiveInputError("bullpen reliever prior_outs must be nonnegative")
+            appearances = max(8, int(round(prior_outs / 3.0)))
+        if type(appearances) is not int or appearances < 0:
+            raise LiveInputError("bullpen reliever appearances must be nonnegative")
+        recent = raw.get("recent_appearances")
+        if recent is None:
+            recent = _adapt_recent_appearances(raw, player_id)
+        else:
+            recent = _validate_recent_appearances(recent, player_id)
+        high_leverage = _bullpen_count(
+            raw.get(
+                "high_leverage_appearances",
+                appearances if role in {"closer", "primary_setup"} else (
+                    appearances // 2 if role == "trusted_bridge" else 0
+                ),
+            ),
+            f"bullpen reliever {player_id} high_leverage_appearances",
+        )
+        if high_leverage > appearances:
+            raise LiveInputError(
+                "bullpen high_leverage_appearances cannot exceed appearances"
+            )
+        component_quality = _rate(
+            raw.get("component_quality", availability),
+            f"bullpen reliever {player_id} component_quality",
+        )
+        save_opportunities = _bullpen_count(
+            raw.get(
+                "save_opportunities",
+                appearances // 2 if role == "closer" else 0,
+            ),
+            f"bullpen reliever {player_id} save_opportunities",
+        )
+        holds = _bullpen_count(
+            raw.get(
+                "holds",
+                appearances // 2 if role == "trusted_bridge" else 0,
+            ),
+            f"bullpen reliever {player_id} holds",
+        )
+        if save_opportunities > appearances or holds > appearances:
+            raise LiveInputError(
+                "bullpen role opportunities cannot exceed appearances"
+            )
+        relievers.append(
+            {
+                "player_id": player_id,
+                "role": role,
+                "appearances": appearances,
+                "high_leverage_appearances": high_leverage,
+                "save_opportunities": save_opportunities,
+                "holds": holds,
+                "average_entry_inning": _finite_number(
+                    raw.get(
+                        "average_entry_inning",
+                        {
+                            "closer": 8.5,
+                            "trusted_bridge": 7.0,
+                            "middle": 6.0,
+                        }.get(role, 5.0),
+                    ),
+                    f"bullpen reliever {player_id} average_entry_inning",
+                ),
+                "inherited_runners": _bullpen_count(
+                    raw.get("inherited_runners", 0),
+                    f"bullpen reliever {player_id} inherited_runners",
+                ),
+                "component_quality": component_quality,
+                "recent_appearances": recent,
+            }
+        )
+    return {
+        "team_id": team_id,
+        "effective_date": profile.get("effective_date", profile.get("as_of")),
+        "relievers": relievers,
+    }
+
+
+def _adapt_recent_appearances(
+    raw: Mapping[str, Any], player_id: str
+) -> list[dict[str, Any]]:
+    pitches = raw.get("recent_pitches", ())
+    runs = raw.get("recent_runs", ())
+    for values, label in ((pitches, "recent_pitches"), (runs, "recent_runs")):
+        if not isinstance(values, Sequence) or isinstance(
+            values, (str, bytes, bytearray)
+        ):
+            raise LiveInputError(f"bullpen reliever {player_id} {label} must be a sequence")
+    if len(runs) > len(pitches):
+        raise LiveInputError("bullpen recent_runs cannot exceed recent_pitches")
+    result = []
+    for offset, pitch_value in enumerate(pitches):
+        if type(pitch_value) is not int or pitch_value < 0:
+            raise LiveInputError("bullpen recent pitches must be nonnegative integers")
+        run_value = runs[offset] if offset < len(runs) else 0
+        if type(run_value) is not int or run_value < 0:
+            raise LiveInputError("bullpen recent runs must be nonnegative integers")
+        if pitch_value or run_value:
+            result.append(
+                {"days_ago": offset + 1, "pitches": pitch_value, "runs": run_value}
+            )
+    return result
+
+
+def _validate_recent_appearances(
+    recent: Any, player_id: str
+) -> list[dict[str, Any]]:
+    if not isinstance(recent, Sequence) or isinstance(
+        recent, (str, bytes, bytearray)
+    ):
+        raise LiveInputError(
+            f"bullpen reliever {player_id} recent_appearances must be a sequence"
+        )
+    result = []
+    for row in recent:
+        if not isinstance(row, Mapping):
+            raise LiveInputError("bullpen recent appearance rows must be mappings")
+        days_ago = row.get("days_ago", 1)
+        if type(days_ago) is not int or days_ago < 1:
+            raise LiveInputError("bullpen recent days_ago must be a positive integer")
+        result.append(
+            {
+                "days_ago": days_ago,
+                "pitches": _bullpen_count(
+                    row.get("pitches", 0), "bullpen recent pitches"
+                ),
+                "runs": _bullpen_count(
+                    row.get("runs", 0), "bullpen recent runs"
+                ),
+                "leverage": row.get("leverage", ""),
+            }
+        )
+    return result
+
+
+def _bullpen_count(value: Any, label: str) -> int:
+    if type(value) is not int or value < 0:
+        raise LiveInputError(f"{label} must be a nonnegative integer")
+    return value
+
+
+def _snapshot_game(payload: Mapping[str, Any], game_id: str) -> dict[str, Any]:
+    games = payload.get("games")
+    if not isinstance(games, Sequence) or isinstance(
+        games, (str, bytes, bytearray)
+    ):
+        raise LiveInputError("final snapshot must contain a games sequence")
+    matches = [
+        row
+        for row in games
+        if isinstance(row, Mapping) and row.get("game_id") == game_id
+    ]
+    if len(matches) != 1:
+        raise LiveInputError("final snapshot must contain exactly one requested game")
+    return dict(matches[0])
+
+
+def _validate_requested_game(
+    requested: Mapping[str, Any],
+    snapshot: Mapping[str, Any],
+    bundle: LiveSourceBundle,
+    final_reference: Any,
+) -> None:
+    for field in (
+        "game_id",
+        "game_date",
+        "scheduled_first_pitch",
+        "away_team_id",
+        "home_team_id",
+    ):
+        if requested.get(field) != snapshot.get(field):
+            raise LiveInputError(f"requested game {field} does not match final snapshot")
+    if final_reference.game_id is not None and final_reference.game_id != snapshot.get(
+        "game_id"
+    ):
+        raise LiveInputError("final snapshot game identity does not match source")
+    if str(bundle.manifest.game_date) != snapshot.get("game_date"):
+        raise LiveInputError("final snapshot game date does not match manifest")
+
+
+def _validate_prospective_times(
+    snapshot: Mapping[str, Any],
+    generated_at: datetime,
+    references: Mapping[str, Any],
+    first_pitch: datetime,
+) -> None:
+    timestamps = [("final snapshot generated_at", generated_at)]
+    timestamps.extend(
+        (f"source {source_id} captured_at", reference.captured_at)
+        for source_id, reference in references.items()
+    )
+    if snapshot.get("source_captured_at") is not None:
+        timestamps.append(
+            (
+                "final snapshot source_captured_at",
+                _kst_datetime(
+                    snapshot.get("source_captured_at"), "source_captured_at"
+                ),
+            )
+        )
+    for label, timestamp in timestamps:
+        if timestamp >= first_pitch:
+            raise LiveInputError(f"{label} must be before first pitch")
+
+
+def _is_baseball_evidence(payload: Mapping[str, Any]) -> bool:
+    schema = payload.get("schema_version")
+    return schema == "baseball-evidence.v1" or (
+        isinstance(payload.get("away"), Mapping)
+        and isinstance(payload.get("home"), Mapping)
+    )
+
+
+def _validate_evidence_game(
+    evidence: Mapping[str, Any], snapshot: Mapping[str, Any]
+) -> None:
+    for field in ("game_id", "away_team_id", "home_team_id"):
+        if evidence.get(field) != snapshot.get(field):
+            raise LiveInputError(f"baseball-evidence {field} identity mismatch")
+
+
+def _team_evidence(
+    evidence: Mapping[str, Any], side: str, expected_team: str
+) -> dict[str, Any]:
+    raw = evidence.get(side)
+    if not isinstance(raw, Mapping):
+        raise LiveInputError(f"baseball-evidence {side} team must be a mapping")
+    team = dict(raw)
+    required = ("hitters", "starter", "bullpen")
+    for field in required:
+        if not isinstance(team.get(field), Mapping):
+            raise LiveInputError(f"{side} {field} evidence must be a mapping")
+    for field in ("lineup", "hitters", "visual", "batting_cycle", "bullpen"):
+        value = team.get(field)
+        if isinstance(value, Mapping):
+            _validate_team_id(value, expected_team, f"{side} {field}")
+    starter = team["starter"]
+    for field in ("identity", "profile"):
+        value = starter.get(field)
+        if not isinstance(value, Mapping):
+            raise LiveInputError(f"{side} starter {field} must be a mapping")
+        _validate_team_id(value, expected_team, f"{side} starter {field}")
+    return team
+
+
+def _validate_team_id(
+    value: Mapping[str, Any], expected_team: str, label: str
+) -> None:
+    team_id = value.get("team_id")
+    if team_id is not None and team_id != expected_team:
+        raise LiveInputError(f"{label} team identity mismatch")
+
+
+def _resolve_lineup(
+    raw_lineup: Any, evidence: Mapping[str, Any], team_id: str
+) -> dict[str, Any]:
+    if not isinstance(raw_lineup, Mapping):
+        raise LiveInputError("lineup must be a mapping")
+    _validate_team_id(raw_lineup, team_id, "lineup")
+    players = raw_lineup.get("players")
+    if not isinstance(players, Sequence) or isinstance(
+        players, (str, bytes, bytearray)
+    ) or len(players) != _LINEUP_SIZE:
+        raise LiveInputError("lineup slots must contain exactly 1 through 9")
+    slots = []
+    resolved = []
+    known_ids, names = _player_identity_index(evidence, team_id)
+    for row in players:
+        if not isinstance(row, Mapping):
+            raise LiveInputError("lineup player rows must be mappings")
+        _validate_team_id(row, team_id, "lineup player")
+        slot = row.get("slot", row.get("lineup_slot"))
+        if type(slot) is not int or not 1 <= slot <= _LINEUP_SIZE:
+            raise LiveInputError("lineup slots must contain exactly 1 through 9")
+        slots.append(slot)
+        copied = dict(row)
+        copied["team_id"] = team_id
+        copied["player_id"] = _resolve_player_id(
+            row, team_id, known_ids, names
+        )
+        copied["slot"] = slot
+        resolved.append(copied)
+    if sorted(slots) != list(range(1, _LINEUP_SIZE + 1)):
+        raise LiveInputError("lineup slots must be unique 1 through 9")
+    player_ids = [row["player_id"] for row in resolved]
+    if len(set(player_ids)) != _LINEUP_SIZE:
+        raise LiveInputError("lineup player identities must be unique")
+    resolved.sort(key=lambda row: row["slot"])
+    return {"team_id": team_id, "players": resolved}
+
+
+def _player_identity_index(
+    evidence: Mapping[str, Any], team_id: str
+) -> tuple[set[str], dict[tuple[str, str], set[str]]]:
+    hitters = evidence["hitters"].get("players")
+    if not isinstance(hitters, Sequence) or isinstance(
+        hitters, (str, bytes, bytearray)
+    ):
+        raise LiveInputError("hitter evidence must contain players")
+    known_ids: set[str] = set()
+    names: dict[tuple[str, str], set[str]] = {}
+    for row in hitters:
+        if not isinstance(row, Mapping):
+            raise LiveInputError("hitter evidence rows must be mappings")
+        _validate_team_id(row, team_id, "hitter evidence")
+        player_id = _required_text(row, "player_id", "hitter evidence")
+        if player_id in known_ids:
+            raise LiveInputError("hitter evidence player IDs must be unique")
+        known_ids.add(player_id)
+        name = row.get("name")
+        if isinstance(name, str) and name.strip():
+            names.setdefault((team_id, _normalized_name(name)), set()).add(player_id)
+    return known_ids, names
+
+
+def _resolve_player_id(
+    row: Mapping[str, Any],
+    team_id: str,
+    known_ids: set[str],
+    names: Mapping[tuple[str, str], set[str]],
+) -> str:
+    player_id = row.get("player_id")
+    if player_id is not None:
+        if isinstance(player_id, str) and player_id.strip() in known_ids:
+            return player_id.strip()
+        raise LiveInputError("unresolved player identity")
+    name = row.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise LiveInputError("unresolved player identity")
+    matches = names.get((team_id, _normalized_name(name)), set())
+    if len(matches) != 1:
+        raise LiveInputError("unresolved player identity")
+    return next(iter(matches))
+
+
+def _resolve_starter_profile(
+    current: Any, evidence: Mapping[str, Any], team_id: str
+) -> dict[str, Any]:
+    if not isinstance(current, Mapping):
+        raise LiveInputError("unresolved player identity for starter")
+    _validate_team_id(current, team_id, "starter")
+    starter = evidence["starter"]
+    identity = starter["identity"]
+    profile = starter["profile"]
+    evidence_id = identity.get("player_id", profile.get("starter_id"))
+    if not isinstance(evidence_id, str) or not evidence_id.strip():
+        raise LiveInputError("unresolved player identity for starter")
+    current_id = current.get("player_id")
+    if current_id is not None:
+        if not isinstance(current_id, str) or current_id.strip() != evidence_id.strip():
+            raise LiveInputError("unresolved player identity for starter")
+        resolved_id = evidence_id.strip()
+    else:
+        current_name = current.get("name")
+        evidence_name = identity.get("name", profile.get("name"))
+        if (
+            not isinstance(current_name, str)
+            or not isinstance(evidence_name, str)
+            or _normalized_name(current_name) != _normalized_name(evidence_name)
+        ):
+            raise LiveInputError("unresolved player identity for starter")
+        resolved_id = evidence_id.strip()
+    profile_id = profile.get("starter_id", profile.get("player_id"))
+    if profile_id != resolved_id:
+        raise LiveInputError("starter profile player identity mismatch")
+    return dict(profile)
+
+
+def _normalized_name(value: str) -> str:
+    normalized = unicodedata.normalize("NFC", value)
+    return " ".join(normalized.strip().split()).lower()
+
+
+def _fitted_provenance(priors: Any, bundle: LiveSourceBundle) -> dict[str, str]:
+    provenance_method = getattr(priors, "provenance", None)
+    if not callable(provenance_method):
+        raise LiveInputError("priors must provide fitted provenance")
+    provenance = provenance_method()
+    if not isinstance(provenance, Mapping):
+        raise LiveInputError("fitted provenance must be a mapping")
+    expected = bundle.manifest.fitted_contract.model_dump(mode="python")
+    for field, value in expected.items():
+        if provenance.get(field) != value:
+            raise LiveInputError(f"fitted provenance {field} mismatch")
+    return {field: str(value) for field, value in provenance.items()}
+
+
+def _prior_family(priors: Any, family: str) -> Mapping[str, Any]:
+    means = getattr(priors, "label_means", priors)
+    if not isinstance(means, Mapping):
+        raise LiveInputError("priors must provide fitted label means")
+    labels = means.get(family)
+    if not isinstance(labels, Mapping):
+        raise LiveInputError(f"priors must provide {family} label means")
+    return labels
+
+
+def _projection_rate(projection: Any, field: str) -> float:
+    return _rate(getattr(projection, field, None), f"starter_projection {field}")
+
+
+def _live_config(config: Any) -> Any:
+    if isinstance(config, Mapping) and "live" in config:
+        return config["live"]
+    if hasattr(config, "live"):
+        return getattr(config, "live")
+    return config
+
+
+def _kst_datetime(value: Any, label: str) -> datetime:
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError as error:
+            raise LiveInputError(f"{label} must be timezone-aware KST") from error
+    elif isinstance(value, datetime):
+        parsed = value
+    else:
+        raise LiveInputError(f"{label} must be timezone-aware KST")
+    if parsed.tzinfo is None or parsed.utcoffset() != _KST_OFFSET:
+        raise LiveInputError(f"{label} must be timezone-aware KST")
+    return parsed
+
+
+def _required_text(row: Mapping[str, Any], key: str, label: str) -> str:
+    value = row.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise LiveInputError(f"{label} {key} must be a non-empty string")
+    return value.strip()
+
+
+def _freeze_contract(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType(
+            {key: _freeze_contract(item) for key, item in value.items()}
+        )
+    if isinstance(value, Sequence) and not isinstance(
+        value, (str, bytes, bytearray)
+    ):
+        return tuple(_freeze_contract(item) for item in value)
+    return value
+
+
+def _validate_finite_contract(value: Any, label: str) -> None:
+    if isinstance(value, Mapping):
+        for item in value.values():
+            _validate_finite_contract(item, label)
+        return
+    if isinstance(value, Sequence) and not isinstance(
+        value, (str, bytes, bytearray)
+    ):
+        for item in value:
+            _validate_finite_contract(item, label)
+        return
+    if type(value) in (int, float):
+        try:
+            finite = math.isfinite(float(value))
+        except OverflowError as error:
+            raise LiveInputError(f"{label} numbers must be finite") from error
+        if not finite:
+            raise LiveInputError(f"{label} numbers must be finite")
 
 
 def compile_offense(
