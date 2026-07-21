@@ -500,6 +500,41 @@ class ComparisonTest(unittest.TestCase):
         )
         self.assertTrue(compared["products"]["full_game_handicap"]["available"])
 
+    def test_unavailable_product_reasons_require_nonempty_exact_strings(self):
+        invalid_reasons = (None, True, 1, 1.5, [], {}, "", "   ")
+        for product_name in ("full_game_total", "future_product"):
+            for reason in invalid_reasons:
+                with self.subTest(product=product_name, reason=reason):
+                    projection = full_projection()
+                    projection["market_evaluation"] = {
+                        "status": "partial",
+                        "products": {},
+                        "unavailable_products": {product_name: reason},
+                    }
+                    with self.assertRaisesRegex(
+                        ComparisonError,
+                        rf"^market_evaluation\.unavailable_products\.{product_name} "
+                        r"must be a non-empty string$",
+                    ):
+                        compare_v1_v2(None, projection)
+
+    def test_unavailable_product_reasons_are_trimmed_and_preserved(self):
+        projection = full_projection()
+        projection["market_evaluation"] = {
+            "status": "partial",
+            "products": {},
+            "unavailable_products": {
+                "full_game_total": "  full_game_total_threshold_missing  ",
+                "future_product": "  future_product_missing  ",
+            },
+        }
+
+        compared = compare_v1_v2(None, projection)
+
+        limitations = compared["products"]["full_game_total"]["limitations"]
+        self.assertIn("full_game_total_threshold_missing", limitations)
+        self.assertNotIn("  full_game_total_threshold_missing  ", limitations)
+
     def test_market_products_require_upstream_market_status(self):
         projection = {
             "baseball_projection": v2_projection(),

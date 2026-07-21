@@ -461,15 +461,25 @@ def _find_product(direct: Mapping, market: Mapping, *names: str):
 def _market_unavailability(market, product_name):
     if market.get("status") == "unavailable":
         return "market_status_unavailable"
-    unavailable = market.get("unavailable_products", {})
-    if unavailable is None:
-        unavailable = {}
-    unavailable = _mapping(
-        unavailable, "market_evaluation.unavailable_products"
-    )
+    unavailable = _market_unavailable_products(market)
     if product_name in unavailable:
         return "market_product_unavailable"
     return None
+
+
+def _market_unavailable_products(market: Mapping) -> dict[Any, str]:
+    unavailable = market.get("unavailable_products", {})
+    if unavailable is None:
+        unavailable = {}
+    unavailable = _mapping(unavailable, "market_evaluation.unavailable_products")
+
+    normalized = {}
+    for name, reason in unavailable.items():
+        label = f"market_evaluation.unavailable_products.{name}"
+        if type(reason) is not str or not reason.strip():
+            raise ComparisonError(f"{label} must be a non-empty string")
+        normalized[name] = reason.strip()
+    return normalized
 
 
 def _product_source(value, label, container_status):
@@ -533,12 +543,9 @@ def _apply_market_limitations(products: dict[str, dict[str, Any]], market: Mappi
             products[product_name]["limitations"].append(reason)
             products[product_name]["_diagnostic_blocked"] = True
 
-    unavailable = market.get("unavailable_products", {})
-    if unavailable is None:
-        unavailable = {}
-    unavailable = _mapping(unavailable, "market_evaluation.unavailable_products")
+    unavailable = _market_unavailable_products(market)
     for name, reason in unavailable.items():
-        if name in products and not products[name]["available"] and type(reason) is str:
+        if name in products and not products[name]["available"]:
             products[name]["limitations"].append(reason)
 
 
