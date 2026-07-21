@@ -323,6 +323,7 @@ def _project_pinned_slate(
 
             shadow_status = _shadow_status(
                 mode=mode,
+                input_prospective_eligible=compiled.prospective_eligible,
                 epoch=shadow_epoch,
                 shadow_store=shadow_store,
                 output_root=output,
@@ -560,6 +561,7 @@ def _v1_mapping_without_duplicates(pairs):
 def _shadow_status(
     *,
     mode,
+    input_prospective_eligible,
     epoch,
     shadow_store,
     output_root,
@@ -578,6 +580,12 @@ def _shadow_status(
             "eligible": False,
             "enrolled": False,
             "reason": "retrospective_replay",
+        }
+    if not input_prospective_eligible:
+        return {
+            "eligible": False,
+            "enrolled": False,
+            "reason": "input_not_prospective_eligible",
         }
     if epoch is None:
         return {

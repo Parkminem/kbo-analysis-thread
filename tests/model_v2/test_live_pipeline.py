@@ -59,6 +59,7 @@ class _SlateFixture:
         mode="prospective",
         with_shadow_start=False,
         with_v1_root=False,
+        synthetic_evidence=False,
     ):
         self._temporary = tempfile.TemporaryDirectory()
         self.root = Path(self._temporary.name).resolve()
@@ -117,6 +118,23 @@ class _SlateFixture:
                 "away": deepcopy(evidence["away"]),
                 "home": deepcopy(evidence["home"]),
             }
+            if synthetic_evidence:
+                evidence_payload.update(
+                    {
+                        "data_classification": "synthetic-minimum-v1",
+                        "fixture_profile_contract": {
+                            "name": "synthetic-minimum-v1",
+                            "historical_player_rates": False,
+                        },
+                        "provenance": {
+                            "data_classification": "synthetic-minimum-v1",
+                            "original_source_hashes": {
+                                "final_snapshot": "sha256:" + "1" * 64,
+                                "visual_response": "sha256:" + "2" * 64,
+                            },
+                        },
+                    }
+                )
             evidence_path = f"sources/{evidence_id}.json"
             source_bytes[evidence_path] = _json_bytes(evidence_payload)
             source_rows.append(
@@ -812,6 +830,36 @@ class LivePipelineTest(unittest.TestCase):
         self.assertEqual(second["shadow"], first["shadow"])
         ledger = fixture.shadow_start_path.parent / "enrollment.jsonl"
         self.assertEqual(len(ledger.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_synthetic_prospective_compares_v1_without_shadow_writes(self):
+        fixture = _SlateFixture(
+            with_shadow_start=True,
+            synthetic_evidence=True,
+        )
+        self.addCleanup(fixture.cleanup)
+        fixture.write_v1_input()
+
+        result = project_live_slate(**fixture.arguments())
+
+        game_result = result["games"]["20260721-AWAY-HOME-01"]
+        artifact = json.loads(
+            Path(game_result["artifact_path"]).read_text(encoding="utf-8")
+        )
+        expected_status = {
+            "eligible": False,
+            "enrolled": False,
+            "reason": "input_not_prospective_eligible",
+        }
+        self.assertFalse(game_result["prospective_eligible"])
+        self.assertEqual(game_result["shadow"], expected_status)
+        self.assertEqual(result["shadow"], expected_status)
+        self.assertEqual(
+            artifact["comparison"]["authority"]["production"], "V1"
+        )
+        self.assertFalse(tuple(fixture.output_root.rglob("*.shadow.json")))
+        self.assertFalse(
+            (fixture.shadow_start_path.parent / "enrollment.jsonl").exists()
+        )
 
     def test_shadow_artifact_hash_is_reproducible_across_output_roots(self):
         fixture = _SlateFixture(with_shadow_start=True)
