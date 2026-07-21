@@ -159,6 +159,51 @@ class StarterProjectionTest(unittest.TestCase):
                         {"traffic_rate": 0.34, "damage_rate": 0.39},
                     )
 
+    def test_live_starter_rejects_runs_above_observed_batters_faced(self):
+        profile = starter_profile()
+        profile["runs"] = 275
+
+        with self.assertRaisesRegex(StarterProjectionError, "profile.runs"):
+            project_live_starter(
+                profile,
+                starter_prior_means(),
+                40.0,
+                {"traffic_rate": 0.34, "damage_rate": 0.39},
+            )
+
+    def test_live_starter_rejects_incoherent_prior_run_ledger(self):
+        contradictions = (
+            {"home_runs": 2.0, "runs": 1.0},
+            {"runs": 23.0},
+        )
+
+        for values in contradictions:
+            with self.subTest(values=values):
+                priors = starter_prior_means()
+                priors.update(values)
+                with self.assertRaisesRegex(
+                    StarterProjectionError, "prior_means"
+                ):
+                    project_live_starter(
+                        starter_profile(),
+                        priors,
+                        40.0,
+                        {"traffic_rate": 0.34, "damage_rate": 0.39},
+                    )
+
+    def test_live_starter_accepts_run_ledger_equal_boundaries(self):
+        for runs in (7, 274):
+            with self.subTest(runs=runs):
+                profile = starter_profile()
+                profile.update({"home_runs": 7, "runs": runs})
+                projection = project_live_starter(
+                    profile,
+                    starter_prior_means(),
+                    40.0,
+                    {"traffic_rate": 0.34, "damage_rate": 0.39},
+                )
+                self.assertTrue(math.isfinite(projection.expected_runs))
+
     def test_live_starter_accepts_coherent_equal_boundaries(self):
         profile = starter_profile()
         profile.update(
@@ -169,6 +214,7 @@ class StarterProjectionTest(unittest.TestCase):
                 "walks_hbp": 21,
                 "home_runs": 61,
                 "strikeouts": 82,
+                "runs": 61,
                 "exit_before_4": 0,
                 "exit_before_5": 6,
                 "exit_before_6": 12,

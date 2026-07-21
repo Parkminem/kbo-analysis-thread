@@ -589,18 +589,20 @@ def _metric_recency(
     if not isinstance(raw_windows, Mapping):
         raise LiveInputError("batting_cycle windows must be a mapping")
     windows = {}
+    seen_labels = set()
     for label, value in raw_windows.items():
         if not isinstance(label, str) or not isinstance(value, Mapping):
             raise LiveInputError("batting_cycle window entries must be named mappings")
+        canonical_label = _canonical_window_label(label)
+        if canonical_label in seen_labels:
+            raise LiveInputError("batting_cycle window labels must be unique")
+        seen_labels.add(canonical_label)
         if not _has_cycle_metric(value, metric):
             continue
-        canonical_label = _canonical_window_label(label)
-        if canonical_label in windows:
-            raise LiveInputError("batting_cycle window labels must be unique")
         windows[canonical_label] = _cycle_rate_input(value, metric, label)
     windows = _disjoint_cycle_windows(
         windows,
-        season_opportunities=season_input["opportunities"],
+        season=season_input,
         minimum_opportunities=minimum_pa,
     )
     return build_recency_features(
@@ -614,7 +616,7 @@ def _metric_recency(
 def _disjoint_cycle_windows(
     windows: Mapping[str, Mapping[str, Any]],
     *,
-    season_opportunities: int,
+    season: Mapping[str, Any],
     minimum_opportunities: int,
 ) -> dict[str, dict[str, Any]]:
     cumulative = sorted(
@@ -627,10 +629,7 @@ def _disjoint_cycle_windows(
     )
     if not cumulative:
         return {label: dict(row) for label, row in windows.items()}
-    if cumulative[0][2]["opportunities"] > season_opportunities:
-        raise LiveInputError(
-            "cumulative cycle opportunities cannot exceed season opportunities"
-        )
+    _cumulative_cycle_difference(season, cumulative[0][2])
     for wider, narrower in zip(cumulative, cumulative[1:]):
         _cumulative_cycle_difference(wider[2], narrower[2])
 
@@ -694,12 +693,21 @@ def _cumulative_cycle_difference(
 
 def _cycle_window_days(label: str) -> int | None:
     normalized = label.lower().replace("-", "").replace("_", "").replace(" ", "")
-    if normalized.endswith("days"):
-        normalized = normalized[:-1]
-    if not normalized.endswith("day"):
-        return None
-    digits = normalized[:-3]
-    return int(digits) if digits.isdigit() else None
+    aliases = {
+        "threeday": 3,
+        "threedays": 3,
+        "week": 7,
+        "weekly": 7,
+        "month": 30,
+        "monthly": 30,
+    }
+    if normalized in aliases:
+        return aliases[normalized]
+    for suffix in ("days", "day", "d"):
+        if normalized.endswith(suffix):
+            digits = normalized[: -len(suffix)]
+            return int(digits) if digits.isdigit() else None
+    return None
 
 
 def _cycle_rate_input(
@@ -729,14 +737,8 @@ def _has_cycle_metric(row: Mapping[str, Any], metric: str) -> bool:
 
 
 def _canonical_window_label(value: str) -> str:
-    normalized = value.lower().replace("-", "").replace("_", "").replace(" ", "")
-    if normalized in {"3d", "3day", "3days", "threeday", "threedays"}:
-        return "3day"
-    if normalized in {"7d", "7day", "7days", "week", "weekly"}:
-        return "7day"
-    if normalized in {"30d", "30day", "30days", "month", "monthly"}:
-        return "30day"
-    return value
+    days = _cycle_window_days(value)
+    return f"{days}day" if days is not None else value
 
 
 def _season_opportunities(scope: Mapping[str, Any]) -> int:

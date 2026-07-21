@@ -290,6 +290,90 @@ class LiveOffenseInputTest(unittest.TestCase):
         )
         self.assertFalse(traffic["three_day_model_eligible"])
 
+    def test_compact_cycle_aliases_are_deoverlapped_once(self):
+        cycle = {
+            "overall": {
+                "season": {
+                    "plate_appearances": 400,
+                    "traffic_rate": 0.300,
+                    "damage_rate": 0.400,
+                },
+                "30d": {
+                    "plate_appearances": 120,
+                    "traffic_rate": 0.360,
+                    "damage_rate": 0.460,
+                },
+                "14d": {
+                    "plate_appearances": 60,
+                    "traffic_rate": 0.400,
+                    "damage_rate": 0.500,
+                },
+                "7d": {
+                    "plate_appearances": 30,
+                    "traffic_rate": 0.440,
+                    "damage_rate": 0.540,
+                },
+            }
+        }
+
+        result = compile_offense(
+            final_lineup(),
+            hitter_profiles(),
+            {},
+            cycle,
+            fitted_priors(),
+            live_config(),
+        )
+
+        overall = result.detail["cycle"]["overall"]
+        self.assertEqual(overall["traffic"]["opportunities"], 120)
+        self.assertEqual(overall["damage"]["opportunities"], 120)
+
+    def test_duplicate_cycle_aliases_are_rejected(self):
+        duplicate_rows = (
+            (
+                {
+                    "plate_appearances": 60,
+                    "traffic_rate": 0.400,
+                    "damage_rate": 0.500,
+                },
+                {
+                    "plate_appearances": 60,
+                    "traffic_rate": 0.400,
+                    "damage_rate": 0.500,
+                },
+            ),
+            (
+                {"plate_appearances": 60, "traffic_rate": 0.400},
+                {"plate_appearances": 60, "damage_rate": 0.500},
+            ),
+        )
+        for first, second in duplicate_rows:
+            with self.subTest(first=first, second=second):
+                cycle = {
+                    "overall": {
+                        "season": {
+                            "plate_appearances": 400,
+                            "traffic_rate": 0.300,
+                            "damage_rate": 0.400,
+                        },
+                        "14d": first,
+                        "14_day": second,
+                    }
+                }
+
+                with self.assertRaisesRegex(
+                    LiveInputError, "window labels must be unique"
+                ):
+                    compile_offense(
+                        final_lineup(),
+                        hitter_profiles(),
+                        {},
+                        cycle,
+                        fitted_priors(),
+                        live_config(),
+                    )
+
     def test_identical_cumulative_windows_do_not_create_zero_division(self):
         cycle = {
             "overall": {
@@ -364,6 +448,88 @@ class LiveOffenseInputTest(unittest.TestCase):
                         fitted_priors(),
                         live_config(),
                     )
+
+    def test_cycle_window_weighted_numerator_cannot_exceed_season(self):
+        cycle = {
+            "overall": {
+                "season": {
+                    "plate_appearances": 400,
+                    "traffic_rate": 0.100,
+                    "damage_rate": 0.400,
+                },
+                "30_day": {
+                    "plate_appearances": 120,
+                    "traffic_rate": 0.900,
+                    "damage_rate": 0.500,
+                },
+            }
+        }
+
+        with self.assertRaisesRegex(LiveInputError, "weighted numerators"):
+            compile_offense(
+                final_lineup(),
+                hitter_profiles(),
+                {},
+                cycle,
+                fitted_priors(),
+                live_config(),
+            )
+
+    def test_split_cycle_weighted_numerator_cannot_exceed_season(self):
+        valid_scope = {
+            "season": {
+                "plate_appearances": 400,
+                "traffic_rate": 0.300,
+                "damage_rate": 0.400,
+            },
+            "30_day": {
+                "plate_appearances": 120,
+                "traffic_rate": 0.400,
+                "damage_rate": 0.500,
+            },
+        }
+        split_scope = copy.deepcopy(valid_scope)
+        split_scope["season"]["damage_rate"] = 0.100
+        split_scope["30_day"]["damage_rate"] = 0.900
+
+        with self.assertRaisesRegex(LiveInputError, "weighted numerators"):
+            compile_offense(
+                final_lineup(),
+                hitter_profiles(),
+                {},
+                {"overall": valid_scope, "opposing_hand": split_scope},
+                fitted_priors(),
+                live_config(),
+            )
+
+    def test_high_recent_cycle_rates_pass_within_season_numerators(self):
+        scope = {
+            "season": {
+                "plate_appearances": 400,
+                "traffic_rate": 0.300,
+                "damage_rate": 0.300,
+            },
+            "30_day": {
+                "plate_appearances": 120,
+                "traffic_rate": 0.900,
+                "damage_rate": 0.900,
+            },
+        }
+
+        result = compile_offense(
+            final_lineup(),
+            hitter_profiles(),
+            {},
+            {"overall": scope, "opposing_hand": copy.deepcopy(scope)},
+            fitted_priors(),
+            live_config(),
+        )
+
+        cycle = result.detail["cycle"]
+        for scope_name in ("overall", "opposing_hand"):
+            for metric in ("traffic", "damage"):
+                self.assertEqual(cycle[scope_name][metric]["opportunities"], 120)
+                self.assertGreater(cycle[scope_name][metric]["ewma_residual"], 0)
 
     def test_response_summary_reports_weighted_views_and_actual_good_hitters(self):
         visual = visual_players(high_response=True)

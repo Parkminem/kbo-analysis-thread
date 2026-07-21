@@ -617,6 +617,12 @@ def _validate_live_count_ledger(
         )
     if counts["home_runs"] > counts["hits"]:
         raise StarterProjectionError(f"{name}.home_runs cannot exceed {name}.hits")
+    if counts["home_runs"] > counts["runs"]:
+        raise StarterProjectionError(f"{name}.home_runs cannot exceed {name}.runs")
+    if counts["runs"] > batters_faced:
+        raise StarterProjectionError(
+            f"{name}.runs cannot exceed {name}.batters_faced"
+        )
     if counts["strikeouts"] > batters_faced:
         raise StarterProjectionError(
             f"{name}.strikeouts cannot exceed {name}.batters_faced"
