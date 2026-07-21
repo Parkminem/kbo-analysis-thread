@@ -1,0 +1,751 @@
+"""V1 production picks beside V2 diagnostic displayed selections."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+import math
+from typing import Any
+
+
+class ComparisonError(ValueError):
+    """A comparison input cannot be translated without changing its meaning."""
+
+
+_PRODUCT_ORDER = (
+    "full_game_side",
+    "full_game_total",
+    "full_game_handicap",
+    "first_five_side",
+    "first_five_total",
+)
+_PRODUCT_KIND = {
+    "full_game_side": "side",
+    "full_game_total": "total",
+    "full_game_handicap": "handicap",
+    "first_five_side": "side",
+    "first_five_total": "total",
+}
+# Three independently rounded six-decimal outcomes can accumulate 1.5e-6 error.
+_PROBABILITY_TOLERANCE = 2e-6
+
+
+def compare_v1_v2(v1: Mapping | None, v2: Mapping) -> dict:
+    """Compare immutable V1 categories with V2 diagnostic product selections."""
+
+    if v1 is not None and not isinstance(v1, Mapping):
+        raise ComparisonError("v1 must be an object or null")
+    if not isinstance(v2, Mapping):
+        raise ComparisonError("v2 must be an object")
+    if v1 is not None:
+        v1 = _mapping(v1, "v1")
+    v2 = _mapping(v2, "v2")
+
+    baseball, market = _v2_sections(v2)
+    home_team, away_team = _teams(baseball, market)
+    products, v2_directions = _v2_products(
+        v2, baseball, market, home_team, away_team
+    )
+    _apply_market_limitations(products, market)
+    v1_priorities, v1_directions = _v1_priorities(v1, home_team, away_team)
+    agreements = {
+        name: _agreement(v1_directions.get(name), v2_directions.get(name))
+        for name in _PRODUCT_ORDER
+    }
+    diagnostic = _diagnostic_priority(products)
+    for product in products.values():
+        product.pop("_diagnostic_blocked", None)
+
+    return {
+        "authority": {
+            "production": "V1" if v1 is not None else "unavailable",
+            "production_available": v1 is not None,
+            "diagnostic": "V2",
+            "v2_role": "diagnostic/shadow",
+            "v2_replaces_v1": False,
+        },
+        "expected_scores": _expected_scores(baseball),
+        "products": products,
+        "agreements": agreements,
+        "v1_final_priority": v1_priorities,
+        "v2_diagnostic_priority": diagnostic,
+    }
+
+
+def _v2_sections(v2: Mapping) -> tuple[Mapping, Mapping]:
+    if "baseball_projection" in v2:
+        baseball = _mapping(v2["baseball_projection"], "v2.baseball_projection")
+    else:
+        baseball = v2
+    market_value = v2.get("market_evaluation", {})
+    if market_value is None:
+        market_value = {}
+    market = _mapping(market_value, "v2.market_evaluation")
+    return baseball, market
+
+
+def _teams(baseball: Mapping, market: Mapping) -> tuple[str, str]:
+    winner = _optional_mapping(baseball.get("winner_summary"), "winner_summary")
+    full_game = _optional_mapping(baseball.get("full_game"), "full_game")
+    side = _find_product({}, market, "full_game_side", "side")
+    home = _first_text(
+        side.get("home_team") if side else None,
+        winner.get("home_team"),
+        full_game.get("home_team"),
+        baseball.get("home_team"),
+        default="HOME",
+    )
+    away = _first_text(
+        side.get("away_team") if side else None,
+        winner.get("away_team"),
+        full_game.get("away_team"),
+        baseball.get("away_team"),
+        default="AWAY",
+    )
+    if home.casefold() == away.casefold():
+        raise ComparisonError("home and away teams must differ")
+    return home, away
+
+
+def _v2_products(v2, baseball, market, home_team, away_team):
+    direct_products = v2.get("products", {})
+    if direct_products is None:
+        direct_products = {}
+    direct_products = _mapping(direct_products, "v2.products")
+
+    products: dict[str, dict[str, Any]] = {}
+    directions: dict[str, tuple[Any, ...]] = {}
+
+    side_source = _find_product(direct_products, market, "full_game_side", "side")
+    side = _side_product(
+        "full_game_side",
+        side_source,
+        _full_game_probabilities(baseball),
+        home_team,
+        away_team,
+        "승",
+    )
+    products["full_game_side"] = side[0]
+    if side[1] is not None:
+        directions["full_game_side"] = side[1]
+
+    total_source = _find_product(direct_products, market, "full_game_total", "total")
+    total = _total_product("full_game_total", total_source)
+    products["full_game_total"] = total[0]
+    if total[1] is not None:
+        directions["full_game_total"] = total[1]
+
+    handicap_source = _find_product(
+        direct_products, market, "full_game_handicap", "handicap"
+    )
+    handicap = _handicap_product(handicap_source, home_team, away_team)
+    products["full_game_handicap"] = handicap[0]
+    if handicap[1] is not None:
+        directions["full_game_handicap"] = handicap[1]
+
+    first = _optional_mapping(baseball.get("first_five"), "first_five")
+    first_home = _first_text(first.get("home_team"), default=home_team)
+    first_away = _first_text(first.get("away_team"), default=away_team)
+    first_source = _find_product(
+        direct_products, market, "first_five_side", "first5_side"
+    )
+    first_side = _side_product(
+        "first_five_side",
+        first_source,
+        _segment_probabilities(first, "first_five"),
+        first_home,
+        first_away,
+        "5이닝 승",
+    )
+    products["first_five_side"] = first_side[0]
+    if first_side[1] is not None:
+        directions["first_five_side"] = first_side[1]
+
+    first_total_source = _find_product(
+        direct_products, market, "first_five_total", "first5_total"
+    )
+    first_total = _total_product("first_five_total", first_total_source)
+    products["first_five_total"] = first_total[0]
+    if first_total[1] is not None:
+        directions["first_five_total"] = first_total[1]
+    return products, directions
+
+
+def _full_game_probabilities(baseball: Mapping) -> dict[str, float] | None:
+    winner = _optional_mapping(baseball.get("winner_summary"), "winner_summary")
+    full_game = _optional_mapping(baseball.get("full_game"), "full_game")
+    for source, label in (
+        (winner, "winner_summary"),
+        (full_game, "full_game"),
+        (baseball, "v2"),
+    ):
+        probabilities = _probability_fields(source, label)
+        if probabilities is not None:
+            return probabilities
+    return None
+
+
+def _segment_probabilities(segment: Mapping, label: str):
+    if not segment:
+        return None
+    return _probability_fields(segment, label)
+
+
+def _probability_fields(source: Mapping, label: str):
+    names = (
+        "home_win_probability",
+        "away_win_probability",
+        "tie_probability",
+    )
+    present = [name in source for name in names]
+    if not any(present):
+        return None
+    if not all(present):
+        raise ComparisonError(f"{label} must provide home, away, and tie probabilities")
+    values = {
+        "home": _probability(source[names[0]], f"{label}.{names[0]}"),
+        "away": _probability(source[names[1]], f"{label}.{names[1]}"),
+        "tie": _probability(source[names[2]], f"{label}.{names[2]}"),
+    }
+    _coherent_probability_total(values, label)
+    return values
+
+
+def _side_product(name, source, fallback_probabilities, home_team, away_team, suffix):
+    if source is not None and source.get("available") is False:
+        return _unavailable("product_marked_unavailable"), None
+    probabilities = None
+    if source is not None:
+        raw = source.get("probabilities")
+        if raw is not None:
+            raw = _mapping(raw, f"{name}.probabilities")
+            names = ("home", "away", "tie")
+            if not all(key in raw for key in names):
+                raise ComparisonError(f"{name}.probabilities must include home, away, and tie")
+            probabilities = {
+                key: _probability(raw[key], f"{name}.probabilities.{key}")
+                for key in names
+            }
+            _coherent_probability_total(probabilities, name)
+            home_team = _first_text(source.get("home_team"), default=home_team)
+            away_team = _first_text(source.get("away_team"), default=away_team)
+    probabilities = probabilities or fallback_probabilities
+    if probabilities is None:
+        return _unavailable("probabilities_unavailable"), None
+    decisive = probabilities["home"] + probabilities["away"]
+    if decisive <= 0.0:
+        raise ComparisonError(f"{name} decisive probability must be positive")
+    conditional = {
+        "home": probabilities["home"] / decisive,
+        "away": probabilities["away"] / decisive,
+    }
+    direction = "home" if conditional["home"] >= conditional["away"] else "away"
+    team = home_team if direction == "home" else away_team
+    product = {
+        "available": True,
+        "selection": f"{team} {suffix}",
+        "selection_probability": conditional[direction],
+        "probability_basis": "무승부 제외 표시 선택지 적중확률",
+        "raw_probabilities": dict(probabilities),
+        "conditional_probabilities": conditional,
+        "team_id": team,
+        "limitations": [],
+    }
+    return product, ("team", _team_key(team, home_team, away_team))
+
+
+def _total_product(name: str, source: Mapping | None):
+    if source is None:
+        return _unavailable("threshold_product_unavailable"), None
+    if source.get("available") is False:
+        return _unavailable("product_marked_unavailable"), None
+    line = _nonnegative_number(source.get("line"), f"{name}.line")
+    raw = source.get("probabilities")
+    limitations: list[str] = []
+    if raw is not None:
+        raw = _mapping(raw, f"{name}.probabilities")
+        if "under" not in raw or "over" not in raw:
+            raise ComparisonError(f"{name}.probabilities must include under and over")
+        probabilities = {
+            "under": _probability(raw["under"], f"{name}.probabilities.under"),
+            "over": _probability(raw["over"], f"{name}.probabilities.over"),
+            "push": _probability(raw.get("push", 0.0), f"{name}.probabilities.push"),
+        }
+        _coherent_probability_total(probabilities, name)
+        if probabilities["under"] == probabilities["over"]:
+            direction = "under"
+            limitations.append("equal_under_over_probability")
+        else:
+            direction = (
+                "under"
+                if probabilities["under"] > probabilities["over"]
+                else "over"
+            )
+        selection_probability = probabilities[direction]
+    else:
+        direction = _total_direction(source.get("selection"), f"{name}.selection")
+        selection_probability = _probability(
+            source.get("probability"), f"{name}.probability"
+        )
+        probabilities = {
+            "under": selection_probability if direction == "under" else None,
+            "over": selection_probability if direction == "over" else None,
+            "push": None,
+        }
+    korean = "언더" if direction == "under" else "오버"
+    return {
+        "available": True,
+        "selection": f"{_format_number(line)} {korean}",
+        "selection_probability": selection_probability,
+        "probability_basis": "표시 선택지 적중확률",
+        "line": line,
+        "raw_probabilities": probabilities,
+        "push_probability": probabilities["push"],
+        "limitations": limitations,
+    }, ("total", direction)
+
+
+def _handicap_product(source: Mapping | None, home_team: str, away_team: str):
+    if source is None:
+        return _unavailable("threshold_product_unavailable"), None
+    if source.get("available") is False:
+        return _unavailable("product_marked_unavailable"), None
+    stated_team = _first_text(source.get("team_id"), source.get("selection"))
+    if stated_team is None:
+        raise ComparisonError("full_game_handicap requires a stated team")
+    stated_team = _canonical_team(stated_team, home_team, away_team)
+    line = _number(source.get("line"), "full_game_handicap.line")
+    if line not in {-1.5, 1.5}:
+        raise ComparisonError("full_game_handicap supports only exact +/-1.5 lines")
+    raw = source.get("probabilities")
+    if raw is not None:
+        raw = _mapping(raw, "full_game_handicap.probabilities")
+        cover = _probability(raw.get("cover"), "full_game_handicap.probabilities.cover")
+        if "no_cover" in raw:
+            no_cover = _probability(
+                raw["no_cover"], "full_game_handicap.probabilities.no_cover"
+            )
+            _coherent_probability_total(
+                {"cover": cover, "no_cover": no_cover}, "full_game_handicap"
+            )
+    else:
+        cover = _probability(
+            source.get("probability"), "full_game_handicap.probability"
+        )
+    if cover >= 0.5:
+        selected_team = stated_team
+        selected_line = line
+        selection_probability = cover
+    else:
+        selected_team = _opponent(stated_team, home_team, away_team)
+        selected_line = -line
+        selection_probability = 1.0 - cover
+    return {
+        "available": True,
+        "selection": f"{selected_team} {_format_signed_line(selected_line)}",
+        "selection_probability": selection_probability,
+        "probability_basis": "표시 핸디캡 적중확률",
+        "team_id": selected_team,
+        "line": selected_line,
+        "raw_team_id": stated_team,
+        "raw_line": line,
+        "raw_cover_probability": cover,
+        "limitations": [],
+    }, ("handicap", _team_key(selected_team, home_team, away_team), selected_line)
+
+
+def _find_product(direct: Mapping, market: Mapping, *names: str):
+    market_products = market.get("products", {})
+    if market_products is None:
+        market_products = {}
+    market_products = _mapping(market_products, "market_evaluation.products")
+    sources = (
+        (market_products, "market_evaluation.products"),
+        (direct, "v2.products"),
+    )
+    for container, label in sources:
+        for name in names:
+            if name in container:
+                return _mapping(container[name], f"{label}.{name}")
+    return None
+
+
+def _apply_market_limitations(products: dict[str, dict[str, Any]], market: Mapping):
+    blocks = market.get("priority_blocks", [])
+    if blocks is None:
+        blocks = []
+    if not isinstance(blocks, list):
+        raise ComparisonError("market_evaluation.priority_blocks must be a list")
+    for index, block_value in enumerate(blocks):
+        block = _mapping(block_value, f"priority_blocks[{index}]")
+        reason = block.get("reason")
+        if type(reason) is not str or not reason:
+            raise ComparisonError(f"priority_blocks[{index}].reason must be text")
+        blocked_products = _block_products(block)
+        if not blocked_products:
+            raise ComparisonError(
+                f"priority_blocks[{index}] does not identify a supported product"
+            )
+        for product_name in blocked_products:
+            products[product_name]["limitations"].append(reason)
+            products[product_name]["_diagnostic_blocked"] = True
+
+    unavailable = market.get("unavailable_products", {})
+    if unavailable is None:
+        unavailable = {}
+    unavailable = _mapping(unavailable, "market_evaluation.unavailable_products")
+    for name, reason in unavailable.items():
+        if name in products and not products[name]["available"] and type(reason) is str:
+            products[name]["limitations"].append(reason)
+
+
+def _block_products(block: Mapping) -> list[str]:
+    product = block.get("product")
+    if type(product) is str and product in _PRODUCT_ORDER:
+        return [product]
+    kind = block.get("kind")
+    if kind in _PRODUCT_ORDER:
+        return [kind]
+    segment = block.get("segment")
+    if kind == "side":
+        return ["first_five_side" if segment == "first_five" else "full_game_side"]
+    if kind == "handicap":
+        return ["full_game_handicap"]
+    if kind == "total":
+        return ["first_five_total" if segment == "first_five" else "full_game_total"]
+    return []
+
+
+def _diagnostic_priority(products: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    candidates = []
+    for order, name in enumerate(_PRODUCT_ORDER):
+        product = products[name]
+        if not product["available"] or product.get("_diagnostic_blocked", False):
+            continue
+        candidates.append(
+            {
+                "product": name,
+                "kind": _PRODUCT_KIND[name],
+                "selection": product["selection"],
+                "selection_probability": product["selection_probability"],
+                "team_id": product.get("team_id"),
+                "_order": order,
+            }
+        )
+    _remove_opposite_exposures(candidates, products)
+    candidates.sort(key=lambda row: (-row["selection_probability"], row["_order"]))
+    for row in candidates:
+        row.pop("_order")
+        if row["team_id"] is None:
+            row.pop("team_id")
+    return candidates
+
+
+def _remove_opposite_exposures(candidates, products):
+    handicaps = [row for row in candidates if row["kind"] == "handicap"]
+    sides = [row for row in candidates if row["kind"] == "side"]
+    excluded: set[str] = set()
+    for handicap in handicaps:
+        for side in sides:
+            if side["team_id"].casefold() == handicap["team_id"].casefold():
+                continue
+            higher = min(
+                (side, handicap),
+                key=lambda row: (-row["selection_probability"], row["_order"]),
+            )
+            lower = handicap if higher is side else side
+            excluded.add(lower["product"])
+            limitations = products[lower["product"]]["limitations"]
+            if "opposite_side_conflict" not in limitations:
+                limitations.append("opposite_side_conflict")
+    candidates[:] = [row for row in candidates if row["product"] not in excluded]
+
+
+def _v1_priorities(v1, home_team, away_team):
+    if v1 is None:
+        return [], {}
+    source = v1.get("categorical", v1)
+    source = _mapping(source, "v1.categorical")
+    priorities = []
+    directions = {}
+    for key, value in source.items():
+        normalized_key = str(key).casefold()
+        if normalized_key == "side":
+            team = _v1_team(value, home_team, away_team, "v1.side")
+            direction = ("team", _team_key(team, home_team, away_team))
+            _append_v1(
+                priorities, directions, "full_game_side", f"{team} 승", direction
+            )
+        elif normalized_key in {"run_line", "handicap"}:
+            is_split_handicap = (
+                normalized_key == "handicap"
+                and "handicap_side" in source
+                and not isinstance(value, Mapping)
+            )
+            if is_split_handicap:
+                team = _v1_team(
+                    source["handicap_side"],
+                    home_team,
+                    away_team,
+                    "v1.handicap_side",
+                )
+                line = _number(value, "v1.handicap")
+            else:
+                item = _mapping(value, f"v1.{key}")
+                team = _v1_team(
+                    item.get("team_id", item.get("selection")),
+                    home_team,
+                    away_team,
+                    f"v1.{key}.team_id",
+                )
+                line = _number(item.get("line"), f"v1.{key}.line")
+            if line not in {-1.5, 1.5}:
+                raise ComparisonError("V1 handicap supports only exact +/-1.5 lines")
+            direction = (
+                "handicap",
+                _team_key(team, home_team, away_team),
+                line,
+            )
+            _append_v1(
+                priorities,
+                directions,
+                "full_game_handicap",
+                f"{team} {_format_signed_line(line)}",
+                direction,
+            )
+        elif normalized_key == "first_five":
+            team = _v1_team(value, home_team, away_team, "v1.first_five")
+            direction = ("team", _team_key(team, home_team, away_team))
+            _append_v1(
+                priorities,
+                directions,
+                "first_five_side",
+                f"{team} 5이닝 승",
+                direction,
+            )
+        elif normalized_key == "totals":
+            totals = _mapping(value, "v1.totals")
+            for segment, direction_value in totals.items():
+                product = _v1_total_product(segment)
+                if product is None:
+                    continue
+                direction = _total_direction(direction_value, f"v1.totals.{segment}")
+                selection = "언더" if direction == "under" else "오버"
+                _append_v1(
+                    priorities,
+                    directions,
+                    product,
+                    selection,
+                    ("total", direction),
+                )
+        elif normalized_key in {"total", "full_game_total", "first_five_total"}:
+            product = (
+                "first_five_total"
+                if normalized_key == "first_five_total"
+                else "full_game_total"
+            )
+            direction = _total_direction(value, f"v1.{key}")
+            selection = "언더" if direction == "under" else "오버"
+            _append_v1(
+                priorities,
+                directions,
+                product,
+                selection,
+                ("total", direction),
+            )
+    return priorities, directions
+
+
+def _append_v1(priorities, directions, product, selection, direction):
+    if product in directions:
+        raise ComparisonError(f"V1 contains duplicate {product} selections")
+    directions[product] = direction
+    priorities.append({"product": product, "selection": selection})
+
+
+def _v1_total_product(value: Any):
+    key = str(value).casefold().replace("-", "_").replace(" ", "_")
+    if key in {"full_game", "full", "game"}:
+        return "full_game_total"
+    if key in {"first_five", "first5", "first_5", "f5"}:
+        return "first_five_total"
+    return None
+
+
+def _agreement(v1_direction, v2_direction):
+    if v1_direction is None or v2_direction is None:
+        return "unavailable"
+    return "agree" if v1_direction == v2_direction else "disagree"
+
+
+def _expected_scores(baseball: Mapping):
+    score = _optional_mapping(baseball.get("score_summary"), "score_summary")
+    full = _optional_mapping(baseball.get("full_game"), "full_game")
+    first = _optional_mapping(baseball.get("first_five"), "first_five")
+    return {
+        "full_game": {
+            "home": _optional_nonnegative_number(
+                _first_value(
+                    baseball.get("home_expected_runs"),
+                    _nested_value(score, "home", "mean"),
+                    _nested_value(full, "home", "mean"),
+                ),
+                "expected_scores.full_game.home",
+            ),
+            "away": _optional_nonnegative_number(
+                _first_value(
+                    baseball.get("away_expected_runs"),
+                    _nested_value(score, "away", "mean"),
+                    _nested_value(full, "away", "mean"),
+                ),
+                "expected_scores.full_game.away",
+            ),
+        },
+        "first_five": {
+            "home": _optional_nonnegative_number(
+                _nested_value(first, "home", "mean"),
+                "expected_scores.first_five.home",
+            ),
+            "away": _optional_nonnegative_number(
+                _nested_value(first, "away", "mean"),
+                "expected_scores.first_five.away",
+            ),
+        },
+    }
+
+
+def _unavailable(reason: str):
+    return {
+        "available": False,
+        "selection": None,
+        "selection_probability": None,
+        "limitations": [reason],
+    }
+
+
+def _mapping(value: Any, label: str) -> Mapping:
+    if not isinstance(value, Mapping):
+        raise ComparisonError(f"{label} must be an object")
+    try:
+        return dict(value)
+    except Exception as error:
+        raise ComparisonError(f"{label} cannot be materialized") from error
+
+
+def _optional_mapping(value: Any, label: str) -> Mapping:
+    if value is None:
+        return {}
+    return _mapping(value, label)
+
+
+def _number(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ComparisonError(f"{label} must be numeric")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ComparisonError(f"{label} must be finite")
+    return result
+
+
+def _nonnegative_number(value: Any, label: str):
+    result = _number(value, label)
+    if result < 0:
+        raise ComparisonError(f"{label} must be nonnegative")
+    return result
+
+
+def _optional_nonnegative_number(value: Any, label: str):
+    if value is None:
+        return None
+    return _nonnegative_number(value, label)
+
+
+def _probability(value: Any, label: str):
+    result = _number(value, label)
+    if not 0.0 <= result <= 1.0:
+        raise ComparisonError(f"{label} must be between 0 and 1")
+    return result
+
+
+def _coherent_probability_total(values: Mapping[str, float], label: str):
+    if abs(sum(values.values()) - 1.0) > _PROBABILITY_TOLERANCE:
+        raise ComparisonError(f"{label} probabilities must sum to 1")
+
+
+def _first_text(*values, default=None):
+    for value in values:
+        if value is None:
+            continue
+        if type(value) is not str or not value.strip():
+            raise ComparisonError("team IDs must be non-empty text")
+        return value.strip()
+    return default
+
+
+def _first_value(*values):
+    return next((value for value in values if value is not None), None)
+
+
+def _nested_value(source: Mapping, outer: str, inner: str):
+    value = source.get(outer)
+    if value is None:
+        return None
+    return _mapping(value, f"{outer}").get(inner)
+
+
+def _canonical_team(value: str, home_team: str, away_team: str):
+    key = _team_key(value, home_team, away_team)
+    if key == "home":
+        return home_team
+    if key == "away":
+        return away_team
+    raise ComparisonError(f"team {value!r} does not match the game")
+
+
+def _v1_team(value: Any, home_team: str, away_team: str, label: str):
+    if type(value) is not str or not value.strip():
+        raise ComparisonError(f"{label} must be a team selection")
+    cleaned = value.strip()
+    for suffix in ("5이닝 승", "승", " win"):
+        if cleaned.casefold().endswith(suffix.casefold()):
+            cleaned = cleaned[: -len(suffix)].strip()
+    return _canonical_team(cleaned, home_team, away_team)
+
+
+def _team_key(value: str, home_team: str, away_team: str):
+    cleaned = value.strip().casefold()
+    if cleaned in {"home", home_team.casefold()}:
+        return "home"
+    if cleaned in {"away", away_team.casefold()}:
+        return "away"
+    return cleaned
+
+
+def _opponent(team: str, home_team: str, away_team: str):
+    key = _team_key(team, home_team, away_team)
+    if key == "home":
+        return away_team
+    if key == "away":
+        return home_team
+    raise ComparisonError(f"team {team!r} does not match the game")
+
+
+def _total_direction(value: Any, label: str):
+    if type(value) is not str:
+        raise ComparisonError(f"{label} must be under or over")
+    cleaned = value.strip().casefold()
+    if cleaned in {"under", "u", "언더"}:
+        return "under"
+    if cleaned in {"over", "o", "오버"}:
+        return "over"
+    raise ComparisonError(f"{label} must be under or over")
+
+
+def _format_number(value: float):
+    return f"{value:g}"
+
+
+def _format_signed_line(value: float):
+    return f"{value:+.1f}"
+
+
+__all__ = ["ComparisonError", "compare_v1_v2"]

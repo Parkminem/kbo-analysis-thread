@@ -1,0 +1,360 @@
+import copy
+from collections.abc import Mapping
+import json
+import unittest
+
+from analysis_tools.model_v2.comparison import ComparisonError, compare_v1_v2
+from tests.model_v2.live_test_support import v1_pick, v2_projection
+
+
+class HostileMapping(Mapping):
+    def __getitem__(self, key):
+        raise RuntimeError("hostile mapping")
+
+    def __iter__(self):
+        return iter(("hostile",))
+
+    def __len__(self):
+        return 1
+
+
+def full_projection():
+    value = v2_projection(home=0.60, away=0.30, tie=0.10)
+    value.update(
+        {
+            "home_expected_runs": 4.6,
+            "away_expected_runs": 3.8,
+            "first_five": {
+                "home_team": "HOME",
+                "away_team": "AWAY",
+                "home_win_probability": 0.48,
+                "away_win_probability": 0.42,
+                "tie_probability": 0.10,
+                "home": {"mean": 2.6},
+                "away": {"mean": 2.1},
+            },
+            "products": {
+                "side": {"selection": "HOME", "probability": 0.60},
+                "total": {
+                    "selection": "UNDER",
+                    "line": 8.5,
+                    "probabilities": {"under": 0.57, "over": 0.39, "push": 0.04},
+                },
+                "handicap": {
+                    "selection": "HOME",
+                    "line": -1.5,
+                    "probability": 0.54,
+                },
+                "first_five_total": {
+                    "line": 4.5,
+                    "probabilities": {"under": 0.44, "over": 0.51, "push": 0.05},
+                },
+            },
+        }
+    )
+    return value
+
+
+class ComparisonTest(unittest.TestCase):
+    def test_side_probability_is_for_the_displayed_selection(self):
+        compared = compare_v1_v2(
+            None,
+            v2_projection(home=0.471, away=0.451, tie=0.078),
+        )
+
+        side = compared["products"]["full_game_side"]
+        self.assertEqual(side["selection"], "HOME 승")
+        self.assertAlmostEqual(
+            side["selection_probability"],
+            0.471 / (0.471 + 0.451),
+        )
+        self.assertEqual(
+            side["probability_basis"],
+            "무승부 제외 표시 선택지 적중확률",
+        )
+        self.assertEqual(
+            side["raw_probabilities"],
+            {"home": 0.471, "away": 0.451, "tie": 0.078},
+        )
+        self.assertEqual(compared["authority"]["production"], "unavailable")
+        self.assertEqual(compared["authority"]["diagnostic"], "V2")
+
+    def test_accepts_existing_six_decimal_probability_rounding(self):
+        compared = compare_v1_v2(
+            None,
+            v2_projection(home=0.333333, away=0.333333, tie=0.333333),
+        )
+
+        side = compared["products"]["full_game_side"]
+        self.assertEqual(
+            side["raw_probabilities"],
+            {"home": 0.333333, "away": 0.333333, "tie": 0.333333},
+        )
+        self.assertEqual(side["selection_probability"], 0.5)
+
+    def test_v1_keeps_final_priority_when_v2_disagrees(self):
+        compared = compare_v1_v2(
+            v1_pick(side="AWAY"),
+            v2_projection(home=0.60, away=0.30, tie=0.10),
+        )
+
+        self.assertEqual(compared["authority"]["production"], "V1")
+        self.assertEqual(
+            compared["v1_final_priority"][0]["selection"],
+            "AWAY 승",
+        )
+        self.assertEqual(compared["agreements"]["full_game_side"], "disagree")
+
+    def test_projects_full_products_and_first_five_contract(self):
+        compared = compare_v1_v2(None, full_projection())
+
+        self.assertEqual(
+            compared["products"]["full_game_total"]["selection"],
+            "8.5 언더",
+        )
+        self.assertEqual(
+            compared["products"]["full_game_total"]["push_probability"],
+            0.04,
+        )
+        self.assertEqual(
+            compared["products"]["full_game_handicap"]["selection"],
+            "HOME -1.5",
+        )
+        self.assertIn(
+            "5이닝",
+            compared["products"]["first_five_side"]["selection"],
+        )
+        self.assertEqual(
+            compared["products"]["first_five_total"]["selection"],
+            "4.5 오버",
+        )
+        self.assertEqual(
+            compared["expected_scores"],
+            {
+                "full_game": {"home": 4.6, "away": 3.8},
+                "first_five": {"home": 2.6, "away": 2.1},
+            },
+        )
+
+    def test_projection_result_shape_and_priority_blocks_are_visible(self):
+        projection = {
+            "baseball_projection": {
+                "full_game": {"home_team": "LG", "away_team": "DOO"},
+                "first_five": {
+                    "home_team": "LG",
+                    "away_team": "DOO",
+                    "home_win_probability": 0.55,
+                    "away_win_probability": 0.35,
+                    "tie_probability": 0.10,
+                    "home": {"mean": 2.5},
+                    "away": {"mean": 2.0},
+                },
+                "winner_summary": {
+                    "home_team": "LG",
+                    "away_team": "DOO",
+                    "home_win_probability": 0.58,
+                    "away_win_probability": 0.32,
+                    "tie_probability": 0.10,
+                },
+                "score_summary": {"home": {"mean": 4.4}, "away": {"mean": 3.7}},
+            },
+            "market_evaluation": {
+                "status": "available",
+                "products": {
+                    "full_game_side": {
+                        "available": True,
+                        "home_team": "LG",
+                        "away_team": "DOO",
+                        "probabilities": {"home": 0.58, "away": 0.32, "tie": 0.10},
+                    },
+                    "full_game_total": {
+                        "available": True,
+                        "line": 8.5,
+                        "probabilities": {"under": 0.52, "over": 0.48, "push": 0.0},
+                    },
+                },
+                "priority_blocks": [
+                    {"kind": "side", "team_id": "LG", "reason": "side_priority_calibration_pending"}
+                ],
+                "priorities": [],
+            },
+            "provenance": {"prices": {"LG": 1.40, "DOO": 3.20}},
+        }
+
+        compared = compare_v1_v2(None, projection)
+
+        side = compared["products"]["full_game_side"]
+        self.assertIn("side_priority_calibration_pending", side["limitations"])
+        diagnostic_products = [
+            row["product"] for row in compared["v2_diagnostic_priority"]
+        ]
+        self.assertNotIn("full_game_side", diagnostic_products)
+        self.assertIn("full_game_total", diagnostic_products)
+
+    def test_opposite_side_and_handicap_keep_only_higher_probability(self):
+        projection = full_projection()
+        projection["products"]["handicap"] = {
+            "selection": "AWAY",
+            "line": 1.5,
+            "probability": 0.54,
+        }
+
+        compared = compare_v1_v2(None, projection)
+
+        exposures = [
+            row
+            for row in compared["v2_diagnostic_priority"]
+            if row["kind"] in {"side", "handicap"}
+        ]
+        self.assertEqual([row["product"] for row in exposures], ["full_game_side"])
+        self.assertIn(
+            "opposite_side_conflict",
+            compared["products"]["full_game_handicap"]["limitations"],
+        )
+        self.assertIn(
+            "full_game_total",
+            [row["product"] for row in compared["v2_diagnostic_priority"]],
+        )
+
+    def test_same_team_side_and_handicap_can_both_remain(self):
+        compared = compare_v1_v2(None, full_projection())
+
+        exposures = [
+            row["product"]
+            for row in compared["v2_diagnostic_priority"]
+            if row["kind"] in {"side", "handicap"}
+        ]
+        self.assertIn("full_game_side", exposures)
+        self.assertIn("full_game_handicap", exposures)
+
+    def test_handicap_flips_team_and_line_when_cover_is_below_half(self):
+        projection = full_projection()
+        projection["products"]["handicap"] = {
+            "selection": "HOME",
+            "line": -1.5,
+            "probability": 0.43,
+        }
+
+        product = compare_v1_v2(None, projection)["products"]["full_game_handicap"]
+
+        self.assertEqual(product["selection"], "AWAY +1.5")
+        self.assertAlmostEqual(product["selection_probability"], 0.57)
+        self.assertEqual(product["raw_cover_probability"], 0.43)
+
+    def test_total_equality_is_deterministic_and_disclosed(self):
+        projection = full_projection()
+        projection["products"]["total"]["probabilities"] = {
+            "over": 0.48,
+            "push": 0.04,
+            "under": 0.48,
+        }
+
+        product = compare_v1_v2(None, projection)["products"]["full_game_total"]
+
+        self.assertEqual(product["selection"], "8.5 언더")
+        self.assertIn("equal_under_over_probability", product["limitations"])
+        self.assertIn(
+            "full_game_total",
+            [row["product"] for row in compare_v1_v2(None, projection)["v2_diagnostic_priority"]],
+        )
+
+    def test_v1_categorical_order_and_agreements_are_preserved(self):
+        v1 = {
+            "categorical": {
+                "first_five": "HOME",
+                "totals": {"first_five": "over", "full_game": "under"},
+                "side": "AWAY",
+                "run_line": {"team_id": "HOME", "line": -1.5},
+            }
+        }
+
+        compared = compare_v1_v2(v1, full_projection())
+
+        self.assertEqual(
+            [row["product"] for row in compared["v1_final_priority"]],
+            [
+                "first_five_side",
+                "first_five_total",
+                "full_game_total",
+                "full_game_side",
+                "full_game_handicap",
+            ],
+        )
+        self.assertEqual(compared["agreements"]["full_game_total"], "agree")
+        self.assertEqual(compared["agreements"]["full_game_side"], "disagree")
+
+    def test_missing_products_are_explicitly_unavailable(self):
+        compared = compare_v1_v2(None, v2_projection())
+
+        for name in (
+            "full_game_total",
+            "full_game_handicap",
+            "first_five_side",
+            "first_five_total",
+        ):
+            self.assertFalse(compared["products"][name]["available"])
+            self.assertEqual(compared["agreements"][name], "unavailable")
+
+    def test_rejects_malformed_probabilities_and_unsupported_handicap(self):
+        invalid_values = (float("nan"), float("inf"), -0.01, "0.6", True)
+        for value in invalid_values:
+            with self.subTest(value=value):
+                projection = v2_projection()
+                projection["home_win_probability"] = value
+                with self.assertRaises(ComparisonError):
+                    compare_v1_v2(None, projection)
+
+        incoherent = v2_projection(home=0.8, away=0.4, tie=0.1)
+        with self.assertRaises(ComparisonError):
+            compare_v1_v2(None, incoherent)
+
+        zero_decisive = v2_projection(home=0.0, away=0.0, tie=1.0)
+        with self.assertRaises(ComparisonError):
+            compare_v1_v2(None, zero_decisive)
+
+        bad_handicap = full_projection()
+        bad_handicap["products"]["handicap"]["line"] = -2.5
+        with self.assertRaises(ComparisonError):
+            compare_v1_v2(None, bad_handicap)
+
+        with self.assertRaises(ComparisonError):
+            compare_v1_v2([], v2_projection())
+        with self.assertRaises(ComparisonError):
+            compare_v1_v2(None, [])
+        with self.assertRaises(ComparisonError):
+            compare_v1_v2(None, HostileMapping())
+
+        unknown_block = v2_projection()
+        unknown_block["market_evaluation"] = {
+            "priority_blocks": [{"kind": "mystery", "reason": "must_not_be_hidden"}]
+        }
+        with self.assertRaises(ComparisonError):
+            compare_v1_v2(None, unknown_block)
+
+    def test_inputs_cannot_mutate_output_and_output_is_json_serializable(self):
+        v1 = v1_pick()
+        v2 = full_projection()
+        compared = compare_v1_v2(v1, v2)
+
+        v1["side"] = "CHANGED"
+        v2["products"]["total"]["line"] = 99.5
+
+        self.assertEqual(compared["v1_final_priority"][0]["selection"], "HOME 승")
+        self.assertEqual(compared["products"]["full_game_total"]["line"], 8.5)
+        json.dumps(compared, ensure_ascii=False, allow_nan=False)
+
+    def test_prices_do_not_change_probabilities_or_ranking(self):
+        baseline = full_projection()
+        priced = copy.deepcopy(baseline)
+        priced["odds"] = {"home": 9.99, "away": 1.01}
+        priced["market_evaluation"] = {"prices": {"under": 4.5, "over": 1.1}}
+
+        first = compare_v1_v2(None, baseline)
+        second = compare_v1_v2(None, priced)
+
+        self.assertEqual(first["products"], second["products"])
+        self.assertEqual(first["v2_diagnostic_priority"], second["v2_diagnostic_priority"])
+
+
+if __name__ == "__main__":
+    unittest.main()
