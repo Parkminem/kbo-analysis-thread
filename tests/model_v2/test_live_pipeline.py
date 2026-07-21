@@ -227,6 +227,23 @@ class _SlateFixture:
     def write_manifest(self):
         self.manifest_path.write_bytes(_json_bytes(self.manifest))
 
+    def replace_final_game_ids(self, game_ids):
+        final_path = self.repository_root / "sources" / "final.json"
+        payload = json.loads(final_path.read_text(encoding="utf-8"))
+        template = payload["games"][0]
+        payload["games"] = []
+        for game_id in game_ids:
+            row = deepcopy(template)
+            row["game_id"] = game_id
+            payload["games"].append(row)
+        encoded = _json_bytes(payload)
+        final_path.write_bytes(encoded)
+        final_source = next(
+            row for row in self.manifest["sources"] if row["source_id"] == "final"
+        )
+        final_source["sha256"] = _sha256(encoded)
+        self.write_manifest()
+
     def arguments(self, **changes):
         values = {
             "manifest_path": self.manifest_path,
@@ -294,6 +311,46 @@ class _SlateFixture:
 
 
 class LivePipelineTest(unittest.TestCase):
+    def test_malformed_game_ids_use_unique_json_safe_ordinal_keys(self):
+        fixture = _SlateFixture()
+        self.addCleanup(fixture.cleanup)
+        raw_ids = ["BLOCKED-GAME-0002", [], {}, None, None, 7]
+        fixture.replace_final_game_ids(raw_ids)
+
+        first = project_live_slate(**fixture.arguments())
+        second = project_live_slate(**fixture.arguments())
+
+        expected_keys = [
+            "BLOCKED-GAME-0002",
+            "BLOCKED-GAME-0002-1",
+            "BLOCKED-GAME-0003",
+            "BLOCKED-GAME-0004",
+            "BLOCKED-GAME-0005",
+            "BLOCKED-GAME-0006",
+        ]
+        self.assertEqual(list(first["games"]), expected_keys)
+        self.assertEqual(list(second["games"]), expected_keys)
+        self.assertTrue(all(type(key) is str for key in first["games"]))
+        self.assertEqual(first["games"], second["games"])
+        self.assertEqual(
+            [first["games"][key]["game_id"] for key in expected_keys],
+            raw_ids,
+        )
+        self.assertEqual(first["counts"]["blocked"], len(first["games"]))
+        self.assertEqual(first["blocked"], len(first["games"]))
+        self.assertEqual(
+            first["counts"],
+            {
+                "projected": 0,
+                "blocked": len(raw_ids),
+                "market_partial": 0,
+            },
+        )
+        self.assertEqual(
+            json.loads(json.dumps(first, allow_nan=False))["games"],
+            first["games"],
+        )
+
     def test_immutable_writer_handles_concurrent_identical_and_different_values(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()

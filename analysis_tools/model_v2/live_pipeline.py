@@ -241,13 +241,15 @@ def _project_pinned_slate(
         _verify_shadow_epoch(shadow_epoch, global_provenance)
 
     rows: dict[str, dict[str, Any]] = {}
+    result_keys = _result_game_keys(games)
     shadow_rows: list[dict[str, Any]] = []
     projected = 0
     blocked = 0
     market_partial = 0
     game_date = bundle.manifest.game_date.isoformat()
-    for game in games:
+    for game_ordinal, game in games:
         raw_game_id = game.get("game_id")
+        result_game_key = result_keys[game_ordinal]
         try:
             game_id = _game_id(raw_game_id)
             artifact_path = _artifact_path(output, game_date, f"{game_id}.json")
@@ -336,7 +338,7 @@ def _project_pinned_slate(
             projected += 1
             if market_status != "available":
                 market_partial += 1
-            rows[game_id] = {
+            rows[result_game_key] = {
                 "game_id": game_id,
                 "status": "projected",
                 "market_status": market_status,
@@ -384,7 +386,7 @@ def _project_pinned_slate(
                     blocked_artifact,
                 )
                 blocked_row["artifact_path"] = str(blocked_path)
-            rows[raw_game_id] = blocked_row
+            rows[result_game_key] = blocked_row
 
     return {
         "schema_version": "v2-live-slate.v1",
@@ -397,7 +399,7 @@ def _project_pinned_slate(
             "blocked": blocked,
             "market_partial": market_partial,
         },
-        "games": rows,
+        "games": {key: rows[key] for key in sorted(rows)},
         "shadow": _slate_shadow_status(mode, shadow_epoch, shadow_rows),
     }
 
@@ -430,7 +432,7 @@ def _verify_shadow_epoch(epoch, provenance) -> None:
         )
 
 
-def _discover_games(bundle) -> list[dict[str, Any]]:
+def _discover_games(bundle) -> list[tuple[int, dict[str, Any]]]:
     payload = bundle.payload(bundle.manifest.final_snapshot_source_id)
     raw_games = payload.get("games")
     if not isinstance(raw_games, Sequence) or isinstance(
@@ -439,7 +441,7 @@ def _discover_games(bundle) -> list[dict[str, Any]]:
         raise LiveSourceError("final snapshot games must be a sequence")
     games = []
     seen = set()
-    for raw in raw_games:
+    for ordinal, raw in enumerate(raw_games, 1):
         if not isinstance(raw, Mapping):
             raise LiveSourceError("final snapshot games must contain objects")
         game = _jsonable(raw)
@@ -448,8 +450,37 @@ def _discover_games(bundle) -> list[dict[str, Any]]:
             if game_id in seen:
                 raise LiveSourceError(f"duplicate final snapshot game_id: {game_id}")
             seen.add(game_id)
-        games.append(game)
-    return sorted(games, key=lambda item: _stable_sort_key(item.get("game_id")))
+        games.append((ordinal, game))
+    return sorted(
+        games,
+        key=lambda item: (_stable_sort_key(item[1].get("game_id")), item[0]),
+    )
+
+
+def _result_game_keys(
+    games: Sequence[tuple[int, Mapping[str, Any]]],
+) -> dict[int, str]:
+    occupied = {
+        game["game_id"]
+        for _ordinal, game in games
+        if type(game.get("game_id")) is str
+        and _GAME_ID.fullmatch(game["game_id"]) is not None
+    }
+    result = {}
+    for ordinal, game in sorted(games, key=lambda item: item[0]):
+        raw_game_id = game.get("game_id")
+        if type(raw_game_id) is str and _GAME_ID.fullmatch(raw_game_id):
+            result[ordinal] = raw_game_id
+            continue
+        base = f"BLOCKED-GAME-{ordinal:04d}"
+        candidate = base
+        collision = 1
+        while candidate in occupied:
+            candidate = f"{base}-{collision}"
+            collision += 1
+        occupied.add(candidate)
+        result[ordinal] = candidate
+    return result
 
 
 def _stable_sort_key(value: Any) -> tuple[str, str]:
