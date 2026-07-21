@@ -574,6 +574,7 @@ def _project_slate(args: argparse.Namespace) -> int:
     reports = write_live_reports(result, args.report_root)
     summary = {
         "schema_version": result["schema_version"],
+        "game_date": result["game_date"],
         "mode": result["mode"],
         "counts": result["counts"],
         "shadow": result["shadow"],

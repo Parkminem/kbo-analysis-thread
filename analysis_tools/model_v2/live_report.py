@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from datetime import date
 import json
 import math
 import os
@@ -10,6 +11,8 @@ from pathlib import Path
 import re
 import stat
 from typing import Any
+
+from .live_input import LiveInputError
 
 
 _PRODUCT_ORDER = (
@@ -85,14 +88,7 @@ def write_live_reports(slate_artifact, report_root) -> dict[str, Any]:
 
     slate = _mapping(slate_artifact, "slate artifact")
     games = _slate_game_items(slate)
-    dates = {
-        _text(game.get("game_date"), "")
-        for _key, game in games
-        if _text(game.get("game_date"), "")
-    }
-    if len(dates) > 1:
-        raise ValueError("live slate contains multiple game dates")
-    game_date = next(iter(dates), "undated")
+    game_date = _validated_slate_date(slate, games)
     _safe_component(game_date, "game date")
     root = Path(report_root)
     date_root = root / game_date
@@ -170,9 +166,10 @@ def _review_section(games):
     for game in games:
         game_id = _text(game.get("game_id"), "확인되지 않은 경기")
         if game.get("status") != "projected":
-            error = _optional_mapping(game.get("error"))
-            reason = _text(error.get("message"), "입력 검증 실패")
-            lines.append(f"- **{_inline(game_id)}**: 분석 차단 - {_inline(reason)}")
+            lines.append(
+                f"- **{_inline(game_id)}**: 분석 차단 - "
+                f"{_inline(_blocked_reason(game))}"
+            )
             continue
         projection = _optional_mapping(game.get("baseball_projection"))
         full = _optional_mapping(projection.get("full_game"))
@@ -195,16 +192,29 @@ def _comparison_section(games):
     lines = ["", "## V1·V2 비교", ""]
     if not games:
         return [*lines, "- 비교할 경기가 없습니다."]
-    lines.extend(("| 경기 | 운영 권한 | V2 역할 | 운영 대체 여부 |", "| --- | --- | --- | --- |"))
+    lines.extend(
+        (
+            "| 경기 | 상태 | 운영 권한 | V2 역할 | 운영 대체 여부 | 사유 |",
+            "| --- | --- | --- | --- | --- | --- |",
+        )
+    )
     for game in games:
+        game_id = _text(game.get("game_id"), "확인되지 않은 경기")
+        status = _text(game.get("status"), "unknown")
+        if status != "projected":
+            lines.append(
+                f"| {_cell(game_id)} | blocked | 분석 안 함 | 분석 안 함 | "
+                f"해당 없음 | {_cell(_blocked_reason(game))} |"
+            )
+            continue
         comparison = _optional_mapping(game.get("comparison"))
         authority = _optional_mapping(comparison.get("authority"))
         production = _text(authority.get("production"), "미확보")
         diagnostic = _text(authority.get("diagnostic"), "V2")
         replaces = "예" if authority.get("v2_replaces_v1") is True else "아니오"
         lines.append(
-            f"| {_cell(_text(game.get('game_id'), '확인되지 않은 경기'))} | "
-            f"{_cell(production)} | {_cell(diagnostic)} | {replaces} |"
+            f"| {_cell(game_id)} | projected | {_cell(production)} | "
+            f"{_cell(diagnostic)} | {replaces} | - |"
         )
     if any(
         _optional_mapping(_optional_mapping(game.get("comparison")).get("authority")).get(
@@ -231,6 +241,13 @@ def _product_section(games):
     row_count = 0
     for game in games:
         game_id = _text(game.get("game_id"), "확인되지 않은 경기")
+        if game.get("status") != "projected":
+            lines.append(
+                f"| {_cell(game_id + ' · 분석 차단')} | 분석 안 함 | 분석 안 함 | "
+                f"- | 비교 불가 | {_cell(_blocked_reason(game))} |"
+            )
+            row_count += 1
+            continue
         comparison = _optional_mapping(game.get("comparison"))
         products = _optional_mapping(comparison.get("products"))
         agreements = _optional_mapping(comparison.get("agreements"))
@@ -298,7 +315,10 @@ def _v1_priority_section(games, *, game_report):
             )
             count += 1
     if count == 0:
-        lines.append("| - | - | - | V1 판단 미확보 |")
+        reason = "분석 차단" if games and all(
+            game.get("status") != "projected" for game in games
+        ) else "V1 판단 미확보"
+        lines.append(f"| - | - | - | {reason} |")
     return lines
 
 
@@ -333,12 +353,34 @@ def _v2_priority_section(games, *, game_report):
             f"{_probability(probability)} |"
         )
     if not rows:
-        lines.append("| - | - | - | 진단 선택지 없음 | - |")
+        selection = "분석 차단" if games and all(
+            game.get("status") != "projected" for game in games
+        ) else "진단 선택지 없음"
+        lines.append(f"| - | - | - | {selection} | - |")
     return lines
 
 
 def _slate_games(slate):
     return tuple(game for _key, game in _slate_game_items(slate))
+
+
+def _validated_slate_date(slate, games):
+    value = slate.get("game_date")
+    if not isinstance(value, str) or len(value) != 10:
+        raise LiveInputError("live slate game_date must be an ISO date")
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError as error:
+        raise LiveInputError("live slate game_date must be an ISO date") from error
+    if parsed.isoformat() != value:
+        raise LiveInputError("live slate game_date must be an ISO date")
+    for game_key, game in games:
+        artifact_date = game.get("game_date")
+        if artifact_date is not None and artifact_date != value:
+            raise LiveInputError(
+                f"game {game_key} date does not match live slate game_date"
+            )
+    return value
 
 
 def _slate_game_items(slate):
@@ -367,8 +409,17 @@ def _resolve_game_artifact(row):
             payload = json.loads(Path(path).read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
             raise ValueError(f"cannot read game artifact: {path}") from error
-        return dict(_mapping(payload, "game artifact"))
+        return {**row, **dict(_mapping(payload, "game artifact"))}
     return dict(row)
+
+
+def _blocked_reason(game):
+    error = _optional_mapping(game.get("error"))
+    shadow = _optional_mapping(game.get("shadow"))
+    error_type = _text(error.get("type"), "UnknownError")
+    message = _text(error.get("message"), "입력 검증 실패")
+    reason = _text(shadow.get("reason"), "game_blocked")
+    return f"status=blocked; {error_type}: {message}; reason={reason}"
 
 
 def _matchup(game):
@@ -392,10 +443,42 @@ def _opponent_starters(game, response):
         )
         source = _optional_mapping(sources.get(opponent_side))
         name = _text(detail.get("name"), _text(source.get("starter_id"), "미확보"))
-        throws = _text(detail.get("throws"), "투구 손 미확보")
-        pitches = _text_list(detail.get("primary_pitches")) or "주요 구종 미확보"
+        throws = _handedness(detail)
+        pitches = _main_pitches(detail)
         values.append(f"{label}: {name} ({throws} · {pitches})")
     return "<br>".join(values)
+
+
+def _handedness(detail):
+    value = detail.get("handedness", detail.get("throws"))
+    if not isinstance(value, str):
+        return "투구 손 미확보"
+    return {
+        "r": "우",
+        "right": "우",
+        "우": "우",
+        "l": "좌",
+        "left": "좌",
+        "좌": "좌",
+    }.get(value.strip().casefold(), "투구 손 미확보")
+
+
+def _main_pitches(detail):
+    raw = detail.get("main_pitches", detail.get("primary_pitches"))
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+        return "주요 구종 미확보"
+    values = []
+    for row in raw:
+        if isinstance(row, Mapping):
+            pitch_type = _text(row.get("pitch_type"), "")
+            usage = _finite(row.get("usage"))
+            if pitch_type:
+                values.append(
+                    pitch_type if usage is None else f"{pitch_type} {usage * 100:.1f}%"
+                )
+        elif isinstance(row, str) and row.strip():
+            values.append(row.strip())
+    return ", ".join(values) or "주요 구종 미확보"
 
 
 def _response_pair(response, key):

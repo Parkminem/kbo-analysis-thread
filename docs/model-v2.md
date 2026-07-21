@@ -120,6 +120,7 @@ Successful stdout is one JSON object with this contract:
 ```json
 {
   "schema_version": "v2-live-slate.v1",
+  "game_date": "2026-07-21",
   "mode": "prospective",
   "counts": {"projected": 5, "blocked": 0, "market_partial": 1},
   "shadow": {"eligible": true, "enrolled": true, "reason": "enrolled"},

@@ -490,10 +490,16 @@ def _compile_live_game(
     response_detail = {
         "home": {
             "lineup": _lineup_report(home_lineup["players"]),
+            "opponent_starter": _starter_report(
+                away_starter_profile, away_evidence["starter"]
+            ),
             "pitch_velocity": home_offense.detail["response_summary"],
         },
         "away": {
             "lineup": _lineup_report(away_lineup["players"]),
+            "opponent_starter": _starter_report(
+                home_starter_profile, home_evidence["starter"]
+            ),
             "pitch_velocity": away_offense.detail["response_summary"],
         },
     }
@@ -1207,6 +1213,62 @@ def _resolve_starter_profile(
     if profile_id != resolved_id:
         raise LiveInputError("starter profile player identity mismatch")
     return dict(profile)
+
+
+def _starter_report(
+    profile: Mapping[str, Any], starter_evidence: Mapping[str, Any]
+) -> dict[str, Any]:
+    identity = starter_evidence.get("identity")
+    if not isinstance(identity, Mapping):
+        raise LiveInputError("starter evidence identity must be a mapping")
+    starter_id = _required_text(profile, "starter_id", "starter profile")
+    name = _required_text(identity, "name", "starter evidence")
+    raw_handedness = profile.get("handedness", identity.get("handedness"))
+    handedness = None
+    if raw_handedness is not None:
+        if not isinstance(raw_handedness, str):
+            raise LiveInputError("starter handedness must be text")
+        handedness = {
+            "r": "R",
+            "right": "R",
+            "우": "R",
+            "l": "L",
+            "left": "L",
+            "좌": "L",
+        }.get(raw_handedness.strip().casefold())
+        if handedness is None:
+            raise LiveInputError("starter handedness must be R or L")
+
+    raw_mix = profile.get("pitch_mix", ())
+    if raw_mix is None:
+        raw_mix = ()
+    if not isinstance(raw_mix, Sequence) or isinstance(
+        raw_mix, (str, bytes, bytearray)
+    ):
+        raise LiveInputError("starter pitch_mix must be a sequence")
+    pitches = []
+    seen = set()
+    for index, raw_pitch in enumerate(raw_mix):
+        if not isinstance(raw_pitch, Mapping):
+            raise LiveInputError("starter pitch_mix rows must be mappings")
+        pitch_type = _required_text(
+            raw_pitch, "pitch_type", f"starter pitch_mix[{index}]"
+        )
+        normalized = unicodedata.normalize("NFKC", pitch_type).casefold()
+        if normalized in seen:
+            raise LiveInputError("starter pitch_mix pitch types must be unique")
+        seen.add(normalized)
+        usage = _rate(
+            raw_pitch.get("usage"), f"starter pitch_mix[{index}] usage"
+        )
+        pitches.append({"pitch_type": pitch_type, "usage": usage})
+    pitches.sort(key=lambda row: (-row["usage"], row["pitch_type"]))
+    return {
+        "starter_id": starter_id,
+        "name": name,
+        "handedness": handedness,
+        "main_pitches": pitches[:3],
+    }
 
 
 def _normalized_name(value: str) -> str:

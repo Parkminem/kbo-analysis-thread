@@ -51,6 +51,7 @@ class _SlateFixture:
         self,
         *,
         invalid_game=False,
+        all_invalid=False,
         second_game=False,
         total=8.5,
         odds=None,
@@ -85,7 +86,7 @@ class _SlateFixture:
         self.config_path = self.repository_root / "model_v2.yaml"
         self.config_path.write_bytes(config_source.read_bytes())
 
-        games = [game(total=total, odds=odds)]
+        games = [game(unknown_hitter=all_invalid, total=total, odds=odds)]
         if invalid_game:
             bad = game(unknown_hitter=True, total=total, odds=odds)
             bad["game_id"] = "20260721-AWAY-HOME-02"
@@ -672,6 +673,16 @@ class LivePipelineTest(unittest.TestCase):
         self.assertEqual(list(serialized["games"]), list(games))
         self.assertEqual(games["20260721-AWAY-HOME-02"]["status"], "blocked")
         self.assertTrue(Path(games["20260721-AWAY-HOME-01"]["artifact_path"]).is_file())
+
+    def test_all_blocked_slate_preserves_validated_manifest_game_date(self):
+        fixture = _SlateFixture(all_invalid=True)
+        self.addCleanup(fixture.cleanup)
+
+        result = project_live_slate(**fixture.arguments())
+
+        self.assertEqual(result["counts"]["blocked"], 1)
+        self.assertIn("game_date", result)
+        self.assertEqual(result["game_date"], "2026-07-21")
 
     def test_output_root_does_not_change_baseball_or_draw_hashes(self):
         fixture = _SlateFixture()

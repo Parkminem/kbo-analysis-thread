@@ -390,6 +390,7 @@ def _project_pinned_slate(
 
     return {
         "schema_version": "v2-live-slate.v1",
+        "game_date": game_date,
         "mode": mode,
         "projected": projected,
         "blocked": blocked,

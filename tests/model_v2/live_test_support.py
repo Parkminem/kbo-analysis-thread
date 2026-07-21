@@ -316,6 +316,12 @@ def strongly_rising_cycle(team_id: str = "AWAY") -> dict[str, Any]:
 def starter_profile(team_id: str = "HOME") -> dict[str, Any]:
     return {
         "starter_id": f"{team_id}-SP",
+        "handedness": "R" if team_id == "HOME" else "L",
+        "pitch_mix": [
+            {"pitch_type": "fastball", "usage": 0.52},
+            {"pitch_type": "slider", "usage": 0.28},
+            {"pitch_type": "changeup", "usage": 0.20},
+        ],
         "name": f"{team_id} Starter",
         "team_id": team_id,
         "role": "established_starter",

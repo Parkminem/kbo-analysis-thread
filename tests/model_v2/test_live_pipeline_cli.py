@@ -56,11 +56,6 @@ def _game_artifact():
                     {"slot": 1, "player_id": "A1", "name": "원정 1번"},
                     {"slot": 2, "player_id": "A2", "name": "원정 2번"},
                 ],
-                "opponent_starter": {
-                    "name": "홈 선발",
-                    "throws": "우",
-                    "primary_pitches": ["포심", "슬라이더"],
-                },
                 "pitch_velocity": {
                     "full_lineup": {"pitch_avg": 0.281, "velocity_avg": 0.274},
                     "top_six": {"pitch_avg": 0.292, "velocity_avg": 0.286},
@@ -78,11 +73,6 @@ def _game_artifact():
                 "lineup": [
                     {"slot": 1, "player_id": "H1", "name": "홈 1번"},
                 ],
-                "opponent_starter": {
-                    "name": "원정 선발",
-                    "throws": "좌",
-                    "primary_pitches": ["투심", "체인지업"],
-                },
                 "pitch_velocity": {
                     "full_lineup": {"pitch_avg": 0.267, "velocity_avg": 0.263},
                     "top_six": {"pitch_avg": 0.275, "velocity_avg": 0.271},
@@ -173,6 +163,7 @@ class LiveReportTest(unittest.TestCase):
         second["baseball_projection"]["full_game"]["home_team"] = "SECOND"
         slate = {
             "schema_version": "v2-live-slate.v1",
+            "game_date": "2026-07-21",
             "mode": "replay",
             "counts": {"projected": 2, "blocked": 0, "market_partial": 0},
             "games": {
@@ -205,6 +196,7 @@ class LiveReportTest(unittest.TestCase):
     def test_report_writer_rejects_symlinked_date_directory(self):
         artifact = _game_artifact()
         slate = {
+            "game_date": "2026-07-21",
             "mode": "replay",
             "counts": {"projected": 1, "blocked": 0, "market_partial": 0},
             "games": {artifact["game_id"]: artifact},
@@ -223,6 +215,23 @@ class LiveReportTest(unittest.TestCase):
                 write_live_reports(slate, report_root)
 
             self.assertEqual(list(outside.iterdir()), [])
+
+    def test_report_writer_rejects_invalid_or_inconsistent_slate_dates(self):
+        artifact = _game_artifact()
+        base = {
+            "mode": "replay",
+            "counts": {"projected": 1, "blocked": 0, "market_partial": 0},
+            "games": {artifact["game_id"]: artifact},
+        }
+        cases = (
+            ("missing", dict(base)),
+            ("invalid", {**base, "game_date": "2026-7-21"}),
+            ("mismatch", {**base, "game_date": "2026-07-22"}),
+        )
+        for label, slate in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                with self.assertRaises(LiveInputError):
+                    write_live_reports(slate, Path(directory) / "reports")
 
 
 class LivePipelineCliTest(unittest.TestCase):
@@ -264,6 +273,106 @@ class LivePipelineCliTest(unittest.TestCase):
         )
         self.assertTrue(game_report.is_file())
         self.assertIn("구종·구속 대응", game_report.read_text(encoding="utf-8"))
+
+    def test_project_slate_report_preserves_real_starter_metadata(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+
+        code, summary, error = self._run_cli(
+            "project-slate",
+            "--manifest", str(fixture.manifest_path),
+            "--fitted", str(fixture.fitted_path),
+            "--config", str(fixture.config_path),
+            "--repository-root", str(fixture.repository_root),
+            "--mode", "replay",
+            "--output-root", str(fixture.output_root),
+            "--report-root", str(fixture.report_root),
+        )
+
+        self.assertEqual((code, error), (0, ""))
+        game_id = "20260721-AWAY-HOME-01"
+        report = Path(summary["game_report_paths"][game_id]).read_text(
+            encoding="utf-8"
+        )
+        artifact = json.loads(
+            (fixture.output_root / "2026-07-21" / f"{game_id}.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        away_detail = artifact["response_detail"]["away"]
+        self.assertIn("opponent_starter", away_detail)
+        self.assertEqual(
+            away_detail["opponent_starter"],
+            {
+                "starter_id": "HOME-SP",
+                "name": "HOME Starter",
+                "handedness": "R",
+                "main_pitches": [
+                    {"pitch_type": "fastball", "usage": 0.52},
+                    {"pitch_type": "slider", "usage": 0.28},
+                    {"pitch_type": "changeup", "usage": 0.20},
+                ],
+            },
+        )
+        self.assertIn(
+            "원정 타선: HOME Starter (우 · fastball 52.0%, "
+            "slider 28.0%, changeup 20.0%)",
+            report,
+        )
+        self.assertIn(
+            "홈 타선: AWAY Starter (좌 · fastball 52.0%, "
+            "slider 28.0%, changeup 20.0%)",
+            report,
+        )
+
+    def test_all_blocked_slate_reports_error_without_v2_or_market_analysis(self):
+        fixture = _SlateFixture(mode="replay", all_invalid=True)
+        self.addCleanup(fixture.cleanup)
+
+        code, summary, error = self._run_cli(
+            "project-slate",
+            "--manifest", str(fixture.manifest_path),
+            "--fitted", str(fixture.fitted_path),
+            "--config", str(fixture.config_path),
+            "--repository-root", str(fixture.repository_root),
+            "--mode", "replay",
+            "--output-root", str(fixture.output_root),
+            "--report-root", str(fixture.report_root),
+        )
+
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(
+            summary["counts"],
+            {"projected": 0, "blocked": 1, "market_partial": 0},
+        )
+        report = Path(summary["report_path"]).read_text(encoding="utf-8")
+        self.assertIn("status=blocked", report)
+        self.assertIn("LiveInputError", report)
+        self.assertIn("unresolved player identity", report)
+        self.assertIn("reason=game_blocked", report)
+        self.assertIn("분석 안 함", report)
+        self.assertNotIn("시장 기준선 미확보", report)
+        self.assertNotIn("| 미확보 | V2 | 아니오 |", report)
+
+    def test_all_blocked_cli_uses_manifest_game_date_for_report_path(self):
+        fixture = _SlateFixture(mode="replay", all_invalid=True)
+        self.addCleanup(fixture.cleanup)
+
+        code, summary, error = self._run_cli(
+            "project-slate",
+            "--manifest", str(fixture.manifest_path),
+            "--fitted", str(fixture.fitted_path),
+            "--config", str(fixture.config_path),
+            "--repository-root", str(fixture.repository_root),
+            "--mode", "replay",
+            "--output-root", str(fixture.output_root),
+            "--report-root", str(fixture.report_root),
+        )
+
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("game_date", summary)
+        self.assertEqual(summary["game_date"], "2026-07-21")
+        self.assertEqual(Path(summary["report_path"]).parent.name, "2026-07-21")
 
     def test_project_slate_cli_maps_live_source_and_input_errors(self):
         required = {
