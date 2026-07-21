@@ -1,0 +1,191 @@
+"""Strict adapter from fitted V2 artifacts to live empirical-Bayes priors."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+from typing import Any
+
+from analysis_tools.model_v2.config import ModelConfig
+
+
+_ESTIMATOR_FAMILIES = (
+    "starter-appearance",
+    "team-game-segment",
+    "reliever-appearance",
+    "bullpen-segment",
+)
+_SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+class LivePriorError(ValueError):
+    """Raised when fitted priors cannot be trusted by the live pipeline."""
+
+
+@dataclass(frozen=True)
+class FittedLivePriors:
+    model_version: str
+    feature_schema_hash: str
+    parameter_hash: str
+    fitted_artifact_hash: str
+    response_prior_strength: float
+    label_means: dict[str, dict[str, float]]
+
+    def posterior_count(
+        self,
+        family: str,
+        target: str,
+        observed_total: float,
+        opportunities: float,
+    ) -> float:
+        observed = _nonnegative_number(observed_total, "observed_total")
+        sample_size = _nonnegative_number(opportunities, "opportunities")
+        try:
+            prior = self.label_means[family][target]
+        except (KeyError, TypeError) as error:
+            raise LivePriorError(
+                f"unknown fitted prior label: {family!r}/{target!r}"
+            ) from error
+        strength = self.response_prior_strength
+        return (observed + strength * prior) / (sample_size + strength)
+
+    def provenance(self) -> dict[str, str]:
+        return {
+            "model_version": self.model_version,
+            "feature_schema_hash": self.feature_schema_hash,
+            "parameter_hash": self.parameter_hash,
+            "fitted_artifact_hash": self.fitted_artifact_hash,
+        }
+
+
+def load_live_priors(path: str | Path, config: ModelConfig) -> FittedLivePriors:
+    """Load fitted label means after validating the live prior contract."""
+
+    if not isinstance(config, ModelConfig):
+        raise LivePriorError("config must be a validated ModelConfig")
+    try:
+        artifact_path = Path(path)
+        artifact_bytes = artifact_path.read_bytes()
+        artifact = json.loads(
+            artifact_bytes,
+            parse_constant=lambda value: _reject_json_constant(value),
+        )
+    except (OSError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise LivePriorError(f"invalid fitted artifact at {path}: {error}") from error
+
+    root = _mapping(artifact, "artifact")
+    model_version = _required_string(root, "model_version")
+    feature_schema_hash = _required_hash(root, "feature_schema_hash")
+    parameter_hash = _required_hash(root, "parameter_hash")
+
+    parameters = _required_mapping(root, "parameters")
+    selected = _required_mapping(parameters, "selected_prior_strengths")
+    strength = _positive_number(
+        _required(selected, "empirical_bayes_k"),
+        "parameters.selected_prior_strengths.empirical_bayes_k",
+    )
+    configured_strength = config.sample_prior.initial_response_strength
+    if strength != configured_strength:
+        raise LivePriorError(
+            "fitted empirical_bayes_k does not match "
+            "sample_prior.initial_response_strength"
+        )
+
+    estimators = _required_mapping(parameters, "estimators")
+    label_means: dict[str, dict[str, float]] = {}
+    for family in _ESTIMATOR_FAMILIES:
+        estimator = _required_mapping(estimators, family)
+        raw_means = _required_mapping(estimator, "label_means")
+        if not raw_means:
+            raise LivePriorError(f"{family}.label_means must not be empty")
+        means: dict[str, float] = {}
+        for target, value in raw_means.items():
+            if not isinstance(target, str) or not target:
+                raise LivePriorError(f"{family}.label_means keys must be strings")
+            means[target] = _nonnegative_number(
+                value, f"{family}.label_means.{target}"
+            )
+        label_means[family] = means
+
+    fitted_artifact_hash = (
+        "sha256:" + hashlib.sha256(artifact_bytes).hexdigest()
+    )
+    return FittedLivePriors(
+        model_version=model_version,
+        feature_schema_hash=feature_schema_hash,
+        parameter_hash=parameter_hash,
+        fitted_artifact_hash=fitted_artifact_hash,
+        response_prior_strength=strength,
+        label_means=label_means,
+    )
+
+
+def _reject_json_constant(value: str):
+    raise LivePriorError(f"non-finite JSON number is not allowed: {value}")
+
+
+def _mapping(value: Any, name: str) -> Mapping[str, Any]:
+    if not isinstance(value, dict):
+        raise LivePriorError(f"{name} must be a mapping")
+    return value
+
+
+def _required(mapping: Mapping[str, Any], key: str) -> Any:
+    try:
+        return mapping[key]
+    except KeyError as error:
+        raise LivePriorError(f"missing fitted artifact field: {key}") from error
+
+
+def _required_mapping(
+    mapping: Mapping[str, Any], key: str
+) -> Mapping[str, Any]:
+    return _mapping(_required(mapping, key), key)
+
+
+def _required_string(mapping: Mapping[str, Any], key: str) -> str:
+    value = _required(mapping, key)
+    if not isinstance(value, str) or not value:
+        raise LivePriorError(f"{key} must be a non-empty string")
+    return value
+
+
+def _required_hash(mapping: Mapping[str, Any], key: str) -> str:
+    value = _required_string(mapping, key)
+    if _SHA256.fullmatch(value) is None:
+        raise LivePriorError(f"{key} must be a lowercase sha256 hash")
+    return value
+
+
+def _number(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise LivePriorError(f"{name} must be numeric")
+    try:
+        converted = float(value)
+    except OverflowError as error:
+        raise LivePriorError(f"{name} must be finite") from error
+    if not math.isfinite(converted):
+        raise LivePriorError(f"{name} must be finite")
+    return converted
+
+
+def _positive_number(value: Any, name: str) -> float:
+    converted = _number(value, name)
+    if converted <= 0:
+        raise LivePriorError(f"{name} must be positive")
+    return converted
+
+
+def _nonnegative_number(value: Any, name: str) -> float:
+    converted = _number(value, name)
+    if converted < 0:
+        raise LivePriorError(f"{name} must be nonnegative")
+    return converted
+
+
+__all__ = ["FittedLivePriors", "LivePriorError", "load_live_priors"]

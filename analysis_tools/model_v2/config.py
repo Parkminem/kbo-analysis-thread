@@ -135,6 +135,18 @@ class SamplePriorConfig(StrictModel):
     initial_response_strength: float = Field(gt=0)
 
 
+class LiveConfig(StrictModel):
+    minimum_hitter_profiles: int = Field(ge=1, le=9)
+    cycle_minimum_plate_appearances: int = Field(gt=0)
+    cycle_prior_plate_appearances: float = Field(gt=0)
+    cycle_max_traffic_adjustment: float = Field(ge=0, le=0.2)
+    cycle_max_damage_adjustment: float = Field(ge=0, le=0.2)
+    bullpen_bridge_innings: float = Field(gt=0, le=3)
+    bullpen_late_innings: float = Field(gt=0, le=5)
+    bullpen_quality_run_weight: float = Field(ge=0, le=1)
+    context_base_confidence: float = Field(ge=0, le=1)
+
+
 class SensitivityConfig(StrictModel):
     minimum_represented_games: int = Field(gt=0)
     minimum_remaining_games: int = Field(gt=0)
@@ -167,6 +179,7 @@ class ModelConfig(StrictModel):
     market: MarketConfig
     training: TrainingConfig
     sample_prior: SamplePriorConfig
+    live: LiveConfig
     promotion: PromotionConfig
 
     @model_validator(mode="after")

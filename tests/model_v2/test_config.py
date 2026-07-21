@@ -71,6 +71,15 @@ class ModelConfigTest(unittest.TestCase):
         )
         self.assertEqual(config.training.ewma_half_life_days, 14)
         self.assertEqual(config.sample_prior.initial_response_strength, 40.0)
+        self.assertEqual(config.live.minimum_hitter_profiles, 7)
+        self.assertEqual(config.live.cycle_minimum_plate_appearances, 20)
+        self.assertEqual(config.live.cycle_prior_plate_appearances, 120.0)
+        self.assertEqual(config.live.cycle_max_traffic_adjustment, 0.035)
+        self.assertEqual(config.live.cycle_max_damage_adjustment, 0.055)
+        self.assertEqual(config.live.bullpen_bridge_innings, 1.0)
+        self.assertEqual(config.live.bullpen_late_innings, 1.8)
+        self.assertEqual(config.live.bullpen_quality_run_weight, 0.35)
+        self.assertEqual(config.live.context_base_confidence, 0.92)
         self.assertEqual(config.promotion.shadow_block_size, 30)
         self.assertEqual(config.promotion.minimum_shadow_games, 100)
         self.assertEqual(config.promotion.minimum_completed_blocks, 3)
@@ -206,6 +215,37 @@ class ModelConfigTest(unittest.TestCase):
             ),
             ("training half life", ("training", "ewma_half_life_days")),
             ("response prior", ("sample_prior", "initial_response_strength")),
+            ("live config", ("live",)),
+            ("live hitter profiles", ("live", "minimum_hitter_profiles")),
+            (
+                "live cycle minimum sample",
+                ("live", "cycle_minimum_plate_appearances"),
+            ),
+            (
+                "live cycle prior sample",
+                ("live", "cycle_prior_plate_appearances"),
+            ),
+            (
+                "live cycle traffic cap",
+                ("live", "cycle_max_traffic_adjustment"),
+            ),
+            (
+                "live cycle damage cap",
+                ("live", "cycle_max_damage_adjustment"),
+            ),
+            (
+                "live bullpen bridge innings",
+                ("live", "bullpen_bridge_innings"),
+            ),
+            ("live bullpen late innings", ("live", "bullpen_late_innings")),
+            (
+                "live bullpen quality weight",
+                ("live", "bullpen_quality_run_weight"),
+            ),
+            (
+                "live context confidence",
+                ("live", "context_base_confidence"),
+            ),
             ("promotion block size", ("promotion", "shadow_block_size")),
             ("promotion games", ("promotion", "minimum_shadow_games")),
             ("promotion completed blocks", ("promotion", "minimum_completed_blocks")),
@@ -302,6 +342,49 @@ class ModelConfigTest(unittest.TestCase):
             with self.subTest(value=value):
                 config_data = self.repository_config_data()
                 config_data["market"]["allow_odds_as_features"] = value
+                with self.assertRaises(ValidationError):
+                    ModelConfig.model_validate(config_data)
+
+    def test_rejects_invalid_live_configuration(self):
+        invalid_cases = (
+            ("too few hitter profiles", "minimum_hitter_profiles", 0),
+            ("too many hitter profiles", "minimum_hitter_profiles", 10),
+            (
+                "non-integer hitter profiles",
+                "minimum_hitter_profiles",
+                7.0,
+            ),
+            (
+                "non-positive cycle sample",
+                "cycle_minimum_plate_appearances",
+                0,
+            ),
+            (
+                "non-integer cycle sample",
+                "cycle_minimum_plate_appearances",
+                20.0,
+            ),
+            ("non-positive cycle prior", "cycle_prior_plate_appearances", 0.0),
+            ("negative traffic cap", "cycle_max_traffic_adjustment", -0.001),
+            ("excess traffic cap", "cycle_max_traffic_adjustment", 0.201),
+            ("negative damage cap", "cycle_max_damage_adjustment", -0.001),
+            ("excess damage cap", "cycle_max_damage_adjustment", 0.201),
+            ("non-positive bridge innings", "bullpen_bridge_innings", 0.0),
+            ("excess bridge innings", "bullpen_bridge_innings", 3.1),
+            ("non-positive late innings", "bullpen_late_innings", 0.0),
+            ("excess late innings", "bullpen_late_innings", 5.1),
+            ("negative bullpen weight", "bullpen_quality_run_weight", -0.1),
+            ("excess bullpen weight", "bullpen_quality_run_weight", 1.1),
+            ("negative context confidence", "context_base_confidence", -0.1),
+            ("excess context confidence", "context_base_confidence", 1.1),
+            ("string context confidence", "context_base_confidence", "0.92"),
+            ("non-finite context confidence", "context_base_confidence", math.nan),
+        )
+
+        for name, field, value in invalid_cases:
+            with self.subTest(name=name):
+                config_data = self.repository_config_data()
+                config_data["live"][field] = value
                 with self.assertRaises(ValidationError):
                     ModelConfig.model_validate(config_data)
 

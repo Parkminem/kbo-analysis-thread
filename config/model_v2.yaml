@@ -40,6 +40,16 @@ training:
   ewma_half_life_days: 14
 sample_prior:
   initial_response_strength: 40.0
+live:
+  minimum_hitter_profiles: 7
+  cycle_minimum_plate_appearances: 20
+  cycle_prior_plate_appearances: 120.0
+  cycle_max_traffic_adjustment: 0.035
+  cycle_max_damage_adjustment: 0.055
+  bullpen_bridge_innings: 1.0
+  bullpen_late_innings: 1.8
+  bullpen_quality_run_weight: 0.35
+  context_base_confidence: 0.92
 promotion:
   shadow_block_size: 30
   minimum_shadow_games: 100
