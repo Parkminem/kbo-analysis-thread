@@ -4,6 +4,7 @@ from datetime import date, datetime
 import math
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from analysis_tools.model_v2.live_input import (
     LiveInputError,
@@ -998,6 +999,29 @@ class LiveContextInputTest(unittest.TestCase):
             with self.subTest(first_pitch=first_pitch):
                 with self.assertRaisesRegex(LiveInputError, "first_pitch.*KST"):
                     compile_context(None, first_pitch, live_config())
+
+    def test_context_materialization_failures_use_stable_domain_error(self):
+        contexts = (
+            _BrokenMapping(),
+            {
+                "venue_id": "SEOUL-01",
+                "park_factor": _BrokenMapping(),
+            },
+        )
+        for raw_context in contexts:
+            with self.subTest(raw_context=type(raw_context).__name__):
+                with self.assertRaisesRegex(
+                    LiveInputError, "could not materialize live context input"
+                ):
+                    compile_context(raw_context, FIRST_PITCH, live_config())
+
+    def test_internal_context_programmer_errors_remain_visible(self):
+        with patch(
+            "analysis_tools.model_v2.live_input.project_game_context",
+            side_effect=RuntimeError("internal context failure"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "internal context failure"):
+                compile_context(None, FIRST_PITCH, live_config())
 
 
 class CompiledLiveGameTest(unittest.TestCase):

@@ -191,9 +191,20 @@ def compile_context(
 ) -> CompiledComponent:
     """Compile game environment evidence without inventing missing values."""
 
+    pitch = _kst_datetime(first_pitch, "first_pitch")
     try:
-        pitch = _kst_datetime(first_pitch, "first_pitch")
         config = _materialize_live_value(live_config)
+        materialized_context = (
+            None
+            if raw_context is None
+            else _materialize_live_value(raw_context)
+        )
+    except Exception as error:
+        raise LiveInputError(
+            "could not materialize live context input"
+        ) from error
+
+    try:
         if raw_context is None:
             payload: dict[str, Any] = {
                 "venue_id": "unknown",
@@ -201,7 +212,7 @@ def compile_context(
                 "first_pitch": pitch,
             }
         else:
-            payload = _materialize_live_value(raw_context)
+            payload = materialized_context
             if not isinstance(payload, Mapping):
                 raise LiveInputError("raw_context must be a mapping or None")
             payload = dict(payload)
