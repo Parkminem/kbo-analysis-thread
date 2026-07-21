@@ -1,0 +1,30 @@
+{
+  "final_snapshot_source_id": "final",
+  "fitted_contract": {
+    "feature_schema_hash": "sha256:151d4f80dce63aac14bb41ec51708f2e51550a634b18b09c8d5e09ce45573024",
+    "fitted_artifact_hash": "sha256:38534f294a6a9c091be236e0565deb4ff0156dcc2f36acfd49dbde740903832e",
+    "parameter_hash": "sha256:3502d6f561b27ab9e5342acdc5d0eaadae7d493dd0f045dcb46bd88716206cc9"
+  },
+  "game_date": "2026-07-19",
+  "generated_at": "2026-07-19T17:25:54+09:00",
+  "phase": "FINAL",
+  "schema_version": "live-source-manifest.v1",
+  "sources": [
+    {
+      "captured_at": "2026-07-19T17:25:54+09:00",
+      "game_id": null,
+      "kind": "final_snapshot",
+      "path": "final.json",
+      "sha256": "sha256:2b83fa224c4159351ffacffc560e70815ace53de55b404cc822b9e9054a86bfd",
+      "source_id": "final"
+    },
+    {
+      "captured_at": "2026-07-19T17:25:54+09:00",
+      "game_id": null,
+      "kind": "baseball_evidence",
+      "path": "evidence.json",
+      "sha256": "sha256:6b2109105c693ede6c0a1eb14c8f3af27dcb5e1aeaa130a8cfff90187d213bd1",
+      "source_id": "actual-baseball-evidence"
+    }
+  ]
+}

@@ -1,0 +1,1005 @@
+{
+  "games": [
+    {
+      "away": {
+        "bullpen": {
+          "relievers": [],
+          "team_id": "KIA"
+        },
+        "hitters": {
+          "players": [
+            {
+              "name": "김호령",
+              "player_id": "actual-gap-20260719-KIA-SSG-KIA-H01",
+              "slot": 1,
+              "team_id": "KIA"
+            },
+            {
+              "name": "카스트로",
+              "player_id": "actual-gap-20260719-KIA-SSG-KIA-H02",
+              "slot": 2,
+              "team_id": "KIA"
+            },
+            {
+              "name": "김도영",
+              "player_id": "actual-gap-20260719-KIA-SSG-KIA-H03",
+              "slot": 3,
+              "team_id": "KIA"
+            },
+            {
+              "name": "나성범",
+              "player_id": "actual-gap-20260719-KIA-SSG-KIA-H04",
+              "slot": 4,
+              "team_id": "KIA"
+            },
+            {
+              "name": "한준수",
+              "player_id": "actual-gap-20260719-KIA-SSG-KIA-H05",
+              "slot": 5,
+              "team_id": "KIA"
+            },
+            {
+              "name": "김선빈",
+              "player_id": "actual-gap-20260719-KIA-SSG-KIA-H06",
+              "slot": 6,
+              "team_id": "KIA"
+            },
+            {
+              "name": "박상준",
+              "player_id": "actual-gap-20260719-KIA-SSG-KIA-H07",
+              "slot": 7,
+              "team_id": "KIA"
+            },
+            {
+              "name": "김규성",
+              "player_id": "actual-gap-20260719-KIA-SSG-KIA-H08",
+              "slot": 8,
+              "team_id": "KIA"
+            },
+            {
+              "name": "김민규",
+              "player_id": "actual-gap-20260719-KIA-SSG-KIA-H09",
+              "slot": 9,
+              "team_id": "KIA"
+            }
+          ],
+          "team_id": "KIA"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "L",
+            "name": "양현종",
+            "player_id": "actual-gap-20260719-KIA-SSG-KIA-SP",
+            "team_id": "KIA"
+          },
+          "profile": {
+            "handedness": "L",
+            "name": "양현종",
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.386,
+                "velocity_kph": 137
+              },
+              {
+                "pitch_type": "slider",
+                "usage": 0.27699999999999997,
+                "velocity_kph": 130
+              },
+              {
+                "pitch_type": "changeup",
+                "usage": 0.26899999999999996,
+                "velocity_kph": 126
+              }
+            ],
+            "source_throws": "L",
+            "starter_id": "actual-gap-20260719-KIA-SSG-KIA-SP",
+            "team_id": "KIA"
+          }
+        }
+      },
+      "away_team_id": "KIA",
+      "game_id": "20260719-KIA-SSG",
+      "home": {
+        "bullpen": {
+          "relievers": [],
+          "team_id": "SSG"
+        },
+        "hitters": {
+          "players": [
+            {
+              "name": "정준재",
+              "player_id": "actual-gap-20260719-KIA-SSG-SSG-H01",
+              "slot": 1,
+              "team_id": "SSG"
+            },
+            {
+              "name": "박성한",
+              "player_id": "actual-gap-20260719-KIA-SSG-SSG-H02",
+              "slot": 2,
+              "team_id": "SSG"
+            },
+            {
+              "name": "고명준",
+              "player_id": "actual-gap-20260719-KIA-SSG-SSG-H03",
+              "slot": 3,
+              "team_id": "SSG"
+            },
+            {
+              "name": "류효승",
+              "player_id": "actual-gap-20260719-KIA-SSG-SSG-H04",
+              "slot": 4,
+              "team_id": "SSG"
+            },
+            {
+              "name": "전의산",
+              "player_id": "actual-gap-20260719-KIA-SSG-SSG-H05",
+              "slot": 5,
+              "team_id": "SSG"
+            },
+            {
+              "name": "이지영",
+              "player_id": "actual-gap-20260719-KIA-SSG-SSG-H06",
+              "slot": 6,
+              "team_id": "SSG"
+            },
+            {
+              "name": "채현우",
+              "player_id": "actual-gap-20260719-KIA-SSG-SSG-H07",
+              "slot": 7,
+              "team_id": "SSG"
+            },
+            {
+              "name": "최지훈",
+              "player_id": "actual-gap-20260719-KIA-SSG-SSG-H08",
+              "slot": 8,
+              "team_id": "SSG"
+            },
+            {
+              "name": "임근우",
+              "player_id": "actual-gap-20260719-KIA-SSG-SSG-H09",
+              "slot": 9,
+              "team_id": "SSG"
+            }
+          ],
+          "team_id": "SSG"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "L",
+            "name": "김건우",
+            "player_id": "actual-gap-20260719-KIA-SSG-SSG-SP",
+            "team_id": "SSG"
+          },
+          "profile": {
+            "handedness": "L",
+            "name": "김건우",
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.52,
+                "velocity_kph": 143
+              },
+              {
+                "pitch_type": "slider",
+                "usage": 0.191,
+                "velocity_kph": 134
+              },
+              {
+                "pitch_type": "changeup",
+                "usage": 0.174,
+                "velocity_kph": 129
+              }
+            ],
+            "source_throws": "L",
+            "starter_id": "actual-gap-20260719-KIA-SSG-SSG-SP",
+            "team_id": "SSG"
+          }
+        }
+      },
+      "home_team_id": "SSG",
+      "schema_version": "baseball-evidence.v1"
+    },
+    {
+      "away": {
+        "bullpen": {
+          "relievers": [],
+          "team_id": "KT"
+        },
+        "hitters": {
+          "players": [
+            {
+              "name": "최원준",
+              "player_id": "actual-gap-20260719-KT-LG-KT-H01",
+              "slot": 1,
+              "team_id": "KT"
+            },
+            {
+              "name": "김현수",
+              "player_id": "actual-gap-20260719-KT-LG-KT-H02",
+              "slot": 2,
+              "team_id": "KT"
+            },
+            {
+              "name": "안현민",
+              "player_id": "actual-gap-20260719-KT-LG-KT-H03",
+              "slot": 3,
+              "team_id": "KT"
+            },
+            {
+              "name": "힐리어드",
+              "player_id": "actual-gap-20260719-KT-LG-KT-H04",
+              "slot": 4,
+              "team_id": "KT"
+            },
+            {
+              "name": "장성우",
+              "player_id": "actual-gap-20260719-KT-LG-KT-H05",
+              "slot": 5,
+              "team_id": "KT"
+            },
+            {
+              "name": "허경민",
+              "player_id": "actual-gap-20260719-KT-LG-KT-H06",
+              "slot": 6,
+              "team_id": "KT"
+            },
+            {
+              "name": "오윤석",
+              "player_id": "actual-gap-20260719-KT-LG-KT-H07",
+              "slot": 7,
+              "team_id": "KT"
+            },
+            {
+              "name": "조대현",
+              "player_id": "actual-gap-20260719-KT-LG-KT-H08",
+              "slot": 8,
+              "team_id": "KT"
+            },
+            {
+              "name": "권동진",
+              "player_id": "actual-gap-20260719-KT-LG-KT-H09",
+              "slot": 9,
+              "team_id": "KT"
+            }
+          ],
+          "team_id": "KT"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "R",
+            "name": "고영표",
+            "player_id": "actual-gap-20260719-KT-LG-KT-SP",
+            "team_id": "KT"
+          },
+          "profile": {
+            "handedness": "R",
+            "name": "고영표",
+            "pitch_mix": [
+              {
+                "pitch_type": "changeup",
+                "usage": 0.433,
+                "velocity_kph": 118
+              },
+              {
+                "pitch_type": "two_seam",
+                "usage": 0.287,
+                "velocity_kph": 133
+              },
+              {
+                "pitch_type": "curveball",
+                "usage": 0.106,
+                "velocity_kph": 116
+              }
+            ],
+            "source_throws": "R-sidearm",
+            "starter_id": "actual-gap-20260719-KT-LG-KT-SP",
+            "team_id": "KT"
+          }
+        }
+      },
+      "away_team_id": "KT",
+      "game_id": "20260719-KT-LG",
+      "home": {
+        "bullpen": {
+          "relievers": [],
+          "team_id": "LG"
+        },
+        "hitters": {
+          "players": [
+            {
+              "name": "문성주",
+              "player_id": "actual-gap-20260719-KT-LG-LG-H01",
+              "slot": 1,
+              "team_id": "LG"
+            },
+            {
+              "name": "송찬의",
+              "player_id": "actual-gap-20260719-KT-LG-LG-H02",
+              "slot": 2,
+              "team_id": "LG"
+            },
+            {
+              "name": "오스틴",
+              "player_id": "actual-gap-20260719-KT-LG-LG-H03",
+              "slot": 3,
+              "team_id": "LG"
+            },
+            {
+              "name": "문보경",
+              "player_id": "actual-gap-20260719-KT-LG-LG-H04",
+              "slot": 4,
+              "team_id": "LG"
+            },
+            {
+              "name": "문정빈",
+              "player_id": "actual-gap-20260719-KT-LG-LG-H05",
+              "slot": 5,
+              "team_id": "LG"
+            },
+            {
+              "name": "오지환",
+              "player_id": "actual-gap-20260719-KT-LG-LG-H06",
+              "slot": 6,
+              "team_id": "LG"
+            },
+            {
+              "name": "이재원",
+              "player_id": "actual-gap-20260719-KT-LG-LG-H07",
+              "slot": 7,
+              "team_id": "LG"
+            },
+            {
+              "name": "박동원",
+              "player_id": "actual-gap-20260719-KT-LG-LG-H08",
+              "slot": 8,
+              "team_id": "LG"
+            },
+            {
+              "name": "구본혁",
+              "player_id": "actual-gap-20260719-KT-LG-LG-H09",
+              "slot": 9,
+              "team_id": "LG"
+            }
+          ],
+          "team_id": "LG"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "L",
+            "name": "송승기",
+            "player_id": "actual-gap-20260719-KT-LG-LG-SP",
+            "team_id": "LG"
+          },
+          "profile": {
+            "handedness": "L",
+            "name": "송승기",
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.444,
+                "velocity_kph": 142
+              },
+              {
+                "pitch_type": "slider",
+                "usage": 0.19899999999999998,
+                "velocity_kph": 130
+              },
+              {
+                "pitch_type": "changeup",
+                "usage": 0.191,
+                "velocity_kph": 129
+              }
+            ],
+            "source_throws": "L",
+            "starter_id": "actual-gap-20260719-KT-LG-LG-SP",
+            "team_id": "LG"
+          }
+        }
+      },
+      "home_team_id": "LG",
+      "schema_version": "baseball-evidence.v1"
+    },
+    {
+      "away": {
+        "bullpen": {
+          "relievers": [],
+          "team_id": "LT"
+        },
+        "hitters": {
+          "players": [
+            {
+              "name": "황성빈",
+              "player_id": "actual-gap-20260719-LT-SS-LT-H01",
+              "slot": 1,
+              "team_id": "LT"
+            },
+            {
+              "name": "고승민",
+              "player_id": "actual-gap-20260719-LT-SS-LT-H02",
+              "slot": 2,
+              "team_id": "LT"
+            },
+            {
+              "name": "레이예스",
+              "player_id": "actual-gap-20260719-LT-SS-LT-H03",
+              "slot": 3,
+              "team_id": "LT"
+            },
+            {
+              "name": "한동희",
+              "player_id": "actual-gap-20260719-LT-SS-LT-H04",
+              "slot": 4,
+              "team_id": "LT"
+            },
+            {
+              "name": "나승엽",
+              "player_id": "actual-gap-20260719-LT-SS-LT-H05",
+              "slot": 5,
+              "team_id": "LT"
+            },
+            {
+              "name": "윤동희",
+              "player_id": "actual-gap-20260719-LT-SS-LT-H06",
+              "slot": 6,
+              "team_id": "LT"
+            },
+            {
+              "name": "한태양",
+              "player_id": "actual-gap-20260719-LT-SS-LT-H07",
+              "slot": 7,
+              "team_id": "LT"
+            },
+            {
+              "name": "전민재",
+              "player_id": "actual-gap-20260719-LT-SS-LT-H08",
+              "slot": 8,
+              "team_id": "LT"
+            },
+            {
+              "name": "손성빈",
+              "player_id": "actual-gap-20260719-LT-SS-LT-H09",
+              "slot": 9,
+              "team_id": "LT"
+            }
+          ],
+          "team_id": "LT"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "L",
+            "name": "김진욱",
+            "player_id": "actual-gap-20260719-LT-SS-LT-SP",
+            "team_id": "LT"
+          },
+          "profile": {
+            "handedness": "L",
+            "name": "김진욱",
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.511,
+                "velocity_kph": 145
+              },
+              {
+                "pitch_type": "slider",
+                "usage": 0.29,
+                "velocity_kph": 133
+              },
+              {
+                "pitch_type": "curveball",
+                "usage": 0.121,
+                "velocity_kph": 124
+              }
+            ],
+            "source_throws": "L",
+            "starter_id": "actual-gap-20260719-LT-SS-LT-SP",
+            "team_id": "LT"
+          }
+        }
+      },
+      "away_team_id": "LT",
+      "game_id": "20260719-LT-SS",
+      "home": {
+        "bullpen": {
+          "relievers": [],
+          "team_id": "SS"
+        },
+        "hitters": {
+          "players": [
+            {
+              "name": "김현준",
+              "player_id": "actual-gap-20260719-LT-SS-SS-H01",
+              "slot": 1,
+              "team_id": "SS"
+            },
+            {
+              "name": "김성윤",
+              "player_id": "actual-gap-20260719-LT-SS-SS-H02",
+              "slot": 2,
+              "team_id": "SS"
+            },
+            {
+              "name": "구자욱",
+              "player_id": "actual-gap-20260719-LT-SS-SS-H03",
+              "slot": 3,
+              "team_id": "SS"
+            },
+            {
+              "name": "최형우",
+              "player_id": "actual-gap-20260719-LT-SS-SS-H04",
+              "slot": 4,
+              "team_id": "SS"
+            },
+            {
+              "name": "디아즈",
+              "player_id": "actual-gap-20260719-LT-SS-SS-H05",
+              "slot": 5,
+              "team_id": "SS"
+            },
+            {
+              "name": "전병우",
+              "player_id": "actual-gap-20260719-LT-SS-SS-H06",
+              "slot": 6,
+              "team_id": "SS"
+            },
+            {
+              "name": "류지혁",
+              "player_id": "actual-gap-20260719-LT-SS-SS-H07",
+              "slot": 7,
+              "team_id": "SS"
+            },
+            {
+              "name": "김도환",
+              "player_id": "actual-gap-20260719-LT-SS-SS-H08",
+              "slot": 8,
+              "team_id": "SS"
+            },
+            {
+              "name": "심재훈",
+              "player_id": "actual-gap-20260719-LT-SS-SS-H09",
+              "slot": 9,
+              "team_id": "SS"
+            }
+          ],
+          "team_id": "SS"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "R",
+            "name": "원태인",
+            "player_id": "actual-gap-20260719-LT-SS-SS-SP",
+            "team_id": "SS"
+          },
+          "profile": {
+            "handedness": "R",
+            "name": "원태인",
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.38799999999999996,
+                "velocity_kph": 143
+              },
+              {
+                "pitch_type": "changeup",
+                "usage": 0.243,
+                "velocity_kph": 129
+              },
+              {
+                "pitch_type": "slider",
+                "usage": 0.158,
+                "velocity_kph": 131
+              }
+            ],
+            "source_throws": "R",
+            "starter_id": "actual-gap-20260719-LT-SS-SS-SP",
+            "team_id": "SS"
+          }
+        }
+      },
+      "home_team_id": "SS",
+      "schema_version": "baseball-evidence.v1"
+    },
+    {
+      "away": {
+        "bullpen": {
+          "relievers": [],
+          "team_id": "OB"
+        },
+        "hitters": {
+          "players": [
+            {
+              "name": "박찬호",
+              "player_id": "actual-gap-20260719-OB-NC-OB-H01",
+              "slot": 1,
+              "team_id": "OB"
+            },
+            {
+              "name": "김민석",
+              "player_id": "actual-gap-20260719-OB-NC-OB-H02",
+              "slot": 2,
+              "team_id": "OB"
+            },
+            {
+              "name": "박준순",
+              "player_id": "actual-gap-20260719-OB-NC-OB-H03",
+              "slot": 3,
+              "team_id": "OB"
+            },
+            {
+              "name": "세베리노",
+              "player_id": "actual-gap-20260719-OB-NC-OB-H04",
+              "slot": 4,
+              "team_id": "OB"
+            },
+            {
+              "name": "양의지",
+              "player_id": "actual-gap-20260719-OB-NC-OB-H05",
+              "slot": 5,
+              "team_id": "OB"
+            },
+            {
+              "name": "안재석",
+              "player_id": "actual-gap-20260719-OB-NC-OB-H06",
+              "slot": 6,
+              "team_id": "OB"
+            },
+            {
+              "name": "강승호",
+              "player_id": "actual-gap-20260719-OB-NC-OB-H07",
+              "slot": 7,
+              "team_id": "OB"
+            },
+            {
+              "name": "윤준호",
+              "player_id": "actual-gap-20260719-OB-NC-OB-H08",
+              "slot": 8,
+              "team_id": "OB"
+            },
+            {
+              "name": "조수행",
+              "player_id": "actual-gap-20260719-OB-NC-OB-H09",
+              "slot": 9,
+              "team_id": "OB"
+            }
+          ],
+          "team_id": "OB"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "L",
+            "name": "최승용",
+            "player_id": "actual-gap-20260719-OB-NC-OB-SP",
+            "team_id": "OB"
+          },
+          "profile": {
+            "handedness": "L",
+            "name": "최승용",
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.46,
+                "velocity_kph": 142
+              },
+              {
+                "pitch_type": "curveball",
+                "usage": 0.185,
+                "velocity_kph": 115
+              },
+              {
+                "pitch_type": "slider",
+                "usage": 0.124,
+                "velocity_kph": 131
+              }
+            ],
+            "source_throws": "L",
+            "starter_id": "actual-gap-20260719-OB-NC-OB-SP",
+            "team_id": "OB"
+          }
+        }
+      },
+      "away_team_id": "OB",
+      "game_id": "20260719-OB-NC",
+      "home": {
+        "bullpen": {
+          "relievers": [],
+          "team_id": "NC"
+        },
+        "hitters": {
+          "players": [
+            {
+              "name": "김주원",
+              "player_id": "actual-gap-20260719-OB-NC-NC-H01",
+              "slot": 1,
+              "team_id": "NC"
+            },
+            {
+              "name": "권희동",
+              "player_id": "actual-gap-20260719-OB-NC-NC-H02",
+              "slot": 2,
+              "team_id": "NC"
+            },
+            {
+              "name": "박민우",
+              "player_id": "actual-gap-20260719-OB-NC-NC-H03",
+              "slot": 3,
+              "team_id": "NC"
+            },
+            {
+              "name": "블레인",
+              "player_id": "actual-gap-20260719-OB-NC-NC-H04",
+              "slot": 4,
+              "team_id": "NC"
+            },
+            {
+              "name": "박건우",
+              "player_id": "actual-gap-20260719-OB-NC-NC-H05",
+              "slot": 5,
+              "team_id": "NC"
+            },
+            {
+              "name": "이우성",
+              "player_id": "actual-gap-20260719-OB-NC-NC-H06",
+              "slot": 6,
+              "team_id": "NC"
+            },
+            {
+              "name": "김휘집",
+              "player_id": "actual-gap-20260719-OB-NC-NC-H07",
+              "slot": 7,
+              "team_id": "NC"
+            },
+            {
+              "name": "김형준",
+              "player_id": "actual-gap-20260719-OB-NC-NC-H08",
+              "slot": 8,
+              "team_id": "NC"
+            },
+            {
+              "name": "천재환",
+              "player_id": "actual-gap-20260719-OB-NC-NC-H09",
+              "slot": 9,
+              "team_id": "NC"
+            }
+          ],
+          "team_id": "NC"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "R",
+            "name": "토다",
+            "player_id": "actual-gap-20260719-OB-NC-NC-SP",
+            "team_id": "NC"
+          },
+          "profile": {
+            "handedness": "R",
+            "name": "토다",
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.376,
+                "velocity_kph": 145
+              },
+              {
+                "pitch_type": "cutter",
+                "usage": 0.198,
+                "velocity_kph": 137
+              },
+              {
+                "pitch_type": "forkball",
+                "usage": 0.193,
+                "velocity_kph": 131
+              }
+            ],
+            "source_throws": "R",
+            "starter_id": "actual-gap-20260719-OB-NC-NC-SP",
+            "team_id": "NC"
+          }
+        }
+      },
+      "home_team_id": "NC",
+      "schema_version": "baseball-evidence.v1"
+    },
+    {
+      "away": {
+        "bullpen": {
+          "relievers": [],
+          "team_id": "WO"
+        },
+        "hitters": {
+          "players": [
+            {
+              "name": "추재현",
+              "player_id": "actual-gap-20260719-WO-HH-WO-H01",
+              "slot": 1,
+              "team_id": "WO"
+            },
+            {
+              "name": "데이비슨",
+              "player_id": "actual-gap-20260719-WO-HH-WO-H02",
+              "slot": 2,
+              "team_id": "WO"
+            },
+            {
+              "name": "히우라",
+              "player_id": "actual-gap-20260719-WO-HH-WO-H03",
+              "slot": 3,
+              "team_id": "WO"
+            },
+            {
+              "name": "안치홍",
+              "player_id": "actual-gap-20260719-WO-HH-WO-H04",
+              "slot": 4,
+              "team_id": "WO"
+            },
+            {
+              "name": "임병욱",
+              "player_id": "actual-gap-20260719-WO-HH-WO-H05",
+              "slot": 5,
+              "team_id": "WO"
+            },
+            {
+              "name": "박찬혁",
+              "player_id": "actual-gap-20260719-WO-HH-WO-H06",
+              "slot": 6,
+              "team_id": "WO"
+            },
+            {
+              "name": "김건희",
+              "player_id": "actual-gap-20260719-WO-HH-WO-H07",
+              "slot": 7,
+              "team_id": "WO"
+            },
+            {
+              "name": "권혁빈",
+              "player_id": "actual-gap-20260719-WO-HH-WO-H08",
+              "slot": 8,
+              "team_id": "WO"
+            },
+            {
+              "name": "여동욱",
+              "player_id": "actual-gap-20260719-WO-HH-WO-H09",
+              "slot": 9,
+              "team_id": "WO"
+            }
+          ],
+          "team_id": "WO"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "R",
+            "name": "박준현",
+            "player_id": "actual-gap-20260719-WO-HH-WO-SP",
+            "team_id": "WO"
+          },
+          "profile": {
+            "handedness": "R",
+            "name": "박준현",
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.5329999999999999,
+                "velocity_kph": 151
+              },
+              {
+                "pitch_type": "slider",
+                "usage": 0.33899999999999997,
+                "velocity_kph": 139
+              },
+              {
+                "pitch_type": "curveball",
+                "usage": 0.12300000000000001,
+                "velocity_kph": 124
+              }
+            ],
+            "source_throws": "R",
+            "starter_id": "actual-gap-20260719-WO-HH-WO-SP",
+            "team_id": "WO"
+          }
+        }
+      },
+      "away_team_id": "WO",
+      "game_id": "20260719-WO-HH",
+      "home": {
+        "bullpen": {
+          "relievers": [],
+          "team_id": "HH"
+        },
+        "hitters": {
+          "players": [
+            {
+              "name": "오재원",
+              "player_id": "actual-gap-20260719-WO-HH-HH-H01",
+              "slot": 1,
+              "team_id": "HH"
+            },
+            {
+              "name": "페라자",
+              "player_id": "actual-gap-20260719-WO-HH-HH-H02",
+              "slot": 2,
+              "team_id": "HH"
+            },
+            {
+              "name": "문현빈",
+              "player_id": "actual-gap-20260719-WO-HH-HH-H03",
+              "slot": 3,
+              "team_id": "HH"
+            },
+            {
+              "name": "강백호",
+              "player_id": "actual-gap-20260719-WO-HH-HH-H04",
+              "slot": 4,
+              "team_id": "HH"
+            },
+            {
+              "name": "노시환",
+              "player_id": "actual-gap-20260719-WO-HH-HH-H05",
+              "slot": 5,
+              "team_id": "HH"
+            },
+            {
+              "name": "김태연",
+              "player_id": "actual-gap-20260719-WO-HH-HH-H06",
+              "slot": 6,
+              "team_id": "HH"
+            },
+            {
+              "name": "이도윤",
+              "player_id": "actual-gap-20260719-WO-HH-HH-H07",
+              "slot": 7,
+              "team_id": "HH"
+            },
+            {
+              "name": "최재훈",
+              "player_id": "actual-gap-20260719-WO-HH-HH-H08",
+              "slot": 8,
+              "team_id": "HH"
+            },
+            {
+              "name": "심우준",
+              "player_id": "actual-gap-20260719-WO-HH-HH-H09",
+              "slot": 9,
+              "team_id": "HH"
+            }
+          ],
+          "team_id": "HH"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "L",
+            "name": "류현진",
+            "player_id": "actual-gap-20260719-WO-HH-HH-SP",
+            "team_id": "HH"
+          },
+          "profile": {
+            "handedness": "L",
+            "name": "류현진",
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.44799999999999995,
+                "velocity_kph": 142
+              },
+              {
+                "pitch_type": "changeup",
+                "usage": 0.239,
+                "velocity_kph": 127
+              },
+              {
+                "pitch_type": "cutter",
+                "usage": 0.175,
+                "velocity_kph": 134
+              }
+            ],
+            "source_throws": "L",
+            "starter_id": "actual-gap-20260719-WO-HH-HH-SP",
+            "team_id": "HH"
+          }
+        }
+      },
+      "home_team_id": "HH",
+      "schema_version": "baseball-evidence.v1"
+    }
+  ],
+  "schema_version": "baseball-evidence-bundle.v1"
+}

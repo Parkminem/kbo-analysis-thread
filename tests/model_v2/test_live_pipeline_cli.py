@@ -52,6 +52,11 @@ LIVE_SLATE_GAME_IDS = {
     "20260719-OB-NC",
     "20260719-WO-HH",
 }
+ACTUAL_PROFILE_GAP_FIXTURE = LIVE_SLATE_FIXTURE / "actual_profile_gap"
+ACTUAL_PROFILE_GAP_REASON = (
+    "source_id=actual-baseball-evidence; lane=baseball_evidence; "
+    "hitter profile coverage 0/9 is below 7"
+)
 
 
 def _rehash_slate(slate):
@@ -1408,6 +1413,150 @@ class LivePipelineCliTest(unittest.TestCase):
                     stack.extend(value.values())
                 elif isinstance(value, list):
                     stack.extend(value)
+
+    def test_actual_frozen_profile_gap_preserves_source_in_all_reports(self):
+        manifest_path = ACTUAL_PROFILE_GAP_FIXTURE / "manifest.json"
+        self.assertTrue(
+            manifest_path.is_file(), "actual frozen profile-gap fixture is missing"
+        )
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            {source["source_id"] for source in manifest["sources"]},
+            {"final", "actual-baseball-evidence"},
+        )
+        for source in manifest["sources"]:
+            source_bytes = (
+                ACTUAL_PROFILE_GAP_FIXTURE / source["path"]
+            ).read_bytes()
+            self.assertEqual(
+                source["sha256"],
+                "sha256:" + hashlib.sha256(source_bytes).hexdigest(),
+            )
+        evidence = json.loads(
+            (ACTUAL_PROFILE_GAP_FIXTURE / "evidence.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        final = json.loads(
+            (ACTUAL_PROFILE_GAP_FIXTURE / "final.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        frozen_final = json.loads(
+            (LIVE_SLATE_FIXTURE / "final-snapshot.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        frozen_evidence = json.loads(
+            (LIVE_SLATE_FIXTURE / "baseball-evidence.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(
+            {game["game_id"] for game in evidence["games"]},
+            LIVE_SLATE_GAME_IDS,
+        )
+        final_by_id = {game["game_id"]: game for game in final["games"]}
+        frozen_final_by_id = {
+            game["game_id"]: game for game in frozen_final["games"]
+        }
+        frozen_evidence_by_id = {
+            game["game_id"]: game for game in frozen_evidence["games"]
+        }
+        for evidence_game in evidence["games"]:
+            game_id = evidence_game["game_id"]
+            for side in ("away", "home"):
+                for hitter in evidence_game[side]["hitters"]["players"]:
+                    self.assertEqual(
+                        set(hitter),
+                        {"slot", "player_id", "name", "team_id"},
+                    )
+                self.assertEqual(
+                    [
+                        (row["slot"], row["name"], row["position"])
+                        for row in final_by_id[game_id][f"{side}_lineup"][
+                            "players"
+                        ]
+                    ],
+                    [
+                        (row["slot"], row["name"], row["position"])
+                        for row in frozen_final_by_id[game_id][
+                            f"{side}_lineup"
+                        ]["players"]
+                    ],
+                )
+                self.assertEqual(
+                    evidence_game[side]["starter"]["profile"]["pitch_mix"],
+                    frozen_evidence_by_id[game_id][side]["starter"][
+                        "profile"
+                    ]["pitch_mix"],
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            temporary = Path(directory)
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "tools/model_v2.py",
+                    "project-slate",
+                    "--manifest",
+                    str(manifest_path),
+                    "--fitted",
+                    str(LIVE_SLATE_FIXTURE / "fitted.json"),
+                    "--config",
+                    str(Path(__file__).resolve().parents[2] / "config" / "model_v2.yaml"),
+                    "--repository-root",
+                    str(ACTUAL_PROFILE_GAP_FIXTURE),
+                    "--mode",
+                    "replay",
+                    "--output-root",
+                    str(temporary / "predictions"),
+                    "--report-root",
+                    str(temporary / "reports"),
+                ],
+                cwd=Path(__file__).resolve().parents[2],
+                capture_output=True,
+                text=True,
+                check=False,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            )
+
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            summary = json.loads(completed.stdout)
+            self.assertEqual(
+                summary["counts"],
+                {"projected": 0, "blocked": 5, "market_partial": 0},
+            )
+            slate = json.loads(
+                Path(summary["slate_path"]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(set(slate["games"]), LIVE_SLATE_GAME_IDS)
+            for game_id, row in slate["games"].items():
+                with self.subTest(game_id=game_id):
+                    self.assertEqual(row["status"], "blocked")
+                    self.assertFalse(row["prospective_eligible"])
+                    self.assertEqual(
+                        row["error"],
+                        {
+                            "type": "LiveInputError",
+                            "message": ACTUAL_PROFILE_GAP_REASON,
+                        },
+                    )
+                    game_report = Path(
+                        summary["game_report_paths"][game_id]
+                    ).read_text(encoding="utf-8")
+                    self.assertIn("## 경기별 리뷰", game_report)
+                    self.assertIn(ACTUAL_PROFILE_GAP_REASON, game_report)
+
+            slate_report = Path(summary["report_path"]).read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("## 경기별 리뷰", slate_report)
+            self.assertEqual(
+                slate_report.count(ACTUAL_PROFILE_GAP_REASON),
+                len(LIVE_SLATE_GAME_IDS),
+            )
+            self.assertFalse(tuple(temporary.rglob("enrollment.jsonl")))
 
     def test_project_slate_cli_writes_korean_reports(self):
         fixture = _SlateFixture(mode="replay", with_v1_root=True)

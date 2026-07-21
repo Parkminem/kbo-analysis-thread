@@ -1336,6 +1336,119 @@ class LiveContextInputTest(unittest.TestCase):
 
 
 class CompiledLiveGameTest(unittest.TestCase):
+    def test_baseball_evidence_error_preserves_source_id_and_lane(self):
+        def remove_profiles(evidence):
+            for side in ("away", "home"):
+                evidence[side]["hitters"]["players"] = [
+                    {
+                        key: row[key]
+                        for key in ("slot", "player_id", "name", "team_id")
+                    }
+                    for row in evidence[side]["hitters"]["players"]
+                ]
+
+        with self.assertRaisesRegex(
+            LiveInputError,
+            "source_id=actual-baseball-evidence; "
+            "lane=baseball_evidence; "
+            "hitter profile coverage 0/9 is below 7",
+        ):
+            compile_live_game(
+                game(),
+                _compiled_game_bundle(
+                    evidence_source_id="actual-baseball-evidence",
+                    evidence_mutator=remove_profiles,
+                ),
+                fitted_priors(),
+                repository_config(),
+                "replay",
+            )
+
+    def test_other_source_lane_errors_preserve_stable_context(self):
+        cases = (
+            (
+                "context",
+                _compiled_game_bundle(
+                    context={"venue_id": "SEOUL-01"},
+                    context_game_id="OTHER-GAME",
+                ),
+                "source_id=context; lane=game_context; "
+                "context payload game identity mismatch",
+            ),
+            (
+                "visual",
+                _multigame_compiled_bundle(visual_home_team_id="AWAY"),
+                "source_id=visual; lane=visual_response; "
+                "visual home team identity mismatch",
+            ),
+            (
+                "unknown",
+                _compiled_game_bundle(unknown_source=True),
+                "source_id=unknown; lane=unknown_lane; "
+                "unknown source kind",
+            ),
+        )
+        for label, source_bundle, message in cases:
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(LiveInputError, message):
+                    compile_live_game(
+                        game(),
+                        source_bundle,
+                        fitted_priors(),
+                        repository_config(),
+                        "replay",
+                    )
+
+    def test_compile_programmer_errors_remain_visible(self):
+        errors = (
+            TypeError("internal type failure"),
+            KeyError("internal key failure"),
+            AssertionError("internal assertion failure"),
+        )
+        for error in errors:
+            with self.subTest(error_type=type(error).__name__):
+                with patch(
+                    "analysis_tools.model_v2.live_input.compile_offense",
+                    side_effect=error,
+                ):
+                    with self.assertRaises(type(error)):
+                        compile_live_game(
+                            game(),
+                            _compiled_game_bundle(),
+                            fitted_priors(),
+                            repository_config(),
+                            "replay",
+                        )
+
+    def test_component_timestamp_error_preserves_source_context(self):
+        with self.assertRaisesRegex(
+            LiveInputError,
+            "source_id=evidence; lane=baseball_evidence; "
+            "component /baseball_evidence/away/hitters/players/0.updated_at "
+            "must be before first pitch",
+        ):
+            compile_live_game(
+                game(),
+                _compiled_game_bundle(hitter_row_updated_at=FIRST_PITCH),
+                fitted_priors(),
+                repository_config(),
+                "prospective",
+            )
+
+    def test_source_freshness_error_preserves_source_context(self):
+        with self.assertRaisesRegex(
+            LiveInputError,
+            "source_id=evidence; lane=baseball_evidence; "
+            "source captured_at must be before first pitch",
+        ):
+            compile_live_game(
+                game(),
+                _compiled_game_bundle(evidence_captured_at=FIRST_PITCH),
+                fitted_priors(),
+                repository_config(),
+                "prospective",
+            )
+
     def test_multigame_source_bundles_select_game_and_merge_visual_lane(self):
         result = compile_live_game(
             game(),

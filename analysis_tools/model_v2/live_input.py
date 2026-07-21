@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -299,8 +300,26 @@ def compile_live_game(
         raise
     except (LiveSourceError, StarterProjectionError) as error:
         raise LiveInputError(f"invalid live game input: {error}") from error
+    except (TypeError, KeyError, AssertionError):
+        raise
     except Exception as error:
         raise LiveInputError("invalid live game input") from error
+
+
+@contextmanager
+def _source_lane_context(source_id: str, lane: str):
+    try:
+        yield
+    except LiveInputError as error:
+        if str(error).startswith("source_id="):
+            raise
+        raise LiveInputError(
+            f"source_id={source_id}; lane={lane}; {error}"
+        ) from error
+    except (LiveSourceError, StarterProjectionError) as error:
+        raise LiveInputError(
+            f"source_id={source_id}; lane={lane}; {error}"
+        ) from error
 
 
 def _compile_live_game(
@@ -320,66 +339,78 @@ def _compile_live_game(
     game_id = _required_text(requested, "game_id", "game")
 
     final_source_id = bundle.manifest.final_snapshot_source_id
-    final_reference = bundle.reference(final_source_id)
-    final_payload = bundle.payload(final_source_id)
-    snapshot = _snapshot_game(final_payload, game_id)
-    _validate_requested_game(requested, snapshot, bundle, final_reference)
-    first_pitch = _kst_datetime(
-        snapshot.get("scheduled_first_pitch"), "scheduled_first_pitch"
-    )
+    with _source_lane_context(final_source_id, "final_snapshot"):
+        final_reference = bundle.reference(final_source_id)
+        final_payload = bundle.payload(final_source_id)
+        snapshot = _snapshot_game(final_payload, game_id)
+        _validate_requested_game(requested, snapshot, bundle, final_reference)
+        first_pitch = _kst_datetime(
+            snapshot.get("scheduled_first_pitch"), "scheduled_first_pitch"
+        )
 
-    referenced_ids = snapshot.get("referenced_source_ids", ())
-    if not isinstance(referenced_ids, Sequence) or isinstance(
-        referenced_ids, (str, bytes, bytearray)
-    ):
-        raise LiveInputError("referenced_source_ids must be a sequence")
-    if any(type(source_id) is not str or not source_id for source_id in referenced_ids):
-        raise LiveInputError("referenced_source_ids must contain source IDs")
-    if len(set(referenced_ids)) != len(referenced_ids):
-        raise LiveInputError("referenced_source_ids must be unique")
+        referenced_ids = snapshot.get("referenced_source_ids", ())
+        if not isinstance(referenced_ids, Sequence) or isinstance(
+            referenced_ids, (str, bytes, bytearray)
+        ):
+            raise LiveInputError("referenced_source_ids must be a sequence")
+        if any(
+            type(source_id) is not str or not source_id
+            for source_id in referenced_ids
+        ):
+            raise LiveInputError("referenced_source_ids must contain source IDs")
+        if len(set(referenced_ids)) != len(referenced_ids):
+            raise LiveInputError("referenced_source_ids must be unique")
 
     source_ids = (final_source_id, *tuple(referenced_ids))
-    references = {source_id: bundle.reference(source_id) for source_id in source_ids}
+    references = {final_source_id: final_reference}
+    for source_id in referenced_ids:
+        with _source_lane_context(source_id, "source_reference"):
+            references[source_id] = bundle.reference(source_id)
     for source_id, reference in references.items():
-        if reference.game_id is not None and reference.game_id != game_id:
-            raise LiveInputError(
-                f"source {source_id} game identity does not match requested game"
-            )
-    payloads = {source_id: bundle.payload(source_id) for source_id in source_ids}
+        with _source_lane_context(source_id, reference.kind):
+            if reference.game_id is not None and reference.game_id != game_id:
+                raise LiveInputError(
+                    "source game identity does not match requested game"
+                )
+    payloads = {}
+    for source_id in source_ids:
+        with _source_lane_context(source_id, references[source_id].kind):
+            payloads[source_id] = bundle.payload(source_id)
     lanes = _source_lanes(tuple(referenced_ids), references)
-    baseball_evidence = _lane_game_payload(
-        payloads[lanes["baseball_evidence"]], game_id, "baseball-evidence"
-    )
-    _validate_evidence_game(baseball_evidence, snapshot)
+    evidence_source_id = lanes["baseball_evidence"]
+    with _source_lane_context(evidence_source_id, "baseball_evidence"):
+        baseball_evidence = _lane_game_payload(
+            payloads[evidence_source_id], game_id, "baseball-evidence"
+        )
+        _validate_evidence_game(baseball_evidence, snapshot)
     evidence = baseball_evidence
-    context_payload = (
-        _lane_game_payload(
-            payloads[lanes["game_context"]], game_id, "context"
-        )
-        if lanes["game_context"] is not None
-        else None
-    )
-    market_payload = (
-        _lane_game_payload(
-            payloads[lanes["market_thresholds"]], game_id, "market"
-        )
-        if lanes["market_thresholds"] is not None
-        else None
-    )
-    visual_payload = (
-        _lane_game_payload(
-            payloads[lanes["visual_response"]], game_id, "visual"
-        )
-        if lanes["visual_response"] is not None
-        else None
-    )
-    if context_payload is not None:
-        _validate_lane_game(context_payload, snapshot, "context")
-    if market_payload is not None:
-        _validate_lane_game(market_payload, snapshot, "market")
-    if visual_payload is not None:
-        _validate_lane_game(visual_payload, snapshot, "visual")
-        evidence = _merge_visual_evidence(evidence, visual_payload, snapshot)
+    context_source_id = lanes["game_context"]
+    context_payload = None
+    if context_source_id is not None:
+        with _source_lane_context(context_source_id, "game_context"):
+            context_payload = _lane_game_payload(
+                payloads[context_source_id], game_id, "context"
+            )
+            _validate_lane_game(context_payload, snapshot, "context")
+    market_source_id = lanes["market_thresholds"]
+    market_payload = None
+    if market_source_id is not None:
+        with _source_lane_context(market_source_id, "market_thresholds"):
+            market_payload = _lane_game_payload(
+                payloads[market_source_id], game_id, "market"
+            )
+            _validate_lane_game(market_payload, snapshot, "market")
+    visual_source_id = lanes["visual_response"]
+    visual_payload = None
+    if visual_source_id is not None:
+        with _source_lane_context(visual_source_id, "visual_response"):
+            visual_payload = _lane_game_payload(
+                payloads[visual_source_id], game_id, "visual"
+            )
+            _validate_lane_game(visual_payload, snapshot, "visual")
+            evidence = _merge_visual_evidence(
+                evidence, visual_payload, snapshot
+            )
     source_timestamps: dict[str, Any] = {
         "manifest": {"generated_at": bundle.manifest.generated_at.isoformat()},
         "sources": {
@@ -396,40 +427,57 @@ def _compile_live_game(
         )
     if mode == "prospective":
         _validate_prospective_times(
-            snapshot, bundle.manifest.generated_at, references, first_pitch
+            snapshot,
+            bundle.manifest.generated_at,
+            references,
+            first_pitch,
+            final_source_id,
         )
 
     away_team = _required_text(snapshot, "away_team_id", "game")
     home_team = _required_text(snapshot, "home_team_id", "game")
     if away_team == home_team:
         raise LiveInputError("home and away team identity must differ")
-    away_evidence = _team_evidence(evidence, "away", away_team)
-    home_evidence = _team_evidence(evidence, "home", home_team)
+    with _source_lane_context(evidence_source_id, "baseball_evidence"):
+        away_evidence = _team_evidence(evidence, "away", away_team)
+        home_evidence = _team_evidence(evidence, "home", home_team)
+        away_lineup = _resolve_lineup(
+            snapshot.get("away_lineup"), away_evidence, away_team
+        )
+        home_lineup = _resolve_lineup(
+            snapshot.get("home_lineup"), home_evidence, home_team
+        )
+        away_starter_profile = _resolve_starter_profile(
+            snapshot.get("away_starter"), away_evidence, away_team
+        )
+        home_starter_profile = _resolve_starter_profile(
+            snapshot.get("home_starter"), home_evidence, home_team
+        )
+        _validate_global_player_ids(
+            away_lineup,
+            home_lineup,
+            away_starter_profile,
+            home_starter_profile,
+        )
     if mode == "prospective":
-        _require_final_lineup(snapshot.get("away_lineup"), "away")
-        _require_final_lineup(snapshot.get("home_lineup"), "home")
-    away_lineup = _resolve_lineup(
-        snapshot.get("away_lineup"), away_evidence, away_team
-    )
-    home_lineup = _resolve_lineup(
-        snapshot.get("home_lineup"), home_evidence, home_team
-    )
-    away_starter_profile = _resolve_starter_profile(
-        snapshot.get("away_starter"), away_evidence, away_team
-    )
-    home_starter_profile = _resolve_starter_profile(
-        snapshot.get("home_starter"), home_evidence, home_team
-    )
-    _validate_global_player_ids(
-        away_lineup,
-        home_lineup,
-        away_starter_profile,
-        home_starter_profile,
-    )
+        with _source_lane_context(final_source_id, "final_snapshot"):
+            _require_final_lineup(snapshot.get("away_lineup"), "away")
+            _require_final_lineup(snapshot.get("home_lineup"), "home")
 
     raw_context = (
         context_payload.get("context") if context_payload is not None else None
     )
+    component_source_contexts = {
+        "/final_snapshot": (final_source_id, "final_snapshot"),
+        "/baseball_evidence": (evidence_source_id, "baseball_evidence"),
+    }
+    for path, source_id, lane in (
+        ("/visual_response", visual_source_id, "visual_response"),
+        ("/game_context", context_source_id, "game_context"),
+        ("/market_thresholds", market_source_id, "market_thresholds"),
+    ):
+        if source_id is not None:
+            component_source_contexts[path] = (source_id, lane)
     component_timestamps = _component_timestamps(
         snapshot,
         baseball_evidence,
@@ -438,51 +486,58 @@ def _compile_live_game(
         market_payload,
         first_pitch,
         mode,
+        component_source_contexts,
     )
     source_timestamps["components"] = component_timestamps
 
     live_config = _live_config(config)
-    away_offense = compile_offense(
-        away_lineup,
-        away_evidence["hitters"],
-        away_evidence.get("visual", {}),
-        away_evidence.get("batting_cycle"),
-        priors,
-        live_config,
-    )
-    home_offense = compile_offense(
-        home_lineup,
-        home_evidence["hitters"],
-        home_evidence.get("visual", {}),
-        home_evidence.get("batting_cycle"),
-        priors,
-        live_config,
-    )
+    with _source_lane_context(evidence_source_id, "baseball_evidence"):
+        away_offense = compile_offense(
+            away_lineup,
+            away_evidence["hitters"],
+            away_evidence.get("visual", {}),
+            away_evidence.get("batting_cycle"),
+            priors,
+            live_config,
+        )
+        home_offense = compile_offense(
+            home_lineup,
+            home_evidence["hitters"],
+            home_evidence.get("visual", {}),
+            home_evidence.get("batting_cycle"),
+            priors,
+            live_config,
+        )
     prior_strength = _positive_number(
         getattr(priors, "response_prior_strength", None),
         "response_prior_strength",
     )
     starter_priors = _prior_family(priors, "starter-appearance")
-    away_starter = project_live_starter(
-        away_starter_profile,
-        starter_priors,
-        prior_strength,
-        home_offense.detail["starter_opponent_baseline"],
-    )
-    home_starter = project_live_starter(
-        home_starter_profile,
-        starter_priors,
-        prior_strength,
-        away_offense.detail["starter_opponent_baseline"],
-    )
-    away_bullpen = compile_bullpen(
-        away_evidence["bullpen"], away_starter, priors, live_config
-    )
-    home_bullpen = compile_bullpen(
-        home_evidence["bullpen"], home_starter, priors, live_config
-    )
+    with _source_lane_context(evidence_source_id, "baseball_evidence"):
+        away_starter = project_live_starter(
+            away_starter_profile,
+            starter_priors,
+            prior_strength,
+            home_offense.detail["starter_opponent_baseline"],
+        )
+        home_starter = project_live_starter(
+            home_starter_profile,
+            starter_priors,
+            prior_strength,
+            away_offense.detail["starter_opponent_baseline"],
+        )
+        away_bullpen = compile_bullpen(
+            away_evidence["bullpen"], away_starter, priors, live_config
+        )
+        home_bullpen = compile_bullpen(
+            home_evidence["bullpen"], home_starter, priors, live_config
+        )
 
-    context = compile_context(raw_context, first_pitch, live_config)
+    if context_source_id is None:
+        context = compile_context(raw_context, first_pitch, live_config)
+    else:
+        with _source_lane_context(context_source_id, "game_context"):
+            context = compile_context(raw_context, first_pitch, live_config)
 
     fitted_provenance = _fitted_provenance(priors, bundle)
     quality_flags = [
@@ -499,10 +554,12 @@ def _compile_live_game(
     thresholds = (
         market_payload.get("thresholds") if market_payload is not None else None
     )
-    if thresholds is not None and not isinstance(thresholds, Mapping):
-        raise LiveInputError("thresholds must be a mapping")
-    if thresholds is not None:
-        _validate_finite_contract(thresholds, "thresholds")
+    if market_source_id is not None:
+        with _source_lane_context(market_source_id, "market_thresholds"):
+            if thresholds is not None and not isinstance(thresholds, Mapping):
+                raise LiveInputError("thresholds must be a mapping")
+            if thresholds is not None:
+                _validate_finite_contract(thresholds, "thresholds")
     baseball_input = {
         "home_team": home_team,
         "away_team": away_team,
@@ -802,24 +859,27 @@ def _validate_prospective_times(
     generated_at: datetime,
     references: Mapping[str, Any],
     first_pitch: datetime,
+    final_source_id: str,
 ) -> None:
-    timestamps = [("final snapshot generated_at", generated_at)]
-    timestamps.extend(
-        (f"source {source_id} captured_at", reference.captured_at)
-        for source_id, reference in references.items()
-    )
-    if snapshot.get("source_captured_at") is not None:
-        timestamps.append(
-            (
-                "final snapshot source_captured_at",
-                _kst_datetime(
-                    snapshot.get("source_captured_at"), "source_captured_at"
-                ),
+    with _source_lane_context(final_source_id, "final_snapshot"):
+        if generated_at >= first_pitch:
+            raise LiveInputError(
+                "final snapshot generated_at must be before first pitch"
             )
-        )
-    for label, timestamp in timestamps:
-        if timestamp >= first_pitch:
-            raise LiveInputError(f"{label} must be before first pitch")
+        if snapshot.get("source_captured_at") is not None:
+            captured_at = _kst_datetime(
+                snapshot.get("source_captured_at"), "source_captured_at"
+            )
+            if captured_at >= first_pitch:
+                raise LiveInputError(
+                    "final snapshot source_captured_at must be before first pitch"
+                )
+    for source_id, reference in references.items():
+        with _source_lane_context(source_id, reference.kind):
+            if reference.captured_at >= first_pitch:
+                raise LiveInputError(
+                    "source captured_at must be before first pitch"
+                )
 
 
 def _source_lanes(
@@ -829,16 +889,25 @@ def _source_lanes(
     for source_id in source_ids:
         kind = references[source_id].kind
         if kind not in _SOURCE_KINDS:
-            raise LiveInputError(f"unknown source kind: {kind!r}")
+            raise LiveInputError(
+                f"source_id={source_id}; lane={kind}; "
+                f"unknown source kind: {kind!r}"
+            )
         grouped[kind].append(source_id)
     evidence_ids = grouped["baseball_evidence"]
     if not evidence_ids:
         raise LiveInputError("baseball_evidence source kind is required")
     if len(evidence_ids) > 1:
-        raise LiveInputError("duplicate source kind: baseball_evidence")
+        raise LiveInputError(
+            f"source_ids={','.join(evidence_ids)}; lane=baseball_evidence; "
+            "duplicate source kind: baseball_evidence"
+        )
     for kind in ("game_context", "market_thresholds", "visual_response"):
         if len(grouped[kind]) > 1:
-            raise LiveInputError(f"duplicate source kind: {kind}")
+            raise LiveInputError(
+                f"source_ids={','.join(grouped[kind])}; lane={kind}; "
+                f"duplicate source kind: {kind}"
+            )
     return {
         "baseball_evidence": evidence_ids[0],
         "game_context": grouped["game_context"][0]
@@ -952,6 +1021,7 @@ def _component_timestamps(
     market_payload: Mapping[str, Any] | None,
     first_pitch: datetime,
     mode: str,
+    source_contexts: Mapping[str, tuple[str, str]],
 ) -> dict[str, dict[str, str]]:
     result: dict[str, dict[str, str]] = {}
     roots: list[tuple[str, Any]] = [
@@ -966,13 +1036,15 @@ def _component_timestamps(
         roots.append(("/market_thresholds", market_payload))
 
     for path, payload in roots:
-        _walk_component_timestamps(
-            result,
-            path,
-            payload,
-            first_pitch,
-            mode,
-        )
+        source_id, lane = source_contexts[path]
+        with _source_lane_context(source_id, lane):
+            _walk_component_timestamps(
+                result,
+                path,
+                payload,
+                first_pitch,
+                mode,
+            )
     return {
         path: dict(sorted(fields.items()))
         for path, fields in sorted(result.items())

@@ -153,6 +153,23 @@ The fixture replay must report five projected games, zero blocked games, a
 false `prospective_eligible` value for every game, and no SHADOW enrollment
 ledger.
 
+Source-backed compile failures retain stable lane provenance in the error
+message as `source_id=<id>; lane=<kind>; <reason>`. This context is added only
+to validated domain errors; internal `TypeError`, `KeyError`, and
+`AssertionError` exceptions remain visible to developers instead of being
+converted into generic input failures. Blocked slate rows and Korean game and
+slate reports preserve the same message.
+
+`tests/fixtures/model_v2/live_slate/actual_profile_gap/` is the negative
+counterpart to the projected fixture. It is deterministically derived from the
+read-only 2026-07-19 frozen snapshot, retains the real lineups, starters,
+handedness, pitch mix, and velocity values, and deliberately supplies no
+cumulative hitter profiles or invented bullpen statistics. Its five-game
+replay therefore blocks every game with
+`source_id=actual-baseball-evidence; lane=baseball_evidence; hitter profile
+coverage 0/9 is below 7`, and the regression test verifies that exact reason in
+the JSON artifacts and Korean reports.
+
 The command writes immutable game JSON artifacts below `<output-root>/<game-date>/`, an immutable slate JSON artifact to `<output-root>/<game-date>/slate.json`, individual Korean Markdown reports below `<report-root>/<game-date>/<game-id>.md`, and the full-slate report to `<report-root>/<game-date>/slate.md`. Re-running with identical inputs accepts identical files; conflicting existing output is not overwritten. JSON and Markdown publication completes a private temporary file and file `fsync` before the final name is atomically published without overwrite.
 
 The slate JSON contains `schema_version`, `slate_hash`, `game_date`, `mode`, `counts`, `artifact_root`, and a game-ID keyed `games` mapping. Every persisted game row carries `prospective_eligible`; replay rows are always `false`. Rows with a game artifact also bind its canonical bytes and identity through `artifact_hash`, `artifact_schema_version`, `game_id`, and `artifact_path`. Report loading accepts that path only below `artifact_root` and verifies the no-follow single-FD snapshot against all bindings.
