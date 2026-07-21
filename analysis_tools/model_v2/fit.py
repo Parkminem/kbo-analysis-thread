@@ -455,7 +455,11 @@ def fit_model(
         "selected_prior_strengths": prior_strengths,
         "estimators": estimators,
     }
-    source_hashes = tuple(sorted({source_hash for row in validated for source_hash in row.source_hashes}))
+    all_source_hashes = tuple(sorted({source_hash for row in validated for source_hash in row.source_hashes}))
+    # The artifact contract intentionally bounds inline source references. The
+    # canonical training hash plus this set digest preserve full-set identity.
+    source_hashes = all_source_hashes[:256]
+    source_hash_set_hash = _sha256(all_source_hashes)
     training_data_hash = (
         source_dataset.training_hash
         if source_dataset is not None
@@ -473,7 +477,8 @@ def fit_model(
         "seed": seed,
         "library_versions": _library_versions(),
         "git_commit": resolved_git_commit,
-        "source_hashes": list(source_hashes),
+        "source_hash_count": len(all_source_hashes),
+        "source_hash_set_hash": source_hash_set_hash,
         "training_date_range": {
             "start": training_started.date().isoformat(),
             "end": training_ended.date().isoformat(),

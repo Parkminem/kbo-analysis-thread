@@ -11,9 +11,15 @@ from analysis_tools.model_v2.evaluate import (
     evaluate_games,
     mean_absolute_error,
 )
+from analysis_tools.model_v2.training_data import (
+    build_training_rows,
+    load_normalized_history,
+    write_training_dataset,
+)
 
 
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "model_v2" / "evaluation_games.jsonl"
+HISTORY = Path(__file__).parents[1] / "fixtures" / "model_v2" / "historical_games.jsonl"
 
 
 class MetricPrimitiveTest(unittest.TestCase):
@@ -97,6 +103,36 @@ class EvaluationContractTest(unittest.TestCase):
 
             self.assertEqual(code, 0)
             self.assertEqual(json.loads(output.read_text(encoding="utf-8"))["denominators"]["candidate_n"], 3)
+
+    def test_fit_reads_published_training_dataset_and_records_validation_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "training"
+            dataset = build_training_rows(
+                load_normalized_history(HISTORY), regular_season_only=True
+            )
+            write_training_dataset(dataset, root, builder_commit="a" * 40)
+            fitted = Path(tmp) / "v2-initial.json"
+
+            stdout = StringIO()
+            with redirect_stdout(stdout):
+                code = main([
+                    "fit",
+                    "--config", "config/model_v2.yaml",
+                    "--training-root", str(root),
+                    "--training-through-season", "2025",
+                    "--validation-start", "2026-06-20",
+                    "--validation-end", "2026-06-20",
+                    "--output", str(fitted),
+                ])
+
+            self.assertEqual(code, 0)
+            payload = json.loads(fitted.read_text(encoding="utf-8"))
+            provenance = payload["metrics"]["provenance"]
+            self.assertEqual(provenance["validation_date_range"], {
+                "start": "2026-06-20",
+                "end": "2026-06-20",
+            })
+            self.assertGreater(provenance["validation_row_count"], 0)
 
 
 if __name__ == "__main__":

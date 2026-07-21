@@ -1,5 +1,110 @@
 # Merge Log
 
+## 2026-07-18 Repeated-Error Gate Consolidation
+
+Integrated into existing V2 owners without adding a scoring layer. The frozen V1 baseline remains unchanged for shadow comparison:
+
+- Weak full-game side promotion is now controlled by the existing full-game priority and side-conversion gates. Raw win/draw/loss, no-tie conditional probability, raw probability gap, calibration state, and V1/V2 direction agreement remain separate; no arbitrary probability cutoff was approved.
+- One-starter early collapse now hard-blocks top first-five under priority inside the existing first-five BB/HR break audit.
+- Traffic and hit volume can no longer transfer into side priority without independent conversion evidence; the traffic score remains intact inside the existing traffic/conversion split.
+- K/BB command suppression and multi-HR damage risk are retained as independent starter outputs, fixing the prior command-suppression direction while leaving the existing HR trap as the damage owner.
+- Team batting cycle remains the lineup-floor owner, while connected key-hitter damage remains the upper-tail guard inside the existing key-hitter cycle and conversion checks.
+
+Repeated evidence used for approval:
+
+- 2026-06-28 롯데-LG, 2026-07-05 삼성-SSG, 2026-07-09 LG-삼성, and 2026-07-17 LG/한화 reviews repeatedly showed a cleaner total or segment than the promoted full-game side.
+- 2026-06-20 삼성-한화, 2026-06-21 두산-LG, 2026-06-25 NC-롯데, and 2026-07-17 KIA-SSG repeatedly showed first-five unders broken by one starter's early tail.
+- 2026-06-30 롯데-두산, 2026-07-04 한화-LG, and 2026-07-17 LG/NC reviews separated correct traffic pressure from failed run or side conversion.
+- 2026-05-30 KIA-LG, 2026-06-21 두산-LG, 2026-07-08 키움-KT, and 2026-07-17 KT-LG showed why K/BB or ERA cannot erase a concentrated multi-HR path.
+- 2026-06-24 두산-한화, 2026-07-08 롯데-KIA, and 2026-07-17 키움-한화 showed that team-cycle averages can hide connected key-hitter damage.
+
+Explicitly not merged:
+
+- A hardcoded 53% side cutoff before historical calibration.
+- A standalone defense-error scoring rule.
+- A standalone team-transition layer for 키움 or any other club.
+
+## 2026-07-09 Postgame Calibration
+
+Merged into `main.md`:
+
+- Bad opponent-history fade guard inside existing starter survival and stability rules.
+- Recent team-cycle side transfer cap inside the existing batting-cycle and side-conversion flow.
+- Plus-handicap opponent separation audit inside the existing `+1.5` run-conversion gate.
+- Low-total full-game over add-on check inside the existing low-total over and one-team over rules.
+- Postgame miss classes for `bad opponent-history fade overtrusted`, `recent team-cycle side overtransferred`, `plus-handicap opponent separation missed`, and `low-total full-game over add-on missed`.
+
+Reason:
+
+- 2026-07-09 KIA-롯데 showed that a hot recent team cycle should not automatically move a side or `+1.5` above the opponent's compact damage path. KIA won 5-2 through 김도영, 나성범, and 카스트로 power, so the model must cap side transfer from recent cycle until damage density and separation are checked.
+- 2026-07-09 LG-삼성 showed that the total and handicap read can be cleaner than the favorite side. The over and 삼성 `+1.5` were right while LG moneyline failed, so side confidence should remain separate from U/O validation.
+- 2026-07-09 NC-한화 showed that a poor prior opponent split can over-fade a starter when current K/BB, HR suppression, workload, and opponent conversion point to survival. 화이트 worked five scoreless innings, so opponent-history fades now need current collapse evidence.
+- 2026-07-09 SSG-두산 showed that a 7.5 full-game over needs late add-on or second-offense support when the first-five over path is mostly one team's early burst. 두산 reached seven by the fifth, but the game stayed 7-0, so future low-total overs must split first-five burst from full-game add-on.
+- 2026-07-09 키움-KT was canceled/no official result and remains excluded from normal model calibration.
+
+## 2026-07-08 Postgame Calibration
+
+Merged into `main.md`:
+
+- No-walk hit-heavy collapse check inside existing starter stability and hit-heavy collapse rules.
+- Recent-cycle surge under-break guard inside the existing batting-cycle and under-validation rules.
+- Non-favorite one-team under break audit inside existing under path validation, without duplicating the favorite one-team under audit.
+- Modest-response contact-chain check inside the existing pitch/velocity contact-to-damage split.
+- Postgame miss classes for `no-walk hit-heavy collapse missed`, `modest-response contact chain underweighted`, `non-favorite one-team under break missed`, and `recent-cycle surge under-break underweighted`.
+
+Reason:
+
+- 2026-07-08 롯데-KIA showed that a strong-starter under can fail when the lower-projected team has a short-term scoring surge, speed/contact pressure, defensive help, and a hit-heavy collapse path. 네일 allowed 5 runs in 3.1 innings, KIA made three errors, and 롯데 scored 11 despite the pregame under lean.
+- 2026-07-08 LG-삼성 showed that a modest pitch/velocity response should not become a hard scoring cap when the opposing starter is contact-prone. 오러클린 allowed 10 hits and 5 runs in 3.2 innings with no walk damage, so the issue was hit-heavy contact-chain conversion rather than BB risk.
+- 2026-07-08 LG-삼성 also showed that a market under can be correct while the projected scoring source is wrong. The model should preserve the U/O result but recalibrate side and scoring-source transfer.
+- 2026-07-08 키움-KT reinforced that weak team offense does not erase concentrated HR pockets; this remains inside the existing low-AVG HR path and under-break audits rather than adding another standalone layer.
+
+## 2026-07-07 Postgame Calibration
+
+Merged into `main.md`:
+
+- Short-sample starter survival offset inside the existing Short-Sample Starter Confidence Cap.
+- Bullpen-to-over timing gate inside the existing bullpen stress and U/O validation rules.
+- High-total pass guard inside the existing asymmetric high-total over recheck.
+- Lower-third extension support for asymmetric high-total over paths, without adding a separate lower-order layer.
+
+Reason:
+
+- 2026-07-07 SSG-두산 showed that a short-sample starter should not be faded into side plus over when the opponent lineup has weak pitch/velocity response and low conversion; 김민준 worked six scoreless innings and delayed the stressed SSG bullpen.
+- 2026-07-07 롯데-KIA showed that a 10.5 total should not be erased solely by the high line when one starter has a live 7+ run allowance path through hit-heavy traffic, speed, lower-order extension, and errors.
+- 2026-07-07 삼성-LG and NC-한화 reinforced that high totals can still break through one-team separation plus late bullpen/defense conversion, but these signals should live inside the existing high-total and run-conversion gates rather than adding duplicate layers.
+
+## 2026-07-05 Postgame Calibration
+
+Merged into `main.md`:
+
+- Same-staff collapse side filter inside existing Bullpen Win/Loss Conversion and Early-Collapse Total Priority rules.
+- Tier A/B depletion cover gate inside existing Bullpen Role-Tier Split and Plus-Handicap Run-Conversion Gate rules.
+- First-five under precedence when starter-run suppression is cleaner than full-game bullpen protection.
+- Calibration actions for `scoring-environment wrong market selected` and late low-scoring `+1.5` failures without adding a duplicate miss class.
+
+Reason:
+
+- 2026-07-05 삼성-SSG showed that the total read can be correct while the selected side is wrong when the over path comes from that selected team's own starter/bullpen collapse. The model should keep the over signal but block that same team's moneyline or handicap unless offense and remaining bullpen protection are independently positive.
+- 2026-07-05 롯데-KT showed that a low-scoring or under script does not automatically protect the depleted team's `+1.5`. 롯데 stayed inside the total but lost by two after the late bullpen/bridge path mattered, so 5-inning under and full-game under must be separated from the same team's cover case.
+
+## 2026-06-28 Postgame Calibration
+
+Merged into `main.md`:
+
+- Pitch/velocity concentration and dispersion check inside the existing pitch-matchup concentration rule.
+- Plus-handicap opponent explosion path inside the existing `+1.5` conversion and starter-collapse gate.
+- Under vs favorite separation conflict check inside the existing over run-conversion and under-break logic.
+- Scoring-environment wrong-market check inside Early-Collapse Total Priority Over Handicap.
+- Postgame miss classes for `pitch/velocity concentration overread`, `under vs favorite separation conflict missed`, and `scoring-environment wrong market selected`.
+
+Reason:
+
+- 2026-06-28 두산-KIA showed that top-six pitch/velocity average can be inflated by a small number of hitters; 두산's response read did not convert into a cover, while KIA's damage path produced a 12-1 result.
+- 2026-06-28 삼성-KT showed that underdog or close-game `+1.5` must be blocked when the opponent has a confirmed 6+ run path through current batting cycle, connected damage, and starter vulnerability; 삼성 won 7-4.
+- 2026-06-28 NC-키움 showed that `NC -1.5` and a full-game under were in tension because NC had a live separation path against 와일스; NC scored nine and the under failed.
+- 2026-06-28 롯데-LG showed that the scoring environment can be correctly read while the selected market is wrong; both staffs leaked traffic and the cleaner market was the over rather than a fragile LG side.
+
 ## 2026-06-25 Visual Baseball Snapshot Cache
 
 Merged into `main.md`:
@@ -12,6 +117,21 @@ Reason:
 
 - This speeds up lineup-confirmed analysis and prevents look-ahead data drift during review.
 - Visual Baseball response values can change after later games or data correction, so the model needs the exact pregame data context.
+
+## 2026-06-25 Postgame Calibration
+
+Merged into `main.md`:
+
+- 5-inning under one-starter break gate inside the existing first-five under audit.
+- HR suppression mistaken for run suppression inside traffic vs scoreboard total split.
+- Plus-handicap starter-collapse veto inside the existing plus-handicap and close-game handicap gates.
+- Postgame miss classes for `5-inning under one-starter break missed`, `HR suppression mistaken for run suppression`, and `plus-handicap starter-collapse veto missed`.
+
+Reason:
+
+- 2026-06-25 NC-롯데 showed that a full-game under can still be right while a first-five under fails when one vulnerable starter allows an early crooked inning; 이민석 allowed 8 runs in 4 innings, but 롯데 scored only 2 and the 11.5 full-game under survived.
+- 2026-06-25 SSG-KT showed that home-run suppression alone is not enough for an under lean; 소형준 allowed 11 hits in 4 innings, and the game went over through clustered hits and doubles rather than a pure HR script.
+- 2026-06-25 삼성-LG showed that close-game `+1.5` priority must be blocked when the selected underdog starter has a live one-team 6+ run allowance path; 이정용 allowed 8 runs with 6 walks/HBP traffic and LG +1.5 failed despite the pregame close-game read.
 
 ## 2026-05-20
 
@@ -265,3 +385,36 @@ Reason:
 - 2026-06-24 두산-한화 showed that a cold team cycle can hide active key-hitter damage; 김민석 and 박준순 had strong individual cycles and both homered off 에르난데스, flipping the side while the full-game under still survived.
 - 2026-06-24 KIA-키움 showed that a hot lineup with multiple key hitters in strong cycles can beat K/BB suppression and expose the bridge; 안우진 struck out nine but KIA scored six in the sixth and won 10-3.
 - 2026-06-24 삼성-LG showed that strong starter-specific suppression and opponent team-cycle decline can still carry a first-five under despite some key-hitter name value; 톨허스트 held 삼성 scoreless over six innings.
+
+## 2026-06-30 Postgame Calibration
+
+Merged into `main.md`:
+
+- Stricter dominant-strikeout starter gate inside K/BB Command Suppression Override.
+- Tiny-sample pitch/velocity response overpromotion guard inside Pitch/Velocity Contact-to-Damage Split.
+- One-team over second-offense floor guard inside One-Team Over Contribution Floor.
+- Mixed-collapse starter exception inside favorite `-1.5` strict gate, so volatile WHIP/BB/HR starters can still support separation when the favorite has connected damage and bullpen protection.
+- Postgame miss classes and next-slate calibration rules for tiny-sample response overpromotion, one-team over second-offense floor overread, and volatile starter separation underweighting.
+
+Reason:
+
+- 2026-06-30 LG-키움 showed that a strong pitch/velocity response and hot right-handed-pitcher cycle can be neutralized by a dominant strikeout starter; 안우진 held LG scoreless with 11 strikeouts, so contact AVG alone should not create top side, `-1.5`, first-five side, or over confidence.
+- 2026-06-30 LG-키움 also showed that one tiny-sample response hitter can inflate top-six matchup averages; those edges now require a second connected hitter, damage support, or lower-order extension before moving a market into the top five.
+- 2026-06-30 롯데-두산 showed that an over can miss even when one starter allows five runs if the second offense produces hit volume without run conversion; 롯데 had eight hits and zero runs, so one-starter-collapse overs need a verified second-offense scoring floor.
+- 2026-06-30 SSG-KIA showed that modest confirmed-lineup pitch/velocity AVG should not erase a mixed-collapse starter fade; 김건우's WHIP/BB/HR profile produced a 10-3 KIA separation win, so favorite `-1.5` should not be downgraded mechanically when the vulnerable starter has a live early-exit collapse path.
+
+## 2026-07-04 Postgame Calibration
+
+Merged into `main.md`:
+
+- Recent-cycle crash side guard inside Lineup Scoring Power, so a team with both recent 1-week and 3-day integrated cycle decline cannot stay high in moneyline or handicap priority only because of starter name value.
+- Plus-handicap traffic-to-cover conversion trigger inside the existing plus-handicap starter-collapse/conversion gates.
+- Over review split for `traffic creation`, `scoreboard conversion`, and `line gap`, preserving correct traffic reads while adjusting only the conversion subcheck.
+- Postgame miss classes for `recent-cycle crash side underweighted` and `plus-handicap traffic-to-cover conversion overread`.
+
+Reason:
+
+- 2026-07-04 롯데-KT showed that KT's sharp recent batting-cycle decline should have capped KT moneyline confidence despite the starter edge; KT produced only three hits and one run while committing three errors.
+- 2026-07-04 한화-LG showed that a hot underdog cycle and real traffic are not enough for `+1.5` when the selected underdog falls into an early multi-run deficit and loses run conversion through GDP and isolated scoring.
+- 2026-07-04 한화-LG also showed that an over miss with heavy traffic should not automatically weaken the traffic model; the correction belongs in the conversion layer, especially GDP, stranded traffic, and extra-base density.
+- 2026-07-04 삼성-SSG confirmed that strong connected damage and pitch/velocity fit can still support same-side moneyline plus `-1.5`; no new duplicate side layer was added.

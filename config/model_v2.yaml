@@ -22,6 +22,11 @@ simulation:
 market:
   full_game_handicap: 1.5
   allow_odds_as_features: false
+  side_priority:
+    calibration_status: pending
+    minimum_no_tie_probability: null
+    minimum_win_probability_gap: null
+    require_v1_v2_direction_agreement: true
 training:
   audit_window:
     start: 2026-06-19

@@ -123,6 +123,9 @@ def run_projection(
     pregame: Mapping[str, Any],
     fitted_model: Mapping[str, Any] | None = None,
     thresholds: Mapping[str, Any] | ThresholdSnapshot | None = None,
+    *,
+    priority_policy: Mapping[str, Any] | None = None,
+    priority_context: Mapping[str, Any] | None = None,
 ) -> ProjectionResult:
     """Run exactly one baseball simulation, then optionally translate thresholds."""
 
@@ -139,7 +142,12 @@ def run_projection(
         )
         provenance = dict(snapshot.provenance) if snapshot else {}
     else:
-        evaluation = translate_thresholds(simulation.to_dict(), snapshot)
+        evaluation = translate_thresholds(
+            simulation.to_dict(),
+            snapshot,
+            priority_policy=priority_policy,
+            priority_context=priority_context,
+        )
         provenance = dict(snapshot.provenance)
     return ProjectionResult(simulation.to_dict(), evaluation, provenance)
 
@@ -150,6 +158,9 @@ project = run_projection
 def translate_thresholds(
     simulation: Mapping[str, Any],
     thresholds: Mapping[str, Any] | ThresholdSnapshot,
+    *,
+    priority_policy: Mapping[str, Any] | None = None,
+    priority_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Translate only supplied exact thresholds using summaries from one simulation."""
 
@@ -190,12 +201,18 @@ def translate_thresholds(
             "no_supported_threshold_products",
             _unavailable_products(snapshot),
         )
-    priorities = _consistent_priorities(products, snapshot)
+    priorities, priority_blocks = _consistent_priorities(
+        products,
+        snapshot,
+        priority_policy,
+        priority_context,
+    )
     status = "available" if len(products) >= 2 else "partial"
     return {
         "status": status,
         "products": products,
         "priorities": priorities,
+        "priority_blocks": priority_blocks,
         "unavailable_products": _unavailable_products(snapshot, products),
         "data_quality": [] if priorities or "total" in "".join(products) else ["market_priority_unavailable"],
     }
@@ -243,6 +260,7 @@ def unavailable_market(reason: str, products: Mapping[str, str] | None = None) -
         "status": "unavailable",
         "products": {},
         "priorities": [],
+        "priority_blocks": [],
         "unavailable_products": dict(products or {}),
         "data_quality": [reason],
     }
@@ -403,11 +421,17 @@ def _side_product(simulation, segment):
             "away": _float(winner.get("away_win_probability")),
             "tie": _float(winner.get("tie_probability")),
         }
+    decisive_probability = probabilities["home"] + probabilities["away"]
+    conditional = {
+        "home": _round(probabilities["home"] / decisive_probability),
+        "away": _round(probabilities["away"] / decisive_probability),
+    } if decisive_probability > 0 else {"home": 0.5, "away": 0.5}
     return {
         "available": True,
         "home_team": segment.get("home_team", "HOME"),
         "away_team": segment.get("away_team", "AWAY"),
         "probabilities": probabilities,
+        "conditional_probabilities": conditional,
         "segment": "full_game",
     }
 
@@ -476,19 +500,123 @@ def _total_product(summary, line, values=None):
     }
 
 
-def _consistent_priorities(products, snapshot):
+def _consistent_priorities(products, snapshot, priority_policy, priority_context):
     priorities = []
+    blocks = []
     side = products.get("full_game_side")
     handicap = products.get("full_game_handicap")
     side_team = None
+    side_is_eligible = False
     if side:
         probabilities = side["probabilities"]
         side_team = "home" if probabilities["home"] >= probabilities["away"] else "away"
-        priorities.append({"kind": "side", "team_id": side["home_team"] if side_team == "home" else side["away_team"], "probability": max(probabilities["home"], probabilities["away"])})
+        team_id = side["home_team"] if side_team == "home" else side["away_team"]
+        side_blocks = _side_priority_blocks(
+            side,
+            side_team,
+            team_id,
+            priority_policy,
+            priority_context,
+        )
+        if side_blocks:
+            blocks.extend(side_blocks)
+        else:
+            side_is_eligible = True
+            priorities.append({
+                "kind": "side",
+                "team_id": team_id,
+                "probability": side["conditional_probabilities"][side_team],
+                "raw_probability": probabilities[side_team],
+            })
     if handicap and (side_team is None or handicap["team_id"] in {side["home_team"], side["away_team"]}):
         if side_team is None or handicap["team_id"] == (side["home_team"] if side_team == "home" else side["away_team"]):
-            priorities.append({"kind": "handicap", "team_id": handicap["team_id"], "probability": handicap["probabilities"]["cover"]})
-    return priorities
+            if side is not None and not side_is_eligible:
+                blocks.append({
+                    "kind": "handicap",
+                    "team_id": handicap["team_id"],
+                    "reason": "linked_side_priority_ineligible",
+                })
+            else:
+                priorities.append({"kind": "handicap", "team_id": handicap["team_id"], "probability": handicap["probabilities"]["cover"]})
+    return priorities, blocks
+
+
+def _side_priority_blocks(side, direction, team_id, policy, context):
+    if policy is None:
+        return [{
+            "kind": "side",
+            "team_id": team_id,
+            "reason": "side_priority_policy_missing",
+        }]
+    if not isinstance(policy, Mapping):
+        raise MarketThresholdError("side priority policy must be a mapping")
+    allowed = {
+        "calibration_status",
+        "minimum_no_tie_probability",
+        "minimum_win_probability_gap",
+        "require_v1_v2_direction_agreement",
+    }
+    if set(policy) != allowed:
+        raise MarketThresholdError("side priority policy fields do not match the approved contract")
+    status = policy.get("calibration_status")
+    no_tie_minimum = _strict_probability(policy.get("minimum_no_tie_probability"))
+    gap_minimum = _strict_probability(policy.get("minimum_win_probability_gap"))
+    agreement_required = policy.get("require_v1_v2_direction_agreement")
+    if not isinstance(agreement_required, bool):
+        raise MarketThresholdError("side priority direction-agreement setting must be boolean")
+    if status == "pending":
+        if no_tie_minimum is not None or gap_minimum is not None:
+            raise MarketThresholdError("pending side priority policy cannot declare thresholds")
+        return [{
+            "kind": "side",
+            "team_id": team_id,
+            "reason": "side_priority_calibration_pending",
+        }]
+    if status != "calibrated":
+        raise MarketThresholdError("side priority calibration status is unsupported")
+    if no_tie_minimum is None or not 0.5 < no_tie_minimum < 1.0:
+        raise MarketThresholdError("calibrated no-tie probability must be between 0.5 and 1")
+    if gap_minimum is None or not 0.0 < gap_minimum < 1.0:
+        raise MarketThresholdError("calibrated win-probability gap must be between 0 and 1")
+
+    blocks = []
+    conditional = side["conditional_probabilities"][direction]
+    probabilities = side["probabilities"]
+    gap = abs(probabilities["home"] - probabilities["away"])
+    if conditional < no_tie_minimum:
+        blocks.append({
+            "kind": "side",
+            "team_id": team_id,
+            "reason": "side_no_tie_probability_below_calibrated_minimum",
+        })
+    if gap < gap_minimum:
+        blocks.append({
+            "kind": "side",
+            "team_id": team_id,
+            "reason": "side_win_probability_gap_below_calibrated_minimum",
+        })
+    if agreement_required:
+        agreement = context.get("v1_v2_direction_agreement") if isinstance(context, Mapping) else None
+        if agreement is None:
+            reason = "v1_v2_direction_agreement_missing"
+        elif agreement is not True:
+            reason = "v1_v2_direction_disagreement"
+        else:
+            reason = None
+        if reason:
+            blocks.append({"kind": "side", "team_id": team_id, "reason": reason})
+    return blocks
+
+
+def _strict_probability(value):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise MarketThresholdError("side priority thresholds must be numeric")
+    result = float(value)
+    if not math.isfinite(result):
+        raise MarketThresholdError("side priority thresholds must be finite")
+    return result
 
 
 def _handicap_from_market(asian, game):
@@ -591,8 +719,9 @@ def _draw_rows(simulation):
 
 
 def _stddev_from_percentiles(summary):
-    p10 = _number_or_none(summary.get("p10"))
-    p90 = _number_or_none(summary.get("p90"))
+    percentiles = _mapping(summary.get("percentiles"))
+    p10 = _number_or_none(summary.get("p10", percentiles.get("p10")))
+    p90 = _number_or_none(summary.get("p90", percentiles.get("p90")))
     if p10 is not None and p90 is not None:
         return max(0.001, (p90 - p10) / 2.563)
     return max(0.001, _float(summary.get("stddev")))

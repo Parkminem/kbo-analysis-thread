@@ -2,6 +2,7 @@
 
 Status: live pregame scoring and gates only.
 Version: 2.0
+Revision: 2026-07-18 repeated-error gate consolidation
 
 ## Scope and Ownership
 
@@ -65,8 +66,9 @@ Apply these live gates:
   stable-starter suppression.
 - WHIP, BB, HR, or short-sample collapse risk remains active even when the
   lineup-wide response is weak.
-- K/BB command suppression can cap a contact-only edge, including a high-total
-  or first-five over, when the starter has a credible strikeout escape path.
+- K/BB command suppression can cap a contact-only edge, but it is independent
+  from HR/hard-contact suppression. A credible strikeout escape path never
+  subtracts from a live multi-HR collapse tail; retain both outputs.
 
 Starter outputs must retain expected innings, early-exit bands, traffic class,
 damage subtype, and the reason for every confidence cap.
@@ -95,9 +97,14 @@ Apply these live gates:
   or independent starter collapse clears it.
 - A recent-cycle surge is an under-break or volatility signal until starter
   risk and conversion support independently upgrade a side.
+- Team cycle sets the lineup-wide floor. Key-hitter cycle sets upper-tail
+  damage: one-game noise adds no side weight, while two connected hitters with
+  current extra-base damage can block a strong opponent side or under.
 - Modest response can still support runs through connected traffic, doubles,
   speed, or lower-third extension against a hit-heavy starter.
 - High hits or AVG do not imply runs, a side, or an over without conversion.
+  A traffic edge cannot enter side priority without an independent conversion
+  edge; keep the cleaner total or pass when those paths disagree.
 - A low-response lineup can still score when the opposing starter has mixed
   collapse risk and confirmed damage bats.
 - A favorite -1.5 needs separation conversion. An underdog +1.5 needs a
@@ -140,8 +147,10 @@ Apply these live gates:
 
 - A 5.5+ first-five over needs early starter damage and confirmed top-six
   conversion. Full-game bullpen collapse alone is insufficient.
-- A first-five under needs both starters to avoid an early 4+ run inning. A
-  clear hit-heavy, BB/HBP, or short-hook starter blocks a top first-five under.
+- A first-five under needs both starters to avoid an early 4+ run inning. If
+  either starter retains that path after sample, command, HR/hard-contact,
+  top-six connectivity, and bridge checks, block top priority; the stable
+  starter cannot average away the vulnerable starter's tail.
 - Low lineup-wide response cannot create a first-five under when three or more
   credible HR/SLG bats face a starter with HR or hard-contact risk.
 - A strong-starter first-five side is capped by broad opponent top-six
@@ -156,6 +165,14 @@ Translate simulation probabilities only after these gates. Moneyline requires a
 scoring-conversion edge. Favorite -1.5 requires separation. Underdog +1.5
 requires a scoring floor and close-game survival. Opposite side and handicap
 positions from one game cannot both enter the final integrated priority list.
+
+Report raw home/away/draw probabilities separately from no-tie conditional
+probabilities. Full-game side priority additionally requires historically
+calibrated minimums for no-tie probability and raw win-probability gap. When
+that calibration is pending, or V1/V2 disagree where agreement is required,
+keep the side available for review but block automatic priority promotion. Do
+not invent a slate-level cutoff, and do not transfer a blocked side into its
+linked same-direction handicap without independent conversion and separation.
 
 ## Determinism and Boundary
 

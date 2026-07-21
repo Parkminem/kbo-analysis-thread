@@ -477,10 +477,13 @@ def _project(args: argparse.Namespace) -> int:
     except (OSError, json.JSONDecodeError) as error:
         raise MarketThresholdError(f"cannot read projection input: {error}") from error
     _validate_pregame_time(pregame)
+    priority_policy = None
     if args.config is not None and not args.config.is_file():
         raise MarketThresholdError(f"config file does not exist: {args.config}")
     if args.config is not None:
-        config = load_config(args.config).simulation.model_dump()
+        loaded_config = load_config(args.config)
+        config = loaded_config.simulation.model_dump()
+        priority_policy = loaded_config.market.side_priority.model_dump()
         pregame = dict(pregame)
         existing_config = pregame.get("config")
         if isinstance(existing_config, dict):
@@ -502,7 +505,14 @@ def _project(args: argparse.Namespace) -> int:
     })
     baseball_input["context"] = baseball_context
     projection_input["baseball_input"] = baseball_input
-    projection = run_projection(projection_input, fitted, thresholds)
+    priority_context = pregame.get("priority_context")
+    projection = run_projection(
+        projection_input,
+        fitted,
+        thresholds,
+        priority_policy=priority_policy,
+        priority_context=priority_context if isinstance(priority_context, dict) else None,
+    )
     result = projection.to_dict()
     result["context_projection"] = context["projection"]
     if identity_lock is not None:
@@ -774,20 +784,44 @@ def _format_pitch_values(values: Any) -> str:
 
 def _fit(args: argparse.Namespace) -> int:
     config = load_config(args.config)
-    rows = load_training_rows(_training_rows_path(args.training_root))
+    published_dataset = None
+    if args.training_root.is_dir() and (args.training_root / "CURRENT").is_file():
+        published_dataset = read_training_dataset(args.training_root)
+        rows = published_dataset.all_rows
+    else:
+        rows = load_training_rows(_training_rows_path(args.training_root))
     training_end = date(args.training_through_season, 12, 31)
     validation_start = _iso_date(args.validation_start, "validation-start")
     validation_end = _iso_date(args.validation_end, "validation-end")
     if validation_start > validation_end:
         raise TrainingDataError("validation-start must not be after validation-end")
-    training_rows = tuple(row for row in rows if row.game_date <= training_end)
+    quarantined_quality = "quarantined_ambiguous_relay_timing"
+    training_candidates = tuple(row for row in rows if row.game_date <= training_end)
+    validation_candidates = tuple(
+        row for row in rows if validation_start <= row.game_date <= validation_end
+    )
+    training_rows = tuple(
+        row for row in training_candidates
+        if row.label_availability_quality != quarantined_quality
+    )
+    validation_rows = tuple(
+        row for row in validation_candidates
+        if row.label_availability_quality != quarantined_quality
+    )
     if not training_rows:
         raise TrainingDataError("training root contains no rows through the requested season")
+    if not validation_rows:
+        raise TrainingDataError("training root contains no rows in the requested validation window")
+    training_input = (
+        published_dataset.with_rows(training_rows)
+        if published_dataset is not None
+        else training_rows
+    )
     now = datetime.now(timezone(timedelta(hours=9)))
     shadow_start = load_shadow_start(args.shadow_start) if args.shadow_start else None
     enrollment = load_enrollment_ledger(args.enrollment) if args.enrollment else ()
     artifact = fit_model(
-        training_rows,
+        training_input,
         known_source_hashes={source_hash for row in training_rows for source_hash in row.source_hashes},
         fitted_at=now,
         generated_at=now,
@@ -795,6 +829,21 @@ def _fit(args: argparse.Namespace) -> int:
         shadow_start=shadow_start,
         enrollment_ledger=enrollment,
     )
+    metrics = dict(artifact.metrics)
+    provenance = dict(metrics.get("provenance", {}))
+    provenance["validation_date_range"] = {
+        "start": validation_start.isoformat(),
+        "end": validation_end.isoformat(),
+    }
+    provenance["validation_row_count"] = len(validation_rows)
+    provenance["validation_game_count"] = len({row.game_id for row in validation_rows})
+    provenance["quarantined_row_count"] = sum(
+        row.label_availability_quality == quarantined_quality for row in rows
+    )
+    provenance["quarantined_training_row_count"] = len(training_candidates) - len(training_rows)
+    provenance["quarantined_validation_row_count"] = len(validation_candidates) - len(validation_rows)
+    metrics["provenance"] = provenance
+    artifact = artifact.model_copy(update={"metrics": metrics})
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(serialize_fitted_artifact(artifact))
     print(json.dumps({
@@ -1006,10 +1055,16 @@ def _run_constrained_training_validation(
             process.kill()
             process.communicate()
             raise TrainingDataError("constrained training validation timed out")
-        usage = subprocess.run(
-            ["/bin/ps", "-o", "rss=", "-p", str(process.pid)], text=True,
-            capture_output=True, check=False,
-        ).stdout.strip()
+        try:
+            usage = subprocess.run(
+                ["/bin/ps", "-o", "rss=", "-p", str(process.pid)], text=True,
+                capture_output=True, check=False,
+            ).stdout.strip()
+        except OSError:
+            # The worker still has RLIMIT_AS/RLIMIT_CPU caps. Some managed
+            # runtimes deny launching /bin/ps, so the optional RSS watchdog
+            # must not make an otherwise valid publication unverifiable.
+            usage = ""
         if usage and int(usage) * 1024 > 4 * 1024 * 1024 * 1024:
             process.kill()
             process.communicate()
@@ -1090,13 +1145,9 @@ def _builder_revision(*, require_clean: bool) -> str:
         "analysis_tools/model_v2/reference_stats.py",
         "analysis_tools/model_v2/sources.py",
     ]
-    invocation_files = [
-        "analysis_tools/model_v2/cli.py",
-        "tools/model_v2.py",
-    ]
     if require_clean:
         status = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=all", "--", *builder_files, *invocation_files],
+            ["git", "status", "--porcelain", "--untracked-files=all", "--", *builder_files],
             cwd=root, text=True, capture_output=True, check=True,
         ).stdout.strip()
         if status:

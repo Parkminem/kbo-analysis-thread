@@ -46,6 +46,15 @@ class ModelConfigTest(unittest.TestCase):
         self.assertEqual(config.simulation.interval_high, 0.85)
         self.assertEqual(config.market.full_game_handicap, 1.5)
         self.assertFalse(config.market.allow_odds_as_features)
+        self.assertEqual(
+            config.market.side_priority.model_dump(),
+            {
+                "calibration_status": "pending",
+                "minimum_no_tie_probability": None,
+                "minimum_win_probability_gap": None,
+                "require_v1_v2_direction_agreement": True,
+            },
+        )
         self.assertEqual(config.training.audit_window.start.isoformat(), "2026-06-19")
         self.assertEqual(config.training.audit_window.end.isoformat(), "2026-07-09")
         self.assertEqual(
@@ -160,6 +169,26 @@ class ModelConfigTest(unittest.TestCase):
             ("simulation high interval", ("simulation", "interval_high")),
             ("market handicap", ("market", "full_game_handicap")),
             ("market odds isolation", ("market", "allow_odds_as_features")),
+            (
+                "side calibration status",
+                ("market", "side_priority", "calibration_status"),
+            ),
+            (
+                "side no-tie threshold",
+                ("market", "side_priority", "minimum_no_tie_probability"),
+            ),
+            (
+                "side probability gap",
+                ("market", "side_priority", "minimum_win_probability_gap"),
+            ),
+            (
+                "side direction agreement",
+                (
+                    "market",
+                    "side_priority",
+                    "require_v1_v2_direction_agreement",
+                ),
+            ),
             ("training audit start", ("training", "audit_window", "start")),
             ("training audit end", ("training", "audit_window", "end")),
             (
@@ -275,6 +304,26 @@ class ModelConfigTest(unittest.TestCase):
                 config_data["market"]["allow_odds_as_features"] = value
                 with self.assertRaises(ValidationError):
                     ModelConfig.model_validate(config_data)
+
+    def test_pending_side_calibration_rejects_unapproved_thresholds(self):
+        config_data = self.repository_config_data()
+        config_data["market"]["side_priority"]["minimum_no_tie_probability"] = 0.53
+
+        with self.assertRaises(ValidationError):
+            ModelConfig.model_validate(config_data)
+
+    def test_calibrated_side_policy_requires_both_valid_thresholds(self):
+        config_data = self.repository_config_data()
+        policy = config_data["market"]["side_priority"]
+        policy["calibration_status"] = "calibrated"
+        policy["minimum_no_tie_probability"] = 0.55
+
+        with self.assertRaises(ValidationError):
+            ModelConfig.model_validate(config_data)
+
+        policy["minimum_win_probability_gap"] = 0.05
+        validated = ModelConfig.model_validate(config_data)
+        self.assertEqual(validated.market.side_priority.calibration_status, "calibrated")
 
     def test_rejects_safety_invariant_violations(self):
         invalid_cases = (

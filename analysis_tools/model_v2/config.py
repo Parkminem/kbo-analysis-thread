@@ -85,9 +85,37 @@ class SimulationConfig(StrictModel):
         return self
 
 
+class SidePriorityConfig(StrictModel):
+    calibration_status: Literal["pending", "calibrated"]
+    minimum_no_tie_probability: float | None = Field(gt=0.5, lt=1.0)
+    minimum_win_probability_gap: float | None = Field(gt=0.0, lt=1.0)
+    require_v1_v2_direction_agreement: StrictBool
+
+    @model_validator(mode="after")
+    def thresholds_follow_calibration_status(self):
+        thresholds = (
+            self.minimum_no_tie_probability,
+            self.minimum_win_probability_gap,
+        )
+        if self.calibration_status == "pending" and any(
+            value is not None for value in thresholds
+        ):
+            raise ValueError(
+                "pending side-priority calibration cannot declare numeric thresholds"
+            )
+        if self.calibration_status == "calibrated" and any(
+            value is None for value in thresholds
+        ):
+            raise ValueError(
+                "calibrated side-priority policy requires both numeric thresholds"
+            )
+        return self
+
+
 class MarketConfig(StrictModel):
     full_game_handicap: Literal[1.5]
     allow_odds_as_features: StrictBool
+    side_priority: SidePriorityConfig
 
     @model_validator(mode="after")
     def preserves_odds_feature_isolation(self):

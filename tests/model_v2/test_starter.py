@@ -4,6 +4,7 @@ import unittest
 
 from analysis_tools.model_v2.starter import (
     COLLAPSE_PATHS,
+    _collapse_paths,
     fit_starter_model,
     load_starter_training,
     project_starter,
@@ -113,6 +114,61 @@ class StarterProjectionTest(unittest.TestCase):
         self.assertLessEqual(projection.collapse_probability, 1.0)
         self.assertTrue(0.0 <= projection.command_suppression <= 1.0)
         self.assertTrue(0.0 <= projection.traffic_survivor <= 1.0)
+
+    def test_command_suppression_does_not_erase_independent_hr_collapse(self):
+        common = {
+            "expected_runs": 2.6,
+            "expected_outs": 16.0,
+            "expected_bf": 23.0,
+            "expected_hits": 5.0,
+            "expected_walks_hbp": 1.4,
+            "expected_strikeouts": 6.5,
+            "opponent": {"traffic_rate": 0.31, "damage_rate": 0.36},
+            "component_hit_rate": 0.22,
+            "component_walk_rate": 0.06,
+            "component_k_rate": 0.28,
+        }
+        low_hr = _collapse_paths(
+            **common,
+            expected_home_runs=0.3,
+            component_hr_rate=0.012,
+        )
+        high_hr = _collapse_paths(
+            **common,
+            expected_home_runs=1.8,
+            component_hr_rate=0.075,
+        )
+
+        self.assertAlmostEqual(low_hr[2], high_hr[2])
+        self.assertGreater(high_hr[0]["hr_heavy"], low_hr[0]["hr_heavy"])
+
+    def test_better_command_produces_more_command_suppression(self):
+        common = {
+            "expected_runs": 2.6,
+            "expected_outs": 16.0,
+            "expected_bf": 23.0,
+            "expected_hits": 5.0,
+            "expected_home_runs": 0.6,
+            "opponent": {"traffic_rate": 0.31, "damage_rate": 0.36},
+            "component_hit_rate": 0.22,
+            "component_hr_rate": 0.025,
+        }
+        good_command = _collapse_paths(
+            **common,
+            expected_walks_hbp=1.0,
+            expected_strikeouts=7.5,
+            component_walk_rate=0.04,
+            component_k_rate=0.33,
+        )
+        poor_command = _collapse_paths(
+            **common,
+            expected_walks_hbp=3.2,
+            expected_strikeouts=3.5,
+            component_walk_rate=0.14,
+            component_k_rate=0.15,
+        )
+
+        self.assertGreater(good_command[2], poor_command[2])
 
     def test_model_artifact_retains_coefficients_role_priors_and_uncertainty(self):
         artifact = self.model.to_dict()

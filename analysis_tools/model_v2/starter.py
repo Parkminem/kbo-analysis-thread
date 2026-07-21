@@ -570,7 +570,7 @@ def _collapse_paths(
         name: collapse_probability * weight
         for name, weight in zip(_MUTUALLY_EXCLUSIVE_COLLAPSE_PATHS, weights)
     }
-    command_suppression = _sigmoid((walk_rate - 0.10) * 11.0 + (0.16 - (k_rate - walk_rate)) * 2.5)
+    command_suppression = _sigmoid((0.10 - walk_rate) * 11.0 + ((k_rate - walk_rate) - 0.16) * 2.5)
     traffic_survivor = _sigmoid((expected_outs - 16.5) * 0.65 - (opponent["traffic_rate"] - 0.30) * 5.0 - expected_runs * 0.35)
     return paths, collapse_probability, command_suppression, traffic_survivor
 

@@ -43,6 +43,13 @@ class MarketTranslationTest(unittest.TestCase):
                 "full_game_handicap": {"team_id": "LG", "line": -1.5},
                 "side": {"team_id": "LG"},
             },
+            priority_policy={
+                "calibration_status": "calibrated",
+                "minimum_no_tie_probability": 0.51,
+                "minimum_win_probability_gap": 0.01,
+                "require_v1_v2_direction_agreement": True,
+            },
+            priority_context={"v1_v2_direction_agreement": True},
         )
 
         self.assertEqual(result["status"], "available")
@@ -51,6 +58,93 @@ class MarketTranslationTest(unittest.TestCase):
         self.assertFalse(
             {item["team_id"] for item in priorities if item["kind"] in {"side", "handicap"}}
             == {"LG", "DOO"}
+        )
+
+    def test_side_reports_raw_and_no_tie_probabilities_separately(self):
+        result = translate_thresholds(
+            self.simulation,
+            {"side": {"team_id": "LG"}},
+        )
+
+        side = result["products"]["full_game_side"]
+        raw = side["probabilities"]
+        conditional = side["conditional_probabilities"]
+        self.assertAlmostEqual(
+            conditional["home"],
+            raw["home"] / (raw["home"] + raw["away"]),
+            places=6,
+        )
+        self.assertAlmostEqual(conditional["home"] + conditional["away"], 1.0)
+
+    def test_pending_calibration_blocks_side_and_linked_handicap_priorities(self):
+        result = translate_thresholds(
+            self.simulation,
+            {
+                "full_game_handicap": {"team_id": "LG", "line": -1.5},
+                "side": {"team_id": "LG"},
+            },
+            priority_policy={
+                "calibration_status": "pending",
+                "minimum_no_tie_probability": None,
+                "minimum_win_probability_gap": None,
+                "require_v1_v2_direction_agreement": True,
+            },
+        )
+
+        self.assertEqual(result["priorities"], [])
+        self.assertEqual(
+            {block["reason"] for block in result["priority_blocks"]},
+            {"side_priority_calibration_pending", "linked_side_priority_ineligible"},
+        )
+
+    def test_nested_margin_percentiles_keep_handicap_cover_probability_non_degenerate(self):
+        result = translate_thresholds(
+            self.simulation,
+            {"full_game_handicap": {"team_id": "LG", "line": -1.5}},
+        )
+
+        cover_probability = result["products"]["full_game_handicap"]["probabilities"]["cover"]
+        self.assertGreater(cover_probability, 0.0)
+        self.assertLess(cover_probability, 1.0)
+
+    def test_calibrated_side_policy_enforces_probability_and_gap(self):
+        result = translate_thresholds(
+            self.simulation,
+            {"side": {"team_id": "LG"}},
+            priority_policy={
+                "calibration_status": "calibrated",
+                "minimum_no_tie_probability": 0.99,
+                "minimum_win_probability_gap": 0.99,
+                "require_v1_v2_direction_agreement": False,
+            },
+        )
+
+        self.assertEqual(result["priorities"], [])
+        self.assertEqual(
+            {block["reason"] for block in result["priority_blocks"]},
+            {
+                "side_no_tie_probability_below_calibrated_minimum",
+                "side_win_probability_gap_below_calibrated_minimum",
+            },
+        )
+
+    def test_v1_v2_direction_disagreement_blocks_side_priority(self):
+        result = translate_thresholds(
+            self.simulation,
+            {"side": {"team_id": "LG"}},
+            priority_policy={
+                "calibration_status": "calibrated",
+                "minimum_no_tie_probability": 0.51,
+                "minimum_win_probability_gap": 0.01,
+                "require_v1_v2_direction_agreement": True,
+            },
+            priority_context={"v1_v2_direction_agreement": False},
+        )
+
+        self.assertEqual(result["priorities"], [])
+        self.assertEqual(
+            [block["reason"] for block in result["priority_blocks"]],
+            ["v1_v2_direction_disagreement"],
         )
 
     def test_opposite_side_and_handicap_are_rejected(self):
