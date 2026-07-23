@@ -1,0 +1,122 @@
+{
+  "_fixture_captured_at": "2026-07-23T18:04:46+09:00",
+  "_fixture_source_hashes": [
+    "sha256:26ef352b147f51e505b576d076e1a86609126ceebf154bce76c63e45a06af7c0"
+  ],
+  "games": [
+    {
+      "_fixture_captured_at": "2026-07-23T18:04:46+09:00",
+      "_fixture_source_hashes": [
+        "sha256:26ef352b147f51e505b576d076e1a86609126ceebf154bce76c63e45a06af7c0"
+      ],
+      "away_team_id": "HH",
+      "context": {
+        "first_pitch": "2026-07-23T18:30:00+09:00",
+        "park_factor": {
+          "effective_at": "2026-01-01T00:00:00+09:00",
+          "hr_multiplier": 1.041237654280505,
+          "traffic_multiplier": 1.0121798124949921,
+          "version": "kbo-park-2024-2025-v1",
+          "xbh_multiplier": 1.0516568763732568
+        },
+        "roof_state": "open",
+        "source_hashes": [
+          "sha256:5809a2787d2d738f4fe7a0e693a5a0e539c0403d5220fe9131098752fc6c6041"
+        ],
+        "source_timestamps": {
+          "park_factor": "2026-01-01T00:00:00+09:00"
+        },
+        "venue_id": "GWANGJU"
+      },
+      "game_id": "20260723-HH-KIA",
+      "home_team_id": "KIA",
+      "schema_version": "game-context.v1"
+    },
+    {
+      "_fixture_captured_at": "2026-07-23T18:04:46+09:00",
+      "_fixture_source_hashes": [
+        "sha256:26ef352b147f51e505b576d076e1a86609126ceebf154bce76c63e45a06af7c0"
+      ],
+      "away_team_id": "NC",
+      "context": {
+        "first_pitch": "2026-07-23T18:30:00+09:00",
+        "park_factor": {
+          "effective_at": "2026-01-01T00:00:00+09:00",
+          "hr_multiplier": 0.7695371652899087,
+          "traffic_multiplier": 0.9913479385586719,
+          "version": "kbo-park-2024-2025-v1",
+          "xbh_multiplier": 0.9128493264960621
+        },
+        "roof_state": "open",
+        "source_hashes": [
+          "sha256:5809a2787d2d738f4fe7a0e693a5a0e539c0403d5220fe9131098752fc6c6041"
+        ],
+        "source_timestamps": {
+          "park_factor": "2026-01-01T00:00:00+09:00"
+        },
+        "venue_id": "JAMSIL"
+      },
+      "game_id": "20260723-NC-LG",
+      "home_team_id": "LG",
+      "schema_version": "game-context.v1"
+    },
+    {
+      "_fixture_captured_at": "2026-07-23T18:04:46+09:00",
+      "_fixture_source_hashes": [
+        "sha256:26ef352b147f51e505b576d076e1a86609126ceebf154bce76c63e45a06af7c0"
+      ],
+      "away_team_id": "SSG",
+      "context": {
+        "first_pitch": "2026-07-23T18:30:00+09:00",
+        "park_factor": {
+          "effective_at": "2026-01-01T00:00:00+09:00",
+          "hr_multiplier": 0.8208837764457444,
+          "traffic_multiplier": 1.0544886348460163,
+          "version": "kbo-park-2024-2025-v1",
+          "xbh_multiplier": 1.073180574862114
+        },
+        "roof_state": "open",
+        "source_hashes": [
+          "sha256:5809a2787d2d738f4fe7a0e693a5a0e539c0403d5220fe9131098752fc6c6041"
+        ],
+        "source_timestamps": {
+          "park_factor": "2026-01-01T00:00:00+09:00"
+        },
+        "venue_id": "SAJIK"
+      },
+      "game_id": "20260723-SSG-LT",
+      "home_team_id": "LT",
+      "schema_version": "game-context.v1"
+    },
+    {
+      "_fixture_captured_at": "2026-07-23T18:04:46+09:00",
+      "_fixture_source_hashes": [
+        "sha256:26ef352b147f51e505b576d076e1a86609126ceebf154bce76c63e45a06af7c0"
+      ],
+      "away_team_id": "SS",
+      "context": {
+        "first_pitch": "2026-07-23T18:30:00+09:00",
+        "park_factor": {
+          "effective_at": "2026-01-01T00:00:00+09:00",
+          "hr_multiplier": 0.8775462021746829,
+          "traffic_multiplier": 0.9495713026523145,
+          "version": "kbo-park-2024-2025-v1",
+          "xbh_multiplier": 0.9375812743823148
+        },
+        "roof_state": "closed",
+        "source_hashes": [
+          "sha256:5809a2787d2d738f4fe7a0e693a5a0e539c0403d5220fe9131098752fc6c6041"
+        ],
+        "source_timestamps": {
+          "park_factor": "2026-01-01T00:00:00+09:00"
+        },
+        "venue_id": "GOCHEOK"
+      },
+      "game_id": "20260723-SS-WO",
+      "home_team_id": "WO",
+      "schema_version": "game-context.v1"
+    }
+  ],
+  "method": "2024-2025 regular-season venue rates shrunk toward league average",
+  "schema_version": "game-context-bundle.v1"
+}

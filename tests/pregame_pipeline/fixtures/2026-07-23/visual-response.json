@@ -1,0 +1,605 @@
+{
+  "_fixture_captured_at": "2026-07-23T14:43:37+09:00",
+  "_fixture_source_hashes": [
+    "sha256:44bca0335ac121aa902846cb7df5a95d6617b3c7ae05b6b386a4bfe2f4b6ecae",
+    "sha256:5592d990712311c9dc17e80be939101ccc8fdb10efa5e0a9b6ec53177f6bdfb6"
+  ],
+  "games": [
+    {
+      "_fixture_captured_at": "2026-07-23T14:43:37+09:00",
+      "_fixture_source_hashes": [
+        "sha256:44bca0335ac121aa902846cb7df5a95d6617b3c7ae05b6b386a4bfe2f4b6ecae",
+        "sha256:5592d990712311c9dc17e80be939101ccc8fdb10efa5e0a9b6ec53177f6bdfb6"
+      ],
+      "away": {
+        "players": [
+          {
+            "pitch_avg": 0.167,
+            "pitch_opportunities": 369,
+            "player_id": "56754",
+            "source_player_code": "56754",
+            "velocity_avg": 0.119,
+            "velocity_opportunities": 98
+          },
+          {
+            "pitch_avg": 0.273,
+            "pitch_opportunities": 983,
+            "player_id": "54730",
+            "source_player_code": "54730",
+            "velocity_avg": 0.275,
+            "velocity_opportunities": 273
+          },
+          {
+            "pitch_avg": 0.323,
+            "pitch_opportunities": 956,
+            "player_id": "53764",
+            "source_player_code": "53764",
+            "velocity_avg": 0.288,
+            "velocity_opportunities": 286
+          },
+          {
+            "pitch_avg": 0.238,
+            "pitch_opportunities": 892,
+            "player_id": "69737",
+            "source_player_code": "69737",
+            "velocity_avg": 0.24,
+            "velocity_opportunities": 265
+          },
+          {
+            "pitch_avg": 0.318,
+            "pitch_opportunities": 601,
+            "player_id": "52764",
+            "source_player_code": "52764",
+            "velocity_avg": 0.287,
+            "velocity_opportunities": 184
+          },
+          {
+            "pitch_avg": 0.32,
+            "pitch_opportunities": 651,
+            "player_id": "66704",
+            "source_player_code": "66704",
+            "velocity_avg": 0.279,
+            "velocity_opportunities": 203
+          },
+          {
+            "pitch_avg": 0.215,
+            "pitch_opportunities": 688,
+            "player_id": "65703",
+            "source_player_code": "65703",
+            "velocity_avg": 0.227,
+            "velocity_opportunities": 210
+          },
+          {
+            "pitch_avg": 0.237,
+            "pitch_opportunities": 792,
+            "player_id": "64006",
+            "source_player_code": "64006",
+            "velocity_avg": 0.213,
+            "velocity_opportunities": 199
+          }
+        ],
+        "team_id": "HH"
+      },
+      "away_team_id": "HH",
+      "game_id": "20260723-HH-KIA",
+      "home": {
+        "players": [
+          {
+            "pitch_avg": 0.253,
+            "pitch_opportunities": 946,
+            "player_id": "65653",
+            "source_player_code": "65653",
+            "velocity_avg": 0.265,
+            "velocity_opportunities": 290
+          },
+          {
+            "pitch_avg": 0.316,
+            "pitch_opportunities": 439,
+            "player_id": "56626",
+            "source_player_code": "56626",
+            "velocity_avg": 0.302,
+            "velocity_opportunities": 135
+          },
+          {
+            "pitch_avg": 0.264,
+            "pitch_opportunities": 846,
+            "player_id": "52605",
+            "source_player_code": "52605",
+            "velocity_avg": 0.26,
+            "velocity_opportunities": 279
+          },
+          {
+            "pitch_avg": 0.282,
+            "pitch_opportunities": 880,
+            "player_id": "62947",
+            "source_player_code": "62947",
+            "velocity_avg": 0.293,
+            "velocity_opportunities": 251
+          },
+          {
+            "pitch_avg": 0.222,
+            "pitch_opportunities": 1047,
+            "player_id": "78603",
+            "source_player_code": "78603",
+            "velocity_avg": 0.228,
+            "velocity_opportunities": 248
+          },
+          {
+            "pitch_avg": 0.282,
+            "pitch_opportunities": 687,
+            "player_id": "68646",
+            "source_player_code": "68646",
+            "velocity_avg": 0.329,
+            "velocity_opportunities": 190
+          },
+          {
+            "pitch_avg": 0.212,
+            "pitch_opportunities": 416,
+            "player_id": "66614",
+            "source_player_code": "66614",
+            "velocity_avg": 0.223,
+            "velocity_opportunities": 128
+          }
+        ],
+        "team_id": "KIA"
+      },
+      "home_team_id": "KIA",
+      "schema_version": "visual-response.v1"
+    },
+    {
+      "_fixture_captured_at": "2026-07-23T14:43:37+09:00",
+      "_fixture_source_hashes": [
+        "sha256:44bca0335ac121aa902846cb7df5a95d6617b3c7ae05b6b386a4bfe2f4b6ecae",
+        "sha256:5592d990712311c9dc17e80be939101ccc8fdb10efa5e0a9b6ec53177f6bdfb6"
+      ],
+      "away": {
+        "players": [
+          {
+            "pitch_avg": 0.283,
+            "pitch_opportunities": 929,
+            "player_id": "51907",
+            "source_player_code": "51907",
+            "velocity_avg": 0.259,
+            "velocity_opportunities": 275
+          },
+          {
+            "pitch_avg": 0.334,
+            "pitch_opportunities": 376,
+            "player_id": "63963",
+            "source_player_code": "63963",
+            "velocity_avg": 0.222,
+            "velocity_opportunities": 107
+          },
+          {
+            "pitch_avg": 0.327,
+            "pitch_opportunities": 735,
+            "player_id": "62907",
+            "source_player_code": "62907",
+            "velocity_avg": 0.338,
+            "velocity_opportunities": 241
+          },
+          {
+            "pitch_avg": 0.285,
+            "pitch_opportunities": 652,
+            "player_id": "79215",
+            "source_player_code": "79215",
+            "velocity_avg": 0.29,
+            "velocity_opportunities": 239
+          },
+          {
+            "pitch_avg": 0.326,
+            "pitch_opportunities": 662,
+            "player_id": "63260",
+            "source_player_code": "63260",
+            "velocity_avg": 0.312,
+            "velocity_opportunities": 245
+          },
+          {
+            "pitch_avg": 0.265,
+            "pitch_opportunities": 264,
+            "player_id": "51344",
+            "source_player_code": "51344",
+            "velocity_avg": 0.228,
+            "velocity_opportunities": 87
+          },
+          {
+            "pitch_avg": 0.241,
+            "pitch_opportunities": 186,
+            "player_id": "64022",
+            "source_player_code": "64022",
+            "velocity_avg": 0.251,
+            "velocity_opportunities": 68
+          },
+          {
+            "pitch_avg": 0.23,
+            "pitch_opportunities": 324,
+            "player_id": "67905",
+            "source_player_code": "67905",
+            "velocity_avg": 0.266,
+            "velocity_opportunities": 108
+          }
+        ],
+        "team_id": "NC"
+      },
+      "away_team_id": "NC",
+      "game_id": "20260723-NC-LG",
+      "home": {
+        "players": [
+          {
+            "pitch_avg": 0.271,
+            "pitch_opportunities": 940,
+            "player_id": "66108",
+            "source_player_code": "66108",
+            "velocity_avg": 0.224,
+            "velocity_opportunities": 237
+          },
+          {
+            "pitch_avg": 0.178,
+            "pitch_opportunities": 751,
+            "player_id": "62415",
+            "source_player_code": "62415",
+            "velocity_avg": 0.254,
+            "velocity_opportunities": 254
+          },
+          {
+            "pitch_avg": 0.292,
+            "pitch_opportunities": 427,
+            "player_id": "68119",
+            "source_player_code": "68119",
+            "velocity_avg": 0.27,
+            "velocity_opportunities": 152
+          },
+          {
+            "pitch_avg": 0.348,
+            "pitch_opportunities": 825,
+            "player_id": "53123",
+            "source_player_code": "53123",
+            "velocity_avg": 0.321,
+            "velocity_opportunities": 296
+          },
+          {
+            "pitch_avg": 0.271,
+            "pitch_opportunities": 184,
+            "player_id": "52121",
+            "source_player_code": "52121",
+            "velocity_avg": 0.309,
+            "velocity_opportunities": 77
+          },
+          {
+            "pitch_avg": 0.232,
+            "pitch_opportunities": 521,
+            "player_id": "79109",
+            "source_player_code": "79109",
+            "velocity_avg": 0.233,
+            "velocity_opportunities": 214
+          },
+          {
+            "pitch_avg": 0.142,
+            "pitch_opportunities": 664,
+            "player_id": "65207",
+            "source_player_code": "65207",
+            "velocity_avg": 0.2,
+            "velocity_opportunities": 220
+          }
+        ],
+        "team_id": "LG"
+      },
+      "home_team_id": "LG",
+      "schema_version": "visual-response.v1"
+    },
+    {
+      "_fixture_captured_at": "2026-07-23T14:43:37+09:00",
+      "_fixture_source_hashes": [
+        "sha256:44bca0335ac121aa902846cb7df5a95d6617b3c7ae05b6b386a4bfe2f4b6ecae",
+        "sha256:5592d990712311c9dc17e80be939101ccc8fdb10efa5e0a9b6ec53177f6bdfb6"
+      ],
+      "away": {
+        "players": [
+          {
+            "pitch_avg": 0.187,
+            "pitch_opportunities": 722,
+            "player_id": "54812",
+            "source_player_code": "54812",
+            "velocity_avg": 0.275,
+            "velocity_opportunities": 296
+          },
+          {
+            "pitch_avg": 0.275,
+            "pitch_opportunities": 949,
+            "player_id": "67893",
+            "source_player_code": "67893",
+            "velocity_avg": 0.291,
+            "velocity_opportunities": 310
+          },
+          {
+            "pitch_avg": 0.2,
+            "pitch_opportunities": 573,
+            "player_id": "78224",
+            "source_player_code": "78224",
+            "velocity_avg": 0.221,
+            "velocity_opportunities": 242
+          },
+          {
+            "pitch_avg": 0.234,
+            "pitch_opportunities": 241,
+            "player_id": "50820",
+            "source_player_code": "50820",
+            "velocity_avg": 0.235,
+            "velocity_opportunities": 97
+          },
+          {
+            "pitch_avg": 0.257,
+            "pitch_opportunities": 698,
+            "player_id": "50854",
+            "source_player_code": "50854",
+            "velocity_avg": 0.306,
+            "velocity_opportunities": 311
+          },
+          {
+            "pitch_avg": 0.189,
+            "pitch_opportunities": 427,
+            "player_id": "51865",
+            "source_player_code": "51865",
+            "velocity_avg": 0.229,
+            "velocity_opportunities": 188
+          }
+        ],
+        "team_id": "SSG"
+      },
+      "away_team_id": "SSG",
+      "game_id": "20260723-SSG-LT",
+      "home": {
+        "players": [
+          {
+            "pitch_avg": 0.246,
+            "pitch_opportunities": 684,
+            "player_id": "50500",
+            "source_player_code": "50500",
+            "velocity_avg": 0.229,
+            "velocity_opportunities": 207
+          },
+          {
+            "pitch_avg": 0.224,
+            "pitch_opportunities": 634,
+            "player_id": "69517",
+            "source_player_code": "69517",
+            "velocity_avg": 0.25,
+            "velocity_opportunities": 196
+          },
+          {
+            "pitch_avg": 0.359,
+            "pitch_opportunities": 889,
+            "player_id": "54529",
+            "source_player_code": "54529",
+            "velocity_avg": 0.344,
+            "velocity_opportunities": 293
+          },
+          {
+            "pitch_avg": 0.276,
+            "pitch_opportunities": 484,
+            "player_id": "68525",
+            "source_player_code": "68525",
+            "velocity_avg": 0.279,
+            "velocity_opportunities": 155
+          },
+          {
+            "pitch_avg": 0.183,
+            "pitch_opportunities": 487,
+            "player_id": "51551",
+            "source_player_code": "51551",
+            "velocity_avg": 0.238,
+            "velocity_opportunities": 137
+          },
+          {
+            "pitch_avg": 0.15,
+            "pitch_opportunities": 268,
+            "player_id": "52568",
+            "source_player_code": "52568",
+            "velocity_avg": 0.222,
+            "velocity_opportunities": 98
+          },
+          {
+            "pitch_avg": 0.231,
+            "pitch_opportunities": 69,
+            "player_id": "78513",
+            "source_player_code": "78513",
+            "velocity_avg": 0.201,
+            "velocity_opportunities": 92
+          },
+          {
+            "pitch_avg": 0.241,
+            "pitch_opportunities": 708,
+            "player_id": "68205",
+            "source_player_code": "68205",
+            "velocity_avg": 0.236,
+            "velocity_opportunities": 230
+          },
+          {
+            "pitch_avg": 0.238,
+            "pitch_opportunities": 528,
+            "player_id": "51528",
+            "source_player_code": "51528",
+            "velocity_avg": 0.231,
+            "velocity_opportunities": 164
+          }
+        ],
+        "team_id": "LT"
+      },
+      "home_team_id": "LT",
+      "schema_version": "visual-response.v1"
+    },
+    {
+      "_fixture_captured_at": "2026-07-23T14:43:37+09:00",
+      "_fixture_source_hashes": [
+        "sha256:44bca0335ac121aa902846cb7df5a95d6617b3c7ae05b6b386a4bfe2f4b6ecae",
+        "sha256:5592d990712311c9dc17e80be939101ccc8fdb10efa5e0a9b6ec53177f6bdfb6"
+      ],
+      "away": {
+        "players": [
+          {
+            "pitch_avg": 0.227,
+            "pitch_opportunities": 696,
+            "player_id": "50458",
+            "source_player_code": "50458",
+            "velocity_avg": 0.22,
+            "velocity_opportunities": 238
+          },
+          {
+            "pitch_avg": 0.286,
+            "pitch_opportunities": 527,
+            "player_id": "67449",
+            "source_player_code": "67449",
+            "velocity_avg": 0.265,
+            "velocity_opportunities": 200
+          },
+          {
+            "pitch_avg": 0.328,
+            "pitch_opportunities": 606,
+            "player_id": "62404",
+            "source_player_code": "62404",
+            "velocity_avg": 0.326,
+            "velocity_opportunities": 216
+          },
+          {
+            "pitch_avg": 0.336,
+            "pitch_opportunities": 763,
+            "player_id": "72443",
+            "source_player_code": "72443",
+            "velocity_avg": 0.309,
+            "velocity_opportunities": 254
+          },
+          {
+            "pitch_avg": 0.279,
+            "pitch_opportunities": 767,
+            "player_id": "54400",
+            "source_player_code": "54400",
+            "velocity_avg": 0.297,
+            "velocity_opportunities": 283
+          },
+          {
+            "pitch_avg": 0.26,
+            "pitch_opportunities": 715,
+            "player_id": "62234",
+            "source_player_code": "62234",
+            "velocity_avg": 0.289,
+            "velocity_opportunities": 236
+          },
+          {
+            "pitch_avg": 0.23,
+            "pitch_opportunities": 45,
+            "player_id": "52415",
+            "source_player_code": "52415",
+            "velocity_avg": 0.265,
+            "velocity_opportunities": 62
+          },
+          {
+            "pitch_avg": 0.275,
+            "pitch_opportunities": 124,
+            "player_id": "52430",
+            "source_player_code": "52430",
+            "velocity_avg": 0.117,
+            "velocity_opportunities": 53
+          },
+          {
+            "pitch_avg": 0.233,
+            "pitch_opportunities": 353,
+            "player_id": "74540",
+            "source_player_code": "74540",
+            "velocity_avg": 0.223,
+            "velocity_opportunities": 148
+          }
+        ],
+        "team_id": "SS"
+      },
+      "away_team_id": "SS",
+      "game_id": "20260723-SS-WO",
+      "home": {
+        "players": [
+          {
+            "pitch_avg": 0.279,
+            "pitch_opportunities": 665,
+            "player_id": "78168",
+            "source_player_code": "78168",
+            "velocity_avg": 0.273,
+            "velocity_opportunities": 188
+          },
+          {
+            "pitch_avg": 0.211,
+            "pitch_opportunities": 233,
+            "player_id": "68362",
+            "source_player_code": "68362",
+            "velocity_avg": 0.288,
+            "velocity_opportunities": 76
+          },
+          {
+            "pitch_avg": 0.272,
+            "pitch_opportunities": 734,
+            "player_id": "54944",
+            "source_player_code": "54944",
+            "velocity_avg": 0.262,
+            "velocity_opportunities": 207
+          },
+          {
+            "pitch_avg": 0.301,
+            "pitch_opportunities": 465,
+            "player_id": "56305",
+            "source_player_code": "56305",
+            "velocity_avg": 0.298,
+            "velocity_opportunities": 118
+          },
+          {
+            "pitch_avg": 0.289,
+            "pitch_opportunities": 54,
+            "player_id": "65898",
+            "source_player_code": "65898",
+            "velocity_avg": 0.231,
+            "velocity_opportunities": 74
+          },
+          {
+            "pitch_avg": 0.275,
+            "pitch_opportunities": 827,
+            "player_id": "79608",
+            "source_player_code": "79608",
+            "velocity_avg": 0.273,
+            "velocity_opportunities": 246
+          },
+          {
+            "pitch_avg": 0.242,
+            "pitch_opportunities": 476,
+            "player_id": "64346",
+            "source_player_code": "64346",
+            "velocity_avg": 0.247,
+            "velocity_opportunities": 146
+          },
+          {
+            "pitch_avg": 0.139,
+            "pitch_opportunities": 374,
+            "player_id": "55371",
+            "source_player_code": "55371",
+            "velocity_avg": 0.161,
+            "velocity_opportunities": 118
+          }
+        ],
+        "team_id": "WO"
+      },
+      "home_team_id": "WO",
+      "schema_version": "visual-response.v1"
+    }
+  ],
+  "method": "Visual Baseball batter response weighted by confirmed opposing starter pitch usage and velocity bands",
+  "sample_policy": {
+    "excluded_players": [
+      "구본혁",
+      "김동헌",
+      "마드리스",
+      "박정현",
+      "변우혁",
+      "블레인",
+      "윤도현",
+      "이주헌",
+      "임근우",
+      "홍대인"
+    ]
+  },
+  "schema_version": "visual-response-bundle.v1"
+}

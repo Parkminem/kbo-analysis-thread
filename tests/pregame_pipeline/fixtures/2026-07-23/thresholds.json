@@ -1,0 +1,122 @@
+{
+  "_fixture_captured_at": "2026-07-23T15:14:14+09:00",
+  "_fixture_source_hashes": [
+    "sha256:ff17eecded9eaf8cb695ef6201419d0491851a575345e4c3340df5fe1010a6be",
+    "sha256:5e6e5aa4eb1096fe392a7a27997ee53e8800ab2b3700c9fe5767410a75c49bad"
+  ],
+  "games": [
+    {
+      "_fixture_captured_at": "2026-07-23T15:14:14+09:00",
+      "_fixture_source_hashes": [
+        "sha256:ff17eecded9eaf8cb695ef6201419d0491851a575345e4c3340df5fe1010a6be",
+        "sha256:5e6e5aa4eb1096fe392a7a27997ee53e8800ab2b3700c9fe5767410a75c49bad"
+      ],
+      "away_team_id": "HH",
+      "game_id": "20260723-HH-KIA",
+      "home_team_id": "KIA",
+      "provenance": {
+        "prices_excluded_from_model": true,
+        "runline_policy": "fixed +/-1.5 only",
+        "side_and_runline_source": "OddsPortal",
+        "totals_source": "Betman"
+      },
+      "schema_version": "market-thresholds.v1",
+      "thresholds": {
+        "first_five_total": 5.5,
+        "full_game_handicap": {
+          "line": -1.5,
+          "team_id": "HH"
+        },
+        "full_game_total": 9.5,
+        "side": {
+          "team_id": "HH"
+        }
+      }
+    },
+    {
+      "_fixture_captured_at": "2026-07-23T15:14:14+09:00",
+      "_fixture_source_hashes": [
+        "sha256:ff17eecded9eaf8cb695ef6201419d0491851a575345e4c3340df5fe1010a6be",
+        "sha256:5e6e5aa4eb1096fe392a7a27997ee53e8800ab2b3700c9fe5767410a75c49bad"
+      ],
+      "away_team_id": "NC",
+      "game_id": "20260723-NC-LG",
+      "home_team_id": "LG",
+      "provenance": {
+        "prices_excluded_from_model": true,
+        "runline_policy": "fixed +/-1.5 only",
+        "side_and_runline_source": "OddsPortal",
+        "totals_source": "Betman"
+      },
+      "schema_version": "market-thresholds.v1",
+      "thresholds": {
+        "first_five_total": 5.5,
+        "full_game_handicap": {
+          "line": -1.5,
+          "team_id": "LG"
+        },
+        "full_game_total": 9.5,
+        "side": {
+          "team_id": "LG"
+        }
+      }
+    },
+    {
+      "_fixture_captured_at": "2026-07-23T15:14:14+09:00",
+      "_fixture_source_hashes": [
+        "sha256:ff17eecded9eaf8cb695ef6201419d0491851a575345e4c3340df5fe1010a6be",
+        "sha256:5e6e5aa4eb1096fe392a7a27997ee53e8800ab2b3700c9fe5767410a75c49bad"
+      ],
+      "away_team_id": "SSG",
+      "game_id": "20260723-SSG-LT",
+      "home_team_id": "LT",
+      "provenance": {
+        "prices_excluded_from_model": true,
+        "runline_policy": "fixed +/-1.5 only",
+        "side_and_runline_source": "OddsPortal",
+        "totals_source": "Betman"
+      },
+      "schema_version": "market-thresholds.v1",
+      "thresholds": {
+        "first_five_total": 5.5,
+        "full_game_handicap": {
+          "line": -1.5,
+          "team_id": "LT"
+        },
+        "full_game_total": 9.5,
+        "side": {
+          "team_id": "LT"
+        }
+      }
+    },
+    {
+      "_fixture_captured_at": "2026-07-23T15:14:14+09:00",
+      "_fixture_source_hashes": [
+        "sha256:ff17eecded9eaf8cb695ef6201419d0491851a575345e4c3340df5fe1010a6be",
+        "sha256:5e6e5aa4eb1096fe392a7a27997ee53e8800ab2b3700c9fe5767410a75c49bad"
+      ],
+      "away_team_id": "SS",
+      "game_id": "20260723-SS-WO",
+      "home_team_id": "WO",
+      "provenance": {
+        "prices_excluded_from_model": true,
+        "runline_policy": "fixed +/-1.5 only",
+        "side_and_runline_source": "OddsPortal",
+        "totals_source": "Betman"
+      },
+      "schema_version": "market-thresholds.v1",
+      "thresholds": {
+        "first_five_total": 4.5,
+        "full_game_handicap": {
+          "line": -1.5,
+          "team_id": "SS"
+        },
+        "full_game_total": 8.5,
+        "side": {
+          "team_id": "SS"
+        }
+      }
+    }
+  ],
+  "schema_version": "market-thresholds-bundle.v1"
+}

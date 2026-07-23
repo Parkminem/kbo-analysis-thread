@@ -1,0 +1,26 @@
+{
+  "excluded_games": [
+    {
+      "game_id": "20260723-OB-KT",
+      "reason": "officially_cancelled_before_final_snapshot"
+    }
+  ],
+  "expected_game_ids": [
+    "20260723-HH-KIA",
+    "20260723-NC-LG",
+    "20260723-SS-WO",
+    "20260723-SSG-LT"
+  ],
+  "expected_hitter_count": 72,
+  "game_date": "2026-07-23",
+  "schema_version": "pregame-golden-fixture.v1",
+  "source_hashes": {
+    "confirmed_lineups": "sha256:872515ed13145f5e0ef696b7a3617a94e6f375e57359e20491bf86faa9d4059c",
+    "market_lines": "sha256:ff17eecded9eaf8cb695ef6201419d0491851a575345e4c3340df5fe1010a6be",
+    "v2_baseball_evidence": "sha256:af63c0b3fcba00ddbcc210a601ed1ed0e8c5ca8664c0003be22f68585aab1e4c",
+    "v2_game_context": "sha256:26ef352b147f51e505b576d076e1a86609126ceebf154bce76c63e45a06af7c0",
+    "v2_thresholds": "sha256:5e6e5aa4eb1096fe392a7a27997ee53e8800ab2b3700c9fe5767410a75c49bad",
+    "v2_visual_response": "sha256:5592d990712311c9dc17e80be939101ccc8fdb10efa5e0a9b6ec53177f6bdfb6",
+    "visual_policy": "sha256:44bca0335ac121aa902846cb7df5a95d6617b3c7ae05b6b386a4bfe2f4b6ecae"
+  }
+}

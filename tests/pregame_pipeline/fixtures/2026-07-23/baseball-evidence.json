@@ -1,0 +1,3821 @@
+{
+  "_fixture_captured_at": "2026-07-23T18:04:46+09:00",
+  "_fixture_source_hashes": [
+    "sha256:af63c0b3fcba00ddbcc210a601ed1ed0e8c5ca8664c0003be22f68585aab1e4c"
+  ],
+  "games": [
+    {
+      "_fixture_captured_at": "2026-07-23T18:04:46+09:00",
+      "_fixture_source_hashes": [
+        "sha256:af63c0b3fcba00ddbcc210a601ed1ed0e8c5ca8664c0003be22f68585aab1e4c"
+      ],
+      "away": {
+        "batting_cycle": {
+          "overall": {
+            "season": {
+              "damage": {
+                "opportunities": 3580,
+                "rate": 0.426
+              },
+              "traffic": {
+                "opportunities": 3580,
+                "rate": 0.354
+              }
+            },
+            "windows": {
+              "30day": {
+                "damage": {
+                  "opportunities": 734,
+                  "rate": 0.45
+                },
+                "traffic": {
+                  "opportunities": 734,
+                  "rate": 0.353
+                }
+              },
+              "3day": {
+                "damage": {
+                  "opportunities": 86,
+                  "rate": 0.385
+                },
+                "traffic": {
+                  "opportunities": 86,
+                  "rate": 0.395
+                }
+              },
+              "7day": {
+                "damage": {
+                  "opportunities": 255,
+                  "rate": 0.391
+                },
+                "traffic": {
+                  "opportunities": 255,
+                  "rate": 0.357
+                }
+              }
+            }
+          },
+          "source_as_of": "2026-07-22 final",
+          "team_id": "HH"
+        },
+        "bullpen": {
+          "effective_date": "2026-07-23T00:00:00+09:00",
+          "relievers": [
+            {
+              "appearances": 0,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 0,
+              "name": "박상원",
+              "player_id": "67703",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 8,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 0,
+              "season_era": 6.06,
+              "season_source_date": "2026-07-22",
+              "source_tier": "A"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 0,
+              "name": "조동욱",
+              "player_id": "54768",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 15,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 0,
+              "season_era": 3.65,
+              "season_source_date": "2026-07-22",
+              "source_tier": "A"
+            },
+            {
+              "appearances": 12,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 0,
+              "name": "강재민",
+              "player_id": "50705",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 22,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 0,
+              "season_era": 5.79,
+              "season_source_date": "2026-07-21",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 28,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 0,
+              "name": "김종수",
+              "player_id": "63765",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 17,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 0,
+              "season_era": 5.14,
+              "season_source_date": "2026-07-21",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 38,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 6,
+              "name": "이민우",
+              "player_id": "65616",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 10,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 6,
+              "season_era": 3.86,
+              "season_source_date": "2026-07-21",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 0,
+              "name": "이상규",
+              "player_id": "65117",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 22,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 0,
+              "season_era": 4.28,
+              "season_source_date": "2026-07-22",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 3,
+              "component_quality": 0.5,
+              "high_leverage_appearances": 0,
+              "name": "박재규",
+              "player_id": "53706",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 21,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "middle",
+              "save_opportunities": 0,
+              "season_era": 9.0,
+              "season_source_date": "2026-07-21",
+              "source_tier": "C"
+            },
+            {
+              "appearances": 2,
+              "component_quality": 0.5,
+              "high_leverage_appearances": 0,
+              "name": "이교훈",
+              "player_id": "69205",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 54,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "middle",
+              "save_opportunities": 0,
+              "season_era": 5.4,
+              "season_source_date": "2026-07-21",
+              "source_tier": "C"
+            }
+          ],
+          "roster_size": 8,
+          "season_profile_coverage": 8,
+          "source_status": "핵심 가용, 전날 일부 사용",
+          "team_id": "HH"
+        },
+        "hitters": {
+          "players": [
+            {
+              "bb_rate": 0.10374331550802138,
+              "contact_rate": 0.8267379679144387,
+              "cs_rate": 0.06808510638297872,
+              "expected_pa": 4.73,
+              "gdp_rate": 0.020320855614973262,
+              "hr_rate": 0.006417112299465241,
+              "iso": 0.07117112299465239,
+              "missing_sample": false,
+              "name": "오재원",
+              "obp": 0.33786096256684495,
+              "observed_pa": 147,
+              "player_id": "56754",
+              "runner_out_rate": 0.009625668449197862,
+              "slg": 0.32745989304812834,
+              "slot": 1,
+              "source": "Statiz frozen pregame",
+              "speed": 0.606951871657754,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "HH",
+              "xbh_rate": 0.0427807486631016
+            },
+            {
+              "bb_rate": 0.1431235431235431,
+              "contact_rate": 0.7986013986013987,
+              "cs_rate": 0.10196078431372549,
+              "expected_pa": 4.56,
+              "gdp_rate": 0.01818181818181818,
+              "hr_rate": 0.044755244755244755,
+              "iso": 0.23526107226107232,
+              "missing_sample": false,
+              "name": "페라자",
+              "obp": 0.4034475524475524,
+              "observed_pa": 389,
+              "player_id": "54730",
+              "runner_out_rate": 0.008857808857808857,
+              "slg": 0.5342261072261073,
+              "slot": 2,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5466200466200466,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "HH",
+              "xbh_rate": 0.10256410256410256
+            },
+            {
+              "bb_rate": 0.10069605568445475,
+              "contact_rate": 0.8645011600928075,
+              "cs_rate": 0.06666666666666667,
+              "expected_pa": 4.39,
+              "gdp_rate": 0.03665893271461717,
+              "hr_rate": 0.023665893271461715,
+              "iso": 0.1708863109048724,
+              "missing_sample": false,
+              "name": "문현빈",
+              "obp": 0.36538051044083525,
+              "observed_pa": 391,
+              "player_id": "53764",
+              "runner_out_rate": 0.004176334106728539,
+              "slg": 0.4589883990719258,
+              "slot": 3,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5556844547563804,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "HH",
+              "xbh_rate": 0.09280742459396751
+            },
+            {
+              "bb_rate": 0.09303482587064676,
+              "contact_rate": 0.7253731343283583,
+              "cs_rate": 0.11555555555555556,
+              "expected_pa": 4.22,
+              "gdp_rate": 0.026865671641791048,
+              "hr_rate": 0.05024875621890547,
+              "iso": 0.22033333333333333,
+              "missing_sample": false,
+              "name": "노시환",
+              "obp": 0.344407960199005,
+              "observed_pa": 362,
+              "player_id": "69737",
+              "runner_out_rate": 0.00945273631840796,
+              "slg": 0.4838407960199005,
+              "slot": 4,
+              "source": "Statiz frozen pregame",
+              "speed": 0.4900497512437811,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "HH",
+              "xbh_rate": 0.08955223880597014
+            },
+            {
+              "bb_rate": 0.08243243243243242,
+              "contact_rate": 0.7081081081081081,
+              "cs_rate": 0.07804878048780488,
+              "expected_pa": 4.05,
+              "gdp_rate": 0.009459459459459458,
+              "hr_rate": 0.04797297297297297,
+              "iso": 0.20324324324324325,
+              "missing_sample": false,
+              "name": "허인서",
+              "obp": 0.3594054054054054,
+              "observed_pa": 256,
+              "player_id": "52764",
+              "runner_out_rate": 0.006081081081081081,
+              "slg": 0.48783783783783785,
+              "slot": 5,
+              "source": "Statiz frozen pregame",
+              "speed": 0.4864864864864865,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "HH",
+              "xbh_rate": 0.08108108108108109
+            },
+            {
+              "bb_rate": 0.07870967741935483,
+              "contact_rate": 0.8148387096774193,
+              "cs_rate": 0.07441860465116279,
+              "expected_pa": 3.88,
+              "gdp_rate": 0.018709677419354837,
+              "hr_rate": 0.023225806451612905,
+              "iso": 0.14519354838709678,
+              "missing_sample": false,
+              "name": "김태연",
+              "obp": 0.3509032258064516,
+              "observed_pa": 270,
+              "player_id": "66704",
+              "runner_out_rate": 0.005806451612903226,
+              "slg": 0.4239354838709677,
+              "slot": 6,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5129032258064516,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "HH",
+              "xbh_rate": 0.07096774193548387
+            },
+            {
+              "bb_rate": 0.05412541254125412,
+              "contact_rate": 0.836963696369637,
+              "cs_rate": 0.07441860465116279,
+              "expected_pa": 3.71,
+              "gdp_rate": 0.009240924092409241,
+              "hr_rate": 0.007260726072607262,
+              "iso": 0.08882508250825079,
+              "missing_sample": false,
+              "name": "이도윤",
+              "obp": 0.31090429042904294,
+              "observed_pa": 263,
+              "player_id": "65703",
+              "runner_out_rate": 0.005940594059405941,
+              "slg": 0.3553168316831683,
+              "slot": 7,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5132013201320133,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "HH",
+              "xbh_rate": 0.0594059405940594
+            },
+            {
+              "bb_rate": 0.07605633802816902,
+              "contact_rate": 0.7690140845070422,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 3.54,
+              "gdp_rate": 0.025352112676056335,
+              "hr_rate": 0.04507042253521127,
+              "iso": 0.1953661971830986,
+              "missing_sample": false,
+              "name": "박정현",
+              "obp": 0.29856338028169016,
+              "observed_pa": 31,
+              "player_id": "50709",
+              "runner_out_rate": 0.011267605633802818,
+              "slg": 0.4265915492957746,
+              "slot": 8,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "HH",
+              "xbh_rate": 0.08450704225352113
+            },
+            {
+              "bb_rate": 0.09936708860759494,
+              "contact_rate": 0.8183544303797469,
+              "cs_rate": 0.05714285714285715,
+              "expected_pa": 3.37,
+              "gdp_rate": 0.008860759493670885,
+              "hr_rate": 0.013291139240506329,
+              "iso": 0.07877215189873418,
+              "missing_sample": false,
+              "name": "심우준",
+              "obp": 0.3422278481012658,
+              "observed_pa": 276,
+              "player_id": "64006",
+              "runner_out_rate": 0.00569620253164557,
+              "slg": 0.33837974683544303,
+              "slot": 9,
+              "source": "Statiz frozen pregame",
+              "speed": 0.6772151898734177,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "HH",
+              "xbh_rate": 0.04113924050632911
+            }
+          ],
+          "team_id": "HH"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "L",
+            "name": "왕옌청",
+            "player_id": "56719",
+            "team_id": "HH"
+          },
+          "profile": {
+            "appearances": 18,
+            "batters_faced": 414,
+            "batters_faced_derivation": "outs + hits + walks + hit_by_pitch; ROE and interference unavailable",
+            "handedness": "L",
+            "hits": 96,
+            "home_runs": 8,
+            "name": "왕옌청",
+            "outs": 271,
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.44,
+                "velocity_kph": 144.0
+              },
+              {
+                "pitch_type": "two_seam",
+                "usage": 0.205,
+                "velocity_kph": 144.0
+              },
+              {
+                "pitch_type": "slider",
+                "usage": 0.16600000381469726,
+                "velocity_kph": 124.0
+              }
+            ],
+            "pitch_mix_opportunities": 414,
+            "role": "established_starter",
+            "runs": 51,
+            "source_as_of": "20260722",
+            "starter_id": "56719",
+            "strikeouts": 72,
+            "team_id": "HH",
+            "walks_hbp": 47
+          }
+        }
+      },
+      "away_team_id": "HH",
+      "game_id": "20260723-HH-KIA",
+      "home": {
+        "batting_cycle": {
+          "overall": {
+            "season": {
+              "damage": {
+                "opportunities": 3597,
+                "rate": 0.431
+              },
+              "traffic": {
+                "opportunities": 3597,
+                "rate": 0.344
+              }
+            },
+            "windows": {
+              "30day": {
+                "damage": {
+                  "opportunities": 795,
+                  "rate": 0.456
+                },
+                "traffic": {
+                  "opportunities": 795,
+                  "rate": 0.341
+                }
+              },
+              "3day": {
+                "damage": {
+                  "opportunities": 72,
+                  "rate": 0.523
+                },
+                "traffic": {
+                  "opportunities": 72,
+                  "rate": 0.306
+                }
+              },
+              "7day": {
+                "damage": {
+                  "opportunities": 239,
+                  "rate": 0.478
+                },
+                "traffic": {
+                  "opportunities": 239,
+                  "rate": 0.36
+                }
+              }
+            }
+          },
+          "source_as_of": "2026-07-22 final",
+          "team_id": "KIA"
+        },
+        "bullpen": {
+          "effective_date": "2026-07-23T00:00:00+09:00",
+          "relievers": [
+            {
+              "appearances": 0,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 0,
+              "name": "성영탁",
+              "player_id": "54610",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 20,
+                  "runs": 0
+                },
+                {
+                  "days_ago": 2,
+                  "pitches": 13,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 0,
+              "season_era": 3.68,
+              "season_source_date": "2026-07-22",
+              "source_tier": "S"
+            },
+            {
+              "appearances": 34,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 2,
+              "name": "정해영",
+              "player_id": "50662",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 18,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 2,
+              "season_era": 6.32,
+              "season_source_date": "2026-07-21",
+              "source_tier": "S"
+            },
+            {
+              "appearances": 23,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 0,
+              "name": "곽도규",
+              "player_id": "53609",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 11,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 0,
+              "season_era": 1.62,
+              "season_source_date": "2026-07-21",
+              "source_tier": "A"
+            },
+            {
+              "appearances": 16,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 0,
+              "name": "전상현",
+              "player_id": "66609",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 15,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 0,
+              "season_era": 4.5,
+              "season_source_date": "2026-07-21",
+              "source_tier": "A"
+            },
+            {
+              "appearances": 43,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 1,
+              "name": "조상우",
+              "player_id": "63342",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 21,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 1,
+              "season_era": 1.41,
+              "season_source_date": "2026-07-21",
+              "source_tier": "A"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 0,
+              "name": "김범수",
+              "player_id": "65769",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 4,
+                  "runs": 0
+                },
+                {
+                  "days_ago": 2,
+                  "pitches": 6,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 0,
+              "season_era": 5.18,
+              "season_source_date": "2026-07-22",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 0,
+              "name": "이태양",
+              "player_id": "60768",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 9,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 0,
+              "season_era": 2.25,
+              "season_source_date": "2026-07-22",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.5,
+              "high_leverage_appearances": 0,
+              "name": "이형범",
+              "player_id": "62951",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 7,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "middle",
+              "save_opportunities": 0,
+              "season_era": 3.0,
+              "season_source_date": "2026-07-22",
+              "source_tier": "C"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.5,
+              "high_leverage_appearances": 0,
+              "name": "한재승",
+              "player_id": "51994",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 22,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "middle",
+              "save_opportunities": 0,
+              "season_era": 3.6,
+              "season_source_date": "2026-07-22",
+              "source_tier": "C"
+            }
+          ],
+          "roster_size": 9,
+          "season_profile_coverage": 9,
+          "source_status": "핵심 피로 높음, 성영탁·김범수 2연투",
+          "team_id": "KIA"
+        },
+        "hitters": {
+          "players": [
+            {
+              "bb_rate": 0.06416861826697892,
+              "contact_rate": 0.7414519906323186,
+              "cs_rate": 0.11071428571428572,
+              "expected_pa": 4.73,
+              "gdp_rate": 0.020608899297423884,
+              "hr_rate": 0.02857142857142857,
+              "iso": 0.16271896955503512,
+              "missing_sample": false,
+              "name": "김호령",
+              "obp": 0.3281873536299766,
+              "observed_pa": 387,
+              "player_id": "65653",
+              "runner_out_rate": 0.011241217798594848,
+              "slg": 0.44081498829039817,
+              "slot": 1,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5749414519906323,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "KIA",
+              "xbh_rate": 0.08665105386416862
+            },
+            {
+              "bb_rate": 0.05751072961373391,
+              "contact_rate": 0.8051502145922746,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 4.56,
+              "gdp_rate": 0.024892703862660945,
+              "hr_rate": 0.03948497854077253,
+              "iso": 0.21135622317596567,
+              "missing_sample": false,
+              "name": "카스트로",
+              "obp": 0.3531931330472103,
+              "observed_pa": 193,
+              "player_id": "56626",
+              "runner_out_rate": 0.0034334763948497857,
+              "slg": 0.5259656652360516,
+              "slot": 2,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "KIA",
+              "xbh_rate": 0.11587982832618025
+            },
+            {
+              "bb_rate": 0.12275862068965517,
+              "contact_rate": 0.8266666666666668,
+              "cs_rate": 0.06808510638297872,
+              "expected_pa": 4.39,
+              "gdp_rate": 0.020229885057471267,
+              "hr_rate": 0.06482758620689655,
+              "iso": 0.2925747126436782,
+              "missing_sample": false,
+              "name": "김도영",
+              "obp": 0.38448275862068965,
+              "observed_pa": 395,
+              "player_id": "52605",
+              "runner_out_rate": 0.004137931034482759,
+              "slg": 0.5834367816091953,
+              "slot": 3,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5459770114942529,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "KIA",
+              "xbh_rate": 0.11724137931034483
+            },
+            {
+              "bb_rate": 0.10507614213197969,
+              "contact_rate": 0.7299492385786802,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 4.22,
+              "gdp_rate": 0.017258883248730966,
+              "hr_rate": 0.051269035532994923,
+              "iso": 0.23816751269035538,
+              "missing_sample": false,
+              "name": "나성범",
+              "obp": 0.3713299492385787,
+              "observed_pa": 354,
+              "player_id": "62947",
+              "runner_out_rate": 0.0020304568527918783,
+              "slg": 0.5259035532994925,
+              "slot": 4,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "KIA",
+              "xbh_rate": 0.10406091370558376
+            },
+            {
+              "bb_rate": 0.12146596858638743,
+              "contact_rate": 0.881151832460733,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 4.05,
+              "gdp_rate": 0.025654450261780107,
+              "hr_rate": 0.005759162303664922,
+              "iso": 0.07136649214659686,
+              "missing_sample": false,
+              "name": "김선빈",
+              "obp": 0.35506806282722514,
+              "observed_pa": 342,
+              "player_id": "78603",
+              "runner_out_rate": 0.0020942408376963353,
+              "slg": 0.32673821989528795,
+              "slot": 5,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "KIA",
+              "xbh_rate": 0.049738219895287955
+            },
+            {
+              "bb_rate": 0.13291536050156738,
+              "contact_rate": 0.8420062695924766,
+              "cs_rate": 0.07804878048780488,
+              "expected_pa": 3.88,
+              "gdp_rate": 0.027586206896551727,
+              "hr_rate": 0.025705329153605013,
+              "iso": 0.1739937304075235,
+              "missing_sample": false,
+              "name": "한준수",
+              "obp": 0.41308777429467086,
+              "observed_pa": 279,
+              "player_id": "68646",
+              "runner_out_rate": 0.005642633228840126,
+              "slg": 0.4790940438871473,
+              "slot": 6,
+              "source": "Statiz frozen pregame",
+              "speed": 0.48746081504702193,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "KIA",
+              "xbh_rate": 0.09090909090909091
+            },
+            {
+              "bb_rate": 0.062068965517241385,
+              "contact_rate": 0.6850574712643678,
+              "cs_rate": 0.05365853658536586,
+              "expected_pa": 3.71,
+              "gdp_rate": 0.03218390804597701,
+              "hr_rate": 0.013793103448275862,
+              "iso": 0.0735632183908046,
+              "missing_sample": false,
+              "name": "윤도현",
+              "obp": 0.2576091954022988,
+              "observed_pa": 47,
+              "player_id": "52667",
+              "runner_out_rate": 0.009195402298850575,
+              "slg": 0.2744022988505747,
+              "slot": 7,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5459770114942529,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "KIA",
+              "xbh_rate": 0.034482758620689655
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 3.54,
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "missing_sample": true,
+              "name": "변우혁",
+              "obp": 0.33,
+              "observed_pa": 0,
+              "player_id": "69727",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 8,
+              "source": "explicit zero-PA league prior",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "KIA",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.09315068493150684,
+              "contact_rate": 0.7881278538812785,
+              "cs_rate": 0.05,
+              "expected_pa": 3.37,
+              "gdp_rate": 0.017351598173515982,
+              "hr_rate": 0.005479452054794521,
+              "iso": 0.08807305936073058,
+              "missing_sample": false,
+              "name": "김규성",
+              "obp": 0.3079315068493151,
+              "observed_pa": 179,
+              "player_id": "66614",
+              "runner_out_rate": 0.0036529680365296807,
+              "slg": 0.3192739726027397,
+              "slot": 9,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5730593607305936,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "KIA",
+              "xbh_rate": 0.0547945205479452
+            }
+          ],
+          "team_id": "KIA"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "R",
+            "name": "시라카와",
+            "player_id": "54843",
+            "team_id": "KIA"
+          },
+          "profile": {
+            "appearances": 7,
+            "batters_faced": 144,
+            "batters_faced_derivation": "outs + hits + walks + hit_by_pitch; ROE and interference unavailable",
+            "handedness": "R",
+            "hits": 29,
+            "home_runs": 3,
+            "name": "시라카와",
+            "outs": 94,
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.4520000076293945,
+                "velocity_kph": 144.0
+              },
+              {
+                "pitch_type": "slider",
+                "usage": 0.215,
+                "velocity_kph": 127.0
+              },
+              {
+                "pitch_type": "forkball",
+                "usage": 0.185,
+                "velocity_kph": 133.0
+              }
+            ],
+            "pitch_mix_opportunities": 144,
+            "role": "established_starter",
+            "runs": 18,
+            "source_as_of": "20260722",
+            "starter_id": "54843",
+            "strikeouts": 25,
+            "team_id": "KIA",
+            "walks_hbp": 21
+          }
+        }
+      },
+      "home_team_id": "KIA",
+      "schema_version": "baseball-evidence.v1"
+    },
+    {
+      "_fixture_captured_at": "2026-07-23T18:04:46+09:00",
+      "_fixture_source_hashes": [
+        "sha256:af63c0b3fcba00ddbcc210a601ed1ed0e8c5ca8664c0003be22f68585aab1e4c"
+      ],
+      "away": {
+        "batting_cycle": {
+          "overall": {
+            "season": {
+              "damage": {
+                "opportunities": 3431,
+                "rate": 0.411
+              },
+              "traffic": {
+                "opportunities": 3431,
+                "rate": 0.358
+              }
+            },
+            "windows": {
+              "30day": {
+                "damage": {
+                  "opportunities": 718,
+                  "rate": 0.421
+                },
+                "traffic": {
+                  "opportunities": 718,
+                  "rate": 0.346
+                }
+              },
+              "3day": {
+                "damage": {
+                  "opportunities": 43,
+                  "rate": 0.45
+                },
+                "traffic": {
+                  "opportunities": 43,
+                  "rate": 0.395
+                }
+              },
+              "7day": {
+                "damage": {
+                  "opportunities": 200,
+                  "rate": 0.402
+                },
+                "traffic": {
+                  "opportunities": 200,
+                  "rate": 0.317
+                }
+              }
+            }
+          },
+          "source_as_of": "2026-07-22 final",
+          "team_id": "NC"
+        },
+        "bullpen": {
+          "effective_date": "2026-07-23T00:00:00+09:00",
+          "relievers": [
+            {
+              "appearances": 44,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 4,
+              "name": "임지민",
+              "player_id": "52902",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 17,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 4,
+              "season_era": 4.71,
+              "season_source_date": "2026-07-21",
+              "source_tier": "S"
+            },
+            {
+              "appearances": 39,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 1,
+              "name": "김진호",
+              "player_id": "67954",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 11,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 1,
+              "season_era": 5.88,
+              "season_source_date": "2026-07-21",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 16,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 0,
+              "name": "손주환",
+              "player_id": "54904",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 4,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 0,
+              "season_era": 9.69,
+              "season_source_date": "2026-07-21",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 42,
+              "component_quality": 0.5,
+              "high_leverage_appearances": 6,
+              "name": "전사민",
+              "player_id": "69969",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 32,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "middle",
+              "save_opportunities": 6,
+              "season_era": 4.05,
+              "season_source_date": "2026-07-21",
+              "source_tier": "C"
+            }
+          ],
+          "roster_size": 4,
+          "season_profile_coverage": 4,
+          "source_status": "전날 휴식, 핵심 신선",
+          "team_id": "NC"
+        },
+        "hitters": {
+          "players": [
+            {
+              "bb_rate": 0.07570093457943924,
+              "contact_rate": 0.8565420560747664,
+              "cs_rate": 0.09538461538461539,
+              "expected_pa": 4.73,
+              "gdp_rate": 0.006542056074766355,
+              "hr_rate": 0.03317757009345794,
+              "iso": 0.1609065420560748,
+              "missing_sample": false,
+              "name": "김주원",
+              "obp": 0.372607476635514,
+              "observed_pa": 388,
+              "player_id": "51907",
+              "runner_out_rate": 0.011214953271028037,
+              "slg": 0.4598598130841122,
+              "slot": 1,
+              "source": "Statiz frozen pregame",
+              "speed": 0.6588785046728972,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "NC",
+              "xbh_rate": 0.07476635514018691
+            },
+            {
+              "bb_rate": 0.13025641025641024,
+              "contact_rate": 0.8133333333333334,
+              "cs_rate": 0.0761904761904762,
+              "expected_pa": 4.56,
+              "gdp_rate": 0.014358974358974357,
+              "hr_rate": 0.02153846153846154,
+              "iso": 0.11866666666666667,
+              "missing_sample": false,
+              "name": "권희동",
+              "obp": 0.35861538461538456,
+              "observed_pa": 155,
+              "player_id": "63963",
+              "runner_out_rate": 0.009230769230769232,
+              "slg": 0.3718461538461538,
+              "slot": 2,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "NC",
+              "xbh_rate": 0.05641025641025641
+            },
+            {
+              "bb_rate": 0.12923076923076923,
+              "contact_rate": 0.8605128205128205,
+              "cs_rate": 0.15844155844155844,
+              "expected_pa": 4.39,
+              "gdp_rate": 0.022564102564102566,
+              "hr_rate": 0.018461538461538463,
+              "iso": 0.12679487179487178,
+              "missing_sample": false,
+              "name": "박민우",
+              "obp": 0.4251282051282051,
+              "observed_pa": 350,
+              "player_id": "62907",
+              "runner_out_rate": 0.027692307692307693,
+              "slg": 0.453974358974359,
+              "slot": 3,
+              "source": "Statiz frozen pregame",
+              "speed": 0.6743589743589744,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "NC",
+              "xbh_rate": 0.06923076923076923
+            },
+            {
+              "bb_rate": 0.10243902439024391,
+              "contact_rate": 0.7634146341463415,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 4.22,
+              "gdp_rate": 0.046341463414634146,
+              "hr_rate": 0.014634146341463414,
+              "iso": 0.10673170731707318,
+              "missing_sample": false,
+              "name": "블레인",
+              "obp": 0.36841463414634146,
+              "observed_pa": 42,
+              "player_id": "56950",
+              "runner_out_rate": 0.00975609756097561,
+              "slg": 0.3992439024390244,
+              "slot": 4,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "NC",
+              "xbh_rate": 0.06097560975609756
+            },
+            {
+              "bb_rate": 0.11684210526315789,
+              "contact_rate": 0.8147368421052632,
+              "cs_rate": 0.08571428571428572,
+              "expected_pa": 4.05,
+              "gdp_rate": 0.017894736842105262,
+              "hr_rate": 0.04526315789473684,
+              "iso": 0.20294736842105268,
+              "missing_sample": false,
+              "name": "박건우",
+              "obp": 0.3693684210526315,
+              "observed_pa": 340,
+              "player_id": "79215",
+              "runner_out_rate": 0.007368421052631579,
+              "slg": 0.49231578947368426,
+              "slot": 5,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5526315789473685,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "NC",
+              "xbh_rate": 0.08157894736842106
+            },
+            {
+              "bb_rate": 0.06136986301369863,
+              "contact_rate": 0.8427397260273973,
+              "cs_rate": 0.07111111111111111,
+              "expected_pa": 3.88,
+              "gdp_rate": 0.03232876712328767,
+              "hr_rate": 0.019726027397260277,
+              "iso": 0.11815068493150684,
+              "missing_sample": false,
+              "name": "이우성",
+              "obp": 0.36561643835616436,
+              "observed_pa": 325,
+              "player_id": "63260",
+              "runner_out_rate": 0.004931506849315068,
+              "slg": 0.44027397260273976,
+              "slot": 6,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5328767123287671,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "NC",
+              "xbh_rate": 0.0684931506849315
+            },
+            {
+              "bb_rate": 0.0927710843373494,
+              "contact_rate": 0.8228915662650602,
+              "cs_rate": 0.09545454545454546,
+              "expected_pa": 3.71,
+              "gdp_rate": 0.028915662650602407,
+              "hr_rate": 0.04939759036144578,
+              "iso": 0.2313493975903614,
+              "missing_sample": false,
+              "name": "김휘집",
+              "obp": 0.35884337349397594,
+              "observed_pa": 126,
+              "player_id": "51344",
+              "runner_out_rate": 0.016867469879518072,
+              "slg": 0.48514457831325297,
+              "slot": 7,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "NC",
+              "xbh_rate": 0.0963855421686747
+            },
+            {
+              "bb_rate": 0.08444444444444445,
+              "contact_rate": 0.7748148148148147,
+              "cs_rate": 0.05365853658536586,
+              "expected_pa": 3.54,
+              "gdp_rate": 0.05037037037037037,
+              "hr_rate": 0.0162962962962963,
+              "iso": 0.1156666666666667,
+              "missing_sample": false,
+              "name": "안중열",
+              "obp": 0.3250740740740741,
+              "observed_pa": 95,
+              "player_id": "64022",
+              "runner_out_rate": 0.0059259259259259265,
+              "slg": 0.36144444444444446,
+              "slot": 8,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5296296296296297,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "NC",
+              "xbh_rate": 0.06666666666666667
+            },
+            {
+              "bb_rate": 0.061290322580645165,
+              "contact_rate": 0.7827956989247313,
+              "cs_rate": 0.13478260869565217,
+              "expected_pa": 3.37,
+              "gdp_rate": 0.009677419354838708,
+              "hr_rate": 0.022580645161290325,
+              "iso": 0.1427311827956989,
+              "missing_sample": false,
+              "name": "천재환",
+              "obp": 0.32921505376344085,
+              "observed_pa": 146,
+              "player_id": "67905",
+              "runner_out_rate": 0.025806451612903226,
+              "slg": 0.41392473118279566,
+              "slot": 9,
+              "source": "Statiz frozen pregame",
+              "speed": 0.45698924731182794,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "NC",
+              "xbh_rate": 0.07526881720430108
+            }
+          ],
+          "team_id": "NC"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "R",
+            "name": "테일러",
+            "player_id": "56966",
+            "team_id": "NC"
+          },
+          "profile": {
+            "appearances": 17,
+            "batters_faced": 410,
+            "batters_faced_derivation": "outs + hits + walks + hit_by_pitch; ROE and interference unavailable",
+            "handedness": "R",
+            "hits": 83,
+            "home_runs": 4,
+            "name": "테일러",
+            "outs": 281,
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.27299999237060546,
+                "velocity_kph": 147.0
+              },
+              {
+                "pitch_type": "sweeper",
+                "usage": 0.24,
+                "velocity_kph": 133.0
+              },
+              {
+                "pitch_type": "two_seam",
+                "usage": 0.17299999237060548,
+                "velocity_kph": 146.0
+              }
+            ],
+            "pitch_mix_opportunities": 410,
+            "role": "established_starter",
+            "runs": 48,
+            "source_as_of": "20260722",
+            "starter_id": "56966",
+            "strikeouts": 70,
+            "team_id": "NC",
+            "walks_hbp": 46
+          }
+        }
+      },
+      "away_team_id": "NC",
+      "game_id": "20260723-NC-LG",
+      "home": {
+        "batting_cycle": {
+          "overall": {
+            "season": {
+              "damage": {
+                "opportunities": 3508,
+                "rate": 0.399
+              },
+              "traffic": {
+                "opportunities": 3508,
+                "rate": 0.355
+              }
+            },
+            "windows": {
+              "30day": {
+                "damage": {
+                  "opportunities": 730,
+                  "rate": 0.399
+                },
+                "traffic": {
+                  "opportunities": 730,
+                  "rate": 0.338
+                }
+              },
+              "3day": {
+                "damage": {
+                  "opportunities": 40,
+                  "rate": 0.281
+                },
+                "traffic": {
+                  "opportunities": 40,
+                  "rate": 0.35
+                }
+              },
+              "7day": {
+                "damage": {
+                  "opportunities": 189,
+                  "rate": 0.331
+                },
+                "traffic": {
+                  "opportunities": 189,
+                  "rate": 0.298
+                }
+              }
+            }
+          },
+          "source_as_of": "2026-07-22 final",
+          "team_id": "LG"
+        },
+        "bullpen": {
+          "effective_date": "2026-07-23T00:00:00+09:00",
+          "relievers": [
+            {
+              "appearances": 44,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 1,
+              "name": "김진성",
+              "player_id": "75867",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 17,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 1,
+              "season_era": 4.2,
+              "season_source_date": "2026-07-21",
+              "source_tier": "A"
+            },
+            {
+              "appearances": 35,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 1,
+              "name": "함덕주",
+              "player_id": "63248",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 12,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 1,
+              "season_era": 5.58,
+              "season_source_date": "2026-07-21",
+              "source_tier": "A"
+            },
+            {
+              "appearances": 23,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 0,
+              "name": "김윤식",
+              "player_id": "50157",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 20,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 0,
+              "season_era": 4.85,
+              "season_source_date": "2026-07-21",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 35,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 1,
+              "name": "김진수",
+              "player_id": "51154",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 15,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 1,
+              "season_era": 3.63,
+              "season_source_date": "2026-07-21",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 43,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 0,
+              "name": "우강훈",
+              "player_id": "51526",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 19,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 0,
+              "season_era": 3.58,
+              "season_source_date": "2026-07-21",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 8,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 0,
+              "name": "이우찬",
+              "player_id": "61145",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 10,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 0,
+              "season_era": 3.38,
+              "season_source_date": "2026-07-21",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 16,
+              "component_quality": 0.5,
+              "high_leverage_appearances": 0,
+              "name": "박시원",
+              "player_id": "55121",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 4,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "middle",
+              "save_opportunities": 0,
+              "season_era": 4.24,
+              "season_source_date": "2026-07-21",
+              "source_tier": "C"
+            }
+          ],
+          "roster_size": 7,
+          "season_profile_coverage": 7,
+          "source_status": "전날 휴식, 핵심 신선",
+          "team_id": "LG"
+        },
+        "hitters": {
+          "players": [
+            {
+              "bb_rate": 0.1457364341085271,
+              "contact_rate": 0.7741602067183463,
+              "cs_rate": 0.09333333333333334,
+              "expected_pa": 4.73,
+              "gdp_rate": 0.030490956072351423,
+              "hr_rate": 0.0031007751937984496,
+              "iso": 0.06495607235142119,
+              "missing_sample": false,
+              "name": "홍창기",
+              "obp": 0.3900749354005168,
+              "observed_pa": 347,
+              "player_id": "66108",
+              "runner_out_rate": 0.007235142118863049,
+              "slg": 0.3266124031007752,
+              "slot": 1,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5103359173126615,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "LG",
+              "xbh_rate": 0.041343669250646
+            },
+            {
+              "bb_rate": 0.07969543147208123,
+              "contact_rate": 0.8593908629441624,
+              "cs_rate": 0.1295774647887324,
+              "expected_pa": 4.56,
+              "gdp_rate": 0.012182741116751269,
+              "hr_rate": 0.010659898477157361,
+              "iso": 0.07913705583756345,
+              "missing_sample": false,
+              "name": "박해민",
+              "obp": 0.3578527918781726,
+              "observed_pa": 354,
+              "player_id": "62415",
+              "runner_out_rate": 0.019796954314720814,
+              "slg": 0.36597461928934005,
+              "slot": 2,
+              "source": "Statiz frozen pregame",
+              "speed": 0.6725888324873096,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "LG",
+              "xbh_rate": 0.04568527918781726
+            },
+            {
+              "bb_rate": 0.08360655737704917,
+              "contact_rate": 0.8508196721311475,
+              "cs_rate": 0.07441860465116279,
+              "expected_pa": 4.39,
+              "gdp_rate": 0.023770491803278688,
+              "hr_rate": 0.009016393442622951,
+              "iso": 0.07722950819672132,
+              "missing_sample": false,
+              "name": "문성주",
+              "obp": 0.3517377049180328,
+              "observed_pa": 204,
+              "player_id": "68119",
+              "runner_out_rate": 0.007377049180327869,
+              "slg": 0.3598360655737704,
+              "slot": 3,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5163934426229508,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "LG",
+              "xbh_rate": 0.04918032786885246
+            },
+            {
+              "bb_rate": 0.11,
+              "contact_rate": 0.8400000000000001,
+              "cs_rate": 0.07441860465116279,
+              "expected_pa": 4.22,
+              "gdp_rate": 0.017727272727272727,
+              "hr_rate": 0.06636363636363637,
+              "iso": 0.3027272727272727,
+              "missing_sample": false,
+              "name": "오스틴",
+              "obp": 0.4118181818181818,
+              "observed_pa": 400,
+              "player_id": "53123",
+              "runner_out_rate": 0.004090909090909091,
+              "slg": 0.6290909090909091,
+              "slot": 4,
+              "source": "Statiz frozen pregame",
+              "speed": 0.509090909090909,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "LG",
+              "xbh_rate": 0.12045454545454545
+            },
+            {
+              "bb_rate": 0.10266666666666667,
+              "contact_rate": 0.7373333333333333,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 4.05,
+              "gdp_rate": 0.018666666666666665,
+              "hr_rate": 0.06133333333333333,
+              "iso": 0.30740000000000006,
+              "missing_sample": false,
+              "name": "문정빈",
+              "obp": 0.36813333333333337,
+              "observed_pa": 110,
+              "player_id": "52121",
+              "runner_out_rate": 0.005333333333333334,
+              "slg": 0.6006666666666667,
+              "slot": 5,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "LG",
+              "xbh_rate": 0.13333333333333333
+            },
+            {
+              "bb_rate": 0.09729729729729729,
+              "contact_rate": 0.7915915915915916,
+              "cs_rate": 0.09130434782608696,
+              "expected_pa": 3.88,
+              "gdp_rate": 0.017417417417417418,
+              "hr_rate": 0.024624624624624628,
+              "iso": 0.1239249249249249,
+              "missing_sample": false,
+              "name": "오지환",
+              "obp": 0.3308798798798799,
+              "observed_pa": 293,
+              "player_id": "79109",
+              "runner_out_rate": 0.008408408408408409,
+              "slg": 0.3739249249249249,
+              "slot": 6,
+              "source": "Statiz frozen pregame",
+              "speed": 0.524024024024024,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "LG",
+              "xbh_rate": 0.057057057057057055
+            },
+            {
+              "bb_rate": 0.085,
+              "contact_rate": 0.74,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 3.71,
+              "gdp_rate": 0.045,
+              "hr_rate": 0.03,
+              "iso": 0.16,
+              "missing_sample": true,
+              "name": "구본혁",
+              "obp": 0.33,
+              "observed_pa": 0,
+              "player_id": "69100",
+              "runner_out_rate": 0.02,
+              "slg": 0.41,
+              "slot": 7,
+              "source": "explicit zero-PA league prior",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "LG",
+              "xbh_rate": 0.075
+            },
+            {
+              "bb_rate": 0.046153846153846156,
+              "contact_rate": 0.7145299145299144,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 3.54,
+              "gdp_rate": 0.02393162393162393,
+              "hr_rate": 0.0358974358974359,
+              "iso": 0.1461794871794872,
+              "missing_sample": false,
+              "name": "이주헌",
+              "obp": 0.27735042735042736,
+              "observed_pa": 77,
+              "player_id": "52154",
+              "runner_out_rate": 0.006837606837606838,
+              "slg": 0.37775213675213676,
+              "slot": 8,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "LG",
+              "xbh_rate": 0.05982905982905983
+            },
+            {
+              "bb_rate": 0.1026865671641791,
+              "contact_rate": 0.8555223880597016,
+              "cs_rate": 0.08076923076923077,
+              "expected_pa": 3.37,
+              "gdp_rate": 0.020298507462686566,
+              "hr_rate": 0.003582089552238806,
+              "iso": 0.029671641791044784,
+              "missing_sample": false,
+              "name": "신민재",
+              "obp": 0.3352835820895523,
+              "observed_pa": 295,
+              "player_id": "65207",
+              "runner_out_rate": 0.00835820895522388,
+              "slg": 0.2814328358208955,
+              "slot": 9,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5955223880597015,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "LG",
+              "xbh_rate": 0.01791044776119403
+            }
+          ],
+          "team_id": "LG"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "L",
+            "name": "웰스",
+            "player_id": "55348",
+            "team_id": "LG"
+          },
+          "profile": {
+            "appearances": 16,
+            "batters_faced": 352,
+            "batters_faced_derivation": "outs + hits + walks + hit_by_pitch; ROE and interference unavailable",
+            "handedness": "L",
+            "hits": 71,
+            "home_runs": 9,
+            "name": "웰스",
+            "outs": 254,
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.5029999923706054,
+                "velocity_kph": 143.0
+              },
+              {
+                "pitch_type": "changeup",
+                "usage": 0.2,
+                "velocity_kph": 134.0
+              },
+              {
+                "pitch_type": "curveball",
+                "usage": 0.17299999237060548,
+                "velocity_kph": 121.0
+              }
+            ],
+            "pitch_mix_opportunities": 352,
+            "role": "established_starter",
+            "runs": 37,
+            "source_as_of": "20260722",
+            "starter_id": "55348",
+            "strikeouts": 77,
+            "team_id": "LG",
+            "walks_hbp": 27
+          }
+        }
+      },
+      "home_team_id": "LG",
+      "schema_version": "baseball-evidence.v1"
+    },
+    {
+      "_fixture_captured_at": "2026-07-23T18:04:46+09:00",
+      "_fixture_source_hashes": [
+        "sha256:af63c0b3fcba00ddbcc210a601ed1ed0e8c5ca8664c0003be22f68585aab1e4c"
+      ],
+      "away": {
+        "batting_cycle": {
+          "overall": {
+            "season": {
+              "damage": {
+                "opportunities": 3620,
+                "rate": 0.412
+              },
+              "traffic": {
+                "opportunities": 3620,
+                "rate": 0.339
+              }
+            },
+            "windows": {
+              "30day": {
+                "damage": {
+                  "opportunities": 811,
+                  "rate": 0.412
+                },
+                "traffic": {
+                  "opportunities": 811,
+                  "rate": 0.316
+                }
+              },
+              "3day": {
+                "damage": {
+                  "opportunities": 77,
+                  "rate": 0.486
+                },
+                "traffic": {
+                  "opportunities": 77,
+                  "rate": 0.338
+                }
+              },
+              "7day": {
+                "damage": {
+                  "opportunities": 234,
+                  "rate": 0.429
+                },
+                "traffic": {
+                  "opportunities": 234,
+                  "rate": 0.332
+                }
+              }
+            }
+          },
+          "source_as_of": "2026-07-22 final",
+          "team_id": "SSG"
+        },
+        "bullpen": {
+          "effective_date": "2026-07-23T00:00:00+09:00",
+          "relievers": [
+            {
+              "appearances": 0,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 0,
+              "name": "조병현",
+              "player_id": "51897",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 12,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 0,
+              "season_era": 2.94,
+              "season_source_date": "2026-07-22",
+              "source_tier": "S"
+            },
+            {
+              "appearances": 41,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 0,
+              "name": "이로운",
+              "player_id": "53892",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 8,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 0,
+              "season_era": 6.45,
+              "season_source_date": "2026-07-21",
+              "source_tier": "A"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 0,
+              "name": "김민",
+              "player_id": "68043",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 17,
+                  "runs": 0
+                },
+                {
+                  "days_ago": 2,
+                  "pitches": 4,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 0,
+              "season_era": 4.95,
+              "season_source_date": "2026-07-22",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 24,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 0,
+              "name": "이건욱",
+              "player_id": "64861",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 9,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 0,
+              "season_era": 3.04,
+              "season_source_date": "2026-07-21",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 17,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 0,
+              "name": "최민준",
+              "player_id": "68856",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 28,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 0,
+              "season_era": 5.07,
+              "season_source_date": "2026-07-21",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.5,
+              "high_leverage_appearances": 0,
+              "name": "문승원",
+              "player_id": "62869",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 23,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "middle",
+              "save_opportunities": 0,
+              "season_era": 3.12,
+              "season_source_date": "2026-07-22",
+              "source_tier": "C"
+            }
+          ],
+          "roster_size": 6,
+          "season_profile_coverage": 6,
+          "source_status": "핵심 피로 보통, 김민 2연투",
+          "team_id": "SSG"
+        },
+        "hitters": {
+          "players": [
+            {
+              "bb_rate": 0.091,
+              "contact_rate": 0.8490000000000001,
+              "cs_rate": 0.10689655172413794,
+              "expected_pa": 4.73,
+              "gdp_rate": 0.014499999999999999,
+              "hr_rate": 0.0055000000000000005,
+              "iso": 0.08980000000000002,
+              "missing_sample": false,
+              "name": "정준재",
+              "obp": 0.35339999999999994,
+              "observed_pa": 360,
+              "player_id": "54812",
+              "runner_out_rate": 0.012,
+              "slg": 0.3686,
+              "slot": 1,
+              "source": "Statiz frozen pregame",
+              "speed": 0.6000000000000001,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "SSG",
+              "xbh_rate": 0.05
+            },
+            {
+              "bb_rate": 0.14279176201372995,
+              "contact_rate": 0.8640732265446225,
+              "cs_rate": 0.08936170212765958,
+              "expected_pa": 4.56,
+              "gdp_rate": 0.008695652173913044,
+              "hr_rate": 0.009610983981693364,
+              "iso": 0.10185812356979401,
+              "missing_sample": false,
+              "name": "박성한",
+              "obp": 0.41721281464530885,
+              "observed_pa": 397,
+              "player_id": "67893",
+              "runner_out_rate": 0.006407322654462242,
+              "slg": 0.41999313501144164,
+              "slot": 2,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5274599542334095,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "SSG",
+              "xbh_rate": 0.06407322654462243
+            },
+            {
+              "bb_rate": 0.07727272727272728,
+              "contact_rate": 0.7181818181818183,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 4.39,
+              "gdp_rate": 0.0409090909090909,
+              "hr_rate": 0.02727272727272727,
+              "iso": 0.14545454545454548,
+              "missing_sample": false,
+              "name": "마드리스",
+              "obp": 0.32272727272727275,
+              "observed_pa": 4,
+              "player_id": "56813",
+              "runner_out_rate": 0.018181818181818184,
+              "slg": 0.39545454545454545,
+              "slot": 3,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "SSG",
+              "xbh_rate": 0.06818181818181818
+            },
+            {
+              "bb_rate": 0.13749999999999998,
+              "contact_rate": 0.7147727272727272,
+              "cs_rate": 0.0761904761904762,
+              "expected_pa": 4.22,
+              "gdp_rate": 0.016477272727272726,
+              "hr_rate": 0.04318181818181818,
+              "iso": 0.1768409090909091,
+              "missing_sample": false,
+              "name": "김재환",
+              "obp": 0.33,
+              "observed_pa": 312,
+              "player_id": "78224",
+              "runner_out_rate": 0.005113636363636364,
+              "slg": 0.39049999999999996,
+              "slot": 4,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "SSG",
+              "xbh_rate": 0.0625
+            },
+            {
+              "bb_rate": 0.0927710843373494,
+              "contact_rate": 0.7204819277108433,
+              "cs_rate": 0.05365853658536586,
+              "expected_pa": 4.05,
+              "gdp_rate": 0.02289156626506024,
+              "hr_rate": 0.03132530120481928,
+              "iso": 0.16834939759036144,
+              "missing_sample": false,
+              "name": "전의산",
+              "obp": 0.332277108433735,
+              "observed_pa": 126,
+              "player_id": "50820",
+              "runner_out_rate": 0.004819277108433735,
+              "slg": 0.42669879518072285,
+              "slot": 5,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5240963855421686,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "SSG",
+              "xbh_rate": 0.08433734939759036
+            },
+            {
+              "bb_rate": 0.06271604938271605,
+              "contact_rate": 0.8508641975308643,
+              "cs_rate": 0.04230769230769231,
+              "expected_pa": 3.88,
+              "gdp_rate": 0.016790123456790124,
+              "hr_rate": 0.030123456790123456,
+              "iso": 0.17712345679012345,
+              "missing_sample": false,
+              "name": "최지훈",
+              "obp": 0.2930493827160494,
+              "observed_pa": 365,
+              "player_id": "50854",
+              "runner_out_rate": 0.0019753086419753087,
+              "slg": 0.41811111111111116,
+              "slot": 6,
+              "source": "Statiz frozen pregame",
+              "speed": 0.6185185185185185,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "SSG",
+              "xbh_rate": 0.08641975308641975
+            },
+            {
+              "bb_rate": 0.06917293233082708,
+              "contact_rate": 0.8030075187969924,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 3.71,
+              "gdp_rate": 0.02556390977443609,
+              "hr_rate": 0.019548872180451128,
+              "iso": 0.12601503759398494,
+              "missing_sample": false,
+              "name": "조형우",
+              "obp": 0.29601503759398495,
+              "observed_pa": 226,
+              "player_id": "51865",
+              "runner_out_rate": 0.0030075187969924814,
+              "slg": 0.35902255639097747,
+              "slot": 7,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "SSG",
+              "xbh_rate": 0.07142857142857142
+            },
+            {
+              "bb_rate": 0.0723404255319149,
+              "contact_rate": 0.7361702127659575,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 3.54,
+              "gdp_rate": 0.038297872340425525,
+              "hr_rate": 0.04680851063829788,
+              "iso": 0.1999148936170213,
+              "missing_sample": false,
+              "name": "임근우",
+              "obp": 0.32344680851063834,
+              "observed_pa": 7,
+              "player_id": "52807",
+              "runner_out_rate": 0.01702127659574468,
+              "slg": 0.45527659574468077,
+              "slot": 8,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "SSG",
+              "xbh_rate": 0.0851063829787234
+            },
+            {
+              "bb_rate": 0.09367088607594937,
+              "contact_rate": 0.779746835443038,
+              "cs_rate": 0.07111111111111111,
+              "expected_pa": 3.37,
+              "gdp_rate": 0.022784810126582275,
+              "hr_rate": 0.015189873417721518,
+              "iso": 0.13729113924050634,
+              "missing_sample": false,
+              "name": "홍대인",
+              "obp": 0.3314810126582279,
+              "observed_pa": 39,
+              "player_id": "55897",
+              "runner_out_rate": 0.02278481012658228,
+              "slg": 0.39074683544303795,
+              "slot": 9,
+              "source": "Statiz frozen pregame",
+              "speed": 0.6518987341772152,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "SSG",
+              "xbh_rate": 0.08860759493670886
+            }
+          ],
+          "team_id": "SSG"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "R",
+            "name": "김민준",
+            "player_id": "56840",
+            "team_id": "SSG"
+          },
+          "profile": {
+            "appearances": 6,
+            "batters_faced": 118,
+            "batters_faced_derivation": "outs + hits + walks + hit_by_pitch; ROE and interference unavailable",
+            "handedness": "R",
+            "hits": 24,
+            "home_runs": 1,
+            "name": "김민준",
+            "outs": 77,
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.505,
+                "velocity_kph": 142.0
+              },
+              {
+                "pitch_type": "forkball",
+                "usage": 0.28600000381469726,
+                "velocity_kph": 129.0
+              },
+              {
+                "pitch_type": "slider",
+                "usage": 0.14199999809265137,
+                "velocity_kph": 129.0
+              }
+            ],
+            "pitch_mix_opportunities": 118,
+            "role": "established_starter",
+            "runs": 16,
+            "source_as_of": "20260722",
+            "starter_id": "56840",
+            "strikeouts": 21,
+            "team_id": "SSG",
+            "walks_hbp": 17
+          }
+        }
+      },
+      "away_team_id": "SSG",
+      "game_id": "20260723-SSG-LT",
+      "home": {
+        "batting_cycle": {
+          "overall": {
+            "season": {
+              "damage": {
+                "opportunities": 3467,
+                "rate": 0.377
+              },
+              "traffic": {
+                "opportunities": 3467,
+                "rate": 0.322
+              }
+            },
+            "windows": {
+              "30day": {
+                "damage": {
+                  "opportunities": 751,
+                  "rate": 0.37
+                },
+                "traffic": {
+                  "opportunities": 751,
+                  "rate": 0.323
+                }
+              },
+              "3day": {
+                "damage": {
+                  "opportunities": 69,
+                  "rate": 0.317
+                },
+                "traffic": {
+                  "opportunities": 69,
+                  "rate": 0.304
+                }
+              },
+              "7day": {
+                "damage": {
+                  "opportunities": 181,
+                  "rate": 0.333
+                },
+                "traffic": {
+                  "opportunities": 181,
+                  "rate": 0.311
+                }
+              }
+            }
+          },
+          "source_as_of": "2026-07-22 final",
+          "team_id": "LT"
+        },
+        "bullpen": {
+          "effective_date": "2026-07-23T00:00:00+09:00",
+          "relievers": [
+            {
+              "appearances": 40,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 4,
+              "name": "김원중",
+              "player_id": "62528",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 12,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 4,
+              "season_era": 3.25,
+              "season_source_date": "2026-07-21",
+              "source_tier": "S"
+            },
+            {
+              "appearances": 39,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 14,
+              "name": "최준용",
+              "player_id": "50556",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 16,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 14,
+              "season_era": 3.6,
+              "season_source_date": "2026-07-21",
+              "source_tier": "A"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 0,
+              "name": "현도훈",
+              "player_id": "68260",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 18,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 0,
+              "season_era": 4.63,
+              "season_source_date": "2026-07-22",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.5,
+              "high_leverage_appearances": 0,
+              "name": "김강현",
+              "player_id": "65522",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 24,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "middle",
+              "save_opportunities": 0,
+              "season_era": 2.41,
+              "season_source_date": "2026-07-22",
+              "source_tier": "C"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.5,
+              "high_leverage_appearances": 0,
+              "name": "이민석",
+              "player_id": "52530",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 33,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "middle",
+              "save_opportunities": 0,
+              "season_era": 6.02,
+              "season_source_date": "2026-07-22",
+              "source_tier": "C"
+            },
+            {
+              "appearances": 9,
+              "component_quality": 0.5,
+              "high_leverage_appearances": 0,
+              "name": "이이무라",
+              "player_id": "56503",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 10,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "middle",
+              "save_opportunities": 0,
+              "season_era": 6.97,
+              "season_source_date": "2026-07-21",
+              "source_tier": "C"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.5,
+              "high_leverage_appearances": 0,
+              "name": "정철원",
+              "player_id": "68242",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 22,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "middle",
+              "save_opportunities": 0,
+              "season_era": 6.57,
+              "season_source_date": "2026-07-22",
+              "source_tier": "C"
+            }
+          ],
+          "roster_size": 7,
+          "season_profile_coverage": 7,
+          "source_status": "전날 비핵심 소모, 최준용·김원중 신선",
+          "team_id": "LT"
+        },
+        "hitters": {
+          "players": [
+            {
+              "bb_rate": 0.06750788643533123,
+              "contact_rate": 0.825236593059937,
+              "cs_rate": 0.1025,
+              "expected_pa": 4.73,
+              "gdp_rate": 0.008832807570977918,
+              "hr_rate": 0.0037854889589905363,
+              "iso": 0.08223028391167192,
+              "missing_sample": false,
+              "name": "황성빈",
+              "obp": 0.33,
+              "observed_pa": 277,
+              "player_id": "50500",
+              "runner_out_rate": 0.02145110410094637,
+              "slg": 0.360192429022082,
+              "slot": 1,
+              "source": "Statiz frozen pregame",
+              "speed": 0.8533123028391167,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "LT",
+              "xbh_rate": 0.0473186119873817
+            },
+            {
+              "bb_rate": 0.08133333333333333,
+              "contact_rate": 0.8086666666666666,
+              "cs_rate": 0.07804878048780488,
+              "expected_pa": 4.56,
+              "gdp_rate": 0.005999999999999999,
+              "hr_rate": 0.024,
+              "iso": 0.1435333333333333,
+              "missing_sample": false,
+              "name": "고승민",
+              "obp": 0.3282666666666667,
+              "observed_pa": 260,
+              "player_id": "69517",
+              "runner_out_rate": 0.006,
+              "slg": 0.4126,
+              "slot": 2,
+              "source": "Statiz frozen pregame",
+              "speed": 0.4866666666666667,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "LT",
+              "xbh_rate": 0.07333333333333333
+            },
+            {
+              "bb_rate": 0.091415313225058,
+              "contact_rate": 0.8761020881670534,
+              "cs_rate": 0.0761904761904762,
+              "expected_pa": 4.39,
+              "gdp_rate": 0.018097447795823667,
+              "hr_rate": 0.030626450116009278,
+              "iso": 0.1645359628770302,
+              "missing_sample": false,
+              "name": "레이예스",
+              "obp": 0.4016682134570765,
+              "observed_pa": 391,
+              "player_id": "54529",
+              "runner_out_rate": 0.004176334106728539,
+              "slg": 0.5043480278422274,
+              "slot": 3,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "LT",
+              "xbh_rate": 0.08352668213457076
+            },
+            {
+              "bb_rate": 0.0823076923076923,
+              "contact_rate": 0.8099999999999999,
+              "cs_rate": 0.05365853658536586,
+              "expected_pa": 4.22,
+              "gdp_rate": 0.045384615384615384,
+              "hr_rate": 0.031538461538461536,
+              "iso": 0.15830769230769226,
+              "missing_sample": false,
+              "name": "한동희",
+              "obp": 0.3426923076923077,
+              "observed_pa": 220,
+              "player_id": "68525",
+              "runner_out_rate": 0.003076923076923077,
+              "slg": 0.4345384615384615,
+              "slot": 4,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5153846153846153,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "LT",
+              "xbh_rate": 0.07692307692307693
+            },
+            {
+              "bb_rate": 0.09106382978723404,
+              "contact_rate": 0.8238297872340425,
+              "cs_rate": 0.05365853658536586,
+              "expected_pa": 4.05,
+              "gdp_rate": 0.033191489361702124,
+              "hr_rate": 0.026382978723404255,
+              "iso": 0.13261702127659575,
+              "missing_sample": false,
+              "name": "나승엽",
+              "obp": 0.3158936170212766,
+              "observed_pa": 195,
+              "player_id": "51551",
+              "runner_out_rate": 0.0034042553191489366,
+              "slg": 0.38012765957446815,
+              "slot": 5,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5170212765957447,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "LT",
+              "xbh_rate": 0.06382978723404255
+            },
+            {
+              "bb_rate": 0.08800000000000001,
+              "contact_rate": 0.7862857142857143,
+              "cs_rate": 0.04489795918367347,
+              "expected_pa": 3.88,
+              "gdp_rate": 0.016,
+              "hr_rate": 0.006857142857142857,
+              "iso": 0.09365714285714281,
+              "missing_sample": false,
+              "name": "한태양",
+              "obp": 0.3462,
+              "observed_pa": 135,
+              "player_id": "52568",
+              "runner_out_rate": 0.004571428571428572,
+              "slg": 0.3675714285714285,
+              "slot": 6,
+              "source": "Statiz frozen pregame",
+              "speed": 0.7057142857142856,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "LT",
+              "xbh_rate": 0.06285714285714286
+            },
+            {
+              "bb_rate": 0.0703862660944206,
+              "contact_rate": 0.830901287553648,
+              "cs_rate": 0.07804878048780488,
+              "expected_pa": 3.71,
+              "gdp_rate": 0.024892703862660945,
+              "hr_rate": 0.013733905579399143,
+              "iso": 0.08296566523605148,
+              "missing_sample": false,
+              "name": "전준우",
+              "obp": 0.28444206008583695,
+              "observed_pa": 193,
+              "player_id": "78513",
+              "runner_out_rate": 0.007725321888412017,
+              "slg": 0.3122575107296137,
+              "slot": 7,
+              "source": "Statiz frozen pregame",
+              "speed": 0.48283261802575106,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "LT",
+              "xbh_rate": 0.04721030042918455
+            },
+            {
+              "bb_rate": 0.06079545454545454,
+              "contact_rate": 0.7857954545454546,
+              "cs_rate": 0.1,
+              "expected_pa": 3.54,
+              "gdp_rate": 0.019318181818181818,
+              "hr_rate": 0.026136363636363635,
+              "iso": 0.13340909090909092,
+              "missing_sample": false,
+              "name": "전민재",
+              "obp": 0.3175909090909091,
+              "observed_pa": 312,
+              "player_id": "68205",
+              "runner_out_rate": 0.010795454545454546,
+              "slg": 0.40025,
+              "slot": 8,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5681818181818181,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "LT",
+              "xbh_rate": 0.06818181818181818
+            },
+            {
+              "bb_rate": 0.06969696969696969,
+              "contact_rate": 0.8090909090909091,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 3.37,
+              "gdp_rate": 0.014393939393939393,
+              "hr_rate": 0.01590909090909091,
+              "iso": 0.10993939393939398,
+              "missing_sample": false,
+              "name": "손성빈",
+              "obp": 0.3070909090909091,
+              "observed_pa": 224,
+              "player_id": "51528",
+              "runner_out_rate": 0.0030303030303030303,
+              "slg": 0.35230303030303034,
+              "slot": 9,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "LT",
+              "xbh_rate": 0.06439393939393939
+            }
+          ],
+          "team_id": "LT"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "R",
+            "name": "로드리게스",
+            "player_id": "56531",
+            "team_id": "LT"
+          },
+          "profile": {
+            "appearances": 17,
+            "batters_faced": 413,
+            "batters_faced_derivation": "outs + hits + walks + hit_by_pitch; ROE and interference unavailable",
+            "handedness": "R",
+            "hits": 92,
+            "home_runs": 13,
+            "name": "로드리게스",
+            "outs": 283,
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.4159999847412109,
+                "velocity_kph": 150.0
+              },
+              {
+                "pitch_type": "sweeper",
+                "usage": 0.225,
+                "velocity_kph": 132.0
+              },
+              {
+                "pitch_type": "cutter",
+                "usage": 0.19899999618530273,
+                "velocity_kph": 141.0
+              }
+            ],
+            "pitch_mix_opportunities": 413,
+            "role": "established_starter",
+            "runs": 47,
+            "source_as_of": "20260722",
+            "starter_id": "56531",
+            "strikeouts": 107,
+            "team_id": "LT",
+            "walks_hbp": 38
+          }
+        }
+      },
+      "home_team_id": "LT",
+      "schema_version": "baseball-evidence.v1"
+    },
+    {
+      "_fixture_captured_at": "2026-07-23T18:04:46+09:00",
+      "_fixture_source_hashes": [
+        "sha256:af63c0b3fcba00ddbcc210a601ed1ed0e8c5ca8664c0003be22f68585aab1e4c"
+      ],
+      "away": {
+        "batting_cycle": {
+          "overall": {
+            "season": {
+              "damage": {
+                "opportunities": 3646,
+                "rate": 0.411
+              },
+              "traffic": {
+                "opportunities": 3646,
+                "rate": 0.371
+              }
+            },
+            "windows": {
+              "30day": {
+                "damage": {
+                  "opportunities": 830,
+                  "rate": 0.425
+                },
+                "traffic": {
+                  "opportunities": 830,
+                  "rate": 0.395
+                }
+              },
+              "3day": {
+                "damage": {
+                  "opportunities": 82,
+                  "rate": 0.394
+                },
+                "traffic": {
+                  "opportunities": 82,
+                  "rate": 0.378
+                }
+              },
+              "7day": {
+                "damage": {
+                  "opportunities": 203,
+                  "rate": 0.442
+                },
+                "traffic": {
+                  "opportunities": 203,
+                  "rate": 0.399
+                }
+              }
+            }
+          },
+          "source_as_of": "2026-07-22 final",
+          "team_id": "SS"
+        },
+        "bullpen": {
+          "effective_date": "2026-07-23T00:00:00+09:00",
+          "relievers": [
+            {
+              "appearances": 44,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 24,
+              "name": "김재윤",
+              "player_id": "65062",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 18,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 24,
+              "season_era": 3.29,
+              "season_source_date": "2026-07-21",
+              "source_tier": "S"
+            },
+            {
+              "appearances": 23,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 0,
+              "name": "김태훈",
+              "player_id": "62360",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 22,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 0,
+              "season_era": 2.45,
+              "season_source_date": "2026-07-21",
+              "source_tier": "A"
+            },
+            {
+              "appearances": 40,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 1,
+              "name": "이승현",
+              "player_id": "60146",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 21,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 1,
+              "season_era": 4.5,
+              "season_source_date": "2026-07-21",
+              "source_tier": "A"
+            },
+            {
+              "appearances": 46,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 0,
+              "name": "이승민",
+              "player_id": "50464",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 15,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 0,
+              "season_era": 2.13,
+              "season_source_date": "2026-07-21",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.5,
+              "high_leverage_appearances": 0,
+              "name": "미야지",
+              "player_id": "56415",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 16,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "middle",
+              "save_opportunities": 0,
+              "season_era": 5.76,
+              "season_source_date": "2026-07-22",
+              "source_tier": "C"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.5,
+              "high_leverage_appearances": 0,
+              "name": "배찬승",
+              "player_id": "55455",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 8,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "middle",
+              "save_opportunities": 0,
+              "season_era": 2.48,
+              "season_source_date": "2026-07-22",
+              "source_tier": "C"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.5,
+              "high_leverage_appearances": 0,
+              "name": "이재희",
+              "player_id": "51460",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 15,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "middle",
+              "save_opportunities": 0,
+              "season_era": 3.27,
+              "season_source_date": "2026-07-22",
+              "source_tier": "C"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.5,
+              "high_leverage_appearances": 0,
+              "name": "임기영",
+              "player_id": "62754",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 20,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "middle",
+              "save_opportunities": 0,
+              "season_era": 3.75,
+              "season_source_date": "2026-07-22",
+              "source_tier": "C"
+            }
+          ],
+          "roster_size": 8,
+          "season_profile_coverage": 8,
+          "source_status": "전날 비핵심 소모, 핵심 신선",
+          "team_id": "SS"
+        },
+        "hitters": {
+          "players": [
+            {
+              "bb_rate": 0.12307692307692307,
+              "contact_rate": 0.9114058355437666,
+              "cs_rate": 0.0896551724137931,
+              "expected_pa": 4.73,
+              "gdp_rate": 0.010079575596816976,
+              "hr_rate": 0.003183023872679045,
+              "iso": 0.049156498673740036,
+              "missing_sample": false,
+              "name": "김지찬",
+              "obp": 0.3988302387267904,
+              "observed_pa": 337,
+              "player_id": "50458",
+              "runner_out_rate": 0.010079575596816976,
+              "slg": 0.35636604774535807,
+              "slot": 1,
+              "source": "Statiz frozen pregame",
+              "speed": 0.6273209549071618,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "SS",
+              "xbh_rate": 0.029177718832891247
+            },
+            {
+              "bb_rate": 0.08875,
+              "contact_rate": 0.87375,
+              "cs_rate": 0.0896551724137931,
+              "expected_pa": 4.56,
+              "gdp_rate": 0.011875,
+              "hr_rate": 0.013125000000000001,
+              "iso": 0.11012499999999999,
+              "missing_sample": false,
+              "name": "김성윤",
+              "obp": 0.3685,
+              "observed_pa": 280,
+              "player_id": "67449",
+              "runner_out_rate": 0.011875,
+              "slg": 0.41,
+              "slot": 2,
+              "source": "Statiz frozen pregame",
+              "speed": 0.6500000000000001,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "SS",
+              "xbh_rate": 0.0625
+            },
+            {
+              "bb_rate": 0.11710144927536231,
+              "contact_rate": 0.8452173913043479,
+              "cs_rate": 0.07111111111111111,
+              "expected_pa": 4.39,
+              "gdp_rate": 0.011014492753623187,
+              "hr_rate": 0.032463768115942024,
+              "iso": 0.1944782608695653,
+              "missing_sample": false,
+              "name": "구자욱",
+              "obp": 0.41486956521739127,
+              "observed_pa": 305,
+              "player_id": "62404",
+              "runner_out_rate": 0.0052173913043478265,
+              "slg": 0.5284637681159421,
+              "slot": 3,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5347826086956522,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "SS",
+              "xbh_rate": 0.0927536231884058
+            },
+            {
+              "bb_rate": 0.1413793103448276,
+              "contact_rate": 0.8463054187192118,
+              "cs_rate": 0.05365853658536586,
+              "expected_pa": 4.22,
+              "gdp_rate": 0.03399014778325123,
+              "hr_rate": 0.03251231527093596,
+              "iso": 0.16991625615763545,
+              "missing_sample": false,
+              "name": "최형우",
+              "obp": 0.41654187192118225,
+              "observed_pa": 366,
+              "player_id": "72443",
+              "runner_out_rate": 0.001970443349753695,
+              "slg": 0.48933004926108375,
+              "slot": 4,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5098522167487685,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "SS",
+              "xbh_rate": 0.07635467980295567
+            },
+            {
+              "bb_rate": 0.11454545454545455,
+              "contact_rate": 0.8400000000000001,
+              "cs_rate": 0.05238095238095238,
+              "expected_pa": 4.05,
+              "gdp_rate": 0.024545454545454547,
+              "hr_rate": 0.039090909090909086,
+              "iso": 0.1972727272727273,
+              "missing_sample": false,
+              "name": "디아즈",
+              "obp": 0.37545454545454543,
+              "observed_pa": 400,
+              "player_id": "54400",
+              "runner_out_rate": 0.0018181818181818182,
+              "slg": 0.4918181818181818,
+              "slot": 5,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5181818181818182,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "SS",
+              "xbh_rate": 0.09318181818181819
+            },
+            {
+              "bb_rate": 0.11421052631578947,
+              "contact_rate": 0.8515789473684211,
+              "cs_rate": 0.07,
+              "expected_pa": 3.88,
+              "gdp_rate": 0.020526315789473684,
+              "hr_rate": 0.01631578947368421,
+              "iso": 0.13584210526315788,
+              "missing_sample": false,
+              "name": "류지혁",
+              "obp": 0.38368421052631574,
+              "observed_pa": 340,
+              "player_id": "62234",
+              "runner_out_rate": 0.007368421052631579,
+              "slg": 0.427,
+              "slot": 6,
+              "source": "Statiz frozen pregame",
+              "speed": 0.6684210526315789,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "SS",
+              "xbh_rate": 0.06842105263157895
+            },
+            {
+              "bb_rate": 0.11888888888888888,
+              "contact_rate": 0.8366666666666667,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 3.71,
+              "gdp_rate": 0.015555555555555555,
+              "hr_rate": 0.056666666666666664,
+              "iso": 0.237,
+              "missing_sample": false,
+              "name": "이재현",
+              "obp": 0.34944444444444445,
+              "observed_pa": 140,
+              "player_id": "52415",
+              "runner_out_rate": 0.0044444444444444444,
+              "slg": 0.487,
+              "slot": 7,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "SS",
+              "xbh_rate": 0.08333333333333333
+            },
+            {
+              "bb_rate": 0.04537815126050421,
+              "contact_rate": 0.7025210084033613,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 3.54,
+              "gdp_rate": 0.023529411764705882,
+              "hr_rate": 0.02689075630252101,
+              "iso": 0.1234873949579832,
+              "missing_sample": false,
+              "name": "김영웅",
+              "obp": 0.23705882352941177,
+              "observed_pa": 79,
+              "player_id": "52430",
+              "runner_out_rate": 0.0067226890756302525,
+              "slg": 0.3210420168067227,
+              "slot": 8,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "SS",
+              "xbh_rate": 0.058823529411764705
+            },
+            {
+              "bb_rate": 0.11713147410358565,
+              "contact_rate": 0.7752988047808764,
+              "cs_rate": 0.1,
+              "expected_pa": 3.37,
+              "gdp_rate": 0.019123505976095617,
+              "hr_rate": 0.028685258964143426,
+              "iso": 0.15075298804780873,
+              "missing_sample": false,
+              "name": "강민호",
+              "obp": 0.3594223107569721,
+              "observed_pa": 211,
+              "player_id": "74540",
+              "runner_out_rate": 0.011155378486055776,
+              "slg": 0.40915936254980073,
+              "slot": 9,
+              "source": "Statiz frozen pregame",
+              "speed": 0.4681274900398406,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "SS",
+              "xbh_rate": 0.07171314741035857
+            }
+          ],
+          "team_id": "SS"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "R",
+            "name": "양창섭",
+            "player_id": "68415",
+            "team_id": "SS"
+          },
+          "profile": {
+            "appearances": 15,
+            "batters_faced": 291,
+            "batters_faced_derivation": "outs + hits + walks + hit_by_pitch; ROE and interference unavailable",
+            "handedness": "R",
+            "hits": 69,
+            "home_runs": 8,
+            "name": "양창섭",
+            "outs": 199,
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.27600000381469725,
+                "velocity_kph": 144.0
+              },
+              {
+                "pitch_type": "slider",
+                "usage": 0.24700000762939453,
+                "velocity_kph": 129.0
+              },
+              {
+                "pitch_type": "two_seam",
+                "usage": 0.19899999618530273,
+                "velocity_kph": 141.0
+              }
+            ],
+            "pitch_mix_opportunities": 291,
+            "role": "established_starter",
+            "runs": 32,
+            "source_as_of": "20260722",
+            "starter_id": "68415",
+            "strikeouts": 55,
+            "team_id": "SS",
+            "walks_hbp": 23
+          }
+        }
+      },
+      "away_team_id": "SS",
+      "game_id": "20260723-SS-WO",
+      "home": {
+        "batting_cycle": {
+          "overall": {
+            "season": {
+              "damage": {
+                "opportunities": 3557,
+                "rate": 0.341
+              },
+              "traffic": {
+                "opportunities": 3557,
+                "rate": 0.317
+              }
+            },
+            "windows": {
+              "30day": {
+                "damage": {
+                  "opportunities": 770,
+                  "rate": 0.396
+                },
+                "traffic": {
+                  "opportunities": 770,
+                  "rate": 0.325
+                }
+              },
+              "3day": {
+                "damage": {
+                  "opportunities": 71,
+                  "rate": 0.469
+                },
+                "traffic": {
+                  "opportunities": 71,
+                  "rate": 0.31
+                }
+              },
+              "7day": {
+                "damage": {
+                  "opportunities": 249,
+                  "rate": 0.447
+                },
+                "traffic": {
+                  "opportunities": 249,
+                  "rate": 0.362
+                }
+              }
+            }
+          },
+          "source_as_of": "2026-07-22 final",
+          "team_id": "WO"
+        },
+        "bullpen": {
+          "effective_date": "2026-07-23T00:00:00+09:00",
+          "relievers": [
+            {
+              "appearances": 0,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 0,
+              "name": "유토",
+              "player_id": "56348",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 21,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 0,
+              "season_era": 3.03,
+              "season_source_date": "2026-07-22",
+              "source_tier": "S"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 0,
+              "name": "김성민",
+              "player_id": "67828",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 20,
+                  "runs": 0
+                },
+                {
+                  "days_ago": 2,
+                  "pitches": 16,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 0,
+              "season_era": 0.0,
+              "season_source_date": "2026-07-22",
+              "source_tier": "A"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.8,
+              "high_leverage_appearances": 0,
+              "name": "원종현",
+              "player_id": "76118",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 14,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "core",
+              "save_opportunities": 0,
+              "season_era": 3.41,
+              "season_source_date": "2026-07-22",
+              "source_tier": "A"
+            },
+            {
+              "appearances": 35,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 0,
+              "name": "박정훈",
+              "player_id": "55394",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 21,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 0,
+              "season_era": 4.94,
+              "season_source_date": "2026-07-21",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 15,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 0,
+              "name": "정다훈",
+              "player_id": "56345",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 16,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 0,
+              "season_era": 4.4,
+              "season_source_date": "2026-07-21",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 4,
+              "component_quality": 0.7,
+              "high_leverage_appearances": 0,
+              "name": "정현우",
+              "player_id": "55313",
+              "recent_appearances": [
+                {
+                  "days_ago": 2,
+                  "pitches": 14,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "bridge",
+              "save_opportunities": 0,
+              "season_era": 9.0,
+              "season_source_date": "2026-07-21",
+              "source_tier": "B"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.5,
+              "high_leverage_appearances": 0,
+              "name": "박지성",
+              "player_id": "56337",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 23,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "middle",
+              "save_opportunities": 0,
+              "season_era": 4.34,
+              "season_source_date": "2026-07-22",
+              "source_tier": "C"
+            },
+            {
+              "appearances": 0,
+              "component_quality": 0.5,
+              "high_leverage_appearances": 0,
+              "name": "조영건",
+              "player_id": "69360",
+              "recent_appearances": [
+                {
+                  "days_ago": 1,
+                  "pitches": 12,
+                  "runs": 0
+                },
+                {
+                  "days_ago": 2,
+                  "pitches": 22,
+                  "runs": 0
+                }
+              ],
+              "role_tier": "middle",
+              "save_opportunities": 0,
+              "season_era": 6.48,
+              "season_source_date": "2026-07-22",
+              "source_tier": "C"
+            }
+          ],
+          "roster_size": 8,
+          "season_profile_coverage": 8,
+          "source_status": "핵심 피로 중상, 김성민 2연투",
+          "team_id": "WO"
+        },
+        "hitters": {
+          "players": [
+            {
+              "bb_rate": 0.10431893687707641,
+              "contact_rate": 0.8790697674418605,
+              "cs_rate": 0.05365853658536586,
+              "expected_pa": 4.73,
+              "gdp_rate": 0.0292358803986711,
+              "hr_rate": 0.007308970099667775,
+              "iso": 0.08802990033222594,
+              "missing_sample": false,
+              "name": "서건창",
+              "obp": 0.3776910299003322,
+              "observed_pa": 261,
+              "player_id": "78168",
+              "runner_out_rate": 0.0026578073089701,
+              "slg": 0.37271428571428566,
+              "slot": 1,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5132890365448505,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "WO",
+              "xbh_rate": 0.04983388704318937
+            },
+            {
+              "bb_rate": 0.07808219178082192,
+              "contact_rate": 0.826027397260274,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 4.56,
+              "gdp_rate": 0.06027397260273973,
+              "hr_rate": 0.021917808219178082,
+              "iso": 0.11280821917808223,
+              "missing_sample": false,
+              "name": "추재현",
+              "obp": 0.345972602739726,
+              "observed_pa": 106,
+              "player_id": "68362",
+              "runner_out_rate": 0.005479452054794521,
+              "slg": 0.3874931506849315,
+              "slot": 2,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "WO",
+              "xbh_rate": 0.0547945205479452
+            },
+            {
+              "bb_rate": 0.05240963855421686,
+              "contact_rate": 0.7728915662650603,
+              "cs_rate": 0.05365853658536586,
+              "expected_pa": 4.39,
+              "gdp_rate": 0.020481927710843374,
+              "hr_rate": 0.033734939759036145,
+              "iso": 0.17671084337349396,
+              "missing_sample": false,
+              "name": "데이비슨",
+              "obp": 0.3713373493975904,
+              "observed_pa": 292,
+              "player_id": "54944",
+              "runner_out_rate": 0.0024096385542168677,
+              "slg": 0.47156626506024096,
+              "slot": 3,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5120481927710844,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "WO",
+              "xbh_rate": 0.08433734939759036
+            },
+            {
+              "bb_rate": 0.1037037037037037,
+              "contact_rate": 0.6925925925925926,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 4.22,
+              "gdp_rate": 0.022222222222222223,
+              "hr_rate": 0.03796296296296296,
+              "iso": 0.16244444444444442,
+              "missing_sample": false,
+              "name": "히우라",
+              "obp": 0.3528148148148148,
+              "observed_pa": 176,
+              "player_id": "56305",
+              "runner_out_rate": 0.003703703703703704,
+              "slg": 0.4271111111111111,
+              "slot": 4,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "WO",
+              "xbh_rate": 0.06481481481481481
+            },
+            {
+              "bb_rate": 0.0848780487804878,
+              "contact_rate": 0.7639024390243903,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 4.05,
+              "gdp_rate": 0.008780487804878048,
+              "hr_rate": 0.025365853658536587,
+              "iso": 0.1406829268292683,
+              "missing_sample": false,
+              "name": "김웅빈",
+              "obp": 0.3227560975609756,
+              "observed_pa": 165,
+              "player_id": "65898",
+              "runner_out_rate": 0.0039024390243902443,
+              "slg": 0.38102439024390244,
+              "slot": 5,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "WO",
+              "xbh_rate": 0.06829268292682927
+            },
+            {
+              "bb_rate": 0.09758713136729222,
+              "contact_rate": 0.8461126005361931,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 3.88,
+              "gdp_rate": 0.03431635388739947,
+              "hr_rate": 0.0193029490616622,
+              "iso": 0.10821983914209113,
+              "missing_sample": false,
+              "name": "안치홍",
+              "obp": 0.3433914209115281,
+              "observed_pa": 333,
+              "player_id": "79608",
+              "runner_out_rate": 0.0021447721179624667,
+              "slg": 0.37696782841823057,
+              "slot": 6,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "WO",
+              "xbh_rate": 0.05630026809651475
+            },
+            {
+              "bb_rate": 0.05606694560669456,
+              "contact_rate": 0.6887029288702928,
+              "cs_rate": 0.051162790697674425,
+              "expected_pa": 3.71,
+              "gdp_rate": 0.015899581589958158,
+              "hr_rate": 0.03430962343096234,
+              "iso": 0.17831799163179915,
+              "missing_sample": false,
+              "name": "임병욱",
+              "obp": 0.31168200836820087,
+              "observed_pa": 199,
+              "player_id": "64346",
+              "runner_out_rate": 0.0033472803347280337,
+              "slg": 0.4316485355648535,
+              "slot": 7,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5502092050209205,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "WO",
+              "xbh_rate": 0.09205020920502092
+            },
+            {
+              "bb_rate": 0.05567010309278351,
+              "contact_rate": 0.7690721649484535,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 3.54,
+              "gdp_rate": 0.01855670103092783,
+              "hr_rate": 0.022680412371134023,
+              "iso": 0.16822680412371138,
+              "missing_sample": false,
+              "name": "김동헌",
+              "obp": 0.33528865979381445,
+              "observed_pa": 57,
+              "player_id": "53344",
+              "runner_out_rate": 0.008247422680412371,
+              "slg": 0.44055670103092776,
+              "slot": 8,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "WO",
+              "xbh_rate": 0.10309278350515463
+            },
+            {
+              "bb_rate": 0.05226130653266331,
+              "contact_rate": 0.7467336683417086,
+              "cs_rate": 0.05500000000000001,
+              "expected_pa": 3.37,
+              "gdp_rate": 0.01909547738693467,
+              "hr_rate": 0.006030150753768844,
+              "iso": 0.04814070351758793,
+              "missing_sample": false,
+              "name": "권혁빈",
+              "obp": 0.2596884422110553,
+              "observed_pa": 159,
+              "player_id": "55371",
+              "runner_out_rate": 0.004020100502512563,
+              "slg": 0.25179899497487435,
+              "slot": 9,
+              "source": "Statiz frozen pregame",
+              "speed": 0.5,
+              "stabilization": {
+                "method": "beta-style league mean shrinkage",
+                "prior_opportunities": 40
+              },
+              "team_id": "WO",
+              "xbh_rate": 0.03015075376884422
+            }
+          ],
+          "team_id": "WO"
+        },
+        "starter": {
+          "identity": {
+            "handedness": "R",
+            "name": "하영민",
+            "player_id": "64350",
+            "team_id": "WO"
+          },
+          "profile": {
+            "appearances": 16,
+            "batters_faced": 323,
+            "batters_faced_derivation": "outs + hits + walks + hit_by_pitch; ROE and interference unavailable",
+            "handedness": "R",
+            "hits": 69,
+            "home_runs": 6,
+            "name": "하영민",
+            "outs": 217,
+            "pitch_mix": [
+              {
+                "pitch_type": "fastball",
+                "usage": 0.32599998474121095,
+                "velocity_kph": 144.0
+              },
+              {
+                "pitch_type": "forkball",
+                "usage": 0.275,
+                "velocity_kph": 131.0
+              },
+              {
+                "pitch_type": "sweeper",
+                "usage": 0.155,
+                "velocity_kph": 124.0
+              }
+            ],
+            "pitch_mix_opportunities": 323,
+            "role": "established_starter",
+            "runs": 40,
+            "source_as_of": "20260722",
+            "starter_id": "64350",
+            "strikeouts": 62,
+            "team_id": "WO",
+            "walks_hbp": 37
+          }
+        }
+      },
+      "home_team_id": "WO",
+      "schema_version": "baseball-evidence.v1"
+    }
+  ],
+  "provenance": {
+    "bullpen_source": "frozen roles and usage plus prior-game Naver identities",
+    "classification": "source-backed-with-explicit-priors",
+    "cycle_source": "Statiz through 2026-07-22",
+    "hitter_source": "https://statiz.co.kr/stats/?m=main&m2=batting&m3=default&year=2026&reg=&pr=500",
+    "hitter_statistics_through": "mixed: base through 2026-07-21; newly required current rows through 2026-07-22",
+    "starter_source": "Naver preview"
+  },
+  "schema_version": "baseball-evidence-bundle.v1"
+}
