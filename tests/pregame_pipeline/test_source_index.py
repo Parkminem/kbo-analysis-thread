@@ -586,6 +586,119 @@ class SourceIndexTest(unittest.TestCase):
             self.assertNotIn("2026-07-23/prelineup/expected_response.json", issue_paths)
             self.assertNotIn("2026-07-24/prelineup/expected_response.json", issue_paths)
 
+    def test_invalid_newer_legacy_response_does_not_hide_older_valid_fallback(self):
+        observed_at = "2026-07-22T14:00:00+09:00"
+        valid_payload = {
+            "schema_version": "visual-response-expected.v3",
+            "game_date": "2026-07-20",
+            "phase": "EXPECTED",
+            "teams": {},
+        }
+        invalid_candidates = (
+            ("malformed JSON", "2026-07-22", "{invalid", "invalid JSON"),
+            ("empty object", "2026-07-22", {}, "nonempty object"),
+            (
+                "duplicate keys",
+                "2026-07-22",
+                (
+                    '{"schema_version":"visual-response-expected.v3",'
+                    '"game_date":"2026-07-22","phase":"EXPECTED",'
+                    '"phase":"EXPECTED","observed_at":'
+                    f'"{observed_at}"}}'
+                ),
+                "duplicate JSON key",
+            ),
+            (
+                "wrong schema with timestamp",
+                "2026-07-22",
+                {
+                    "schema_version": "visual-response-expected.v2",
+                    "game_date": "2026-07-22",
+                    "phase": "EXPECTED",
+                    "observed_at": observed_at,
+                    "teams": {},
+                },
+                "schema mismatch",
+            ),
+            (
+                "wrong phase with timestamp",
+                "2026-07-22",
+                {
+                    "schema_version": "visual-response-expected.v3",
+                    "game_date": "2026-07-22",
+                    "phase": "FINAL",
+                    "observed_at": observed_at,
+                    "teams": {},
+                },
+                "phase mismatch",
+            ),
+            (
+                "wrong date with timestamp",
+                "2026-07-22",
+                {
+                    "schema_version": "visual-response-expected.v3",
+                    "game_date": "2026-07-21",
+                    "phase": "EXPECTED",
+                    "observed_at": observed_at,
+                    "teams": {},
+                },
+                "game_date mismatch",
+            ),
+            (
+                "noncanonical directory with timestamp",
+                "20260722",
+                {
+                    "schema_version": "visual-response-expected.v3",
+                    "game_date": "2026-07-22",
+                    "phase": "EXPECTED",
+                    "observed_at": observed_at,
+                    "teams": {},
+                },
+                "canonical ISO date",
+            ),
+        )
+        for label, directory, invalid_payload, issue_reason in invalid_candidates:
+            with self.subTest(label=label), TemporaryDirectory() as raw:
+                root = Path(raw)
+                valid_path = (
+                    root
+                    / "cache"
+                    / "visualbaseball"
+                    / "2026-07-20"
+                    / "prelineup"
+                    / "expected_response.json"
+                )
+                invalid_path = (
+                    root
+                    / "cache"
+                    / "visualbaseball"
+                    / directory
+                    / "prelineup"
+                    / "expected_response.json"
+                )
+                self._write_json(valid_path, valid_payload)
+                if isinstance(invalid_payload, str):
+                    invalid_path.parent.mkdir(parents=True)
+                    invalid_path.write_text(invalid_payload, encoding="utf-8")
+                else:
+                    self._write_json(invalid_path, invalid_payload)
+
+                result = discover_sources_with_issues(
+                    root,
+                    date(2026, 7, 23),
+                    first_pitch_cutoff=datetime.fromisoformat(
+                        "2026-07-23T18:30:00+09:00"
+                    ),
+                )
+
+                self.assertEqual(
+                    {record.path for record in result.records},
+                    {valid_path},
+                )
+                issue_text = " ".join(issue.reason for issue in result.issues)
+                self.assertIn(invalid_path.as_posix(), issue_text)
+                self.assertIn(issue_reason, issue_text)
+
     def test_authoritative_cutoff_rejects_post_pitch_frozen_source_even_without_valid_snapshot(self):
         cutoff = datetime.fromisoformat("2026-07-23T18:30:00+09:00")
         snapshot_variants = (

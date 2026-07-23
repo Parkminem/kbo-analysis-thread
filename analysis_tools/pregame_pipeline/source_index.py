@@ -162,24 +162,93 @@ def _approved_legacy_upper_bound(
     return upper_bound
 
 
-def _latest_prior_day_legacy_expected_response_path(repo_root, game_date):
+def _read_source_document(path):
+    source_size = path.stat().st_size
+    if source_size > MAX_SOURCE_BYTES:
+        raise ValueError(f"source exceeds {MAX_SOURCE_BYTES} byte limit")
+    raw = path.read_bytes()
+    payload = json.loads(
+        raw.decode("utf-8"), object_pairs_hook=_unique_object
+    )
+    if not isinstance(payload, dict):
+        raise ValueError("source document must be a JSON object")
+    return raw, payload
+
+
+def _discover_prior_day_legacy_expected_response(
+    repo_root, game_date, first_pitch_cutoff
+):
     root = Path(repo_root) / "cache" / "visualbaseball"
     try:
-        dated_roots = tuple(root.iterdir())
+        dated_roots = tuple(
+            sorted(root.iterdir(), key=lambda path: path.name)
+        )
     except OSError:
-        return None
+        return None, ()
     candidates = []
+    issues = []
     for dated_root in dated_roots:
+        path = dated_root / "prelineup" / "expected_response.json"
+        if not path.is_file():
+            continue
         try:
             path_date = date.fromisoformat(dated_root.name)
+            if path_date.isoformat() != dated_root.name:
+                raise ValueError(
+                    "expected-response directory must use a canonical ISO date"
+                )
         except ValueError:
+            issues.append(
+                _discovery_issue(
+                    path,
+                    "expected-response directory must use a canonical ISO date",
+                )
+            )
             continue
-        path = dated_root / "prelineup" / "expected_response.json"
-        if path_date < game_date and path.is_file():
-            candidates.append((path_date, path))
+        if path_date >= game_date:
+            continue
+        try:
+            raw, payload = _read_source_document(path)
+            if not payload:
+                raise ValueError(
+                    "legacy expected-response source must be a nonempty object"
+                )
+            if payload.get("schema_version") != "visual-response-expected.v3":
+                raise ValueError("legacy expected-response schema mismatch")
+            if payload.get("phase") != "EXPECTED":
+                raise ValueError("legacy expected-response phase mismatch")
+            if payload.get("game_date") != path_date.isoformat():
+                raise ValueError("legacy expected-response game_date mismatch")
+            observed_at, provenance_status = _observed_at(
+                payload, path, game_date, first_pitch_cutoff
+            )
+            candidates.append(
+                (
+                    path_date,
+                    SourceRecord(
+                        source_kind="visual_batter",
+                        path=path,
+                        observed_at=observed_at,
+                        statistics_through=_statistics_through(payload),
+                        content_hash=(
+                            "sha256:" + hashlib.sha256(raw).hexdigest()
+                        ),
+                        freshness_status=provenance_status,
+                    ),
+                )
+            )
+        except json.JSONDecodeError:
+            issues.append(_discovery_issue(path, "invalid JSON"))
+        except UnicodeDecodeError:
+            issues.append(_discovery_issue(path, "invalid UTF-8"))
+        except OSError:
+            issues.append(_discovery_issue(path, "source could not be read"))
+        except ValueError as exc:
+            issues.append(_discovery_issue(path, str(exc)))
     if not candidates:
-        return None
-    return max(candidates, key=lambda candidate: candidate[0])[1]
+        return None, tuple(issues)
+    selected = max(candidates, key=lambda candidate: candidate[0])[1]
+    return selected, tuple(issues)
 
 
 def _observed_at(payload, path, game_date, first_pitch_cutoff):
@@ -230,27 +299,19 @@ def discover_sources_with_issues(
     for patterns in SOURCE_PATTERNS.values():
         for pattern in patterns:
             paths.update(repo_root.glob(pattern.format(date=game_date.isoformat())))
-    legacy_path = _latest_prior_day_legacy_expected_response_path(
-        repo_root, game_date
+    legacy_record, legacy_issues = (
+        _discover_prior_day_legacy_expected_response(
+            repo_root, game_date, first_pitch_cutoff
+        )
     )
-    if legacy_path is not None:
-        paths.add(legacy_path)
+    if legacy_record is not None:
+        records.append(legacy_record)
+    issues.extend(legacy_issues)
     for path in sorted(paths):
         if not path.is_file():
             continue
         try:
-            source_size = path.stat().st_size
-            if source_size > MAX_SOURCE_BYTES:
-                issues.append(_discovery_issue(
-                    path, f"source exceeds {MAX_SOURCE_BYTES} byte limit"
-                ))
-                continue
-            raw = path.read_bytes()
-            payload = json.loads(
-                raw.decode("utf-8"), object_pairs_hook=_unique_object
-            )
-            if not isinstance(payload, dict):
-                raise ValueError("source document must be a JSON object")
+            raw, payload = _read_source_document(path)
             kind = _source_kind(payload, path)
             through = _statistics_through(payload)
             observed_at, provenance_status = _observed_at(

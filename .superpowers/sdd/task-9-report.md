@@ -661,3 +661,64 @@ dependencies, network/browser state, or main working-tree files changed.
 ## Concerns
 
 None.
+
+# Task 9 Third Review Fix
+
+## RED Evidence
+
+The focused regression command was:
+
+```bash
+.venv/bin/python -m unittest -v \
+  tests.pregame_pipeline.test_source_index.SourceIndexTest.test_invalid_newer_legacy_response_does_not_hide_older_valid_fallback
+```
+
+Result: one test ran with seven failing subtests in 0.008 seconds. A newer
+malformed, empty, or duplicate-key candidate hid the older valid fallback;
+newer wrong-schema, wrong-phase, and wrong-date candidates carrying explicit
+timestamps were admitted; and a noncanonical `20260722` directory was
+accepted.
+
+## Implementation
+
+- Prior-day expected-response discovery now validates every candidate before
+  selection.
+- Candidate validation requires the exact path, canonical zero-padded ISO
+  directory date, strictly prior path date, bounded size, valid UTF-8, strict
+  unique-key JSON, a nonempty object, exact schema and phase, and matching
+  payload/path dates.
+- Rejected candidates surface discovery issues and cannot hide older valid
+  fallbacks. At most the latest validated prior-day record is admitted.
+- Source size, UTF-8, strict JSON, and object checks now share one reader
+  boundary with ordinary source discovery.
+
+## Changed Files
+
+- `analysis_tools/pregame_pipeline/source_index.py`
+- `tests/pregame_pipeline/test_source_index.py`
+- `.superpowers/sdd/task-9-report.md`
+
+## GREEN Evidence
+
+Required source-index command:
+
+```bash
+.venv/bin/python -m unittest tests.pregame_pipeline.test_source_index -v
+```
+
+Result: 18 tests passed in 0.032 seconds with zero failures or errors.
+
+Required complete pregame command:
+
+```bash
+.venv/bin/python -m unittest discover -s tests/pregame_pipeline -p 'test_*.py' -v
+```
+
+Result: 126 tests passed in 31.340 seconds with zero failures or errors.
+
+No dependencies, network/browser access, model scoring code, or main
+working-tree files changed.
+
+## Concerns
+
+None.
