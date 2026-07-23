@@ -234,6 +234,16 @@ class ShadowStartTest(unittest.TestCase):
 
 
 class V1CaptureTest(unittest.TestCase):
+    def test_capture_preserves_ordered_team_identity(self):
+        source = load_fixture()
+
+        artifact = capture_v1_artifact(source, shadow_start_payload())
+
+        self.assertEqual(artifact.get("away_team_id"), source["away_team_id"])
+        self.assertEqual(artifact.get("home_team_id"), source["home_team_id"])
+        self.assertEqual(artifact["categorical"], source["categorical"])
+        self.assertEqual(artifact["narrative"], source["narrative"])
+
     def test_capture_strictly_rejects_duplicate_and_nonfinite_v1_json(self):
         source = load_fixture()
         encoded = json.dumps(source, separators=(",", ":"))

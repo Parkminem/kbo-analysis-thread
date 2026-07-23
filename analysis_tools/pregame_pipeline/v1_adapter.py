@@ -57,6 +57,20 @@ def validate_v1_binding(
         )
     if validated["narrative"]["source_hash"] != frozen_input_hash:
         raise ValueError(f"{game_id}: frozen input hash mismatch")
+    ordered_team_ids = (
+        validated.get("away_team_id"),
+        validated.get("home_team_id"),
+    )
+    if any(
+        not isinstance(team_id, str) or not team_id.strip()
+        for team_id in ordered_team_ids
+    ):
+        raise ValueError(f"{game_id}: ordered team identity is required")
+    if ordered_team_ids != (
+        identity["away_team_id"],
+        identity["home_team_id"],
+    ):
+        raise ValueError(f"{game_id}: ordered team identity mismatch")
     _validate_team_identity(validated, identity)
     return validated
 

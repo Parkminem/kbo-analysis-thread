@@ -1800,6 +1800,59 @@ class OrchestratorTest(unittest.TestCase):
             {row["reason"] for row in result.metrics["limitations"]},
         )
 
+    def test_v1_input_required_crossing_final_deadline_invalidates_parity(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        now = [0.0]
+        options = replace(
+            self._options(
+                expected_path=expected_path, final_path=final_path
+            ),
+            monotonic_clock=lambda: now[0],
+        )
+        real_v1_status = orchestrator_module._v1_status
+
+        def crossing_v1_status(*args, **kwargs):
+            status = real_v1_status(*args, **kwargs)
+            self.assertEqual(status, "v1_input_required")
+            now[0] = 301.0
+            return status
+
+        with patch.object(
+            orchestrator_module,
+            "_v1_status",
+            side_effect=crossing_v1_status,
+        ):
+            result = finalize_day(options)
+
+        packet = json.loads(
+            (result.staging_root / "analysis-packet.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        parity_state = json.loads(
+            (
+                self.root
+                / "cache"
+                / "pregame"
+                / "shared"
+                / "parity-state.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(result.status, "partial")
+        self.assertEqual(
+            result.games[game["game_id"]]["status"], "partial"
+        )
+        self.assertEqual(result.parity["status"], "incomplete")
+        self.assertEqual(result.metrics["parity"]["status"], "incomplete")
+        self.assertEqual(packet["parity"]["status"], "incomplete")
+        self.assertIn(
+            "cold_path_deadline_exceeded",
+            {row["reason"] for row in result.metrics["limitations"]},
+        )
+        self.assertEqual(parity_state["passed_final_dates"], [])
+
     def test_corrupted_duplicate_parity_dates_are_rejected(self):
         game = self._game("20260723-NC-LG", "NC", "LG")
         expected_path, final_path = self._write_lineups([game])
@@ -2466,6 +2519,30 @@ class OrchestratorContractTest(unittest.TestCase):
                 "non-statistical",
                 {"result": {"lineUpData": []}},
                 None,
+            ),
+            (
+                "schedule-game-info-lineup-gday",
+                {
+                    "result": {
+                        "schedule": {"gday": "20260719"},
+                        "gameInfo": {"gday": "20260720"},
+                        "lineUpData": [{"gday": "20260721"}],
+                    }
+                },
+                None,
+            ),
+            (
+                "explicit-coverage",
+                {
+                    "result": {
+                        "schedule": {"gday": "20260723"},
+                        "metadata": {
+                            "statisticsDate": "2026-07-22"
+                        },
+                    },
+                    "sourceAsOf": "20260721",
+                },
+                date(2026, 7, 21),
             ),
         )
         for label, payload, expected in cases:

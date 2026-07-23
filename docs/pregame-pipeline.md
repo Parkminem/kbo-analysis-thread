@@ -51,7 +51,9 @@ timings in the JSON response and `pipeline-run.json`.
 Codex then reads the finalized `analysis-packet.md`, creates the ordinary
 frozen V1 capture files under the selected V1 root, and calls `publish` with
 the finalization run ID. Waiting alone does not generate V1 captures and does
-not advance the run.
+not advance the run. Each V1 handoff file must copy the canonical ordered
+`away_team_id` and `home_team_id` from its game in
+`v2-input/final-snapshot.json`; publication rejects missing or swapped IDs.
 
 ```bash
 .venv/bin/python tools/pregame_pipeline.py publish \

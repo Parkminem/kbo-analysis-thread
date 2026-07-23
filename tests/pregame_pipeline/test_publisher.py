@@ -354,6 +354,122 @@ class PublisherTest(unittest.TestCase):
         ):
             publish_day(late)
 
+    def test_commit_cutoff_crossing_cleans_temporary_and_retry_succeeds(self):
+        options, _source = self._publish_options_fixture(self.root)
+        ticks = iter(
+            (
+                datetime.fromisoformat("2026-07-23T17:20:00+09:00"),
+                datetime.fromisoformat("2026-07-23T17:25:00+09:00"),
+                datetime.fromisoformat("2026-07-23T18:30:00+09:00"),
+            )
+        )
+        crossing = replace(options, clock=lambda: next(ticks))
+        final_root = (
+            self.root / "data" / "pregame" / "2026-07-23" / "final"
+        )
+        temporary = final_root.parent / ".final.fixture-run.tmp"
+
+        with (
+            patch.object(
+                publisher_module,
+                "project_live_slate",
+                return_value={"blocked": 0},
+            ),
+            patch.object(
+                publisher_module,
+                "render_live_slate_report",
+                return_value="# V2 supplement\n",
+            ),
+        ):
+            with self.assertRaisesRegex(
+                ValueError,
+                "publication time must be strictly before first pitch",
+            ):
+                publish_day(crossing)
+
+            self.assertFalse(final_root.exists())
+            self.assertFalse(temporary.exists())
+
+            corrected = replace(
+                options,
+                clock=lambda: datetime.fromisoformat(
+                    "2026-07-23T17:30:00+09:00"
+                ),
+            )
+            published = publish_day(corrected)
+
+        self.assertEqual(published.root, final_root.resolve())
+        self.assertTrue(verify_checksums(published.root))
+
+    def test_publish_run_cleans_every_retryable_commit_failure(self):
+        phases = (
+            "checksum",
+            "fsync",
+            "prepare_callback",
+            "before_callback",
+            "rename",
+        )
+        for phase in phases:
+            with self.subTest(phase=phase):
+                run = self.fixture_run(run_id=f"{phase}-run")
+                kwargs = {}
+
+                def fail_before():
+                    raise RuntimeError(f"forced {phase} failure")
+
+                def fail_prepare(*_args):
+                    raise RuntimeError(f"forced {phase} failure")
+
+                if phase == "prepare_callback":
+                    kwargs["prepare_commit"] = fail_prepare
+                    context = patch.object(
+                        publisher_module, "_checksums_for", wraps=publisher_module._checksums_for
+                    )
+                elif phase == "before_callback":
+                    kwargs["before_commit"] = fail_before
+                    context = patch.object(
+                        publisher_module, "_checksums_for", wraps=publisher_module._checksums_for
+                    )
+                else:
+                    target = {
+                        "checksum": "_checksums_for",
+                        "fsync": "_fsync_tree",
+                    }.get(phase)
+                    if target is not None:
+                        context = patch.object(
+                            publisher_module,
+                            target,
+                            side_effect=RuntimeError(
+                                f"forced {phase} failure"
+                            ),
+                        )
+                    else:
+                        context = patch.object(
+                            publisher_module.os,
+                            "rename",
+                            side_effect=RuntimeError(
+                                f"forced {phase} failure"
+                            ),
+                        )
+
+                with context, self.assertRaisesRegex(
+                    RuntimeError, f"forced {phase} failure"
+                ):
+                    publish_run(
+                        run,
+                        repository_root=self.root,
+                        **kwargs,
+                    )
+
+                temporary = (
+                    self.root
+                    / "data"
+                    / "pregame"
+                    / "2026-07-23"
+                    / f".final.{phase}-run.tmp"
+                )
+                self.assertFalse(temporary.exists())
+
     def test_publish_day_rejects_tampered_staging_bundle_checksum(self):
         options, source = self._publish_options_fixture(self.root)
         (source / "v2-input" / "final-snapshot.json").write_text(
@@ -560,6 +676,7 @@ class PublisherTest(unittest.TestCase):
             (
                 datetime.fromisoformat("2026-07-23T17:20:00+09:00"),
                 datetime.fromisoformat("2026-07-23T17:35:00+09:00"),
+                datetime.fromisoformat("2026-07-23T17:36:00+09:00"),
             )
         )
         options = replace(options, clock=lambda: next(attempts))

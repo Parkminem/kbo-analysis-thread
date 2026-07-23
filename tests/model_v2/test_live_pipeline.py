@@ -334,6 +334,8 @@ class _SlateFixture:
                 {
                     "schema_version": "v1-shadow-input.v1",
                     "game_id": game_id,
+                    "away_team_id": "AWAY",
+                    "home_team_id": "HOME",
                     "scheduled_first_pitch": scheduled_first_pitch,
                     "generated_at": generated_at,
                     "artifact_store": {

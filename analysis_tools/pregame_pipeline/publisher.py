@@ -197,6 +197,9 @@ def publish_day(options: PublishOptions) -> PublishedRun:
     return publish_run(
         run,
         repository_root=root,
+        before_commit=lambda: _validate_publication_time(
+            options.clock(), first_pitches
+        ),
         prepare_commit=lambda temporary_root, destination: (
             _restamp_publication_for_commit(
                 temporary_root,
@@ -240,50 +243,61 @@ def publish_run(
     if temporary.exists():
         raise FileExistsError(f"staging publication exists: {temporary}")
     shutil.copytree(staging, temporary, symlinks=False)
-    if destination.exists() and prepare_commit is not None:
-        if (
-            verify_checksums(destination)
-            and _same_publication_build(temporary, destination)
-        ):
-            checksums = _checksums_for(destination)
-            shutil.rmtree(temporary)
-            return PublishedRun(destination, run.run_id, checksums)
-        raise FileExistsError("immutable FINAL output differs")
-    if prepare_commit is not None:
-        prepare_commit(temporary, destination)
-    checksums = _checksums_for(temporary)
-    atomic_replace(temporary / "SHA256SUMS", _checksum_bytes(checksums))
-    published_at = (run.publication or {}).get("published_at")
-    pipeline_path = temporary / "pipeline-run.json"
-    if pipeline_path.is_file():
-        pipeline_payload = read_strict_json(
-            pipeline_path, label="committed pipeline run"
+    preserve_conflict = False
+    try:
+        if destination.exists() and prepare_commit is not None:
+            if (
+                verify_checksums(destination)
+                and _same_publication_build(temporary, destination)
+            ):
+                checksums = _checksums_for(destination)
+                shutil.rmtree(temporary)
+                return PublishedRun(destination, run.run_id, checksums)
+            preserve_conflict = True
+            raise FileExistsError("immutable FINAL output differs")
+        if prepare_commit is not None:
+            prepare_commit(temporary, destination)
+        checksums = _checksums_for(temporary)
+        atomic_replace(temporary / "SHA256SUMS", _checksum_bytes(checksums))
+        published_at = (run.publication or {}).get("published_at")
+        pipeline_path = temporary / "pipeline-run.json"
+        if pipeline_path.is_file():
+            pipeline_payload = read_strict_json(
+                pipeline_path, label="committed pipeline run"
+            )
+            publication = pipeline_payload.get("publication")
+            if isinstance(publication, dict):
+                published_at = publication.get("published_at")
+        atomic_replace(
+            temporary / "FINALIZED",
+            canonical_json_bytes(
+                {
+                    "schema_version": "pregame-final-marker.v1",
+                    "run_id": run.run_id,
+                    "game_date": run.game_date.isoformat(),
+                    "published_at": published_at,
+                }
+            ),
         )
-        publication = pipeline_payload.get("publication")
-        if isinstance(publication, dict):
-            published_at = publication.get("published_at")
-    atomic_replace(
-        temporary / "FINALIZED",
-        canonical_json_bytes(
-            {
-                "schema_version": "pregame-final-marker.v1",
-                "run_id": run.run_id,
-                "game_date": run.game_date.isoformat(),
-                "published_at": published_at,
-            }
-        ),
-    )
-    _fsync_tree(temporary)
-    if destination.exists():
-        if verify_checksums(destination) and _checksums_for(destination) == checksums:
+        _fsync_tree(temporary)
+        if destination.exists():
+            if (
+                verify_checksums(destination)
+                and _checksums_for(destination) == checksums
+            ):
+                shutil.rmtree(temporary)
+                return PublishedRun(destination, run.run_id, checksums)
+            preserve_conflict = True
+            raise FileExistsError("immutable FINAL output differs")
+        if before_commit is not None:
+            before_commit()
+        os.rename(temporary, destination)
+        _fsync_directory(parent)
+        return PublishedRun(destination, run.run_id, checksums)
+    except Exception:
+        if temporary.exists() and not preserve_conflict:
             shutil.rmtree(temporary)
-            return PublishedRun(destination, run.run_id, checksums)
-        raise FileExistsError("immutable FINAL output differs")
-    if before_commit is not None:
-        before_commit()
-    os.rename(temporary, destination)
-    _fsync_directory(parent)
-    return PublishedRun(destination, run.run_id, checksums)
+        raise
 
 
 def _materialize_publication_build(

@@ -1,6 +1,8 @@
 {
   "schema_version": "v1-shadow-input.v1",
   "game_id": "20260718-LG-DOO",
+  "away_team_id": "LG",
+  "home_team_id": "DOO",
   "scheduled_first_pitch": "2026-07-18T18:30:00+09:00",
   "generated_at": "2026-07-18T16:00:00+09:00",
   "artifact_store": {

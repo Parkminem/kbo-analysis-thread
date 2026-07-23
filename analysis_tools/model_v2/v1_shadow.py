@@ -325,6 +325,8 @@ def capture_v1_artifact(
     if source.get("schema_version") != "v1-shadow-input.v1":
         raise ShadowValidationError("V1 input schema version is unsupported")
     game_id = _text(source.get("game_id"), "game_id")
+    away_team_id = _text(source.get("away_team_id"), "away_team_id")
+    home_team_id = _text(source.get("home_team_id"), "home_team_id")
     first_pitch, stored_at, store = _validate_time_window(source, epoch, label="V1 input")
     generated_at = _kst(source["generated_at"], "V1 input.generated_at")
     if generated_at < _kst(epoch["shadow_start"], "shadow_start"):
@@ -340,6 +342,8 @@ def capture_v1_artifact(
     artifact = {
         "schema_version": V1_CAPTURE_SCHEMA_VERSION,
         "game_id": game_id,
+        "away_team_id": away_team_id,
+        "home_team_id": home_team_id,
         "scheduled_first_pitch": first_pitch.isoformat(),
         "generated_at": generated_at.isoformat(),
         "artifact_store": {

@@ -1138,16 +1138,19 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
             bundle.frozen_input_hash,
         )
         metrics["v1_seconds"] = round(time.perf_counter() - v1_started, 6)
-    if (
-        status == "complete"
-        and options.monotonic_clock() >= deadline
-    ):
+    if eligible_slate.games and options.monotonic_clock() >= deadline:
         _record_parity_result(
             root,
             parity_state,
             options.game_date,
             passed=False,
         )
+        parity = {
+            **parity,
+            "status": "incomplete",
+            "reason": "cold_path_deadline_exceeded",
+        }
+        metrics["parity"] = parity
         return _deadline_partial_run(
             root=root,
             options=options,
@@ -3698,7 +3701,6 @@ def _cached_naver_records(cache, game_date, game_ids):
 
 
 _NAVER_STATISTICS_DATE_FIELDS = {
-    "gday",
     "sourceasof",
     "statdate",
     "statisticsdate",
@@ -3707,29 +3709,43 @@ _NAVER_STATISTICS_DATE_FIELDS = {
     "statsthrough",
 }
 
+_NAVER_STATISTICS_CONTAINERS = {
+    "currentseasonstats",
+}
+
 
 def _naver_statistics_through(payload):
     declared_dates = []
 
-    def visit(value):
+    def visit(value, *, inside_statistics=False):
         if isinstance(value, Mapping):
             for key, child in value.items():
                 normalized_key = re.sub(
                     r"[^a-z0-9]", "", str(key).casefold()
                 )
                 if (
-                    normalized_key
-                    in _NAVER_STATISTICS_DATE_FIELDS
+                    (
+                        normalized_key in _NAVER_STATISTICS_DATE_FIELDS
+                        or normalized_key == "gday"
+                        and inside_statistics
+                    )
                     and child not in (None, "")
                 ):
                     declared_dates.append(
                         _parse_naver_statistics_date(child)
                     )
                 else:
-                    visit(child)
+                    visit(
+                        child,
+                        inside_statistics=(
+                            inside_statistics
+                            or normalized_key
+                            in _NAVER_STATISTICS_CONTAINERS
+                        ),
+                    )
         elif isinstance(value, (list, tuple)):
             for child in value:
-                visit(child)
+                visit(child, inside_statistics=inside_statistics)
 
     visit(payload)
     return min(declared_dates) if declared_dates else None
