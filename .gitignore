@@ -1,4 +1,6 @@
 .venv/
+.venv
+.superpowers/
 .DS_Store
 __pycache__/
 .pytest_cache/

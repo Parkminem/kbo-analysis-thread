@@ -59,8 +59,8 @@ Add tests under `tests/pregame_pipeline/` and keep `tools/build_daily_v2_bundle.
 - Create: `tests/pregame_pipeline/test_lineups.py`
 
 **Interfaces:**
-- Consumes: JSON mappings from `cache/kbo_YYYY-MM-DD_expected_lineups.json`, `data/pregame/YYYY-MM-DD/sources/confirmed-lineups.json`, and normalized Naver lineup rows.
-- Produces: `normalize_lineup_document(value, *, game_date, phase) -> CanonicalSlate` and `diff_lineups(expected, final) -> SlateDelta`.
+- Consumes: JSON mappings from `cache/kbo_YYYY-MM-DD_expected_lineups.json`, `data/pregame/YYYY-MM-DD/sources/confirmed-lineups.json`, normalized Naver lineup rows, and optional prepared starter fallbacks keyed by game ID.
+- Produces: `normalize_lineup_document(value, *, game_date, phase, starter_fallbacks=None) -> CanonicalSlate` and `diff_lineups(expected, final) -> SlateDelta`.
 
 - [ ] **Step 1: Write failing canonical-lineup and delta tests**
 
@@ -119,6 +119,20 @@ class LineupNormalizationTest(unittest.TestCase):
         self.assertTrue(game.starter_changed)
         self.assertTrue(game.recompute_both_team_responses)
 
+    def test_final_batting_order_can_use_prepared_starter_fallback(self):
+        payload = self._payload_without_starters()
+        slate = normalize_lineup_document(
+            payload,
+            game_date=date(2026, 7, 23),
+            phase="FINAL",
+            starter_fallbacks={"20260723-NC-LG": {
+                "away_starter": {"player_id": "ASP", "name": "Away", "hand": "R"},
+                "home_starter": {"player_id": "HSP", "name": "Home", "hand": "L"},
+            }},
+        )
+        self.assertEqual(slate.games[0].away_starter.player_id, "ASP")
+        self.assertEqual(slate.games[0].home_starter.player_id, "HSP")
+
     def _slate(self, *, home_order, home_starter):
         # The helper supplies seven unchanged players so every lineup remains complete.
         home_ids = (*home_order, "H3", "H4", "H5", "H6", "H7", "H8", "H9")
@@ -141,6 +155,25 @@ class LineupNormalizationTest(unittest.TestCase):
                 ],
             }],
         }, game_date=date(2026, 7, 23), phase="FINAL")
+
+    def _payload_without_starters(self):
+        return {
+            "game_date": "2026-07-23",
+            "captured_at": "2026-07-23T17:00:00+09:00",
+            "games": [{
+                "game_id": "20260723-NC-LG",
+                "away": "NC",
+                "home": "LG",
+                "away_lineup": [
+                    {"slot": slot, "player_id": f"A{slot}", "name": f"A{slot}", "position": "CF"}
+                    for slot in range(1, 10)
+                ],
+                "home_lineup": [
+                    {"slot": slot, "player_id": f"H{slot}", "name": f"H{slot}", "position": "CF"}
+                    for slot in range(1, 10)
+                ],
+            }],
+        }
 
 
 if __name__ == "__main__":
@@ -266,11 +299,21 @@ from .contracts import (
 TEAM_IDS = {
     "한화": "HH", "KIA": "KIA", "NC": "NC", "LG": "LG", "SSG": "SSG",
     "롯데": "LT", "삼성": "SS", "키움": "WO", "두산": "OB", "KT": "KT",
+    "kt": "KT",
+}
+POSITION_IDS = {
+    "지명타자": "DH", "포수": "C", "1루수": "1B", "2루수": "2B",
+    "3루수": "3B", "유격수": "SS", "좌익수": "LF", "중견수": "CF",
+    "우익수": "RF",
 }
 
 
 def normalize_lineup_document(
-    value: Mapping[str, Any], *, game_date: date, phase: str
+    value: Mapping[str, Any],
+    *,
+    game_date: date,
+    phase: str,
+    starter_fallbacks: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> CanonicalSlate:
     if str(value.get("game_date")) != game_date.isoformat():
         raise ValueError("lineup game_date does not match requested date")
@@ -284,7 +327,13 @@ def normalize_lineup_document(
         raise ValueError("captured_at must be timezone-aware")
     lineup_index = value.get("lineups", {})
     games = tuple(
-        _normalize_game(row, canonical_phase, lineup_index, game_date)
+        _normalize_game(
+            row,
+            canonical_phase,
+            lineup_index,
+            game_date,
+            (starter_fallbacks or {}).get(str(row.get("game_id")), {}),
+        )
         for row in value["games"]
     )
     game_ids = [game.game_id for game in games]
@@ -336,6 +385,8 @@ def _text(value: Any, label: str) -> str:
 
 
 def _normalize_starter(raw: Mapping[str, Any], label: str) -> CanonicalStarter:
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{label} is unavailable")
     hand = _text(raw.get("hand", raw.get("handedness")), f"{label}.hand").upper()
     if hand not in {"L", "R"}:
         raise ValueError(f"{label}.hand must be L or R")
@@ -358,7 +409,10 @@ def _normalize_team(
                 int(row["slot"]),
                 _text(row.get("player_id"), f"{team_name}.player_id"),
                 _text(row.get("name"), f"{team_name}.name"),
-                _text(row.get("position"), f"{team_name}.position"),
+                POSITION_IDS.get(
+                    _text(row.get("position"), f"{team_name}.position"),
+                    _text(row.get("position"), f"{team_name}.position"),
+                ),
                 str(row["bats"]).upper() if row.get("bats") else None,
             )
             for row in rows
@@ -383,6 +437,7 @@ def _normalize_game(
     phase: str,
     lineup_index: Mapping[str, Any],
     game_date: date,
+    starter_fallback: Mapping[str, Any],
 ) -> CanonicalGame:
     away_name = _text(raw.get("away"), "away team")
     home_name = _text(raw.get("home"), "home team")
@@ -400,8 +455,14 @@ def _normalize_game(
         game_id=_text(raw.get("game_id"), "game_id"),
         away=_normalize_team(team_name=away_name, rows=away_rows, phase=phase),
         home=_normalize_team(team_name=home_name, rows=home_rows, phase=phase),
-        away_starter=_normalize_starter(raw["away_starter"], "away_starter"),
-        home_starter=_normalize_starter(raw["home_starter"], "home_starter"),
+        away_starter=_normalize_starter(
+            raw.get("away_starter", starter_fallback.get("away_starter")),
+            "away_starter",
+        ),
+        home_starter=_normalize_starter(
+            raw.get("home_starter", starter_fallback.get("home_starter")),
+            "home_starter",
+        ),
         scheduled_first_pitch=scheduled,
         venue=raw.get("park", raw.get("venue")),
     )
@@ -521,6 +582,7 @@ SOURCE_PATTERNS = {
     "batting_cycle": ("data/pregame/{date}/sources/*.json", "cache/team_batting_cycle_*.json"),
     "bullpen": ("data/pregame/{date}/sources/*.json", "cache/team_bullpen_*.json"),
     "market": ("data/pregame/{date}/sources/market-lines.json", "cache/market-lines/{date}.json"),
+    "visual_batter": ("data/pregame/{date}/sources/*visual*.json", "cache/visualbaseball/{date}/**/*.json"),
     "defense_catcher": ("data/pregame/{date}/sources/*defense*.json", "cache/*defense_catcher*.json"),
     "park_weather": ("data/pregame/{date}/sources/*weather*.json", "cache/*park_weather*.json"),
 }
@@ -583,6 +645,8 @@ def _source_kind(payload, path):
     schema = str(payload.get("schema_version", ""))
     if "market" in schema or {"betman", "oddsportal"} & set(payload):
         return "market"
+    if "visual" in schema or "visualbaseball" in path.as_posix():
+        return "visual_batter"
     if "cycle" in schema or "teams" in payload and "cycle" in path.name:
         return "batting_cycle"
     if "bullpen" in schema or "teams" in payload and "bullpen" in path.name:
@@ -2038,6 +2102,8 @@ stages = (
 )
 ```
 
+Load `starter-index.json` before final normalization and pass its game-keyed `away_starter`/`home_starter` mappings through `starter_fallbacks`. A missing or changed confirmed starter remains an identity/delta event; the fallback exists only because the confirmed-lineup graphic/JSON may contain batting orders without repeating already confirmed starters.
+
 Call the existing API exactly as:
 
 ```python
@@ -2455,7 +2521,8 @@ Explain that Codex reads `analysis-packet.md`, creates the ordinary frozen V1 ca
 
 ```python
 from .lineups import diff_lineups, normalize_lineup_document
-from .orchestrator import finalize_day, prepare_day, publish_day
+from .orchestrator import finalize_day, prepare_day
+from .publisher import publish_day
 
 __all__ = [
     "diff_lineups",
