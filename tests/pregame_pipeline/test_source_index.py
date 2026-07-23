@@ -1,4 +1,6 @@
 import json
+import hashlib
+import os
 import unittest
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -149,6 +151,231 @@ class SourceIndexTest(unittest.TestCase):
         self.assertEqual(
             select_fresh_source(records, kind="park_weather", cutoff=cutoff).path.name,
             "weather.json",
+        )
+
+    def test_recognizes_approved_local_envelopes_and_keeps_old_issues(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            source_root = (
+                root / "data" / "pregame" / "2026-07-23" / "sources"
+            )
+            source_root.mkdir(parents=True)
+            self._write_json(
+                source_root / "market-lines.json",
+                {
+                    "metadata": {
+                        "date": "2026-07-23",
+                        "fetched_at": "2026-07-23T15:14:14+09:00",
+                    },
+                    "games": {},
+                },
+            )
+            self._write_json(
+                source_root / "statiz-batters-through-2026-07-22.json",
+                {
+                    "schema_version": "statiz-batter-source.v1",
+                    "captured_at": "2026-07-23T18:03:36+09:00",
+                    "statistics_through": (
+                        "mixed: base through 2026-07-21; newly required "
+                        "current rows through 2026-07-22"
+                    ),
+                    "statistics_through_basis": "frozen source merge",
+                    "rows": [],
+                },
+            )
+            self._write_json(
+                source_root / "team-batting-cycle.json",
+                {
+                    "schema_version": "kbo-team-batting-cycle.statiz.v1",
+                    "captured_at": "2026-07-23T05:40:38.755Z",
+                    "as_of": "2026-07-22 final",
+                    "windows": {},
+                },
+            )
+            bullpen_path = source_root / "team-bullpen.json"
+            self._write_json(
+                bullpen_path,
+                {
+                    "schema_version": "kbo-bullpen-pregame.v2",
+                    "game_date": "2026-07-23",
+                    "through": "2026-07-22",
+                    "teams": {},
+                },
+            )
+            bullpen_timestamp = datetime.fromisoformat(
+                "2026-07-23T18:03:36+09:00"
+            ).timestamp()
+            os.utime(
+                bullpen_path, (bullpen_timestamp, bullpen_timestamp)
+            )
+            expected_response_path = (
+                root
+                / "cache"
+                / "visualbaseball"
+                / "2026-07-23"
+                / "prelineup"
+                / "expected_response.json"
+            )
+            self._write_json(
+                expected_response_path,
+                {
+                    "schema_version": "visual-response-expected.v3",
+                    "game_date": "2026-07-23",
+                    "phase": "EXPECTED",
+                    "teams": {},
+                },
+            )
+            response_timestamp = datetime.fromisoformat(
+                "2026-07-23T14:43:37+09:00"
+            ).timestamp()
+            os.utime(
+                expected_response_path,
+                (response_timestamp, response_timestamp),
+            )
+            self._write_json(
+                root / "cache" / "team_bullpen_2026-07-17_pregame.json",
+                {"teams": {}},
+            )
+
+            result = discover_sources_with_issues(
+                root, date(2026, 7, 23)
+            )
+            records = {row.path: row for row in result.records}
+
+            self.assertEqual(
+                records[source_root / "market-lines.json"].source_kind,
+                "market",
+            )
+            self.assertEqual(
+                records[source_root / "market-lines.json"].observed_at,
+                datetime.fromisoformat("2026-07-23T15:14:14+09:00"),
+            )
+            self.assertEqual(
+                records[
+                    source_root
+                    / "statiz-batters-through-2026-07-22.json"
+                ].statistics_through,
+                date(2026, 7, 21),
+            )
+            self.assertEqual(
+                records[
+                    source_root / "team-batting-cycle.json"
+                ].statistics_through,
+                date(2026, 7, 22),
+            )
+            self.assertEqual(
+                records[bullpen_path].observed_at,
+                datetime.fromisoformat("2026-07-23T18:03:36+09:00"),
+            )
+            self.assertEqual(
+                records[bullpen_path].statistics_through,
+                date(2026, 7, 22),
+            )
+            self.assertEqual(
+                records[expected_response_path].observed_at,
+                datetime.fromisoformat("2026-07-23T14:43:37+09:00"),
+            )
+            self.assertIn(
+                "team_bullpen_2026-07-17_pregame.json",
+                " ".join(issue.reason for issue in result.issues),
+            )
+
+    def test_frozen_manifest_records_require_exact_hashes_and_paths(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            bundle_root = (
+                root / "data" / "pregame" / "2026-07-23" / "v2-input"
+            )
+            bundle_root.mkdir(parents=True)
+            payloads = {
+                "final-snapshot.json": {
+                    "schema_version": "kbo-pregame-snapshot.v1",
+                    "games": [],
+                },
+                "baseball-evidence.json": {
+                    "schema_version": "baseball-evidence-bundle.v1",
+                    "games": [],
+                },
+                "visual-response.json": {
+                    "schema_version": "visual-response-bundle.v1",
+                    "games": [],
+                },
+                "game-context.json": {
+                    "schema_version": "game-context-bundle.v1",
+                    "games": [],
+                },
+                "thresholds.json": {
+                    "schema_version": "market-thresholds-bundle.v1",
+                    "games": [],
+                },
+            }
+            kinds = {
+                "final-snapshot.json": "final_snapshot",
+                "baseball-evidence.json": "baseball_evidence",
+                "visual-response.json": "visual_response",
+                "game-context.json": "game_context",
+                "thresholds.json": "market_thresholds",
+            }
+            sources = []
+            for filename, payload in payloads.items():
+                path = bundle_root / filename
+                self._write_json(path, payload)
+                digest = (
+                    "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+                )
+                if filename == "game-context.json":
+                    digest = "sha256:" + "0" * 64
+                sources.append(
+                    {
+                        "source_id": filename,
+                        "kind": kinds[filename],
+                        "path": filename,
+                        "sha256": digest,
+                        "captured_at": "2026-07-23T18:04:46+09:00",
+                        "game_id": None,
+                    }
+                )
+            self._write_json(
+                bundle_root / "manifest.json",
+                {
+                    "schema_version": "live-source-manifest.v1",
+                    "game_date": "2026-07-23",
+                    "phase": "FINAL",
+                    "generated_at": "2026-07-23T18:04:46+09:00",
+                    "final_snapshot_source_id": "final-snapshot.json",
+                    "sources": sources,
+                },
+            )
+
+            result = discover_sources_with_issues(
+                root, date(2026, 7, 23)
+            )
+            by_name = {row.path.name: row for row in result.records}
+
+            self.assertEqual(
+                by_name["baseball-evidence.json"].source_kind,
+                "frozen_baseball_evidence",
+            )
+            self.assertEqual(
+                by_name["visual-response.json"].source_kind,
+                "visual_batter",
+            )
+            self.assertEqual(
+                by_name["thresholds.json"].source_kind,
+                "market",
+            )
+            self.assertNotIn("game-context.json", by_name)
+            self.assertIn(
+                "frozen source hash mismatch: game-context.json",
+                " ".join(issue.reason for issue in result.issues),
+            )
+
+    @staticmethod
+    def _write_json(path, payload):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n",
+            encoding="utf-8",
         )
 
 

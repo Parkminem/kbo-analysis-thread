@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import date, datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from tempfile import TemporaryDirectory
@@ -146,6 +147,121 @@ class OrchestratorTest(unittest.TestCase):
                     expected_path=expected_path, final_path=final_path
                 )
             )
+
+    def test_final_inherits_expected_schedule_and_venue_but_not_cancelled_game(self):
+        played = self._game("20260723-NC-LG", "NC", "LG")
+        cancelled = self._game("20260723-OB-KT", "OB", "KT")
+        expected_path, final_path = self._write_lineups(
+            [played, cancelled]
+        )
+        expected = json.loads(expected_path.read_text(encoding="utf-8"))
+        expected["games"][0].pop("scheduled_first_pitch")
+        expected["games"][0]["first_pitch"] = "18:30"
+        expected["games"][0]["venue"] = "EXPECTED-JAMSIL"
+        self._write_json(expected_path, expected)
+        final = json.loads(final_path.read_text(encoding="utf-8"))
+        final["games"] = [final["games"][0]]
+        final["games"][0].pop("scheduled_first_pitch")
+        final["games"][0].pop("venue")
+        self._write_json(final_path, final)
+        self._write_prepared([played, cancelled])
+        cache = PreparedCache(self.root / "cache" / "pregame")
+        prepared_expected = cache.read(
+            GAME_DATE, "expected-lineups"
+        ).payload
+        prepared_expected["document"] = expected
+        cache.write(GAME_DATE, "expected-lineups", prepared_expected)
+
+        result = finalize_day(
+            self._options(
+                expected_path=expected_path,
+                final_path=final_path,
+            )
+        )
+
+        self.assertEqual(
+            result.counts,
+            {"completed": 1, "blocked": 0, "partial": 0},
+        )
+        self.assertNotIn("20260723-OB-KT", result.games)
+        packet = json.loads(
+            (result.staging_root / "analysis-packet.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        confirmed = packet["confirmed_lineups"]["20260723-NC-LG"]
+        self.assertEqual(
+            confirmed["scheduled_first_pitch"], FIRST_PITCH
+        )
+        self.assertEqual(confirmed["venue"], "EXPECTED-JAMSIL")
+
+    def test_prepare_reuses_exact_precomputed_expected_responses(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, _final_path = self._write_lineups([game])
+        self._write_source_documents([game])
+        response_path = (
+            self.root
+            / "cache"
+            / "visualbaseball"
+            / GAME_DATE.isoformat()
+            / "prelineup"
+            / "expected_response.json"
+        )
+        teams = {}
+        for side, team_id, opponent_starter in (
+            ("away_lineup", "NC", game["home_starter"]),
+            ("home_lineup", "LG", game["away_starter"]),
+        ):
+            teams[team_id] = {
+                "game_id": game["game_id"],
+                "opposing_starter": opponent_starter,
+                "players": [
+                    {
+                        "player_id": row["player_id"],
+                        "name": row["name"],
+                        "slot": row["slot"],
+                        "pitch_avg": 0.100 + row["slot"] / 1000,
+                        "velocity_avg": 0.200 + row["slot"] / 1000,
+                        "pitch_sample_sum": 100 + row["slot"],
+                        "velocity_sample_sum": 50 + row["slot"],
+                    }
+                    for row in game[side]
+                ],
+            }
+        self._write_json(
+            response_path,
+            {
+                "schema_version": "visual-response-expected.v3",
+                "game_date": GAME_DATE.isoformat(),
+                "phase": "EXPECTED",
+                "teams": teams,
+            },
+        )
+        response_timestamp = datetime.fromisoformat(
+            "2026-07-23T14:43:37+09:00"
+        ).timestamp()
+        os.utime(
+            response_path, (response_timestamp, response_timestamp)
+        )
+
+        result = prepare_day(
+            self._options(expected_path=expected_path, final_path=None)
+        )
+
+        self.assertEqual(result.metrics["visual_player_recomputes"], 0)
+        prepared = PreparedCache(
+            self.root / "cache" / "pregame"
+        ).read(GAME_DATE, "expected-response").payload
+        response = prepared["players"][
+            "20260723-NC-LG:away:NC-H1"
+        ]
+        self.assertEqual(response["player_id"], "NC-H1")
+        self.assertEqual(response["pitch_avg"], 0.101)
+        self.assertEqual(response["velocity_avg"], 0.201)
+        self.assertEqual(response["pitch_opportunities"], 101)
+        self.assertEqual(response["velocity_opportunities"], 51)
+        self.assertEqual(response["pitch_types"], [])
+        self.assertEqual(response["velocity_bands"], [])
 
     def test_prepare_stages_and_starter_fallback_feed_finalize(self):
         game = self._game("20260723-NC-LG", "NC", "LG")

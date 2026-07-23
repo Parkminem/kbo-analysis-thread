@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
+import re
 
 from .contracts import PipelineIssue, SourceDiscoveryResult, SourceRecord
 
@@ -15,12 +16,24 @@ SOURCE_PATTERNS = {
     "batting_cycle": ("data/pregame/{date}/sources/*.json", "cache/team_batting_cycle_*.json"),
     "bullpen": ("data/pregame/{date}/sources/*.json", "cache/team_bullpen_*.json"),
     "market": ("data/pregame/{date}/sources/market-lines.json", "cache/market-lines/{date}.json"),
-    "visual_batter": ("data/pregame/{date}/sources/*visual*.json", "cache/visualbaseball/{date}/**/*.json"),
+    "visual_batter": (
+        "data/pregame/{date}/sources/*visual*.json",
+        "data/pregame/{date}/derived/*visual*.json",
+        "cache/visualbaseball/{date}/**/*.json",
+    ),
     "defense_catcher": ("data/pregame/{date}/sources/*defense*.json", "cache/*defense_catcher*.json"),
     "park_weather": ("data/pregame/{date}/sources/*weather*.json", "cache/*park_weather*.json"),
 }
 
 MAX_SOURCE_BYTES = 16 * 1024 * 1024
+KST = timezone(timedelta(hours=9))
+FROZEN_SOURCE_KINDS = {
+    "final_snapshot": "confirmed_lineups",
+    "baseball_evidence": "frozen_baseball_evidence",
+    "visual_response": "visual_batter",
+    "game_context": "park_weather",
+    "market_thresholds": "market",
+}
 
 
 def normalize_optional_number(value, *, cast):
@@ -65,6 +78,12 @@ def _source_kind(payload, path):
     if explicit:
         return str(explicit)
     schema = str(payload.get("schema_version", ""))
+    if (
+        path.name == "market-lines.json"
+        and isinstance(payload.get("metadata"), dict)
+        and isinstance(payload.get("games"), dict)
+    ):
+        return "market"
     if "market" in schema or {"betman", "oddsportal"} & set(payload):
         return "market"
     if "visual" in schema or "visualbaseball" in path.as_posix():
@@ -93,13 +112,72 @@ def _date_value(value):
     return date.fromisoformat(text[:10])
 
 
-def _observed_at(payload):
+def _statistics_through(payload):
+    for key in ("statistics_through", "through_date", "through", "as_of"):
+        value = payload.get(key)
+        if value in (None, ""):
+            continue
+        matches = re.findall(r"\d{4}-\d{2}-\d{2}", str(value))
+        if matches:
+            return min(date.fromisoformat(item) for item in matches)
+        return _date_value(value)
+    return None
+
+
+def _approved_mtime_timestamp(payload, path, game_date):
+    schema = str(payload.get("schema_version", ""))
+    expected_response = (
+        schema == "visual-response-expected.v3"
+        and path.as_posix().endswith(
+            f"/cache/visualbaseball/{game_date.isoformat()}"
+            "/prelineup/expected_response.json"
+        )
+        and str(payload.get("game_date")) == game_date.isoformat()
+    )
+    bullpen = (
+        schema == "kbo-bullpen-pregame.v2"
+        and str(payload.get("game_date")) == game_date.isoformat()
+        and (
+            path.as_posix().endswith(
+                f"/data/pregame/{game_date.isoformat()}"
+                "/sources/team-bullpen.json"
+            )
+            or path.name
+            == f"team_bullpen_{game_date.isoformat()}_pregame.json"
+        )
+    )
+    if not expected_response and not bullpen:
+        return None
+    return datetime.fromtimestamp(path.stat().st_mtime, tz=KST)
+
+
+def _observed_at(payload, path, game_date):
     for key in ("observed_at", "captured_at", "generated_at", "fetched_at"):
         if payload.get(key):
             observed = datetime.fromisoformat(str(payload[key]))
             if observed.utcoffset() is None:
                 raise ValueError(f"{key} must be timezone-aware")
             return observed
+    metadata = payload.get("metadata")
+    if isinstance(metadata, dict):
+        for key in (
+            "observed_at",
+            "captured_at",
+            "generated_at",
+            "fetched_at",
+        ):
+            if metadata.get(key):
+                observed = datetime.fromisoformat(str(metadata[key]))
+                if observed.utcoffset() is None:
+                    raise ValueError(
+                        f"metadata.{key} must be timezone-aware"
+                    )
+                return observed
+    approved_mtime = _approved_mtime_timestamp(
+        payload, path, game_date
+    )
+    if approved_mtime is not None:
+        return approved_mtime
     raise ValueError("source observed_at metadata is required")
 
 
@@ -136,13 +214,11 @@ def discover_sources_with_issues(repo_root, game_date):
             if not isinstance(payload, dict):
                 raise ValueError("source document must be a JSON object")
             kind = _source_kind(payload, path)
-            through = _date_value(
-                payload.get("statistics_through", payload.get("through_date"))
-            )
+            through = _statistics_through(payload)
             records.append(SourceRecord(
                 source_kind=kind,
                 path=path,
-                observed_at=_observed_at(payload),
+                observed_at=_observed_at(payload, path, game_date),
                 statistics_through=through,
                 content_hash="sha256:" + hashlib.sha256(raw).hexdigest(),
                 freshness_status="unverified",
@@ -155,6 +231,11 @@ def discover_sources_with_issues(repo_root, game_date):
             issues.append(_discovery_issue(path, "source could not be read"))
         except ValueError as exc:
             issues.append(_discovery_issue(path, str(exc)))
+    frozen_records, frozen_issues = _discover_frozen_sources(
+        repo_root, game_date
+    )
+    records.extend(frozen_records)
+    issues.extend(frozen_issues)
     return SourceDiscoveryResult(
         tuple(sorted(
             records,
@@ -166,3 +247,120 @@ def discover_sources_with_issues(repo_root, game_date):
 
 def discover_sources(repo_root, game_date):
     return discover_sources_with_issues(repo_root, game_date)
+
+
+def _discover_frozen_sources(repo_root, game_date):
+    manifest_path = (
+        Path(repo_root)
+        / "data"
+        / "pregame"
+        / game_date.isoformat()
+        / "v2-input"
+        / "manifest.json"
+    )
+    if not manifest_path.is_file():
+        return (), ()
+    records = []
+    issues = []
+    try:
+        if manifest_path.stat().st_size > MAX_SOURCE_BYTES:
+            raise ValueError(
+                f"source exceeds {MAX_SOURCE_BYTES} byte limit"
+            )
+        manifest = json.loads(
+            manifest_path.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_object,
+        )
+        if not isinstance(manifest, dict):
+            raise ValueError("frozen manifest must be a JSON object")
+        if manifest.get("schema_version") != "live-source-manifest.v1":
+            raise ValueError("frozen manifest schema mismatch")
+        if str(manifest.get("game_date")) != game_date.isoformat():
+            raise ValueError("frozen manifest game_date mismatch")
+        generated_at = datetime.fromisoformat(
+            str(manifest.get("generated_at"))
+        )
+        if generated_at.utcoffset() is None:
+            raise ValueError(
+                "frozen manifest generated_at must be timezone-aware"
+            )
+        sources = manifest.get("sources")
+        if not isinstance(sources, list):
+            raise ValueError("frozen manifest sources must be a list")
+        seen = set()
+        for entry in sources:
+            try:
+                record = _frozen_source_record(
+                    manifest_path, entry, game_date
+                )
+                identity = (record.source_kind, record.path)
+                if identity in seen:
+                    raise ValueError(
+                        f"duplicate frozen source: {record.path.name}"
+                    )
+                seen.add(identity)
+                records.append(record)
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                issues.append(_discovery_issue(manifest_path, str(exc)))
+    except json.JSONDecodeError:
+        issues.append(_discovery_issue(manifest_path, "invalid JSON"))
+    except UnicodeDecodeError:
+        issues.append(_discovery_issue(manifest_path, "invalid UTF-8"))
+    except OSError:
+        issues.append(
+            _discovery_issue(manifest_path, "source could not be read")
+        )
+    except ValueError as exc:
+        issues.append(_discovery_issue(manifest_path, str(exc)))
+    return tuple(records), tuple(issues)
+
+
+def _frozen_source_record(manifest_path, entry, game_date):
+    if not isinstance(entry, dict):
+        raise ValueError("frozen source entry must be an object")
+    kind = FROZEN_SOURCE_KINDS.get(str(entry.get("kind")))
+    if kind is None:
+        raise ValueError(f"unsupported frozen source kind: {entry.get('kind')}")
+    relative = entry.get("path")
+    if not isinstance(relative, str) or not relative:
+        raise ValueError("frozen source path is required")
+    relative_path = Path(relative)
+    if relative_path.is_absolute() or ".." in relative_path.parts:
+        raise ValueError(f"frozen source path escapes bundle: {relative}")
+    bundle_root = manifest_path.parent.resolve(strict=True)
+    source_path = (bundle_root / relative_path).resolve(strict=True)
+    if not source_path.is_relative_to(bundle_root) or not source_path.is_file():
+        raise ValueError(f"frozen source path escapes bundle: {relative}")
+    raw = source_path.read_bytes()
+    if len(raw) > MAX_SOURCE_BYTES:
+        raise ValueError(
+            f"frozen source exceeds {MAX_SOURCE_BYTES} byte limit: {relative}"
+        )
+    payload = json.loads(
+        raw.decode("utf-8"), object_pairs_hook=_unique_object
+    )
+    if not isinstance(payload, dict):
+        raise ValueError(
+            f"frozen source document must be an object: {relative}"
+        )
+    expected_hash = entry.get("sha256")
+    if not isinstance(expected_hash, str) or not re.fullmatch(
+        r"sha256:[0-9a-f]{64}", expected_hash
+    ):
+        raise ValueError(f"invalid frozen source hash: {relative}")
+    actual_hash = "sha256:" + hashlib.sha256(raw).hexdigest()
+    if actual_hash != expected_hash:
+        raise ValueError(f"frozen source hash mismatch: {relative}")
+    captured_at = datetime.fromisoformat(str(entry.get("captured_at")))
+    if captured_at.utcoffset() is None:
+        raise ValueError(
+            f"frozen source captured_at must be timezone-aware: {relative}"
+        )
+    return SourceRecord(
+        source_kind=kind,
+        path=source_path,
+        observed_at=captured_at,
+        statistics_through=None,
+        content_hash=actual_hash,
+        freshness_status="unverified",
+    )

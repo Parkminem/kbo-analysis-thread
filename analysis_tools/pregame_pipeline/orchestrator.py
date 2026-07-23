@@ -334,7 +334,9 @@ def prepare_day(options: PipelineOptions) -> PipelineRun:
     with measured_stage(metrics, PREPARE_STAGES[0]):
         discovered = discover_sources_with_issues(root, options.game_date)
         issues.extend(discovered.issues)
-        source_documents = _load_source_documents(discovered.records)
+        source_documents = _load_source_documents(
+            discovered.records, options.game_date
+        )
         payloads["source-index"] = {
             "schema_version": "pregame-source-index.v1",
             "records": [_source_record_dict(row) for row in discovered.records],
@@ -363,20 +365,24 @@ def prepare_day(options: PipelineOptions) -> PipelineRun:
         }
 
     with measured_stage(metrics, PREPARE_STAGES[2]):
-        players, visual, visual_hashes = _prepare_player_index(
-            expected_slate, source_documents
-        )
+        (
+            players,
+            visual,
+            visual_hashes,
+            precomputed_responses,
+            precomputed_exclusions,
+        ) = _prepare_player_index(expected_slate, source_documents)
         payloads["player-index"] = {
             "schema_version": "pregame-player-index.v1",
             "players": players,
             "visual_batters": visual,
             "visual_source_hashes": visual_hashes,
+            "precomputed_responses": precomputed_responses,
+            "precomputed_response_exclusions": precomputed_exclusions,
         }
 
     with measured_stage(metrics, PREPARE_STAGES[3]):
-        starter_profiles = _collect_mapping(
-            source_documents, "starter_profiles", "starters"
-        )
+        starter_profiles = _collect_starter_profiles(source_documents)
         payloads["starter-index"] = {
             "schema_version": "pregame-starter-index.v1",
             "games": {
@@ -400,7 +406,9 @@ def prepare_day(options: PipelineOptions) -> PipelineRun:
     with measured_stage(metrics, PREPARE_STAGES[5]):
         payloads["market"] = {
             "schema_version": "pregame-market.v1",
-            "games": _collect_market_games(source_documents),
+            "games": _collect_market_games(
+                source_documents, expected_slate
+            ),
         }
 
     with measured_stage(metrics, PREPARE_STAGES[6]):
@@ -493,6 +501,14 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
     all_issues: list[PipelineIssue] = []
 
     with measured_stage(metrics, FINALIZE_STAGES[0]):
+        expected_document = prepared["expected-lineups"]["document"]
+        expected_slate = normalize_lineup_document(
+            expected_document,
+            game_date=options.game_date,
+            phase="EXPECTED",
+            starter_fallbacks=starter_fallbacks,
+        )
+        _validate_slate_causality(expected_slate, label="expected slate")
         final_document = _read_input_json(options.lineup_path)
         (
             final_slate,
@@ -503,18 +519,14 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
             final_document,
             game_date=options.game_date,
             starter_fallbacks=starter_fallbacks,
+            expected_games={
+                game.game_id: game for game in expected_slate.games
+            },
         )
         all_issues.extend(normalization_issues)
         _validate_slate_causality(final_slate, label="final slate")
         _validate_prepared_source_causality(
             prepared["source-index"], final_slate
-        )
-        expected_document = prepared["expected-lineups"]["document"]
-        expected_slate = normalize_lineup_document(
-            expected_document,
-            game_date=options.game_date,
-            phase="EXPECTED",
-            starter_fallbacks=starter_fallbacks,
         )
 
     game_rows = {
@@ -955,7 +967,13 @@ def _read_prepared(cache, game_date):
         ) from error
 
 
-def _normalize_final_games(document, *, game_date, starter_fallbacks):
+def _normalize_final_games(
+    document,
+    *,
+    game_date,
+    starter_fallbacks,
+    expected_games,
+):
     if str(document.get("game_date")) != game_date.isoformat():
         raise ValueError("lineup game_date does not match requested date")
     if (
@@ -996,6 +1014,23 @@ def _normalize_final_games(document, *, game_date, starter_fallbacks):
             for starter_key in ("away_starter", "home_starter"):
                 if not normalized_raw.get(starter_key):
                     normalized_raw.pop(starter_key, None)
+            expected = expected_games.get(game_id)
+            if (
+                expected is not None
+                and not normalized_raw.get("scheduled_first_pitch")
+                and not normalized_raw.get("first_pitch")
+                and expected.scheduled_first_pitch is not None
+            ):
+                normalized_raw["scheduled_first_pitch"] = (
+                    expected.scheduled_first_pitch.isoformat()
+                )
+            if (
+                expected is not None
+                and not normalized_raw.get("park")
+                and not normalized_raw.get("venue")
+                and expected.venue is not None
+            ):
+                normalized_raw["venue"] = expected.venue
         single = {
             "game_date": game_date.isoformat(),
             "captured_at": captured_at.isoformat(),
@@ -1150,12 +1185,27 @@ def _refresh_requests(final_slate, player_index, starter_index, market):
             for player in side.players
             if player.player_id not in players
         )
-        missing_visual = tuple(
-            player.player_id
-            for side in (game.away, game.home)
-            for player in side.players
-            if player.player_id not in visual
-        )
+        missing_visual = []
+        for team, opponent_starter in (
+            (game.away, game.home_starter),
+            (game.home, game.away_starter),
+        ):
+            for player in team.players:
+                precomputed, excluded = _precomputed_response_entry(
+                    player_index,
+                    phase=final_slate.phase,
+                    game_id=game.game_id,
+                    team_id=team.team_id,
+                    player_id=player.player_id,
+                    opponent_starter_id=opponent_starter.player_id,
+                )
+                if (
+                    player.player_id not in visual
+                    and precomputed is None
+                    and not excluded
+                ):
+                    missing_visual.append(player.player_id)
+        missing_visual = tuple(missing_visual)
         if missing_profiles:
             statiz_by_game[game.game_id] = missing_profiles
         if missing_visual:
@@ -1569,6 +1619,10 @@ def _calculate_responses(
 ):
     visual = player_index.get("visual_batters", {})
     visual_hashes = player_index.get("visual_source_hashes", {})
+    precomputed = player_index.get("precomputed_responses", {})
+    precomputed_exclusions = player_index.get(
+        "precomputed_response_exclusions", {}
+    )
     starter_profiles = starter_index.get("profiles", {})
     cache = ResponseCache(Path(cache_root))
     responses: dict[str, PlayerResponse] = {}
@@ -1587,6 +1641,8 @@ def _calculate_responses(
                 game,
                 visual,
                 visual_hashes,
+                precomputed,
+                precomputed_exclusions,
                 starter_profiles,
                 cache,
                 use_cache=use_cache,
@@ -1627,6 +1683,8 @@ def _calculate_game_responses(
     game,
     visual,
     visual_hashes,
+    precomputed,
+    precomputed_exclusions,
     starter_profiles,
     cache,
     *,
@@ -1641,24 +1699,53 @@ def _calculate_game_responses(
         ("home", game.home, game.away_starter),
     ):
         starter = starter_profiles.get(opponent_starter.player_id)
-        if not isinstance(starter, dict):
-            issues.append(
-                PipelineIssue(
-                    stage="calculate_responses",
-                    game_id=game.game_id,
-                    reason=(
-                        "starter profile unavailable: "
-                        f"{opponent_starter.player_id}"
-                    ),
-                    retry="refresh_naver",
-                    quality_impact="blocked_game",
-                )
-            )
-            continue
-        fingerprint = starter_fingerprint(starter)
+        fingerprint = None
         team_responses = {}
         slots = {}
+        excluded_count = 0
         for player in team.players:
+            precomputed_row, excluded = _precomputed_response_entry(
+                {
+                    "precomputed_responses": precomputed,
+                    "precomputed_response_exclusions": (
+                        precomputed_exclusions
+                    ),
+                },
+                phase="FINAL" if team.final_lineup else "EXPECTED",
+                game_id=game.game_id,
+                team_id=team.team_id,
+                player_id=player.player_id,
+                opponent_starter_id=opponent_starter.player_id,
+            )
+            if precomputed_row is not None:
+                response = _player_response_from_precomputed(
+                    precomputed_row, player.player_id
+                )
+                responses[
+                    f"{game.game_id}:{side_name}:{player.player_id}"
+                ] = response
+                team_responses[player.player_id] = response
+                slots[player.slot] = player.player_id
+                continue
+            if excluded:
+                excluded_count += 1
+                continue
+            if not isinstance(starter, dict):
+                issues.append(
+                    PipelineIssue(
+                        stage="calculate_responses",
+                        game_id=game.game_id,
+                        reason=(
+                            "starter profile unavailable: "
+                            f"{opponent_starter.player_id}"
+                        ),
+                        retry="refresh_naver",
+                        quality_impact="blocked_game",
+                    )
+                )
+                break
+            if fingerprint is None:
+                fingerprint = starter_fingerprint(starter)
             batter = visual.get(player.player_id)
             if not isinstance(batter, dict):
                 issues.append(
@@ -1702,11 +1789,91 @@ def _calculate_game_responses(
             ] = response
             team_responses[player.player_id] = response
             slots[player.slot] = player.player_id
-        if len(team_responses) == len(team.players):
+        expected_responses = len(team.players) - excluded_count
+        if (
+            expected_responses > 0
+            and len(team_responses) == expected_responses
+        ):
             aggregates[side_name] = aggregate_team_response(
                 team_responses, slots
             )
     return responses, aggregates, tuple(issues), recomputes
+
+
+def _precomputed_response_entry(
+    player_index,
+    *,
+    phase,
+    game_id,
+    team_id,
+    player_id,
+    opponent_starter_id,
+):
+    responses = player_index.get("precomputed_responses", {})
+    exclusions = player_index.get(
+        "precomputed_response_exclusions", {}
+    )
+    phases = (phase,)
+    if phase == "FINAL":
+        phases = ("FINAL", "EXPECTED")
+    for candidate_phase in phases:
+        key = _precomputed_response_key(
+            candidate_phase, game_id, team_id, player_id
+        )
+        row = responses.get(key)
+        exclusion = exclusions.get(key)
+        if row is None and exclusion is None:
+            continue
+        candidate_starter = (
+            row.get("opponent_starter_id")
+            if isinstance(row, Mapping)
+            else exclusion.get("opponent_starter_id")
+            if isinstance(exclusion, Mapping)
+            else None
+        )
+        if (
+            candidate_phase == "EXPECTED"
+            and candidate_starter != opponent_starter_id
+        ):
+            continue
+        if isinstance(row, Mapping):
+            return row, False
+        return None, True
+    return None, False
+
+
+def _player_response_from_precomputed(row, expected_player_id):
+    player_id = str(row.get("player_id", ""))
+    if not player_id or player_id != expected_player_id:
+        raise ValueError("precomputed response player identity mismatch")
+    pitch_avg = float(row["pitch_avg"])
+    velocity_avg = float(row["velocity_avg"])
+    pitch_value = row.get("pitch_opportunities")
+    if pitch_value is None:
+        pitch_value = row["pitch_sample_sum"]
+    velocity_value = row.get("velocity_opportunities")
+    if velocity_value is None:
+        velocity_value = row["velocity_sample_sum"]
+    pitch_opportunities = int(pitch_value)
+    velocity_opportunities = int(velocity_value)
+    if (
+        not math.isfinite(pitch_avg)
+        or not math.isfinite(velocity_avg)
+        or pitch_opportunities < 0
+        or velocity_opportunities < 0
+    ):
+        raise ValueError("precomputed response values are invalid")
+    return PlayerResponse(
+        player_id=player_id,
+        pitch_avg=pitch_avg,
+        velocity_avg=velocity_avg,
+        pitch_opportunities=pitch_opportunities,
+        velocity_opportunities=velocity_opportunities,
+        pitch_types=tuple(str(value) for value in row.get("pitch_types", ())),
+        velocity_bands=tuple(
+            str(value) for value in row.get("velocity_bands", ())
+        ),
+    )
 
 
 def _bundle_inputs(slate, prepared, responses, fitted_path):
@@ -2426,7 +2593,7 @@ def _source_record_dict(record):
     }
 
 
-def _load_source_documents(records):
+def _load_source_documents(records, game_date):
     documents = []
     for record in records:
         try:
@@ -2436,7 +2603,12 @@ def _load_source_documents(records):
         payload = dict(payload)
         payload["_source_kind"] = record.source_kind
         payload["_source_hash"] = record.content_hash
-        documents.append(payload)
+        documents.append(
+            _normalize_local_source_document(
+                payload, record.source_kind
+            )
+        )
+    _merge_exact_bullpen_dates(documents, game_date)
     return tuple(documents)
 
 
@@ -2456,9 +2628,39 @@ def _collect_mapping(documents, *keys):
     return result
 
 
+def _collect_starter_profiles(documents):
+    profiles = {}
+    for document in documents:
+        containers = [document]
+        if isinstance(document.get("payload"), dict):
+            containers.append(document["payload"])
+        for container in containers:
+            for key in ("starter_profiles", "starters"):
+                candidates = container.get(key)
+                if not isinstance(candidates, Mapping):
+                    continue
+                for player_id, row in candidates.items():
+                    if (
+                        not isinstance(row, Mapping)
+                        or not isinstance(row.get("pitch_mix"), list)
+                        or not row["pitch_mix"]
+                    ):
+                        continue
+                    normalized = copy.deepcopy(dict(row))
+                    normalized.setdefault("player_id", str(player_id))
+                    profiles[str(player_id)] = normalized
+    return profiles
+
+
 def _prepare_player_index(slate, documents):
     players = _collect_mapping(documents, "player_profiles", "hitters")
     visual = _collect_mapping(documents, "visual_batters", "batters")
+    precomputed = _collect_mapping(
+        documents, "precomputed_responses"
+    )
+    exclusions = _collect_mapping(
+        documents, "precomputed_response_exclusions"
+    )
     hashes = {
         player_id: canonical_json_hash(row)
         for player_id, row in visual.items()
@@ -2476,18 +2678,240 @@ def _prepare_player_index(slate, documents):
                         "slot": player.slot,
                     },
                 )
-    return players, visual, hashes
+    return players, visual, hashes, precomputed, exclusions
 
 
-def _collect_market_games(documents):
+def _collect_market_games(documents, slate):
     result = {}
+    game_ids = tuple(game.game_id for game in slate.games)
     for document in documents:
         if document.get("_source_kind") != "market":
             continue
+        prepared = document.get("market_games")
+        if isinstance(prepared, dict):
+            result.update(prepared)
         games = document.get("games")
         if isinstance(games, dict):
-            result.update(games)
+            result.update(
+                _refreshed_market_games(document, slate, game_ids)
+            )
     return result
+
+
+def _normalize_local_source_document(document, source_kind):
+    result = dict(document)
+    schema = str(result.get("schema_version", ""))
+    if schema == "baseball-evidence-bundle.v1":
+        players = {}
+        starters = {}
+        bullpens = {}
+        cycles = {}
+        for game in result.get("games", ()):
+            if not isinstance(game, Mapping):
+                continue
+            for side_name in ("away", "home"):
+                side = game.get(side_name)
+                if not isinstance(side, Mapping):
+                    continue
+                hitters = side.get("hitters")
+                if isinstance(hitters, Mapping):
+                    for row in hitters.get("players", ()):
+                        if isinstance(row, Mapping) and row.get("player_id"):
+                            players[str(row["player_id"])] = dict(row)
+                starter = side.get("starter")
+                if isinstance(starter, Mapping):
+                    identity = starter.get("identity")
+                    profile = starter.get("profile")
+                    if (
+                        isinstance(identity, Mapping)
+                        and identity.get("player_id")
+                        and isinstance(profile, Mapping)
+                    ):
+                        player_id = str(identity["player_id"])
+                        normalized = dict(profile)
+                        normalized.setdefault("player_id", player_id)
+                        starters[player_id] = normalized
+                bullpen = side.get("bullpen")
+                if isinstance(bullpen, Mapping) and bullpen.get("team_id"):
+                    bullpens[str(bullpen["team_id"])] = copy.deepcopy(
+                        dict(bullpen)
+                    )
+                cycle = side.get("batting_cycle")
+                if isinstance(cycle, Mapping) and cycle.get("team_id"):
+                    cycles[str(cycle["team_id"])] = copy.deepcopy(
+                        dict(cycle)
+                    )
+        result["player_profiles"] = players
+        result["starter_profiles"] = starters
+        result["bullpen_profiles"] = bullpens
+        result["batting_cycles"] = cycles
+    elif schema in {
+        "visual-response-bundle.v1",
+        "visual-response-expected.v3",
+        "kbo-confirmed-visual-response.v1",
+    }:
+        responses, exclusions = _precomputed_response_rows(result)
+        result["precomputed_responses"] = responses
+        result["precomputed_response_exclusions"] = exclusions
+    elif schema == "game-context-bundle.v1":
+        result["contexts"] = {
+            str(row["game_id"]): copy.deepcopy(dict(row["context"]))
+            for row in result.get("games", ())
+            if isinstance(row, Mapping)
+            and row.get("game_id")
+            and isinstance(row.get("context"), Mapping)
+        }
+    elif schema == "market-thresholds-bundle.v1":
+        result["market_games"] = {
+            str(row["game_id"]): copy.deepcopy(dict(row["thresholds"]))
+            for row in result.get("games", ())
+            if isinstance(row, Mapping)
+            and row.get("game_id")
+            and isinstance(row.get("thresholds"), Mapping)
+        }
+    result["_source_kind"] = source_kind
+    return result
+
+
+def _precomputed_response_rows(document):
+    schema = str(document.get("schema_version", ""))
+    phase = (
+        "EXPECTED"
+        if schema == "visual-response-expected.v3"
+        else "FINAL"
+    )
+    responses = {}
+    exclusions = {}
+    if schema == "visual-response-bundle.v1":
+        team_rows = []
+        for game in document.get("games", ()):
+            if not isinstance(game, Mapping) or not game.get("game_id"):
+                continue
+            for side_name in ("away", "home"):
+                side = game.get(side_name)
+                if isinstance(side, Mapping):
+                    team_rows.append(
+                        (
+                            str(game["game_id"]),
+                            str(side.get("team_id", "")),
+                            side,
+                        )
+                    )
+    else:
+        team_rows = []
+        teams = document.get("teams")
+        if isinstance(teams, Mapping):
+            for team_name, team in teams.items():
+                if not isinstance(team, Mapping) or not team.get("game_id"):
+                    continue
+                team_id = _canonical_market_team(str(team_name))
+                team_rows.append(
+                    (
+                        str(team["game_id"]),
+                        team_id or str(team_name),
+                        team,
+                    )
+                )
+    for game_id, team_id, team in team_rows:
+        opponent = team.get("opposing_starter")
+        opponent_id = (
+            str(opponent["player_id"])
+            if isinstance(opponent, Mapping) and opponent.get("player_id")
+            else None
+        )
+        for row in team.get("players", ()):
+            if not isinstance(row, Mapping) or not row.get("player_id"):
+                continue
+            player_id = str(row["player_id"])
+            key = _precomputed_response_key(
+                phase, game_id, team_id, player_id
+            )
+            normalized = copy.deepcopy(dict(row))
+            normalized["player_id"] = player_id
+            normalized["opponent_starter_id"] = opponent_id
+            responses[key] = normalized
+        for row in team.get("excluded_samples", ()):
+            if not isinstance(row, Mapping) or not row.get("player_id"):
+                continue
+            player_id = str(row["player_id"])
+            key = _precomputed_response_key(
+                phase, game_id, team_id, player_id
+            )
+            exclusions[key] = {
+                "player_id": player_id,
+                "opponent_starter_id": opponent_id,
+                "reason": str(
+                    row.get("reason", "approved_sample_exclusion")
+                ),
+            }
+    return responses, exclusions
+
+
+def _precomputed_response_key(phase, game_id, team_id, player_id):
+    return f"{phase}:{game_id}:{team_id}:{player_id}"
+
+
+def _merge_exact_bullpen_dates(documents, game_date):
+    usage_by_team = {}
+    for document in documents:
+        if document.get("schema_version") != "kbo-bullpen-pregame.v2":
+            continue
+        teams = document.get("teams")
+        if not isinstance(teams, Mapping):
+            continue
+        for team_name, team in teams.items():
+            if not isinstance(team, Mapping):
+                continue
+            team_id = _canonical_market_team(str(team_name)) or str(team_name)
+            by_name = usage_by_team.setdefault(team_id, {})
+            for reliever in team.get("relievers", ()):
+                if (
+                    isinstance(reliever, Mapping)
+                    and reliever.get("name")
+                    and isinstance(reliever.get("usage"), Mapping)
+                ):
+                    by_name[str(reliever["name"])] = reliever["usage"]
+    for document in documents:
+        profiles = document.get("bullpen_profiles")
+        if not isinstance(profiles, Mapping):
+            continue
+        for team_id, profile in profiles.items():
+            if not isinstance(profile, dict):
+                continue
+            usages = usage_by_team.get(str(team_id), {})
+            for reliever in profile.get("relievers", ()):
+                if not isinstance(reliever, dict):
+                    continue
+                exact_usage = usages.get(str(reliever.get("name", "")), {})
+                recent = reliever.get("recent_appearances")
+                if not isinstance(recent, list):
+                    continue
+                for ordinal, appearance in enumerate(recent):
+                    if (
+                        not isinstance(appearance, Mapping)
+                        or appearance.get("game_date")
+                        or not isinstance(appearance.get("days_ago"), int)
+                    ):
+                        continue
+                    candidates = []
+                    for value, usage in exact_usage.items():
+                        if not isinstance(usage, Mapping):
+                            continue
+                        try:
+                            appearance_date = date.fromisoformat(str(value))
+                        except ValueError:
+                            continue
+                        if (
+                            (game_date - appearance_date).days
+                            == appearance["days_ago"]
+                            and usage.get("pitches")
+                            == appearance.get("pitches")
+                        ):
+                            candidates.append(appearance_date.isoformat())
+                    if len(candidates) == 1:
+                        normalized = dict(appearance)
+                        normalized["game_date"] = candidates[0]
+                        recent[ordinal] = normalized
 
 
 def _source_record_from_cached_snapshot(snapshot):
