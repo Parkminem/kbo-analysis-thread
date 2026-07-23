@@ -111,10 +111,17 @@ def build_bullpen_ledger(record_paths, *, season, cutoff):
                         "pitches": pitches,
                         "runs": optional_nonnegative_int(row.get("r")),
                     })
-            teams[team_id] = {
+            roster_row = {
                 "latest_roster_player_ids": roster,
                 "roster_game_date": game_day.isoformat(),
             }
+            previous_roster = teams.get(team_id)
+            if (
+                previous_roster is None
+                or roster_row["roster_game_date"]
+                >= previous_roster["roster_game_date"]
+            ):
+                teams[team_id] = roster_row
     for item in pitchers.values():
         item["recent_appearances"].sort(
             key=lambda row: (row["game_date"], row["game_id"])

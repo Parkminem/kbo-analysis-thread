@@ -180,6 +180,42 @@ class BullpenLedgerTest(unittest.TestCase):
         )
         self.assertEqual(updated["pitchers"]["P1"]["consecutive_days"], 1)
 
+    def test_initial_build_keeps_latest_roster_across_path_ordering(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            records = []
+            for source_root, game_id, player_id in (
+                ("a", "20260722-HH-KIA", "P-NEW"),
+                ("z", "20260721-HH-NC", "P-OLD"),
+            ):
+                path = root / source_root / game_id / "record.json"
+                path.parent.mkdir(parents=True)
+                path.write_text(json.dumps({"payload": {"result": {"recordData": {
+                    "pitchersBoxscore": {"away": [{
+                        "name": player_id,
+                        "pcode": player_id,
+                        "gameCount": "1",
+                        "s": "0",
+                        "hld": "0",
+                        "era": "0.00",
+                        "bf": "10",
+                        "r": "0",
+                    }], "home": []}
+                }}}}), encoding="utf-8")
+                records.append(path)
+
+            ledger = build_bullpen_ledger(
+                records, season=2026, cutoff=date(2026, 7, 23)
+            )
+
+        self.assertEqual(
+            ledger["teams"]["HH"],
+            {
+                "latest_roster_player_ids": ["P-NEW"],
+                "roster_game_date": "2026-07-22",
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
