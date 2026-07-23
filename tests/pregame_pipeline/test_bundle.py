@@ -1,10 +1,15 @@
 import json
 import unittest
+from dataclasses import replace
+from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from analysis_tools.pregame_pipeline.bundle import build_frozen_bundle
+from analysis_tools.model_v2.live_input import compile_live_game
+from analysis_tools.model_v2.live_priors import load_live_prior_snapshot
 from analysis_tools.model_v2.live_sources import load_live_source_manifest
+from tests.model_v2.live_test_support import repository_config
 from tests.pregame_pipeline.support import make_minimal_bundle_inputs
 
 
@@ -44,16 +49,80 @@ class FrozenBundleTest(unittest.TestCase):
             inputs = make_minimal_bundle_inputs("2026-08-01", root)
             game_id = inputs.final_slate.games[0].game_id
             inputs.contexts[game_id].update({
-                "park_factor": {"traffic_multiplier": 1.02},
-                "weather": {"temperature_c": 29},
-                "defense": {"AWAY": {"drs": 2}},
-                "catcher": {"HOME": {"framing": 1}},
+                "park_factor": {
+                    "version": "supplied-park-v1",
+                    "effective_at": "2026-07-31T12:00:00+09:00",
+                    "traffic_multiplier": 1.01,
+                    "xbh_multiplier": 1.02,
+                    "hr_multiplier": 1.03,
+                },
+                "weather": {"temperature_c": 20},
+                "defense": {"estimate": 0.2, "source": "supplied-defense"},
+                "catcher": {
+                    "catcher_control_estimate": -0.1,
+                    "source": "supplied-catcher",
+                },
             })
-            build_frozen_bundle(inputs, root / "bundle")
+            result = build_frozen_bundle(inputs, root / "bundle")
             context = json.loads((root / "bundle" / "game-context.json").read_text(encoding="utf-8"))
             row = context["games"][0]
-            self.assertEqual(row["context"]["park_factor"], {"traffic_multiplier": 1.02})
-            self.assertEqual(row["context"]["weather"], {"temperature_c": 29})
-            self.assertEqual(row["context_evidence"]["defense"], {"AWAY": {"drs": 2}})
-            self.assertEqual(row["context_evidence"]["catcher"], {"HOME": {"framing": 1}})
+            self.assertEqual(row["context"]["park_factor"]["traffic_multiplier"], 1.01)
+            self.assertEqual(row["context"]["weather"], {"temperature_c": 20})
+            self.assertEqual(row["context"]["defense_estimate"], 0.2)
+            self.assertEqual(row["context"]["catcher_control_estimate"], -0.1)
+            self.assertEqual(
+                row["context_evidence"]["defense"],
+                {"estimate": 0.2, "source": "supplied-defense"},
+            )
+            self.assertEqual(
+                row["context_evidence"]["catcher"],
+                {
+                    "catcher_control_estimate": -0.1,
+                    "source": "supplied-catcher",
+                },
+            )
             self.assertEqual(row["data_quality"]["missing_context"], [])
+
+            loaded = load_live_source_manifest(result.manifest_path, result.root)
+            priors, _payload = load_live_prior_snapshot(
+                inputs.fitted_path.read_bytes(), repository_config()
+            )
+            game = loaded.payload("final")["games"][0]
+            compiled = compile_live_game(
+                game, loaded, priors, repository_config(), "replay"
+            )
+            self.assertAlmostEqual(
+                compiled.baseball_input["context"]["damage_multiplier"],
+                (1.02 + 1.03 + 0.985) / 3.0,
+            )
+
+    def test_preserves_original_source_path_and_statistics_through(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            inputs = make_minimal_bundle_inputs("2026-08-01", root)
+            records = tuple(
+                replace(
+                    record,
+                    path=Path("upstream") / record.source_kind / "capture.json",
+                    statistics_through=date(2026, 7, 30),
+                )
+                for record in inputs.source_records
+            )
+            inputs = replace(inputs, source_records=records)
+
+            result = build_frozen_bundle(inputs, root / "bundle")
+
+            manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+            for source in manifest["sources"]:
+                self.assertFalse(source["path"].startswith("upstream/"))
+                payload = json.loads(
+                    (result.root / source["path"]).read_text(encoding="utf-8")
+                )
+                provenance = payload["source_provenance"]
+                self.assertEqual(
+                    provenance["original_path"],
+                    f"upstream/{source['source_id']}/capture.json",
+                )
+                self.assertEqual(
+                    provenance["statistics_through"], "2026-07-30"
+                )

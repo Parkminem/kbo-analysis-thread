@@ -5,7 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from analysis_tools.model_v2.v1_shadow import validate_v1_for_comparison
+from analysis_tools.model_v2.v1_shadow import (
+    V1_CAPTURE_SCHEMA_VERSION,
+    ShadowValidationError,
+    validate_v1_for_comparison,
+)
 
 from .prepared_cache import read_strict_json
 
@@ -15,6 +19,7 @@ class V1InputSet:
     root: Path
     available_game_ids: tuple[str, ...]
     missing_game_ids: tuple[str, ...]
+    status: str
 
 
 def load_v1_root(root, *, game_ids, frozen_input_hash):
@@ -26,13 +31,26 @@ def load_v1_root(root, *, game_ids, frozen_input_hash):
         if path is None:
             missing.append(game_id)
             continue
-        payload = validate_v1_for_comparison(read_strict_json(path))
+        payload = read_strict_json(path)
+        if payload.get("schema_version") not in {
+            "v1-shadow-input.v1",
+            V1_CAPTURE_SCHEMA_VERSION,
+        }:
+            raise ShadowValidationError(
+                "V1 comparison schema version is unsupported"
+            )
+        payload = validate_v1_for_comparison(payload)
         if payload["game_id"] != game_id:
             raise ValueError(f"{game_id}: V1 game ID mismatch")
         if payload["narrative"]["source_hash"] != frozen_input_hash:
             raise ValueError(f"{game_id}: frozen input hash mismatch")
         available.append(game_id)
-    return V1InputSet(root, tuple(available), tuple(missing))
+    return V1InputSet(
+        root,
+        tuple(available),
+        tuple(missing),
+        "v1_input_required" if missing else "complete",
+    )
 
 
 def _single_v1_candidate(root, game_id):

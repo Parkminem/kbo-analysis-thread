@@ -1,7 +1,11 @@
 import unittest
+import json
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
+from analysis_tools.model_v2.live_pipeline import project_live_slate
 from tools.build_daily_v2_bundle import (
     _bullpen_role_history,
     build_game_context_bundle,
@@ -11,10 +15,85 @@ from tools.build_daily_v2_bundle import (
     index_naver_pitcher_history,
     innings_to_outs,
     stabilize_rate,
+    build_bundle,
 )
+from tests.pregame_pipeline.support import write_legacy_daily_tree
 
 
 class DailyReplayBundleTest(unittest.TestCase):
+    def test_compatibility_cli_prints_finalize_deprecation_target(self):
+        with TemporaryDirectory() as raw:
+            fixture = write_legacy_daily_tree("2026-08-14", raw)
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(
+                        Path(__file__).parents[2]
+                        / "tools"
+                        / "build_daily_v2_bundle.py"
+                    ),
+                    "--repo",
+                    str(fixture["repo"]),
+                    "--date-root",
+                    str(fixture["date_root"]),
+                    "--output",
+                    str(Path(raw) / "cli-bundle"),
+                    "--fitted",
+                    str(fixture["fitted"]),
+                ],
+                text=True,
+                capture_output=True,
+            )
+
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertIn(
+                "tools/pregame_pipeline.py finalize", completed.stderr
+            )
+
+    def test_compatibility_wrapper_builds_supplied_date_without_fixed_sources(self):
+        with TemporaryDirectory() as raw:
+            fixture = write_legacy_daily_tree("2026-08-14", raw)
+            output = Path(raw) / "bundle"
+
+            result = build_bundle(
+                fixture["repo"],
+                fixture["date_root"],
+                output,
+                fixture["fitted"],
+            )
+
+            self.assertEqual(
+                set(result), {"manifest", "games", "generated_at"}
+            )
+            self.assertEqual(result["games"], 1)
+            manifest = json.loads(
+                Path(result["manifest"]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["game_date"], "2026-08-14")
+            self.assertNotIn(
+                "2026-07-21",
+                "".join(
+                    path.read_text(encoding="utf-8")
+                    for path in output.glob("*.json")
+                ),
+            )
+            visual = json.loads(
+                (output / "visual-response.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(len(visual["games"][0]["away"]["players"]), 9)
+            self.assertEqual(len(visual["games"][0]["home"]["players"]), 9)
+            projected = project_live_slate(
+                result["manifest"],
+                fixture["fitted"],
+                Path(__file__).parents[2] / "config" / "model_v2.yaml",
+                output,
+                "replay",
+                Path(raw) / "projection",
+                Path(raw) / "reports",
+            )
+            self.assertEqual(projected["projected"], 1)
+            self.assertEqual(projected["blocked"], 0)
+
     def test_converts_baseball_innings_to_outs(self):
         self.assertEqual(innings_to_outs("103.2"), 311)
         self.assertEqual(innings_to_outs("5.1"), 16)

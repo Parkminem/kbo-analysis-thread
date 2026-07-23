@@ -267,13 +267,30 @@ def _validate_inputs(inputs: FrozenBundleInputs) -> None:
 
 def _bundle_payloads(inputs: FrozenBundleInputs) -> dict[str, Any]:
     games = tuple(inputs.final_slate.games)
-    return {
+    payloads = {
         "final-snapshot.json": _final_snapshot(inputs.final_slate),
         "baseball-evidence.json": {"schema_version": "baseball-evidence-bundle.v1", "games": [_evidence_game(game, inputs) for game in games]},
         "visual-response.json": {"schema_version": "visual-response-bundle.v1", "games": [_visual_game(game, inputs) for game in games]},
         "game-context.json": {"schema_version": "game-context-bundle.v1", "games": [_context_game(game, inputs) for game in games]},
         "thresholds.json": {"schema_version": "market-thresholds-bundle.v1", "games": [_threshold_game(game, inputs) for game in games]},
     }
+    source_kinds = {
+        "final-snapshot.json": "final",
+        "baseball-evidence.json": "baseball-evidence",
+        "visual-response.json": "visual-response",
+        "game-context.json": "game-context",
+        "thresholds.json": "market-thresholds",
+    }
+    records = {record.source_kind: record for record in inputs.source_records}
+    for filename, source_kind in source_kinds.items():
+        try:
+            record = records[source_kind]
+        except KeyError as error:
+            raise ValueError(
+                f"source record unavailable: {source_kind}"
+            ) from error
+        payloads[filename]["source_provenance"] = _source_provenance(record)
+    return payloads
 
 
 def _final_snapshot(slate: CanonicalSlate) -> dict[str, Any]:
@@ -333,7 +350,28 @@ def _context_game(game, inputs):
     raw.setdefault("roof_state", "unknown")
     raw["first_pitch"] = raw.get("first_pitch", first_pitch)
     evidence = {key: raw[key] for key in ("defense", "catcher") if key in raw}
-    missing = [key for key in ("park_factor", "weather", "defense", "catcher") if raw.get(key) is None]
+    defense_estimate = _context_estimate(
+        raw, evidence_key="defense", target_key="defense_estimate"
+    )
+    catcher_estimate = _context_estimate(
+        raw,
+        evidence_key="catcher",
+        target_key="catcher_control_estimate",
+    )
+    if defense_estimate is not None:
+        raw["defense_estimate"] = defense_estimate
+    if catcher_estimate is not None:
+        raw["catcher_control_estimate"] = catcher_estimate
+    missing = [
+        key
+        for key, value in (
+            ("park_factor", raw.get("park_factor")),
+            ("weather", raw.get("weather")),
+            ("defense", defense_estimate),
+            ("catcher", catcher_estimate),
+        )
+        if value is None
+    ]
     context = {key: value for key, value in raw.items() if key in {"venue_id", "roof_state", "first_pitch", "park_factor", "weather", "defense_estimate", "catcher_control_estimate", "source_timestamps", "source_hashes"}}
     return {"schema_version": "game-context.v1", "game_id": game.game_id, "away_team_id": game.away.team_id, "home_team_id": game.home.team_id, "context": context, "context_evidence": evidence, "data_quality": {"missing_context": missing}}
 
@@ -356,6 +394,36 @@ def _manifest_sources(inputs, file_hashes):
             raise ValueError(f"source record unavailable: {key}")
         sources.append({"source_id": source_id, "kind": kind, "path": filename, "game_id": None, "captured_at": record.observed_at.isoformat(), "sha256": file_hashes[filename]})
     return sources
+
+
+def _source_provenance(record):
+    return {
+        "source_kind": record.source_kind,
+        "original_path": str(record.path),
+        "observed_at": record.observed_at.isoformat(),
+        "statistics_through": (
+            record.statistics_through.isoformat()
+            if record.statistics_through is not None
+            else None
+        ),
+        "content_hash": record.content_hash,
+        "freshness_status": record.freshness_status,
+    }
+
+
+def _context_estimate(raw, *, evidence_key, target_key):
+    direct = raw.get(target_key)
+    if direct is not None:
+        return direct
+    evidence = raw.get(evidence_key)
+    if isinstance(evidence, (int, float)) and not isinstance(evidence, bool):
+        return evidence
+    if isinstance(evidence, dict):
+        for key in (target_key, "estimate", "value"):
+            value = evidence.get(key)
+            if value is not None:
+                return value
+    return None
 
 
 def _fitted_contract(fitted_bytes):
