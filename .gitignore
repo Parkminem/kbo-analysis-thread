@@ -5,6 +5,7 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .ipynb_checkpoints/
+.worktrees/
 *.pyc
 /cache/model-v2-sources/
 /data/training/
