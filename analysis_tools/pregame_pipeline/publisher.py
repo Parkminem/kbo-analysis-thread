@@ -107,8 +107,18 @@ def publish_day(options: PublishOptions) -> PublishedRun:
     frozen_hash = packet.get("frozen_input_hash")
     if not isinstance(frozen_hash, str):
         raise ValueError("analysis packet frozen input hash is invalid")
+
+    temporary = Path(
+        tempfile.mkdtemp(
+            prefix=f".publish-{options.run_id}-snapshot.",
+            suffix=".tmp",
+            dir=source.parent,
+        )
+    )
+    snapshot_v1_root = temporary / "sources" / "v1"
+    _snapshot_v1_inputs(options.v1_root, snapshot_v1_root, game_ids)
     v1_inputs = load_v1_root(
-        options.v1_root,
+        snapshot_v1_root,
         game_ids=game_ids,
         frozen_input_hash=frozen_hash,
     )
@@ -120,6 +130,7 @@ def publish_day(options: PublishOptions) -> PublishedRun:
         source=source,
         frozen_input_hash=frozen_hash,
         game_ids=game_ids,
+        v1_root=snapshot_v1_root,
     )
     build_key = hashlib.sha256(
         canonical_json_bytes(input_contract)
@@ -132,10 +143,12 @@ def publish_day(options: PublishOptions) -> PublishedRun:
             input_contract=input_contract,
             game_ids=game_ids,
         )
+        shutil.rmtree(temporary)
     else:
         build_root = _materialize_publication_build(
             source=source,
             build_root=build_root,
+            temporary=temporary,
             options=options,
             packet=packet,
             game_ids=game_ids,
@@ -194,6 +207,7 @@ def _materialize_publication_build(
     *,
     source,
     build_root,
+    temporary,
     options,
     packet,
     game_ids,
@@ -201,13 +215,6 @@ def _materialize_publication_build(
     build_key,
     input_contract,
 ):
-    temporary = Path(
-        tempfile.mkdtemp(
-            prefix=f".{build_root.name}.",
-            suffix=".tmp",
-            dir=build_root.parent,
-        )
-    )
     _build_publication_staging(
         source=source,
         build_root=temporary,
@@ -220,6 +227,7 @@ def _materialize_publication_build(
         source=source,
         frozen_input_hash=frozen_input_hash,
         game_ids=game_ids,
+        v1_root=temporary / "sources" / "v1",
     )
     if current_contract != input_contract:
         raise ValueError("publication inputs changed during V2 build")
@@ -262,7 +270,6 @@ def _build_publication_staging(*, source, build_root, options, packet, game_ids)
         build_root / "final-snapshot.json",
     )
     v1_root = build_root / "sources" / "v1"
-    _copy_validated_v1(options.v1_root, v1_root, game_ids)
     runtime_root = build_root / "sources" / "runtime"
     fitted_path = runtime_root / "fitted-artifact.json"
     config_path = runtime_root / "config-snapshot.yaml"
@@ -350,10 +357,39 @@ def _response_summary(value):
         return "unavailable"
 
 
-def _copy_validated_v1(source_root, destination, game_ids):
+def _snapshot_v1_inputs(source_root, destination, game_ids):
+    destination = Path(destination)
     destination.mkdir(parents=True)
-    for game_id, path in _v1_capture_paths(source_root, game_ids).items():
-        shutil.copy2(path, destination / f"{game_id}.json")
+    paths = _v1_capture_paths(source_root, game_ids, allow_missing=True)
+    for game_id, source in paths.items():
+        target = destination / f"{game_id}.json"
+        before = os.stat(source, follow_symlinks=False)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("V1 captures must be regular files")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(source, flags)
+        try:
+            opened = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or (opened.st_dev, opened.st_ino)
+                != (before.st_dev, before.st_ino)
+            ):
+                raise ValueError("V1 capture changed while being snapshotted")
+            chunks = []
+            while True:
+                chunk = os.read(descriptor, 1024 * 1024)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        finally:
+            os.close(descriptor)
+        atomic_replace(target, b"".join(chunks))
+        os.chmod(
+            target,
+            stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH,
+        )
+    _fsync_tree(destination)
 
 
 def _copy_tree(source, destination):
@@ -386,11 +422,13 @@ def _copy_v2_input(source, destination):
     atomic_replace(destination / "SHA256SUMS", _checksum_bytes(payloads))
 
 
-def _build_input_contract(*, options, source, frozen_input_hash, game_ids):
+def _build_input_contract(
+    *, options, source, frozen_input_hash, game_ids, v1_root
+):
     v1_hashes = {
         game_id: _hash_file(path)
         for game_id, path in _v1_capture_paths(
-            options.v1_root, game_ids
+            v1_root, game_ids
         ).items()
     }
     return {
@@ -458,7 +496,7 @@ def _validate_completed_build(
         )
 
 
-def _v1_capture_paths(source_root, game_ids):
+def _v1_capture_paths(source_root, game_ids, *, allow_missing=False):
     source = Path(source_root).absolute()
     _reject_symlinks(source)
     result = {}
@@ -468,6 +506,8 @@ def _v1_capture_paths(source_root, game_ids):
             *source.glob(f"*/{game_id}.json"),
         ]
         existing = [path for path in candidates if path.is_file()]
+        if not existing and allow_missing:
+            continue
         if len(existing) != 1:
             raise ValueError(
                 f"{game_id}: V1 capture is no longer uniquely available"

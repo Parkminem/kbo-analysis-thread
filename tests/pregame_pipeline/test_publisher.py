@@ -255,6 +255,7 @@ class PublisherTest(unittest.TestCase):
             source=source,
             frozen_input_hash=frozen_hash,
             game_ids=game_ids,
+            v1_root=options.v1_root,
         )
         build_key = hashlib.sha256(
             publisher_module.canonical_json_bytes(contract)
@@ -318,6 +319,66 @@ class PublisherTest(unittest.TestCase):
                         publish_day(options)
 
                 self.assertEqual(project.call_count, 2)
+
+    def test_v1_source_replacement_after_validation_cannot_change_publication(self):
+        options, _source = self._publish_options_fixture(self.root)
+        game_id = "20260723-NC-LG"
+        capture_path = options.v1_root / f"{game_id}.json"
+        validated_bytes = capture_path.read_bytes()
+        invalid_capture = json.loads(validated_bytes)
+        invalid_capture["narrative"]["source_hash"] = "sha256:" + "b" * 64
+        invalid_bytes = (
+            json.dumps(invalid_capture, sort_keys=True, separators=(",", ":"))
+            + "\n"
+        ).encode("utf-8")
+        real_load_v1_root = publisher_module.load_v1_root
+
+        def validate_then_replace(root, **kwargs):
+            result = real_load_v1_root(root, **kwargs)
+            capture_path.write_bytes(invalid_bytes)
+            return result
+
+        v2_inputs = {}
+
+        def project_from_snapshot(**kwargs):
+            v2_root = kwargs["v1_root"]
+            v2_inputs["root"] = v2_root
+            v2_inputs["bytes"] = (v2_root / f"{game_id}.json").read_bytes()
+            return {"blocked": 0}
+
+        with (
+            patch.object(
+                publisher_module,
+                "load_v1_root",
+                side_effect=validate_then_replace,
+            ),
+            patch.object(
+                publisher_module,
+                "project_live_slate",
+                side_effect=project_from_snapshot,
+            ),
+            patch.object(
+                publisher_module,
+                "render_live_slate_report",
+                return_value="# V2 supplement\n",
+            ),
+        ):
+            published = publish_day(options)
+
+        published_capture = published.root / "sources" / "v1" / f"{game_id}.json"
+        self.assertNotEqual(v2_inputs["root"], options.v1_root)
+        self.assertEqual(v2_inputs["bytes"], validated_bytes)
+        self.assertEqual(capture_path.read_bytes(), invalid_bytes)
+        self.assertEqual(published_capture.read_bytes(), validated_bytes)
+        build_marker = json.loads(
+            (published.root / "PUBLICATION-BUILD.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(
+            build_marker["inputs"]["v1_capture_hashes"][game_id],
+            "sha256:" + hashlib.sha256(validated_bytes).hexdigest(),
+        )
 
     def _publish_options_fixture(self, root):
         game_id = "20260723-NC-LG"
