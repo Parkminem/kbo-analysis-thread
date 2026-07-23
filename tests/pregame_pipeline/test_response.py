@@ -251,6 +251,41 @@ class ResponseCacheTest(unittest.TestCase):
         self.assertNotEqual(baseline, starter_fingerprint(changed_pitch))
         self.assertNotEqual(baseline, starter_fingerprint(changed_velocity))
 
+    def test_explicit_velocity_mix_longer_than_three_is_rejected_consistently(self):
+        batter = {
+            "player_id": "P1",
+            "stuffStats": [
+                {"stuff": f"pitch-{index}", "avg": 0.250, "total": 10}
+                for index in range(4)
+            ],
+            "velocityAvg": [
+                {"label": "135~150", "avg": 0.275, "abs": 40},
+            ],
+        }
+        starter = {
+            "player_id": "SP1",
+            "full_pitch_mix": [
+                {"pitch_type": "pitch-0", "usage": 1.0},
+            ],
+            "top_three_velocity_mix": [
+                {
+                    "pitch_type": f"pitch-{index}",
+                    "usage": 0.25,
+                    "velocity_kph": 140.0,
+                }
+                for index in range(4)
+            ],
+        }
+
+        for operation in (
+            lambda: starter_fingerprint(starter),
+            lambda: compute_player_response(batter, starter),
+        ):
+            with self.subTest(operation=operation), self.assertRaisesRegex(
+                ValueError, "top-three velocity mix must contain at most three rows"
+            ):
+                operation()
+
     def test_legacy_pitch_mix_longer_than_three_is_rejected_consistently(self):
         batter = {
             "player_id": "P1",

@@ -593,3 +593,71 @@ zero response or V2 baseball recomputation.
 
 None. No model scoring semantics, dependencies, network/browser state, or
 main working tree files were changed.
+
+# Task 9 Second Review Fix
+
+## RED Evidence
+
+Before implementation, the focused regression command was:
+
+```bash
+.venv/bin/python -m unittest -v \
+  tests.pregame_pipeline.test_response.ResponseCacheTest.test_explicit_velocity_mix_longer_than_three_is_rejected_consistently \
+  tests.pregame_pipeline.test_source_index.SourceIndexTest.test_legacy_expected_response_discovery_selects_only_latest_prior_day \
+  tests.pregame_pipeline.test_performance.PregamePerformanceTest.test_warm_fixture_finalize_is_under_fifteen_seconds
+```
+
+Result: three failures. Fingerprinting and response computation both accepted a
+four-row explicit `top_three_velocity_mix`; discovery admitted every dated
+expected-response file, including same-day and future files carrying explicit
+timestamps. The pre-existing warm metric was zero, so its newly required
+assertion passed immediately.
+
+## Implementation
+
+- The shared response-mix resolver now rejects explicit velocity mixes longer
+  than three rows, covering both fingerprinting and response computation.
+- The all-date expected-response glob was removed. A dedicated directory-based
+  fallback parses dated `cache/visualbaseball/YYYY-MM-DD/prelineup/expected_response.json`
+  candidates and admits only the latest prior-day file. Requested-date sources
+  continue through the existing direct requested-date discovery path; future
+  dated cache entries are not admitted by fallback discovery.
+- The warm production performance test now asserts
+  `result.metrics["v2_baseball_recomputes"] == 0` while retaining the existing
+  4/0/0 and V2 assertions.
+
+## Changed Files
+
+- `analysis_tools/pregame_pipeline/response.py`
+- `analysis_tools/pregame_pipeline/source_index.py`
+- `tests/pregame_pipeline/test_response.py`
+- `tests/pregame_pipeline/test_source_index.py`
+- `tests/pregame_pipeline/test_performance.py`
+
+## GREEN Evidence
+
+Focused command:
+
+```bash
+.venv/bin/python -m unittest \
+  tests.pregame_pipeline.test_response \
+  tests.pregame_pipeline.test_source_index \
+  tests.pregame_pipeline.test_performance -v
+```
+
+Result: 33 tests passed in 4.442 seconds.
+
+Complete pregame command:
+
+```bash
+.venv/bin/python -m unittest discover -s tests/pregame_pipeline -p 'test_*.py' -v
+```
+
+Result: 125 tests passed with zero failures or errors.
+
+`git diff --check` passed during self-review. No model scoring code,
+dependencies, network/browser state, or main working-tree files changed.
+
+## Concerns
+
+None.

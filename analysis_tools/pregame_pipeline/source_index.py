@@ -20,7 +20,6 @@ SOURCE_PATTERNS = {
         "data/pregame/{date}/sources/*visual*.json",
         "data/pregame/{date}/derived/*visual*.json",
         "cache/visualbaseball/{date}/**/*.json",
-        "cache/visualbaseball/*/prelineup/expected_response.json",
     ),
     "defense_catcher": ("data/pregame/{date}/sources/*defense*.json", "cache/*defense_catcher*.json"),
     "park_weather": ("data/pregame/{date}/sources/*weather*.json", "cache/*park_weather*.json"),
@@ -163,6 +162,26 @@ def _approved_legacy_upper_bound(
     return upper_bound
 
 
+def _latest_prior_day_legacy_expected_response_path(repo_root, game_date):
+    root = Path(repo_root) / "cache" / "visualbaseball"
+    try:
+        dated_roots = tuple(root.iterdir())
+    except OSError:
+        return None
+    candidates = []
+    for dated_root in dated_roots:
+        try:
+            path_date = date.fromisoformat(dated_root.name)
+        except ValueError:
+            continue
+        path = dated_root / "prelineup" / "expected_response.json"
+        if path_date < game_date and path.is_file():
+            candidates.append((path_date, path))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda candidate: candidate[0])[1]
+
+
 def _observed_at(payload, path, game_date, first_pitch_cutoff):
     for key in ("observed_at", "captured_at", "generated_at", "fetched_at"):
         if payload.get(key):
@@ -211,6 +230,11 @@ def discover_sources_with_issues(
     for patterns in SOURCE_PATTERNS.values():
         for pattern in patterns:
             paths.update(repo_root.glob(pattern.format(date=game_date.isoformat())))
+    legacy_path = _latest_prior_day_legacy_expected_response_path(
+        repo_root, game_date
+    )
+    if legacy_path is not None:
+        paths.add(legacy_path)
     for path in sorted(paths):
         if not path.is_file():
             continue

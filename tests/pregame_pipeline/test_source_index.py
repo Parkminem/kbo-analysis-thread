@@ -538,6 +538,54 @@ class SourceIndexTest(unittest.TestCase):
             )
             self.assertEqual(record.freshness_status, "bounded_legacy")
 
+    def test_legacy_expected_response_discovery_selects_only_latest_prior_day(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            expected_paths = {}
+            for source_date, observed_at in (
+                ("2026-07-20", None),
+                ("2026-07-22", None),
+                ("2026-07-23", "2026-07-23T14:00:00+09:00"),
+                ("2026-07-24", "2026-07-23T14:00:00+09:00"),
+            ):
+                path = (
+                    root
+                    / "cache"
+                    / "visualbaseball"
+                    / source_date
+                    / "prelineup"
+                    / "expected_response.json"
+                )
+                payload = {
+                    "schema_version": "visual-response-expected.v3",
+                    "game_date": source_date,
+                    "phase": "EXPECTED",
+                    "teams": {},
+                }
+                if observed_at is not None:
+                    payload["observed_at"] = observed_at
+                self._write_json(path, payload)
+                expected_paths[source_date] = path
+
+            result = discover_sources_with_issues(
+                root,
+                date(2026, 7, 23),
+                first_pitch_cutoff=datetime.fromisoformat(
+                    "2026-07-23T18:30:00+09:00"
+                ),
+            )
+
+            self.assertEqual(
+                {record.path for record in result.records},
+                {
+                    expected_paths["2026-07-22"],
+                    expected_paths["2026-07-23"],
+                },
+            )
+            issue_paths = " ".join(issue.reason for issue in result.issues)
+            self.assertNotIn("2026-07-23/prelineup/expected_response.json", issue_paths)
+            self.assertNotIn("2026-07-24/prelineup/expected_response.json", issue_paths)
+
     def test_authoritative_cutoff_rejects_post_pitch_frozen_source_even_without_valid_snapshot(self):
         cutoff = datetime.fromisoformat("2026-07-23T18:30:00+09:00")
         snapshot_variants = (

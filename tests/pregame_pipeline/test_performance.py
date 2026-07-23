@@ -24,6 +24,7 @@ class PregamePerformanceTest(unittest.TestCase):
         )
         self.assertEqual(result.v2_counts["projected"], 4)
         self.assertEqual(result.v2_counts["blocked"], 0)
+        self.assertEqual(result.metrics["v2_baseball_recomputes"], 0)
         self.assertEqual(result.metrics["visual_player_recomputes"], 0)
         self.assertEqual(result.metrics["parity_response_recomputes"], 0)
         self.assertEqual(result.metrics["cache"]["response_misses"], 0)

@@ -106,6 +106,8 @@ def _response_mixes(starter):
         raise ValueError(
             "starter full pitch mix and top-three velocity mix are required"
         )
+    if len(explicit_velocity) > 3:
+        raise ValueError("top-three velocity mix must contain at most three rows")
     return explicit_pitch, explicit_velocity
 
 
