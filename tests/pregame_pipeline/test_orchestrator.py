@@ -24,6 +24,10 @@ from analysis_tools.pregame_pipeline.orchestrator import (
     refresh_with_budget,
 )
 from analysis_tools.pregame_pipeline.prepared_cache import PreparedCache
+from analysis_tools.model_v2.sources import (
+    NaverSourceAdapter,
+    SourceSnapshotCache,
+)
 from tests.pregame_pipeline.test_v1_adapter import write_valid_v1_fixture
 from tests.model_v2.live_test_support import (
     batting_cycle,
@@ -457,6 +461,127 @@ class OrchestratorTest(unittest.TestCase):
         ]["LG-SP"]
         self.assertEqual(repaired["pitch_mix"][0]["velocity_kph"], 142.0)
 
+    def test_naver_refresh_repairs_starter_from_all_cache_hits(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        prepared_cache = PreparedCache(self.root / "cache" / "pregame")
+        starter_index = prepared_cache.read(
+            GAME_DATE, "starter-index"
+        ).payload
+        starter_index["profiles"].pop("LG-SP")
+        prepared_cache.write(GAME_DATE, "starter-index", starter_index)
+
+        source_cache = SourceSnapshotCache(
+            self.root / "cache" / "model-v2-sources",
+            clock=lambda: datetime.fromisoformat(
+                "2026-07-23T16:00:00+09:00"
+            ),
+        )
+        source_cache.store(
+            source="naver",
+            game_date=GAME_DATE,
+            game_id="_daily",
+            kind="schedule",
+            endpoint="https://api-gw.sports.naver.com/schedule/games",
+            params={},
+            payload={"result": {}},
+            http_metadata={},
+            normalized=(
+                {
+                    "game_id": game["game_id"],
+                    "source_game_id": "fixture-game-20260723-nc-lg",
+                    "game_date": GAME_DATE.isoformat(),
+                    "away_team_id": "NC",
+                    "home_team_id": "LG",
+                    "venue": "JAMSIL",
+                    "first_pitch": FIRST_PITCH,
+                    "official_status": "scheduled",
+                },
+            ),
+        )
+        source_cache.store(
+            source="naver",
+            game_date=GAME_DATE,
+            game_id=game["game_id"],
+            kind="lineup",
+            endpoint="https://api-gw.sports.naver.com/game/lineup",
+            params={},
+            payload={"result": {"lineUpData": None}},
+            http_metadata={},
+            normalized=(),
+        )
+        source_cache.store(
+            source="naver",
+            game_date=GAME_DATE,
+            game_id=game["game_id"],
+            kind="preview",
+            endpoint="https://api-gw.sports.naver.com/game/preview",
+            params={},
+            payload={
+                "result": {
+                    "previewData": {
+                        "homeStarter": {
+                            "playerInfo": {
+                                "pCode": "LG-SP",
+                                "name": "LG Starter",
+                            },
+                            "currentSeasonStats": {
+                                "inn": "30.0",
+                                "bb": 8,
+                                "hp": 1,
+                                "hit": 24,
+                                "gameCount": 6,
+                                "hr": 3,
+                                "kk": 31,
+                                "r": 10,
+                                "gday": "2026-07-22",
+                            },
+                            "currentPitKindStats": [
+                                {
+                                    "type": "FORK",
+                                    "pit_rt": 100,
+                                    "speed": 142,
+                                }
+                            ],
+                        }
+                    }
+                }
+            },
+            http_metadata={},
+            normalized=({"game_id": game["game_id"]},),
+        )
+
+        class NoNetworkClient:
+            def __init__(self):
+                self.calls = 0
+
+            def get_json(self, *_args, **_kwargs):
+                self.calls += 1
+                raise AssertionError("warm Naver refresh must not refetch")
+
+        client = NoNetworkClient()
+        refresher = DefaultTargetedRefresher(
+            self.root,
+            GAME_DATE,
+            naver_adapter=NaverSourceAdapter(source_cache, client),
+        )
+
+        result = finalize_day(
+            self._options(
+                expected_path=expected_path,
+                final_path=final_path,
+                targeted_refresher=refresher,
+            )
+        )
+
+        self.assertEqual(client.calls, 0)
+        self.assertEqual(result.games[game["game_id"]]["status"], "completed")
+        repaired = prepared_cache.read(
+            GAME_DATE, "starter-index"
+        ).payload["profiles"]["LG-SP"]
+        self.assertEqual(repaired["pitch_mix"][0]["pitch_type"], "forkball")
+
     def test_market_refresh_repairs_missing_threshold_and_persists_source(self):
         game = self._game("20260723-NC-LG", "NC", "LG")
         expected_path, final_path = self._write_lineups([game])
@@ -538,6 +663,71 @@ class OrchestratorTest(unittest.TestCase):
             threshold["full_game_handicap"],
             {"team_id": "LG", "line": -1.5},
         )
+
+    def test_market_refresh_canonicalizes_korean_team_alias_pairs(self):
+        games = (
+            self._game("20260723-HH-KIA", "HH", "KIA"),
+            self._game("20260723-OB-KT", "OB", "KT"),
+            self._game("20260723-SS-WO", "SS", "WO"),
+            self._game("20260723-SSG-LT", "SSG", "LT"),
+        )
+        expected_path, final_path = self._write_lineups(games)
+        self._write_prepared(games)
+        cache = PreparedCache(self.root / "cache" / "pregame")
+        market = cache.read(GAME_DATE, "market").payload
+        market["games"] = {}
+        cache.write(GAME_DATE, "market", market)
+        market_pairs = (
+            ("KIA:한화", "KIA", "한화"),
+            ("KT:두산", "KT", "두산"),
+            ("키움:삼성", "키움", "삼성"),
+            ("롯데:SSG", "롯데", "SSG"),
+        )
+        record = self._source_record(
+            "market-korean-aliases.json",
+            "market",
+            {
+                "metadata": {"fetched_at": CAPTURED_AT},
+                "games": {
+                    key: {
+                        "home": home,
+                        "away": away,
+                        "betman": {
+                            "full_game_total": {"line": 8.5},
+                            "first5_total": {"line": 4.5},
+                        },
+                        "oddsportal": {
+                            "asian_handicap_1_5": {
+                                "-1.5": {"line": -1.5}
+                            }
+                        },
+                    }
+                    for key, home, away in market_pairs
+                },
+            },
+        )
+        refresher = FixtureRefresher(
+            {"market": RefreshResult((record,), ())}
+        )
+
+        result = finalize_day(
+            self._options(
+                expected_path=expected_path,
+                final_path=final_path,
+                targeted_refresher=refresher,
+            )
+        )
+
+        self.assertEqual(result.counts["completed"], 4)
+        persisted = cache.read(GAME_DATE, "market").payload["games"]
+        for game in games:
+            with self.subTest(game_id=game["game_id"]):
+                self.assertEqual(
+                    persisted[game["game_id"]]["full_game_handicap"][
+                        "team_id"
+                    ],
+                    game["home"],
+                )
 
     def test_refresh_issue_is_attached_to_game_and_packet_limitations(self):
         game = self._game("20260723-NC-LG", "NC", "LG")
@@ -751,7 +941,7 @@ class OrchestratorTest(unittest.TestCase):
         self.assertEqual(cited, final_packet["frozen_input_hash"])
         self.assertEqual(cited, packet["frozen_input_hash"])
 
-    def test_bullpen_packet_preserves_exact_dates_and_never_invents_missing(self):
+    def test_missing_bullpen_date_is_partial_and_does_not_advance_parity(self):
         game = self._game("20260723-NC-LG", "NC", "LG")
         expected_path, final_path = self._write_lineups([game])
         self._write_prepared([game])
@@ -762,7 +952,7 @@ class OrchestratorTest(unittest.TestCase):
             {"game_date": "2026-07-19", "pitches": 11, "runs": 0}
         ]
         missing = bullpens["teams"]["LG"]["relievers"][0]
-        missing.pop("recent_appearances", None)
+        missing["recent_appearances"][0].pop("game_date")
         cache.write(GAME_DATE, "bullpen-index", bullpens)
 
         result = finalize_day(
@@ -781,13 +971,27 @@ class OrchestratorTest(unittest.TestCase):
             "2026-07-19",
         )
         self.assertNotIn(
-            "recent_appearances",
-            packet["bullpen"]["LG"]["relievers"][0],
+            "game_date",
+            packet["bullpen"]["LG"]["relievers"][0][
+                "recent_appearances"
+            ][0],
         )
         self.assertIn(
             "bullpen appearance date unavailable",
             {row["reason"] for row in packet["data_limitations"]},
         )
+        self.assertEqual(result.status, "partial")
+        self.assertEqual(result.games[game["game_id"]]["status"], "partial")
+        parity_state = json.loads(
+            (
+                self.root
+                / "cache"
+                / "pregame"
+                / "shared"
+                / "parity-state.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(parity_state["passed_final_dates"], [])
 
     def test_parity_failure_retains_staging_and_prevents_final_eligibility(self):
         game = self._game("20260723-NC-LG", "NC", "LG")
@@ -1117,7 +1321,19 @@ class OrchestratorTest(unittest.TestCase):
                     },
                 ]
                 starter_profiles[starter["player_id"]] = profile
-                bullpen_profiles[team_id] = bullpen_profile(team_id)
+                bullpen = bullpen_profile(team_id)
+                for reliever in bullpen["relievers"]:
+                    reliever["recent_appearances"] = [
+                        {
+                            "game_date": f"2026-07-{22 - index:02d}",
+                            "pitches": pitches,
+                            "runs": reliever["recent_runs"][index],
+                        }
+                        for index, pitches in enumerate(
+                            reliever["recent_pitches"]
+                        )
+                    ]
+                bullpen_profiles[team_id] = bullpen
                 cycles[team_id] = batting_cycle(team_id)
         return {
             "player_profiles": player_profiles,

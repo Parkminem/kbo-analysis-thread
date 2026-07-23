@@ -28,6 +28,7 @@ from analysis_tools.model_v2.sources import (
     NaverHttpClient,
     NaverSourceAdapter,
     SourceSnapshotCache,
+    TEAM_ALIASES,
 )
 from analysis_tools.model_v2.v1_shadow import validate_v1_for_comparison
 
@@ -79,6 +80,10 @@ FINALIZE_STAGES = (
     "verify_parity",
     "write_analysis_packet",
 )
+_TEAM_ALIAS_IDS = {
+    " ".join(alias.casefold().split()): team_id
+    for alias, team_id in TEAM_ALIASES.items()
+}
 
 
 @dataclass(frozen=True)
@@ -173,11 +178,17 @@ class DefaultTargetedRefresher:
         normalized = source_kind.casefold().replace("-", "_")
         if normalized == "naver":
             result = self.naver_adapter.cache_date_result(self.game_date)
-            records = tuple(
-                _source_record_from_cached_snapshot(row)
-                for row in getattr(result, "snapshots", ())
-            )
-            return RefreshResult(records, ())
+            cache = getattr(self.naver_adapter, "cache", None)
+            if isinstance(cache, SourceSnapshotCache):
+                records = _cached_naver_records(
+                    cache, self.game_date, game_ids
+                )
+            else:
+                records = tuple(
+                    _source_record_from_cached_snapshot(row)
+                    for row in getattr(result, "snapshots", ())
+                )
+            return RefreshResult(tuple(records), ())
         if normalized == "market":
             payload, path, _cache_hit = fetch_or_load_market_lines(
                 game_date=self.game_date.isoformat(),
@@ -687,6 +698,12 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
             for game_id, artifact in artifacts.items()
         }
 
+    bullpen_issues = _bullpen_date_issues(
+        eligible_slate, bundle_inputs.bullpen_profiles
+    )
+    all_issues.extend(bullpen_issues)
+    _apply_issues(game_rows, bullpen_issues, blocking=False)
+
     incremental = _ParitySnapshot(
         _lineup_identity(eligible_slate),
         source_hashes,
@@ -787,11 +804,6 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
         metrics["parity"] = parity
 
     with measured_stage(metrics, FINALIZE_STAGES[8]):
-        all_issues.extend(
-            _bullpen_date_issues(
-                eligible_slate, bundle_inputs.bullpen_profiles
-            )
-        )
         metrics["limitations"] = [issue.to_dict() for issue in all_issues]
         packet = _analysis_packet(
             options.game_date,
@@ -1488,10 +1500,10 @@ def _refreshed_market_games(document, slate, game_ids):
                 for key, value in games.items()
                 if isinstance(value, Mapping)
                 and game is not None
-                and str(value.get("home", "")).casefold()
-                == game.home.team_id.casefold()
-                and str(value.get("away", "")).casefold()
-                == game.away.team_id.casefold()
+                and _canonical_market_team(value.get("home"))
+                == game.home.team_id
+                and _canonical_market_team(value.get("away"))
+                == game.away.team_id
             ]
             if len(matches) == 1:
                 source_game_id, row = matches[0]
@@ -1504,16 +1516,47 @@ def _refreshed_market_games(document, slate, game_ids):
                 "side",
             )
         ):
-            prepared[game_id] = dict(row)
+            prepared[game_id] = _canonical_market_threshold_teams(row)
             continue
+        market_snapshot = copy.deepcopy(dict(candidate))
+        market_games = dict(games)
+        normalized_row = dict(row) if isinstance(row, Mapping) else {}
+        for side in ("home", "away"):
+            canonical = _canonical_market_team(normalized_row.get(side))
+            if canonical is not None:
+                normalized_row[side] = canonical
+        market_games[source_game_id] = normalized_row
+        market_snapshot["games"] = market_games
         try:
             snapshot = build_threshold_snapshot(
-                candidate, game_id=source_game_id
+                market_snapshot, game_id=source_game_id
             )
         except MarketThresholdError:
             continue
-        prepared[game_id] = snapshot["thresholds"]
+        prepared[game_id] = _canonical_market_threshold_teams(
+            snapshot["thresholds"]
+        )
     return prepared
+
+
+def _canonical_market_team(value):
+    if not isinstance(value, str):
+        return None
+    return _TEAM_ALIAS_IDS.get(" ".join(value.casefold().split()))
+
+
+def _canonical_market_threshold_teams(thresholds):
+    result = copy.deepcopy(dict(thresholds))
+    for key in ("full_game_handicap", "first_five_handicap", "side"):
+        value = result.get(key)
+        if not isinstance(value, Mapping):
+            continue
+        normalized = dict(value)
+        canonical = _canonical_market_team(normalized.get("team_id"))
+        if canonical is not None:
+            normalized["team_id"] = canonical
+        result[key] = normalized
+    return result
 
 
 def _calculate_responses(
@@ -2464,6 +2507,26 @@ def _source_record_from_cached_snapshot(snapshot):
         content_hash=_hash_file(path),
         freshness_status="fresh",
     )
+
+
+def _cached_naver_records(cache, game_date, game_ids):
+    records = []
+    for game_id in game_ids:
+        if not cache.exists("naver", game_date, game_id, "preview"):
+            continue
+        envelope = cache.read("naver", game_date, game_id, "preview")
+        path = cache.path_for("naver", game_date, game_id, "preview")
+        records.append(
+            SourceRecord(
+                source_kind="naver",
+                path=path,
+                observed_at=envelope.fetched_at,
+                statistics_through=envelope.fetched_at.date(),
+                content_hash=_hash_file(path),
+                freshness_status="fresh",
+            )
+        )
+    return tuple(records)
 
 
 def _payload_timestamp(payload):
