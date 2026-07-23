@@ -3,6 +3,7 @@ import unittest
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from analysis_tools.pregame_pipeline.bullpen import (
     build_bullpen_ledger,
@@ -19,14 +20,94 @@ class BullpenLedgerTest(unittest.TestCase):
             path.write_text(json.dumps({"payload": {"result": {"recordData": {
                 "pitchersBoxscore": {"away": [{
                     "name": "\ud14c\uc2a4\ud2b8", "pcode": "P1", "gameCount": "",
-                    "s": "", "era": "", "bf": "12", "r": "",
+                    "s": "", "hld": "", "era": "", "bf": "12", "r": "",
                 }], "home": []}
             }}}}), encoding="utf-8")
             ledger = build_bullpen_ledger(
                 [path], season=2026, cutoff=date(2026, 7, 23)
             )
-        self.assertEqual(ledger["pitchers"]["P1"]["recent_appearances"][0]["pitches"], 12)
-        self.assertIsNone(ledger["pitchers"]["P1"]["season_era"])
+        pitcher = ledger["pitchers"]["P1"]
+        self.assertIsNone(pitcher["appearances"])
+        self.assertIsNone(pitcher["saves"])
+        self.assertIsNone(pitcher["holds"])
+        self.assertIsNone(pitcher["season_era"])
+        self.assertEqual(pitcher["recent_appearances"][0]["pitches"], 12)
+        self.assertIsNone(pitcher["recent_appearances"][0]["runs"])
+
+    def test_malformed_record_is_reported_without_blocking_later_team(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            malformed = root / "20260720-HH-KIA" / "record.json"
+            malformed.parent.mkdir()
+            malformed.write_text("not-json", encoding="utf-8")
+            valid = root / "20260721-NC-LG" / "record.json"
+            valid.parent.mkdir()
+            valid.write_text(json.dumps({"payload": {"result": {"recordData": {
+                "pitchersBoxscore": {"away": [{
+                    "name": "valid", "pcode": "P2", "gameCount": "4",
+                    "s": "1", "hld": "2", "era": "2.50", "bf": "9", "r": "0",
+                }], "home": []}
+            }}}}), encoding="utf-8")
+
+            ledger = build_bullpen_ledger(
+                [malformed, valid], season=2026, cutoff=date(2026, 7, 23)
+            )
+
+        self.assertIn("P2", ledger["pitchers"])
+        self.assertEqual(
+            ledger["source_notes"]["issues"],
+            [{
+                "game_id": "20260720-HH-KIA",
+                "source": "record.json",
+                "reason": "malformed_record",
+            }],
+        )
+
+    def test_incremental_update_preserves_malformed_record_issue(self):
+        with TemporaryDirectory() as raw:
+            path = Path(raw) / "20260721-HH-KIA" / "record.json"
+            path.parent.mkdir()
+            path.write_text("not-json", encoding="utf-8")
+            existing = {
+                "schema_version": "bullpen-ledger.v1",
+                "season": 2026,
+                "through_date": "2026-07-20",
+                "processed_game_ids": [],
+                "source_notes": {
+                    "pitch_count_field": "Naver pitchersBoxscore.bf",
+                    "blank_numeric_policy": "null_at_collection_boundary",
+                    "issues": [],
+                },
+                "teams": {},
+                "pitchers": {},
+            }
+
+            updated = update_bullpen_ledger(
+                existing, [path], cutoff=date(2026, 7, 23)
+            )
+
+        self.assertEqual(
+            updated["source_notes"]["issues"],
+            [{
+                "game_id": "20260721-HH-KIA",
+                "source": "record.json",
+                "reason": "malformed_record",
+            }],
+        )
+
+    def test_unexpected_reader_error_is_not_swallowed(self):
+        with TemporaryDirectory() as raw:
+            path = Path(raw) / "20260721-HH-KIA" / "record.json"
+            path.parent.mkdir()
+            path.write_text("{}", encoding="utf-8")
+            with patch(
+                "analysis_tools.pregame_pipeline.bullpen.read_strict_json",
+                side_effect=RuntimeError("programmer error"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "programmer error"):
+                    build_bullpen_ledger(
+                        [path], season=2026, cutoff=date(2026, 7, 23)
+                    )
 
     def test_empty_current_roster_uses_latest_official_team_roster(self):
         ledger = {
@@ -62,6 +143,42 @@ class BullpenLedgerTest(unittest.TestCase):
                 existing, [path], cutoff=date(2026, 7, 23)
             )
         self.assertEqual(updated, existing)
+
+    def test_doubleheader_appearances_survive_incremental_merge(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            paths = []
+            for game_id, pitches in (
+                ("20260721-HH-KIA-1", "11"),
+                ("20260721-HH-KIA-2", "17"),
+            ):
+                path = root / game_id / "record.json"
+                path.parent.mkdir()
+                path.write_text(json.dumps({"payload": {"result": {"recordData": {
+                    "pitchersBoxscore": {"away": [{
+                        "name": "doubleheader", "pcode": "P1", "gameCount": "20",
+                        "s": "2", "hld": "3", "era": "3.10",
+                        "bf": pitches, "r": "0",
+                    }], "home": []}
+                }}}}), encoding="utf-8")
+                paths.append(path)
+
+            existing = build_bullpen_ledger(
+                paths[:1], season=2026, cutoff=date(2026, 7, 23)
+            )
+            updated = update_bullpen_ledger(
+                existing, paths, cutoff=date(2026, 7, 23)
+            )
+
+        appearances = updated["pitchers"]["P1"]["recent_appearances"]
+        self.assertEqual(
+            [(row["game_id"], row["pitches"]) for row in appearances],
+            [
+                ("20260721-HH-KIA-1", 11),
+                ("20260721-HH-KIA-2", 17),
+            ],
+        )
+        self.assertEqual(updated["pitchers"]["P1"]["consecutive_days"], 1)
 
 
 if __name__ == "__main__":

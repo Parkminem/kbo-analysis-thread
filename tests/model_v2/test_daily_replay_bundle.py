@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from tools.build_daily_v2_bundle import (
+    _bullpen_role_history,
     build_game_context_bundle,
     build_bullpen_profile,
     choose_statiz_row,
@@ -129,7 +130,10 @@ class DailyReplayBundleTest(unittest.TestCase):
                 ],
             },
         }
-        roles = {"마무리": {"tier": "S", "holds": 0}}
+        roles = {
+            "P1": {"tier": "S", "holds": 0},
+            "P2": {"tier": "B", "holds": 0},
+        }
 
         profile = build_bullpen_profile(
             "한화", "HH", context, preview_team, history, roles, "2026-07-22"
@@ -141,6 +145,134 @@ class DailyReplayBundleTest(unittest.TestCase):
         self.assertEqual(closer["save_opportunities"], 18)
         self.assertEqual(closer["role_tier"], "core")
         self.assertEqual(profile["effective_date"], "2026-07-21T23:59:59+09:00")
+
+    def test_empty_preview_bullpen_uses_ledger_roster_with_legacy_shape(self):
+        ledger = {
+            "schema_version": "bullpen-ledger.v1",
+            "season": 2026,
+            "through_date": "2026-07-21",
+            "processed_game_ids": ["20260721-HH-KIA"],
+            "source_notes": {},
+            "teams": {
+                "HH": {
+                    "latest_roster_player_ids": ["P1"],
+                    "roster_game_date": "2026-07-21",
+                }
+            },
+            "pitchers": {
+                "P1": {
+                    "name": "fallback",
+                    "team_id": "HH",
+                    "appearances": None,
+                    "saves": None,
+                    "holds": None,
+                    "season_era": None,
+                    "source_tier": "non_core",
+                    "source_date": "2026-07-21",
+                    "recent_appearances": [{
+                        "game_date": "2026-07-21",
+                        "game_id": "20260721-HH-KIA",
+                        "pitches": 12,
+                        "runs": None,
+                    }],
+                    "consecutive_days": 1,
+                }
+            },
+        }
+        context = {"bullpen": {"status": "core_fresh", "latest_usage": []}}
+
+        profile = build_bullpen_profile(
+            "한화",
+            "HH",
+            context,
+            {"pitcherBullpen": []},
+            ledger,
+            {"P1": {"tier": "A", "holds": None}},
+            "2026-07-22",
+        )
+
+        self.assertEqual(
+            set(profile),
+            {
+                "team_id",
+                "source_status",
+                "effective_date",
+                "season_profile_coverage",
+                "roster_size",
+                "relievers",
+            },
+        )
+        reliever = profile["relievers"][0]
+        self.assertEqual(
+            set(reliever),
+            {
+                "player_id",
+                "name",
+                "role_tier",
+                "source_tier",
+                "holds",
+                "component_quality",
+                "appearances",
+                "high_leverage_appearances",
+                "save_opportunities",
+                "recent_appearances",
+                "season_era",
+                "season_source_date",
+            },
+        )
+        self.assertEqual(reliever["player_id"], "P1")
+        self.assertEqual(reliever["role_tier"], "core")
+        self.assertIsNone(reliever["appearances"])
+        self.assertIsNone(reliever["save_opportunities"])
+        self.assertIsNone(reliever["holds"])
+        self.assertIsNone(reliever["high_leverage_appearances"])
+        self.assertIsNone(reliever["season_era"])
+        self.assertEqual(
+            reliever["recent_appearances"],
+            [{"days_ago": 1, "pitches": 12, "runs": None}],
+        )
+
+    def test_same_name_role_rows_bind_only_by_player_code(self):
+        roles = _bullpen_role_history({
+            "teams": {
+                "한화": {
+                    "usage_7_21": [
+                        {"name": "동명이인", "code": "P1", "tier": "S", "hld": 8},
+                        {"name": "동명이인", "code": "P2", "tier": "B", "hld": 2},
+                    ]
+                }
+            }
+        })["한화"]
+        history = {
+            player_id: {
+                "name": "동명이인",
+                "appearances": 10,
+                "save_opportunities": 0,
+                "era": 3.00,
+                "source_date": "2026-07-21",
+                "recent_appearances": [],
+            }
+            for player_id in ("P1", "P2")
+        }
+
+        profile = build_bullpen_profile(
+            "한화",
+            "HH",
+            {"bullpen": {"status": "core_fresh", "latest_usage": []}},
+            {"pitcherBullpen": [
+                {"playerName": "동명이인", "playerCode": "P1"},
+                {"playerName": "동명이인", "playerCode": "P2"},
+            ]},
+            history,
+            roles,
+            "2026-07-22",
+        )
+
+        tiers = {
+            row["player_id"]: (row["source_tier"], row["holds"])
+            for row in profile["relievers"]
+        }
+        self.assertEqual(tiers, {"P1": ("S", 8), "P2": ("B", 2)})
 
     def test_builds_versioned_game_context_from_frozen_park_factor(self):
         strict = {

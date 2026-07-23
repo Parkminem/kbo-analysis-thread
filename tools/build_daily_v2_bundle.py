@@ -11,7 +11,11 @@ import math
 from pathlib import Path
 from typing import Any
 
-from analysis_tools.pregame_pipeline.bullpen import build_bullpen_ledger
+from analysis_tools.pregame_pipeline.bullpen import (
+    build_bullpen_ledger,
+    build_team_bullpen_profile,
+    merge_role_evidence,
+)
 
 
 KST = timezone(timedelta(hours=9))
@@ -345,43 +349,73 @@ def build_bullpen_profile(
     role_history: dict[str, dict[str, Any]],
     target_date: str,
 ) -> dict[str, Any]:
-    latest_roles = {
-        row["name"]: _tier_code(row.get("tier"))
-        for row in context["bullpen"].get("latest_usage", [])
-    }
-    relievers = []
-    for roster_row in preview_team.get("pitcherBullpen", []):
-        name = roster_row["playerName"]
-        player_id = str(roster_row["playerCode"])
-        sample = history.get(player_id)
-        role_sample = role_history.get(name, {})
-        source_tier = latest_roles.get(name) or _tier_code(role_sample.get("tier"))
-        role_tier = "core" if source_tier in {"S", "A"} else "bridge" if source_tier == "B" else "middle"
-        holds = max(0, int(role_sample.get("holds", role_sample.get("hld", 0))))
-        reliever = {
-            "player_id": player_id,
-            "name": name,
-            "role_tier": role_tier,
-            "source_tier": source_tier,
-            "holds": holds,
-            "component_quality": 0.8 if role_tier == "core" else 0.7 if role_tier == "bridge" else 0.5,
+    target_day = date.fromisoformat(target_date)
+    current_roster = [
+        {
+            "player_id": str(row["playerCode"]),
+            "name": str(row["playerName"]),
         }
-        if sample is not None:
-            appearances = max(0, int(sample["appearances"]))
-            saves = max(0, int(sample.get("save_opportunities", 0)))
-            reliever.update(
-                {
-                    "appearances": appearances,
-                    "high_leverage_appearances": min(appearances, saves + holds),
-                    "save_opportunities": saves,
-                    "recent_appearances": list(sample.get("recent_appearances", [])),
-                    "season_era": sample.get("era"),
-                    "season_source_date": sample.get("source_date"),
-                }
-            )
+        for row in preview_team.get("pitcherBullpen", [])
+    ]
+    if history.get("schema_version") == "bullpen-ledger.v1":
+        ledger = history
+    else:
+        ledger = _legacy_history_ledger(
+            team_id=team_id,
+            current_roster=current_roster,
+            history=history,
+            target_day=target_day,
+        )
+    ledger = merge_role_evidence(ledger, role_history)
+    profile = build_team_bullpen_profile(
+        team_id=team_id,
+        current_roster=current_roster,
+        ledger=ledger,
+        effective_date=target_day - timedelta(days=1),
+    )
+    relievers = []
+    for row in profile["relievers"]:
+        appearances = row["appearances"]
+        saves = row["save_opportunities"]
+        holds = row["holds"]
+        high_leverage = (
+            min(appearances, saves + holds)
+            if appearances is not None
+            and saves is not None
+            and holds is not None
+            else None
+        )
+        recent = [
+            {
+                "days_ago": (
+                    target_day - date.fromisoformat(appearance["game_date"])
+                ).days,
+                "pitches": appearance["pitches"],
+                "runs": appearance["runs"],
+            }
+            for appearance in row["recent_appearances"]
+        ]
+        recent.sort(key=lambda appearance: appearance["days_ago"])
+        sample = ledger["pitchers"][row["player_id"]]
+        reliever = {
+            "player_id": row["player_id"],
+            "name": row["name"],
+            "role_tier": row["role_tier"],
+            "source_tier": row["source_tier"],
+            "holds": holds,
+            "component_quality": (
+                0.8
+                if row["role_tier"] == "core"
+                else 0.7 if row["role_tier"] == "bridge" else 0.5
+            ),
+            "appearances": appearances,
+            "high_leverage_appearances": high_leverage,
+            "save_opportunities": saves,
+            "recent_appearances": recent,
+            "season_era": row["season_era"],
+            "season_source_date": sample.get("source_date"),
+        }
         relievers.append(reliever)
-    if not relievers:
-        raise ValueError(f"bullpen evidence unavailable: {team_name}")
     return {
         "team_id": team_id,
         "source_status": context["bullpen"]["status"],
@@ -390,9 +424,61 @@ def build_bullpen_profile(
             datetime.max.time().replace(microsecond=0),
             tzinfo=KST,
         ).isoformat(),
-        "season_profile_coverage": sum("appearances" in row for row in relievers),
+        "season_profile_coverage": sum(
+            row["appearances"] is not None for row in relievers
+        ),
         "roster_size": len(relievers),
         "relievers": relievers,
+    }
+
+
+def _legacy_history_ledger(
+    *,
+    team_id: str,
+    current_roster: list[dict[str, str]],
+    history: dict[str, dict[str, Any]],
+    target_day: date,
+) -> dict[str, Any]:
+    pitchers = {}
+    for roster_row in current_roster:
+        player_id = roster_row["player_id"]
+        sample = history.get(player_id, {})
+        recent = []
+        for index, appearance in enumerate(sample.get("recent_appearances", ())):
+            game_day = target_day - timedelta(days=int(appearance["days_ago"]))
+            recent.append({
+                "game_date": game_day.isoformat(),
+                "game_id": f"legacy-{game_day.isoformat()}-{player_id}-{index}",
+                "pitches": appearance.get("pitches"),
+                "runs": appearance.get("runs"),
+            })
+        pitchers[player_id] = {
+            "name": str(sample.get("name", roster_row["name"])),
+            "team_id": team_id,
+            "appearances": sample.get("appearances"),
+            "saves": sample.get("save_opportunities"),
+            "holds": sample.get("holds"),
+            "season_era": sample.get("era"),
+            "source_tier": "non_core",
+            "source_date": sample.get("source_date"),
+            "recent_appearances": recent,
+            "consecutive_days": 0,
+        }
+    return {
+        "schema_version": "bullpen-ledger.v1",
+        "season": target_day.year,
+        "through_date": (target_day - timedelta(days=1)).isoformat(),
+        "processed_game_ids": [],
+        "source_notes": {"adapter": "legacy_pitcher_history"},
+        "teams": {
+            team_id: {
+                "latest_roster_player_ids": [
+                    row["player_id"] for row in current_roster
+                ],
+                "roster_game_date": (target_day - timedelta(days=1)).isoformat(),
+            }
+        },
+        "pitchers": pitchers,
     }
 
 
@@ -404,9 +490,20 @@ def _bullpen_role_history(payload: dict[str, Any]) -> dict[str, dict[str, dict[s
             if not key.startswith("usage_"):
                 continue
             for row in team[key]:
-                roles[row["name"]] = {
-                    "tier": row.get("tier"),
-                    "holds": int(row.get("hld", 0)),
+                player_id = str(
+                    row.get(
+                        "code",
+                        row.get(
+                            "pcode",
+                            row.get("playerCode", row.get("player_id", "")),
+                        ),
+                    )
+                ).strip()
+                if not player_id:
+                    continue
+                roles[player_id] = {
+                    "tier": _tier_code(row.get("tier")),
+                    "holds": row.get("hld"),
                 }
         result[team_name] = roles
     return result
@@ -603,7 +700,7 @@ def _baseball_evidence(
     statiz: dict[str, Any],
     cycles: dict[str, Any],
     date_root: Path,
-    bullpen_history: dict[str, dict[str, Any]],
+    bullpen_ledger: dict[str, Any],
     bullpen_roles: dict[str, dict[str, dict[str, Any]]],
 ) -> dict[str, Any]:
     games = []
@@ -635,7 +732,7 @@ def _baseball_evidence(
                             team_id,
                             context,
                             preview_team,
-                            bullpen_history,
+                            bullpen_ledger,
                             bullpen_roles.get(team_name, {}),
                             legacy["game_date"],
                         ),
@@ -710,8 +807,11 @@ def build_bundle(repo: Path, date_root: Path, output: Path, fitted: Path) -> dic
     cycles = _load(repo / "cache/team_batting_cycle_2026-07-21_pregame.json")
     market = _load(date_root / "sources/market-lines.json")
     park_factors = _load(repo / "data/fitted/park-factors-2024-2025.json")
-    bullpen_history = index_naver_pitcher_history(
-        _naver_record_paths(repo), legacy["game_date"]
+    target_day = date.fromisoformat(legacy["game_date"])
+    bullpen_ledger = build_bullpen_ledger(
+        _naver_record_paths(repo),
+        season=target_day.year,
+        cutoff=target_day,
     )
     bullpen_roles = _bullpen_role_history(
         _load(_latest_bullpen_cache(repo, legacy["game_date"]))
@@ -725,7 +825,7 @@ def build_bundle(repo: Path, date_root: Path, output: Path, fitted: Path) -> dic
             statiz,
             cycles,
             date_root,
-            bullpen_history,
+            bullpen_ledger,
             bullpen_roles,
         ),
         "visual-response.json": _visual_bundle(strict, date_root, repo),
