@@ -444,6 +444,28 @@ def _exception_type_chain(error):
 
 
 class LiveOffenseInputTest(unittest.TestCase):
+    def test_fitted_runs_per_traffic_sets_live_run_conversion_prior(self):
+        priors = fitted_priors()
+        result = compile_offense(
+            final_lineup(),
+            hitter_profiles(),
+            {},
+            batting_cycle(),
+            priors,
+            live_config(),
+        )
+
+        labels = priors.label_means["team-game-segment"]
+        expected = labels["runs"] / labels["traffic"]
+        self.assertAlmostEqual(result.detail["run_conversion_prior"], expected)
+        self.assertAlmostEqual(
+            result.simulation["conversion_mean"],
+            result.detail["lineup_projection"]["full_lineup"][
+                "conversion_rate"
+            ],
+        )
+        self.assertGreater(result.simulation["first_five_runs"], 2.0)
+
     def test_matchup_response_is_owned_once_by_offense(self):
         result = compile_offense(
             final_lineup(),
@@ -1500,6 +1522,32 @@ class LiveContextInputTest(unittest.TestCase):
 
 
 class CompiledLiveGameTest(unittest.TestCase):
+    def test_priority_context_preserves_conversion_and_starter_collapse_evidence(self):
+        result = compile_live_game(
+            game(),
+            _compiled_game_bundle(),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+
+        self.assertEqual(
+            set(result.priority_context["run_conversion_gate"]),
+            {"home", "away"},
+        )
+        for side in ("home", "away"):
+            gate = result.priority_context["run_conversion_gate"][side]
+            self.assertIn("supported", gate)
+            self.assertIn("traffic_lift", gate)
+            self.assertIn("damage_lift", gate)
+            self.assertIn("conversion_lift", gate)
+            self.assertEqual(
+                result.priority_context["starter_collapse"][side],
+                result.baseball_input[f"{side}_starter"][
+                    "collapse_probability"
+                ],
+            )
+
     def test_synthetic_evidence_classification_is_preserved(self):
         def mark_synthetic(evidence):
             evidence["data_classification"] = "synthetic-minimum-v1"

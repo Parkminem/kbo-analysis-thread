@@ -206,6 +206,7 @@ def translate_thresholds(
         snapshot,
         priority_policy,
         priority_context,
+        simulation,
     )
     status = "available" if len(products) >= 2 else "partial"
     return {
@@ -500,7 +501,13 @@ def _total_product(summary, line, values=None):
     }
 
 
-def _consistent_priorities(products, snapshot, priority_policy, priority_context):
+def _consistent_priorities(
+    products,
+    snapshot,
+    priority_policy,
+    priority_context,
+    simulation,
+):
     priorities = []
     blocks = []
     side = products.get("full_game_side")
@@ -543,7 +550,143 @@ def _consistent_priorities(products, snapshot, priority_policy, priority_context
                 })
             else:
                 priorities.append({"kind": "handicap", "team_id": handicap["team_id"], "probability": handicap["probabilities"]["cover"]})
+    blocks.extend(
+        _approved_guardrail_blocks(products, simulation, priority_context)
+    )
     return priorities, blocks
+
+
+def _approved_guardrail_blocks(products, simulation, context):
+    if not isinstance(context, Mapping):
+        return []
+    blocks = []
+    conversion = _conversion_gate_context(context)
+    if conversion is not None:
+        full = _mapping(simulation.get("full_game"))
+        first = _mapping(simulation.get("first_five"))
+        blocks.extend(
+            _conversion_gate_blocks(products, full, first, conversion)
+        )
+    collapse = _starter_collapse_context(context)
+    if collapse is not None:
+        conflict = _first_five_under_conflict(products, simulation, collapse)
+        if conflict is not None:
+            blocks.append(conflict)
+    return blocks
+
+
+def _conversion_gate_context(context):
+    if "run_conversion_gate" not in context:
+        return None
+    raw = context["run_conversion_gate"]
+    if not isinstance(raw, Mapping) or set(raw) != {"home", "away"}:
+        raise MarketThresholdError(
+            "run conversion gate must contain exact home and away entries"
+        )
+    result = {}
+    for side in ("home", "away"):
+        row = raw[side]
+        if not isinstance(row, Mapping) or type(row.get("supported")) is not bool:
+            raise MarketThresholdError(
+                "run conversion gate supported flag must be boolean"
+            )
+        result[side] = row["supported"]
+    return result
+
+
+def _starter_collapse_context(context):
+    if "starter_collapse" not in context:
+        return None
+    raw = context["starter_collapse"]
+    if not isinstance(raw, Mapping) or set(raw) != {"home", "away"}:
+        raise MarketThresholdError(
+            "starter collapse context must contain exact home and away entries"
+        )
+    result = {
+        side: _strict_probability(raw[side])
+        for side in ("home", "away")
+    }
+    if any(value is None or not 0.0 <= value <= 1.0 for value in result.values()):
+        raise MarketThresholdError(
+            "starter collapse probabilities must be between zero and one"
+        )
+    return result
+
+
+def _conversion_gate_blocks(products, full, first, support):
+    blocks = []
+    side = products.get("full_game_side")
+    if side is not None:
+        direction = (
+            "home"
+            if side["probabilities"]["home"] >= side["probabilities"]["away"]
+            else "away"
+        )
+        if not support[direction]:
+            blocks.append(_guardrail_block("side", "full_game"))
+
+    handicap = products.get("full_game_handicap")
+    if handicap is not None:
+        home_team = str(full.get("home_team", ""))
+        direction = "home" if handicap["team_id"] == home_team else "away"
+        if not support[direction]:
+            blocks.append(_guardrail_block("handicap", "full_game"))
+
+    if first:
+        direction = (
+            "home"
+            if float(first.get("home_win_probability", 0.0))
+            >= float(first.get("away_win_probability", 0.0))
+            else "away"
+        )
+        if not support[direction]:
+            blocks.append(_guardrail_block("side", "first_five"))
+
+    if not any(support.values()):
+        for product_name, segment in (
+            ("full_game_total", "full_game"),
+            ("first_five_total", "first_five"),
+        ):
+            total = products.get(product_name)
+            if total is not None and (
+                total["probabilities"]["over"]
+                > total["probabilities"]["under"]
+            ):
+                blocks.append(_guardrail_block("total", segment))
+    return blocks
+
+
+def _guardrail_block(kind, segment):
+    return {
+        "kind": kind,
+        "segment": segment,
+        "reason": "run_conversion_gate_failed",
+    }
+
+
+def _first_five_under_conflict(products, simulation, collapse):
+    total = products.get("first_five_total")
+    if total is None or (
+        total["probabilities"]["under"]
+        <= total["probabilities"]["over"]
+    ):
+        return None
+    first = _mapping(simulation.get("first_five"))
+    direction = (
+        "home"
+        if float(first.get("home_win_probability", 0.0))
+        >= float(first.get("away_win_probability", 0.0))
+        else "away"
+    )
+    opponent = "away" if direction == "home" else "home"
+    score = _mapping(first.get(direction))
+    if collapse[opponent] < collapse[direction] or float(score.get("p75", 0.0)) < 4.0:
+        return None
+    return {
+        "kind": "total",
+        "segment": "first_five",
+        "reason": "first_five_side_under_collapse_conflict",
+    }
 
 
 def _side_priority_blocks(side, direction, team_id, policy, context):

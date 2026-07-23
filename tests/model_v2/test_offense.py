@@ -14,6 +14,24 @@ def fixture():
 
 
 class OffenseProjectionTest(unittest.TestCase):
+    def test_explicit_run_conversion_sets_neutral_damage_baseline(self):
+        league = fixture()["league"] | {"run_conversion": 0.38}
+        lineup = []
+        for slot in range(1, 10):
+            lineup.append(
+                {
+                    "slot": slot,
+                    "expected_pa": 4.0,
+                    **{key: value for key, value in league.items() if key not in {"response", "run_conversion"}},
+                    "pitch_responses": [],
+                    "velocity_responses": [],
+                }
+            )
+
+        result = project_lineup(lineup, league=league)
+
+        self.assertAlmostEqual(result["full_lineup"]["damage_rate"], 0.38)
+
     def test_traffic_and_damage_are_separate_stages(self):
         data = fixture()
         traffic = project_lineup(data["high_traffic_low_damage"], league=data["league"])

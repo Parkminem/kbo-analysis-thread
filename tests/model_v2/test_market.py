@@ -165,6 +165,65 @@ class MarketTranslationTest(unittest.TestCase):
             ["v1_v2_direction_disagreement"],
         )
 
+    def test_contact_only_context_blocks_team_exposures_and_over_priorities(self):
+        result = translate_thresholds(
+            self.simulation,
+            {
+                "side": {"team_id": "LG"},
+                "full_game_handicap": {"team_id": "LG", "line": -1.5},
+                "full_game_total": 4.5,
+                "first_five_total": 3.5,
+            },
+            priority_policy={
+                "calibration_status": "calibrated",
+                "minimum_no_tie_probability": 0.51,
+                "minimum_win_probability_gap": 0.01,
+                "require_v1_v2_direction_agreement": False,
+            },
+            priority_context={
+                "run_conversion_gate": {
+                    "home": {"supported": False},
+                    "away": {"supported": False},
+                }
+            },
+        )
+
+        blocked = {
+            (block.get("kind"), block.get("segment"), block["reason"])
+            for block in result["priority_blocks"]
+        }
+        expected = {
+            ("side", "full_game", "run_conversion_gate_failed"),
+            ("handicap", "full_game", "run_conversion_gate_failed"),
+            ("side", "first_five", "run_conversion_gate_failed"),
+            ("total", "full_game", "run_conversion_gate_failed"),
+            ("total", "first_five", "run_conversion_gate_failed"),
+        }
+        self.assertTrue(expected.issubset(blocked))
+
+    def test_first_five_under_is_blocked_when_selected_side_has_four_run_collapse_path(self):
+        result = translate_thresholds(
+            self.simulation,
+            {"first_five_total": 5.5},
+            priority_context={
+                "starter_collapse": {"home": 0.10, "away": 0.40}
+            },
+        )
+
+        product = result["products"]["first_five_total"]
+        self.assertGreater(
+            product["probabilities"]["under"],
+            product["probabilities"]["over"],
+        )
+        self.assertIn(
+            {
+                "kind": "total",
+                "segment": "first_five",
+                "reason": "first_five_side_under_collapse_conflict",
+            },
+            result["priority_blocks"],
+        )
+
     def test_opposite_side_and_handicap_are_rejected(self):
         with self.assertRaises(MarketThresholdError):
             translate_thresholds(

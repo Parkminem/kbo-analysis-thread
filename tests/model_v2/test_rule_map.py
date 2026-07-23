@@ -36,6 +36,22 @@ REQUIRED_COLUMNS = {
 
 
 class RuleMapTest(unittest.TestCase):
+    def test_approved_repeated_error_overlay_is_single_owner_and_weight_neutral(self):
+        text = V1_MAIN.read_text(encoding="utf-8")
+
+        self.assertEqual(
+            text.count("## Approved Repeated-Error Enforcement"),
+            1,
+        )
+        for candidate_id in (
+            "ENFORCE_F5_SIDE_TOTAL_CONSISTENCY",
+            "PRESERVE_STARTER_COLLAPSE_TAIL",
+            "NEUTRALIZE_LOW_CONFIDENCE_DIRECTION",
+            "ENFORCE_RUN_CONVERSION_GATE",
+        ):
+            self.assertEqual(text.count(candidate_id), 1)
+        self.assertIn("No new scoring weight is created", text)
+
     def test_maps_all_frozen_v1_miss_classes_without_duplicates(self):
         self.assertTrue(RULE_MAP.exists(), "Task 12 rule map is missing")
         with RULE_MAP.open(newline="", encoding="utf-8") as handle:

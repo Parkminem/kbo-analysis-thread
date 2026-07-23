@@ -52,6 +52,26 @@ class GameContextOwnershipTest(unittest.TestCase):
         self.assertEqual(result.runner_conversion_modifier, 0.0)
         self.assertEqual(result.uncertainty, altered_result.uncertainty)
 
+    def test_closed_roof_with_park_factor_does_not_require_weather(self):
+        payload = fixture()["closed_roof"]
+        payload.pop("weather")
+        payload["first_pitch"] = fixture()["first_pitch"]
+        payload["park_factor"] = {
+            "version": "gocheok-2024-2025-v1",
+            "effective_at": "2026-01-01T00:00:00+09:00",
+            "traffic_multiplier": 0.98,
+            "xbh_multiplier": 0.96,
+            "hr_multiplier": 0.94,
+        }
+        context = GameContextInput.model_validate(payload)
+
+        result = project_game_context(context)
+
+        self.assertNotIn("missing_context", result.uncertainty_flags)
+        self.assertIn("missing_defense", result.uncertainty_flags)
+        self.assertIn("missing_catcher", result.uncertainty_flags)
+        self.assertAlmostEqual(result.uncertainty, 0.14)
+
     def test_context_timestamps_at_or_after_first_pitch_are_rejected(self):
         payload = fixture()["open_weather"]
         payload["first_pitch"] = fixture()["first_pitch"]

@@ -38,6 +38,7 @@ _DEFAULT_LEAGUE = {
     "cs_rate": 0.055,
     "runner_out_rate": 0.020,
     "response": 0.260,
+    "run_conversion": 0.210,
 }
 
 
@@ -231,7 +232,12 @@ def _damage_rate(item: Mapping[str, Any], league: Mapping[str, float]) -> float:
         + 0.20 * league["xbh_rate"]
         + 0.14 * league["hr_rate"]
     )
-    return _bounded(0.21 + power - league_power + 0.55 * item["response_effect"])
+    return _bounded(
+        league["run_conversion"]
+        + power
+        - league_power
+        + 0.55 * item["response_effect"]
+    )
 
 
 def _conversion_rate(item: Mapping[str, Any]) -> float:
@@ -344,7 +350,7 @@ def _normalize_phase(phase: Any) -> str:
 
 
 def _validate_league(league: Mapping[str, Any]) -> None:
-    for field in (*_RATE_FIELDS, "response"):
+    for field in (*_RATE_FIELDS, "response", "run_conversion"):
         if field not in league:
             raise ValueError(f"league is missing {field}")
         _validate_rate(league[field], f"league {field}")

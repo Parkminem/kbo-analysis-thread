@@ -90,6 +90,7 @@ class CompiledComponent:
 class CompiledLiveGame:
     baseball_input: Mapping[str, Any]
     thresholds: Mapping[str, Any] | None
+    priority_context: Mapping[str, Any]
     fitted_provenance: Mapping[str, str]
     source_hashes: tuple[str, ...]
     source_timestamps: Mapping[str, Any]
@@ -104,6 +105,9 @@ class CompiledLiveGame:
             self,
             "thresholds",
             None if self.thresholds is None else _freeze_contract(self.thresholds),
+        )
+        object.__setattr__(
+            self, "priority_context", _freeze_contract(self.priority_context)
         )
         object.__setattr__(
             self, "fitted_provenance", _freeze_contract(self.fitted_provenance)
@@ -681,6 +685,16 @@ def _compile_live_game(
         },
         "context": context.simulation,
     }
+    priority_context = {
+        "run_conversion_gate": {
+            "home": _run_conversion_gate(home_offense),
+            "away": _run_conversion_gate(away_offense),
+        },
+        "starter_collapse": {
+            "home": home_starter.collapse_probability,
+            "away": away_starter.collapse_probability,
+        },
+    }
     home_opponent_starter, home_response_flags = _starter_report(
         away_starter_profile, away_evidence["starter"]
     )
@@ -708,6 +722,7 @@ def _compile_live_game(
     return CompiledLiveGame(
         baseball_input=baseball_input,
         thresholds=None if thresholds is None else dict(thresholds),
+        priority_context=priority_context,
         fitted_provenance=fitted_provenance,
         source_hashes=tuple(
             sorted({reference.sha256 for reference in references.values()})
@@ -1958,6 +1973,8 @@ def _compile_offense(
     prior_strength = _response_prior_strength(priors)
     league = dict(_DEFAULT_LEAGUE)
     league["response"] = response_prior
+    run_conversion_prior = _team_run_conversion_prior(priors)
+    league["run_conversion"] = run_conversion_prior
 
     modeled_rows: list[dict[str, Any]] = []
     neutral_rows: list[dict[str, Any]] = []
@@ -2005,6 +2022,7 @@ def _compile_offense(
     simulation = {
         "traffic_mean": _bounded(full["traffic_rate"] + cycle_traffic),
         "damage_mean": _bounded(full["damage_rate"] + cycle_damage),
+        "conversion_mean": full["conversion_rate"],
         "first_five_runs": max(0.0, full["expected_runs"] * 5.0 / 9.0),
         "uncertainty": max(0.0, 1.0 - confidence),
     }
@@ -2031,6 +2049,10 @@ def _compile_offense(
     detail = {
         "baseline_traffic_mean": neutral_projection["full_lineup"]["traffic_rate"],
         "baseline_damage_mean": neutral_projection["full_lineup"]["damage_rate"],
+        "baseline_conversion_mean": neutral_projection["full_lineup"][
+            "conversion_rate"
+        ],
+        "run_conversion_prior": run_conversion_prior,
         "response_owner": "offense",
         "starter_opponent_baseline": {
             "traffic_rate": simulation["traffic_mean"],
@@ -2051,6 +2073,32 @@ def _compile_offense(
         quality_flags=tuple(quality_flags),
         confidence=confidence,
     )
+
+
+def _run_conversion_gate(offense: CompiledComponent) -> dict[str, Any]:
+    traffic_lift = (
+        float(offense.simulation["traffic_mean"])
+        - float(offense.detail["baseline_traffic_mean"])
+    )
+    damage_lift = (
+        float(offense.simulation["damage_mean"])
+        - float(offense.detail["baseline_damage_mean"])
+    )
+    conversion_lift = (
+        float(offense.simulation["conversion_mean"])
+        - float(offense.detail["baseline_conversion_mean"])
+    )
+    contact_only = (
+        traffic_lift > 0.0
+        and damage_lift <= 0.0
+        and conversion_lift <= 0.0
+    )
+    return {
+        "supported": not contact_only,
+        "traffic_lift": traffic_lift,
+        "damage_lift": damage_lift,
+        "conversion_lift": conversion_lift,
+    }
 
 
 def _rows(value: Any, name: str, *, allow_empty: bool) -> list[Mapping[str, Any]]:
@@ -2609,6 +2657,17 @@ def _team_response_prior(priors: Any) -> float:
         if key in team:
             return _rate(team[key], f"team-game-segment.{key}")
     return float(_DEFAULT_LEAGUE["response"])
+
+
+def _team_run_conversion_prior(priors: Any) -> float:
+    team = _prior_family(priors, "team-game-segment")
+    traffic = _positive_number(
+        team.get("traffic"), "team-game-segment.traffic"
+    )
+    runs = _finite_number(team.get("runs"), "team-game-segment.runs")
+    if runs < 0:
+        raise LiveInputError("team-game-segment.runs must be nonnegative")
+    return _rate(runs / traffic, "team-game-segment run conversion")
 
 
 def _response_prior_strength(priors: Any) -> float:

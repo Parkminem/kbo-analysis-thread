@@ -197,11 +197,12 @@ def project_game_context(
         hr = park.hr_multiplier
 
     weather = context.weather
-    if weather is None:
+    closed_roof = context.roof_state.strip().lower().replace(" ", "_") in _CLOSED_ROOF_STATES
+    if weather is None and not closed_roof:
         if "missing_context" not in flags:
             flags.append("missing_context")
         weather_delta = 0.0
-    elif context.roof_state.strip().lower().replace(" ", "_") in _CLOSED_ROOF_STATES:
+    elif closed_roof:
         weather_delta = 0.0
     else:
         weather_delta = _weather_delta(weather)
@@ -216,7 +217,7 @@ def project_game_context(
     uncertainty = 0.04
     if park is None:
         uncertainty += 0.12
-    if weather is None:
+    if weather is None and not closed_roof:
         uncertainty += 0.12
     if context.defense_estimate is None:
         uncertainty += 0.05

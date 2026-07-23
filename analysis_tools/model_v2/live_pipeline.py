@@ -312,6 +312,7 @@ def _project_pinned_slate(
                 "baseball_projection": projection_payload["baseball_projection"],
                 "market_evaluation": market,
                 "comparison": comparison,
+                "priority_context": _jsonable(compiled.priority_context),
                 "quality": _jsonable(compiled.quality),
                 "data_quality": _jsonable(compiled.data_quality),
                 "response_detail": _jsonable(compiled.response_detail),

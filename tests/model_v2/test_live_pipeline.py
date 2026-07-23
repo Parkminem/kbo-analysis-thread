@@ -790,6 +790,26 @@ class LivePipelineTest(unittest.TestCase):
             second_artifact["market_evaluation"],
         )
 
+    def test_artifact_preserves_priority_context_for_postgame_audit(self):
+        fixture = _SlateFixture()
+        self.addCleanup(fixture.cleanup)
+
+        result = project_live_slate(**fixture.arguments())
+        artifact = json.loads(
+            Path(
+                result["games"]["20260721-AWAY-HOME-01"]["artifact_path"]
+            ).read_text(encoding="utf-8")
+        )
+
+        self.assertEqual(
+            set(artifact["priority_context"]),
+            {"run_conversion_gate", "starter_collapse"},
+        )
+        self.assertEqual(
+            set(artifact["priority_context"]["run_conversion_gate"]),
+            {"home", "away"},
+        )
+
     def test_replay_never_writes_shadow_enrollment(self):
         fixture = _SlateFixture(mode="replay", with_shadow_start=True)
         self.addCleanup(fixture.cleanup)

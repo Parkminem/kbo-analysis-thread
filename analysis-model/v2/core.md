@@ -2,7 +2,7 @@
 
 Status: live pregame scoring and gates only.
 Version: 2.0
-Revision: 2026-07-18 repeated-error gate consolidation
+Revision: 2026-07-22 approved repeated-error enforcement
 
 ## Scope and Ownership
 
@@ -45,6 +45,11 @@ not silently remove the affected input or upgrade another module to compensate.
    simulation snapshot.
 5. Translate those draws to side, +/-1.5, and U/O products. Resolve opposite
    side/handicap conflicts before priority ranking.
+
+Before step 5 ranks products, enforce the shared run-conversion gate and the
+first-five side/under consistency gate. These gates preserve raw probabilities
+and emit machine-readable priority-block reasons; they do not add scoring
+weights.
 
 ## Starter Stability and Collapse
 
@@ -151,6 +156,11 @@ Apply these live gates:
   either starter retains that path after sample, command, HR/hard-contact,
   top-six connectivity, and bridge checks, block top priority; the stable
   starter cannot average away the vulnerable starter's tail.
+- When the selected first-five side has a 4+ run upper-quartile path and the
+  opposing starter retains at least as much collapse risk as the selected
+  side's starter, block a simultaneous first-five under from priority. Keep
+  both product probabilities visible and record
+  `first_five_side_under_collapse_conflict`.
 - Low lineup-wide response cannot create a first-five under when three or more
   credible HR/SLG bats face a starter with HR or hard-contact risk.
 - A strong-starter first-five side is capped by broad opponent top-six
@@ -165,6 +175,9 @@ Translate simulation probabilities only after these gates. Moneyline requires a
 scoring-conversion edge. Favorite -1.5 requires separation. Underdog +1.5
 requires a scoring floor and close-game survival. Opposite side and handicap
 positions from one game cannot both enter the final integrated priority list.
+When traffic improves without damage or conversion support, block the affected
+team exposure or over with `run_conversion_gate_failed`; do not alter an under
+or a separately supported pitching-side result.
 
 Report raw home/away/draw probabilities separately from no-tie conditional
 probabilities. Full-game side priority additionally requires historically

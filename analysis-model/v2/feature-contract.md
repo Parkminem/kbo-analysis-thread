@@ -45,10 +45,12 @@ the market artifact only. They are not valid feature-contract inputs.
 | Timing | scheduled first pitch, feature as-of | timezone-aware timestamp; final must be earlier | snapshots |
 | Starter workload | IP, batters faced, pitch count, rest days | innings, batters, pitches, days; missing stays null | starter |
 | Starter outcomes | H, BB, HBP, HR, SO, runs | counts per appearance or declared rate denominator | starter |
+| Starter collapse | collapse probability and mutually exclusive collapse paths | probability in [0,1]; missing remains neutral uncertainty | starter |
 | Starter shape | pitch type, velocity band, usage, whiff or CSW | pitch type string; velocity km/h; rates with opportunities | starter |
 | Lineup response | pitch type AVG, velocity-band AVG | rate in [0,1] with actual opportunity count | offense |
 | Lineup traffic | H, BB, HBP, K, OBP, contact | counts or rate with declared PA denominator | offense |
 | Lineup damage | SLG, ISO proxy, HR, XBH, GDP, runner outs | rate or count with declared PA denominator | offense |
+| Lineup conversion | conversion mean and baseline-relative traffic, damage, and conversion lifts | rate in [0,1] plus signed deltas; missing cannot create direction | offense |
 | Lineup position | batting slot and expected PA weight | integer slot 1-9 and unit-sum weight | offense |
 | Bullpen state | role tier, availability, recent appearances | enum plus appearances, pitches, and days | bullpen_defense |
 | Bullpen projection | entry band, relief runs, quality | inning 1-9, runs, runs per inning | bullpen_defense |
@@ -97,6 +99,10 @@ mean.
 No module may create a second field with the same semantic ownership. A
 consumer may derive a view, but the canonical field and its provenance remain
 with the owner above.
+
+The live compiler passes starter collapse and offense conversion facts to
+segment translation as priority context. Segment translation may block a
+priority with a reason code, but it cannot rescore either canonical field.
 
 ## Market Isolation
 

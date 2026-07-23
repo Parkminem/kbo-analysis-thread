@@ -97,6 +97,67 @@ class SimulationSegmentOwnershipTest(unittest.TestCase):
             - first["score_summary"]["full_game_total"]["p10"],
         )
 
+    def test_starter_collapse_probability_preserves_first_five_upper_tail(self):
+        stable = fixture()
+        collapse_risk = copy.deepcopy(stable)
+        stable["baseball_input"]["away_starter"]["collapse_probability"] = 0.0
+        collapse_risk["baseball_input"]["away_starter"][
+            "collapse_probability"
+        ] = 0.45
+
+        baseline = simulate_game(stable)
+        exposed = simulate_game(collapse_risk)
+
+        baseline_home = baseline["first_five"]["home"]
+        exposed_home = exposed["first_five"]["home"]
+        self.assertAlmostEqual(
+            baseline_home["mean"],
+            exposed_home["mean"],
+            delta=0.20,
+        )
+        self.assertGreater(
+            exposed_home["p90"] - exposed_home["p50"],
+            baseline_home["p90"] - baseline_home["p50"],
+        )
+
+    def test_low_confidence_offense_is_direction_neutral_and_widens_range(self):
+        trusted = fixture()
+        low_confidence = copy.deepcopy(trusted)
+        trusted["baseball_input"]["home_offense"]["uncertainty"] = 0.0
+        low_confidence["baseball_input"]["home_offense"]["uncertainty"] = 0.55
+
+        baseline = simulate_game(trusted)
+        uncertain = simulate_game(low_confidence)
+
+        baseline_home = baseline["first_five"]["home"]
+        uncertain_home = uncertain["first_five"]["home"]
+        self.assertAlmostEqual(
+            baseline_home["mean"],
+            uncertain_home["mean"],
+            delta=0.20,
+        )
+        self.assertGreater(
+            uncertain_home["stddev"],
+            baseline_home["stddev"] + 0.15,
+        )
+
+    def test_extreme_low_confidence_cannot_destabilize_expected_runs(self):
+        trusted = fixture()
+        low_confidence = copy.deepcopy(trusted)
+        low_confidence["baseball_input"]["away_starter"]["uncertainty"] = 3.0
+        low_confidence["baseball_input"]["home_offense"]["uncertainty"] = 0.95
+        low_confidence["baseball_input"]["context"]["uncertainty"] = 0.95
+
+        baseline = simulate_game(trusted)
+        uncertain = simulate_game(low_confidence)
+
+        self.assertAlmostEqual(
+            baseline["first_five"]["home"]["mean"],
+            uncertain["first_five"]["home"]["mean"],
+            delta=0.30,
+        )
+        self.assertLess(uncertain["first_five"]["home"]["stddev"], 4.0)
+
 
 class SimulationAuditOutputTest(unittest.TestCase):
     def test_persists_ordered_percentiles_winner_margin_sources_and_entry_bands(self):

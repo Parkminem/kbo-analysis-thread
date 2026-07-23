@@ -1774,3 +1774,28 @@ Calibration rules:
 - If 5-inning side is correct but full-game side fails, strengthen the 5-inning/full-game split rather than treating the side model as entirely wrong.
 
 The review output should state the primary miss cause and the adjustment that will carry into the next analysis.
+
+## Approved Repeated-Error Enforcement
+
+This overlay changes execution order only. It reuses the existing starter,
+data-uncertainty, run-conversion, and segment-translation owners. No new scoring weight is created, and the same evidence cannot be scored again under this
+overlay.
+
+Apply the approved checks in this order before integrated priority ranking:
+
+1. `PRESERVE_STARTER_COLLAPSE_TAIL`: Module 2 must retain the live early-collapse
+   tail after stable season means and survival evidence are applied. The tail
+   changes uncertainty and the score distribution; it is not a second starter
+   penalty.
+2. `NEUTRALIZE_LOW_CONFIDENCE_DIRECTION`: missing, tiny-sample, or low-confidence
+   evidence returns to its owner prior and widens uncertainty only. It cannot
+   create a favorable or unfavorable mean adjustment by itself.
+3. `ENFORCE_RUN_CONVERSION_GATE`: Modules 3 and 5 must pass the same
+   contact-to-damage-to-conversion result to full-game side, exact `+/-1.5`,
+   first-five side/total, and full-game total. Contact or traffic uplift without
+   damage and conversion support cannot promote a team exposure or an over.
+4. `ENFORCE_F5_SIDE_TOTAL_CONSISTENCY`: after Module 9 produces first-five side
+   and total distributions, compare them before Module 10 ranks products. If
+   the selected first-five side retains a realistic 4+ run path through the
+   opposing starter's collapse tail, block that game's first-five under from
+   integrated priority while preserving both raw product probabilities.

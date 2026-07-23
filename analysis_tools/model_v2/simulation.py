@@ -169,6 +169,9 @@ def simulate_game(payload: Mapping[str, Any]) -> SimulationResult:
                 durations[pitching_side],
                 context,
                 _StableRandom(f"{first_five_material}:first:{offense_side}:{index}"),
+                _StableRandom(
+                    f"{first_five_material}:first-risk:{offense_side}:{index}"
+                ),
             )
         late_scores = {}
         for offense_side in ("home", "away"):
@@ -211,7 +214,7 @@ def simulate_game(payload: Mapping[str, Any]) -> SimulationResult:
             [home + away for home, away in zip(first_home, first_away)]
         ),
     }
-    score_summary["full_game_total"]["mean"] = _round(
+    score_summary["full_game_total"]["mean"] = (
         score_summary["home"]["mean"] + score_summary["away"]["mean"]
     )
     result = {
@@ -317,7 +320,9 @@ def _starter_duration(
 ) -> float:
     expected = max(0.0, min(27.0, _number(starter, "expected_outs", "outs", default=15.0)))
     uncertainty = max(0.0, _number(starter, "uncertainty", default=0.10))
-    sigma = 1.1 + 2.5 * uncertainty + 0.8 * context_uncertainty
+    sigma = 1.1 + 2.5 * _bounded_uncertainty_sigma(
+        uncertainty + (0.8 / 2.5) * context_uncertainty
+    )
     return max(0.0, min(27.0, expected + sigma * rng.normal()))
 
 
@@ -327,6 +332,7 @@ def _first_five_score(
     starter_outs: float,
     context: Mapping[str, float],
     rng: _StableRandom,
+    risk_rng: _StableRandom,
 ) -> int:
     offense = offense_side.offense
     starter = pitching_side.starter
@@ -346,9 +352,26 @@ def _first_five_score(
     rate = base * context["traffic_multiplier"] * context["damage_multiplier"]
     rate *= starter_pressure * traffic_pressure * damage_pressure
     starter_uncertainty = _number(starter, "uncertainty", default=0.10)
+    collapse_probability = max(
+        0.0,
+        min(1.0, _number(starter, "collapse_probability", default=0.0)),
+    )
+    offense_uncertainty = max(
+        0.0,
+        _number(offense, "uncertainty", default=0.0),
+    )
+    rate *= _mean_preserving_collapse_multiplier(
+        collapse_probability,
+        risk_rng,
+    )
     rate = _mean_preserving_lognormal(
         rate,
-        0.10 + starter_uncertainty + 2.0 * context["uncertainty"],
+        _bounded_uncertainty_sigma(
+            0.10
+            + starter_uncertainty
+            + offense_uncertainty
+            + 2.0 * context["uncertainty"]
+        ),
         rng,
     )
     bridge = _number(pitching_side.bullpen, "bridge_runs", "bridge_mean", default=0.55)
@@ -357,7 +380,9 @@ def _first_five_score(
     bridge *= bridge_exposure
     bridge = _mean_preserving_lognormal(
         bridge,
-        bridge_uncertainty + 1.5 * context["uncertainty"],
+        _bounded_uncertainty_sigma(
+            bridge_uncertainty + 1.5 * context["uncertainty"]
+        ),
         rng,
     )
     return rng.poisson(rate + bridge)
@@ -382,7 +407,9 @@ def _late_score(
     return rng.poisson(
         _mean_preserving_lognormal(
             rate,
-            uncertainty + 1.5 * context["uncertainty"],
+            _bounded_uncertainty_sigma(
+                uncertainty + 1.5 * context["uncertainty"]
+            ),
             rng,
         )
     )
@@ -493,6 +520,23 @@ def _mean_preserving_lognormal(mean: float, sigma: float, rng: _StableRandom) ->
         return 0.0
     sigma = max(0.0, float(sigma))
     return mean * math.exp(-0.5 * sigma * sigma + sigma * rng.normal())
+
+
+def _mean_preserving_collapse_multiplier(
+    probability: float,
+    rng: _StableRandom,
+) -> float:
+    probability = max(0.0, min(1.0, float(probability)))
+    if probability == 0.0:
+        return 1.0
+    if rng.uniform() < probability:
+        return 2.0 - probability
+    return 1.0 - probability
+
+
+def _bounded_uncertainty_sigma(raw: float) -> float:
+    raw = max(0.0, float(raw))
+    return math.tanh(raw)
 
 
 def _without_late_bullpen(value: Any) -> Any:
