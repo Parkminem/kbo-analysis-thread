@@ -65,6 +65,16 @@ class SlateDelta:
 
 
 @dataclass(frozen=True)
+class SourceRecord:
+    source_kind: str
+    path: Path
+    observed_at: datetime
+    statistics_through: date | None
+    content_hash: str
+    freshness_status: str
+
+
+@dataclass(frozen=True)
 class PipelineIssue:
     stage: str
     reason: str
