@@ -144,6 +144,9 @@ def _reset_golden_repository():
         config_path=ROOT / "config/model_v2.yaml",
         verify_full_recompute=False,
         targeted_refresher=NoRefresh(),
+        clock=lambda: datetime.fromisoformat(
+            "2026-07-23T17:15:00+09:00"
+        ),
     )
     _GOLDEN_FINAL_PATH = final_path
     prepare_day(_GOLDEN_OPTIONS)
@@ -448,6 +451,7 @@ class July23GoldenTest(unittest.TestCase):
                 "diff_lineups",
                 "finalize_day",
                 "normalize_lineup_document",
+                "normalize_starter_profile",
                 "prepare_day",
                 "publish_day",
             ],

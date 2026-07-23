@@ -50,7 +50,6 @@ def build_bullpen_ledger(record_paths, *, season, cutoff):
         game_day = datetime.strptime(match.group("day"), "%Y%m%d").date()
         if game_day.year != season or game_day >= cutoff:
             continue
-        seen_games.add(game_id)
         try:
             payload = read_strict_json(path)
         except (OSError, UnicodeError, ValueError) as error:
@@ -64,6 +63,7 @@ def build_bullpen_ledger(record_paths, *, season, cutoff):
                 ),
             })
             continue
+        seen_games.add(game_id)
         record = payload.get("payload", payload).get("result", {}).get(
             "recordData", {}
         )

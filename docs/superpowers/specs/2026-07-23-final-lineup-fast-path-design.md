@@ -127,13 +127,16 @@ cache/pregame/YYYY-MM-DD/prepared/
 
 ```text
 data/pregame/YYYY-MM-DD/
-  final-snapshot.json
-  final-review.md
-  v2-prospective-supplement.md
-  SHA256SUMS
   sources/
-  derived/
-  v2-input/
+  final/
+    final-snapshot.json
+    final-review.md
+    v2-prospective-supplement.md
+    pipeline-run.json
+    SHA256SUMS
+    sources/
+    derived/
+    v2-input/
 ```
 
 임시 디렉터리에서 모든 파일과 체크섬을 먼저 생성한 뒤 최종 디렉터리로 이동한다. 실패한 중간 산출물이 FINAL 스냅샷처럼 보이지 않게 한다.
@@ -256,7 +259,7 @@ Visual Baseball 원본은 타자별 시즌 캐시로 유지한다. 확정 단계
 모든 실행은 다음 파일을 저장한다.
 
 ```text
-data/pregame/YYYY-MM-DD/pipeline-run.json
+data/pregame/YYYY-MM-DD/final/pipeline-run.json
 ```
 
 필드:

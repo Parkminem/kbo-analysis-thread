@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import hashlib
 import json
 from pathlib import Path
+import time
 from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 import unittest
@@ -110,7 +111,15 @@ class OrchestratorTest(unittest.TestCase):
         )
         self._write_prepared([game], total=9.5)
         second = finalize_day(
-            self._options(expected_path=expected_path, final_path=final_path)
+            replace(
+                self._options(
+                    expected_path=expected_path,
+                    final_path=final_path,
+                ),
+                clock=lambda: datetime.fromisoformat(
+                    "2026-07-23T17:16:00+09:00"
+                ),
+            )
         )
 
         self.assertEqual(first.baseball_hashes, second.baseball_hashes)
@@ -298,8 +307,77 @@ class OrchestratorTest(unittest.TestCase):
             )
         )
         self.assertEqual(
-            set(packet["starter_pitch_mixes"]["LG-SP"][0]),
+            set(
+                packet["starter_pitch_mixes"]["LG-SP"][
+                    "full_pitch_mix"
+                ][0]
+            ),
             {"pitch_type", "usage", "velocity_kph"},
+        )
+        self.assertIn(
+            "top3_velocity_mix",
+            packet["starter_pitch_mixes"]["LG-SP"],
+        )
+
+    def test_incomplete_identity_only_hitter_requests_statiz_refresh(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        replacement = {
+            "slot": 1,
+            "player_id": "NC-NEW",
+            "name": "NC New Hitter",
+            "position": "CF",
+        }
+        game["away_lineup"][0] = replacement
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        cache = PreparedCache(self.root / "cache" / "pregame")
+        player_index = cache.read(GAME_DATE, "player-index").payload
+        player_index["players"]["NC-NEW"] = {
+            "player_id": "NC-NEW",
+            "name": "NC New Hitter",
+            "team_id": "NC",
+            "slot": 1,
+        }
+        player_index["visual_batters"]["NC-NEW"] = dict(
+            player_index["visual_batters"]["NC-H1"],
+            player_id="NC-NEW",
+        )
+        player_index["visual_source_hashes"]["NC-NEW"] = (
+            "sha256:" + "d" * 64
+        )
+        cache.write(GAME_DATE, "player-index", player_index)
+        refresher = FixtureRefresher(
+            {
+                "statiz": RefreshResult(
+                    (),
+                    (
+                        PipelineIssue(
+                            stage="statiz_delta",
+                            game_id=game["game_id"],
+                            player_id="NC-NEW",
+                            reason="player_cache_miss",
+                            retry="operator_source_session",
+                            quality_impact="blocked_missing_hitter_profile",
+                        ),
+                    ),
+                )
+            }
+        )
+
+        result = finalize_day(
+            self._options(
+                expected_path=expected_path,
+                final_path=final_path,
+                targeted_refresher=refresher,
+            )
+        )
+
+        self.assertIn(
+            ("statiz", (game["game_id"],), ("NC-NEW",)),
+            refresher.calls,
+        )
+        self.assertNotEqual(
+            result.games[game["game_id"]]["status"], "completed"
         )
 
     def test_analysis_packet_is_complete_and_parity_date_is_idempotent(self):
@@ -735,9 +813,24 @@ class OrchestratorTest(unittest.TestCase):
                                 "currentPitKindStats": [
                                     {
                                         "type": "FORK",
-                                        "pit_rt": 100,
+                                        "pit_rt": 40,
                                         "speed": 142,
-                                    }
+                                    },
+                                    {
+                                        "type": "FAST",
+                                        "pit_rt": 30,
+                                        "speed": 151,
+                                    },
+                                    {
+                                        "type": "CURV",
+                                        "pit_rt": 20,
+                                        "speed": 127,
+                                    },
+                                    {
+                                        "type": "CHUP",
+                                        "pit_rt": 10,
+                                        "speed": 136,
+                                    },
                                 ],
                             }
                         }
@@ -762,7 +855,20 @@ class OrchestratorTest(unittest.TestCase):
         repaired = cache.read(GAME_DATE, "starter-index").payload[
             "profiles"
         ]["LG-SP"]
-        self.assertEqual(repaired["pitch_mix"][0]["velocity_kph"], 142.0)
+        self.assertEqual(len(repaired["full_pitch_mix"]), 4)
+        self.assertEqual(len(repaired["top3_velocity_mix"]), 3)
+        self.assertEqual(
+            [row["usage"] for row in repaired["top3_velocity_mix"]],
+            [0.4, 0.3, 0.2],
+        )
+        packet = json.loads(
+            (result.staging_root / "analysis-packet.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        packet_mix = packet["starter_pitch_mixes"]["LG-SP"]
+        self.assertEqual(len(packet_mix["full_pitch_mix"]), 4)
+        self.assertEqual(len(packet_mix["top3_velocity_mix"]), 3)
 
     def test_naver_refresh_repairs_starter_from_all_cache_hits(self):
         game = self._game("20260723-NC-LG", "NC", "LG")
@@ -1296,10 +1402,108 @@ class OrchestratorTest(unittest.TestCase):
         )
         self.assertEqual(parity_state["passed_final_dates"], [])
 
+    def test_stale_v2_cache_entry_recomputes_only_affected_game(self):
+        games = [
+            self._game("20260723-NC-LG", "NC", "LG"),
+            self._game("20260723-HH-KIA", "HH", "KIA"),
+        ]
+        expected_path, final_path = self._write_lineups(games)
+        self._write_prepared(games)
+        options = self._options(
+            expected_path=expected_path, final_path=final_path
+        )
+        first = finalize_day(options)
+        self._write_parity_dates(5)
+        target_id = games[0]["game_id"]
+        target_artifact = json.loads(
+            (
+                first.staging_root
+                / "v2-output"
+                / GAME_DATE.isoformat()
+                / f"{target_id}.json"
+            ).read_text(encoding="utf-8")
+        )
+        cache_path = (
+            self.root
+            / "cache"
+            / "pregame"
+            / "shared"
+            / "v2"
+            / (
+                target_artifact["baseball_input_hash"].removeprefix(
+                    "sha256:"
+                )
+                + ".json"
+            )
+        )
+
+        for defect in ("wrong_game", "wrong_input_hash", "wrong_baseball_hash"):
+            with self.subTest(defect=defect):
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                if defect == "wrong_game":
+                    cached["game_id"] = games[1]["game_id"]
+                elif defect == "wrong_input_hash":
+                    cached["baseball_input_hash"] = "sha256:" + "0" * 64
+                else:
+                    cached["baseball_hash"] = "sha256:" + "1" * 64
+                cached["artifact_hash"] = (
+                    orchestrator_module.canonical_json_hash(
+                        {
+                            key: value
+                            for key, value in cached.items()
+                            if key != "artifact_hash"
+                        }
+                    )
+                )
+                self._write_json(cache_path, cached)
+
+                result = finalize_day(options)
+
+                self.assertEqual(result.counts["completed"], 2)
+                self.assertEqual(
+                    result.metrics["cache"]["v2_artifact_hits"], 1
+                )
+                self.assertEqual(
+                    result.metrics["cache"]["v2_artifact_misses"], 1
+                )
+                self.assertEqual(
+                    result.metrics["v2_baseball_recomputes"], 1
+                )
+
+    def test_corrupt_v2_cache_index_is_treated_as_all_game_misses(self):
+        games = [
+            self._game("20260723-NC-LG", "NC", "LG"),
+            self._game("20260723-HH-KIA", "HH", "KIA"),
+        ]
+        expected_path, final_path = self._write_lineups(games)
+        self._write_prepared(games)
+        options = self._options(
+            expected_path=expected_path, final_path=final_path
+        )
+        finalize_day(options)
+        self._write_parity_dates(5)
+        index_path = (
+            self.root
+            / "cache"
+            / "pregame"
+            / "shared"
+            / "v2"
+            / "index.json"
+        )
+        index_path.write_text('{"broken":', encoding="utf-8")
+
+        result = finalize_day(options)
+
+        self.assertEqual(result.counts["completed"], 2)
+        self.assertEqual(result.metrics["cache"]["v2_artifact_hits"], 0)
+        self.assertEqual(result.metrics["cache"]["v2_artifact_misses"], 2)
+        self.assertEqual(result.metrics["v2_baseball_recomputes"], 2)
+
     def test_parity_failure_retains_staging_and_prevents_final_eligibility(self):
         game = self._game("20260723-NC-LG", "NC", "LG")
         expected_path, final_path = self._write_lineups([game])
         self._write_prepared([game])
+        self._write_parity_dates(5)
 
         with patch.object(
             orchestrator_module,
@@ -1307,8 +1511,11 @@ class OrchestratorTest(unittest.TestCase):
             side_effect=ValueError("forced parity mismatch"),
         ):
             result = finalize_day(
-                self._options(
-                    expected_path=expected_path, final_path=final_path
+                replace(
+                    self._options(
+                        expected_path=expected_path, final_path=final_path
+                    ),
+                    verify_full_recompute=True,
                 )
             )
 
@@ -1326,6 +1533,126 @@ class OrchestratorTest(unittest.TestCase):
             ).read_text(encoding="utf-8")
         )
         self.assertEqual(state["passed_final_dates"], [])
+
+    def test_bundle_preserves_selected_source_metadata_and_staging_checksum(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        records = (
+            self._source_record(
+                "statiz-selected.json",
+                "statiz",
+                {"player_profiles": {}},
+            ),
+            self._source_record(
+                "visual-selected.json",
+                "visual_batter",
+                {"visual_batters": {}},
+            ),
+            self._source_record(
+                "context-selected.json",
+                "park_weather",
+                {"contexts": {}},
+            ),
+            self._source_record(
+                "market-selected.json",
+                "market",
+                {"games": {}},
+            ),
+        )
+        records = tuple(
+            replace(
+                record,
+                statistics_through=(
+                    date(2026, 7, 20)
+                    if record.source_kind == "statiz"
+                    else None
+                ),
+            )
+            for record in records
+        )
+        cache = PreparedCache(self.root / "cache" / "pregame")
+        source_index = cache.read(GAME_DATE, "source-index").payload
+        source_index["records"] = [
+            orchestrator_module._source_record_dict(record)
+            for record in records
+        ]
+        cache.write(GAME_DATE, "source-index", source_index)
+        freeze_at = datetime.fromisoformat(
+            "2026-07-23T17:15:00+09:00"
+        )
+
+        result = finalize_day(
+            replace(
+                self._options(
+                    expected_path=expected_path, final_path=final_path
+                ),
+                clock=lambda: freeze_at,
+            )
+        )
+
+        bundle_root = result.staging_root / "v2-input"
+        manifest = json.loads(
+            (bundle_root / "manifest.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(manifest["generated_at"], freeze_at.isoformat())
+        self.assertTrue(
+            all("/" not in row["path"] for row in manifest["sources"])
+        )
+        baseball = json.loads(
+            (bundle_root / "baseball-evidence.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        selected = baseball["source_provenance"]["selected_sources"]
+        statiz = next(
+            row for row in selected if row["source_kind"] == "statiz"
+        )
+        self.assertEqual(statiz["path"], str(records[0].path))
+        self.assertEqual(statiz["observed_at"], records[0].observed_at.isoformat())
+        self.assertEqual(statiz["statistics_through"], "2026-07-20")
+        self.assertEqual(statiz["content_hash"], records[0].content_hash)
+        declared = {
+            name: digest
+            for digest, name in (
+                line.split("  ", 1)
+                for line in (
+                    bundle_root / "SHA256SUMS"
+                ).read_text(encoding="ascii").splitlines()
+            )
+        }
+        actual = {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in bundle_root.iterdir()
+            if path.is_file() and path.name != "SHA256SUMS"
+        }
+        self.assertEqual(declared, actual)
+
+    def test_preassembly_deadline_overrun_blocks_without_freezing(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        ticks = iter((0.0, 301.0))
+        options = replace(
+            self._options(
+                expected_path=expected_path, final_path=final_path
+            ),
+            monotonic_clock=lambda: next(ticks),
+        )
+
+        with patch.object(
+            orchestrator_module, "build_frozen_bundle"
+        ) as build:
+            result = finalize_day(options)
+
+        build.assert_not_called()
+        self.assertNotEqual(
+            result.games[game["game_id"]]["status"], "completed"
+        )
+        self.assertIn(
+            "cold_path_deadline_exceeded",
+            {row["reason"] for row in result.metrics["limitations"]},
+        )
 
     def test_corrupted_duplicate_parity_dates_are_rejected(self):
         game = self._game("20260723-NC-LG", "NC", "LG")
@@ -1368,6 +1695,10 @@ class OrchestratorTest(unittest.TestCase):
             config_path=self.config_path,
             verify_full_recompute=False,
             targeted_refresher=targeted_refresher,
+            clock=lambda: datetime.fromisoformat(
+                "2026-07-23T17:15:00+09:00"
+            ),
+            monotonic_clock=time.perf_counter,
         )
 
     def _write_source_documents(self, games):
@@ -1458,11 +1789,34 @@ class OrchestratorTest(unittest.TestCase):
         cycles = components["cycles"]
         contexts = components["contexts"]
         thresholds = components["thresholds"]
+        source_records = []
+        for source_kind in (
+            "statiz",
+            "batting_cycle",
+            "bullpen",
+            "visual_batter",
+            "park_weather",
+            "market",
+        ):
+            record = self._source_record(
+                f"prepared-{source_kind}.json",
+                source_kind,
+                {},
+            )
+            if source_kind in {
+                "visual_batter",
+                "park_weather",
+                "market",
+            }:
+                record = replace(record, statistics_through=None)
+            source_records.append(
+                orchestrator_module._source_record_dict(record)
+            )
 
         payloads = {
             "source-index": {
                 "schema_version": "pregame-source-index.v1",
-                "records": [],
+                "records": source_records,
                 "contexts": contexts,
                 "batting_cycles": cycles,
             },
@@ -1533,6 +1887,7 @@ class OrchestratorTest(unittest.TestCase):
         )
 
     def _write_parity_dates(self, count):
+        first = GAME_DATE - timedelta(days=count)
         self._write_json(
             self.root
             / "cache"
@@ -1542,7 +1897,8 @@ class OrchestratorTest(unittest.TestCase):
             {
                 "schema_version": "pregame-parity-state.v1",
                 "passed_final_dates": [
-                    f"2026-07-{day:02d}" for day in range(1, count + 1)
+                    (first + timedelta(days=offset)).isoformat()
+                    for offset in range(count)
                 ],
             },
         )
@@ -1740,6 +2096,56 @@ class OrchestratorContractTest(unittest.TestCase):
         self.assertEqual(expired.calls, 0)
         self.assertEqual(result.issues[0].reason, "cold_path_deadline_exceeded")
 
+    def test_refresh_overrun_discards_late_records_and_reports_deadline(self):
+        record = SourceRecord(
+            source_kind="statiz",
+            path=Path("/unused"),
+            observed_at=datetime.fromisoformat(
+                "2026-07-23T16:00:00+09:00"
+            ),
+            statistics_through=date(2026, 7, 22),
+            content_hash="sha256:" + "a" * 64,
+            freshness_status="fresh",
+        )
+
+        class Refresher:
+            def refresh(self, **_kwargs):
+                return RefreshResult((record,), ())
+
+        ticks = iter((9.0, 11.0))
+        result = refresh_with_budget(
+            Refresher(),
+            RefreshRequest("statiz", ("G1",), ("P1",)),
+            deadline=10.0,
+            clock=lambda: next(ticks),
+        )
+
+        self.assertEqual(result.records, ())
+        self.assertEqual(
+            result.issues[0].reason, "cold_path_deadline_exceeded"
+        )
+
+    def test_refresh_receives_remaining_timeout_when_supported(self):
+        class Refresher:
+            def __init__(self):
+                self.timeout_seconds = None
+
+            def refresh(self, *, timeout_seconds, **_kwargs):
+                self.timeout_seconds = timeout_seconds
+                return RefreshResult((), ())
+
+        refresher = Refresher()
+        ticks = iter((8.0, 8.25))
+        result = refresh_with_budget(
+            refresher,
+            RefreshRequest("market", ("G1",), ()),
+            deadline=10.0,
+            clock=lambda: next(ticks),
+        )
+
+        self.assertEqual(result, RefreshResult((), ()))
+        self.assertEqual(refresher.timeout_seconds, 2.0)
+
     def test_visual_miss_requires_one_operator_session_without_browser_fanout(self):
         result = DefaultTargetedRefresher(
             Path("/unused"), GAME_DATE
@@ -1829,6 +2235,7 @@ class OrchestratorContractTest(unittest.TestCase):
                 result.records[0].observed_at.isoformat(),
                 "2026-07-23T16:00:00+09:00",
             )
+            self.assertIsNone(result.records[0].statistics_through)
 
     def test_first_five_unique_final_dates_force_parity_and_sixth_is_optional(self):
         for count in range(5):
@@ -1851,6 +2258,83 @@ class OrchestratorContractTest(unittest.TestCase):
                 [f"2026-07-{day:02d}" for day in range(1, 6)],
             )
         )
+
+    def test_nonconsecutive_parity_dates_do_not_disable_full_verification(self):
+        self.assertTrue(
+            orchestrator_module._effective_parity_verify(
+                False,
+                [
+                    "2026-07-01",
+                    "2026-07-03",
+                    "2026-07-04",
+                    "2026-07-05",
+                    "2026-07-06",
+                ],
+            )
+        )
+
+    def test_parity_success_streak_resets_on_gap_and_rerun_is_idempotent(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = {
+                "schema_version": "pregame-parity-state.v1",
+                "passed_final_dates": ["2026-07-20"],
+            }
+
+            orchestrator_module._record_passed_date(
+                root, state, date(2026, 7, 22)
+            )
+            orchestrator_module._record_passed_date(
+                root, state, date(2026, 7, 22)
+            )
+            orchestrator_module._record_passed_date(
+                root, state, date(2026, 7, 23)
+            )
+
+            self.assertEqual(
+                state["passed_final_dates"],
+                ["2026-07-22", "2026-07-23"],
+            )
+
+    def test_parity_failure_resets_success_streak(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = {
+                "schema_version": "pregame-parity-state.v1",
+                "passed_final_dates": [
+                    "2026-07-18",
+                    "2026-07-19",
+                    "2026-07-20",
+                    "2026-07-21",
+                    "2026-07-22",
+                ],
+            }
+
+            orchestrator_module._record_parity_result(
+                root,
+                state,
+                date(2026, 7, 23),
+                passed=False,
+            )
+
+            self.assertEqual(state["passed_final_dates"], [])
+
+    def test_parity_structural_mismatch_raises_explicit_value_error(self):
+        baseline = orchestrator_module._ParitySnapshot(
+            lineup_identity={"G1": {"team": "NC"}},
+            source_hashes={"source": "same"},
+            response={},
+            v2_input_hashes={"G1": "input"},
+            v2_projection_hashes={"G1": "projection"},
+        )
+        mismatched = replace(
+            baseline, source_hashes={"source": "different"}
+        )
+
+        with self.assertRaisesRegex(
+            ValueError, "parity mismatch: source hashes"
+        ):
+            compare_incremental_full(baseline, mismatched)
 
     def test_incremental_full_comparison_enforces_one_e_minus_nine(self):
         response = {

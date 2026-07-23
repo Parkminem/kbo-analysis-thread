@@ -62,8 +62,16 @@ not advance the run.
 
 Publication validates each V1 capture against the exact frozen input hash,
 snapshots the validated files, reruns the bound V2 publication step, verifies
-checksums, and writes the final marker last. Treat a published run as
-create-once output.
+checksums, and writes the final marker last. Mutable ingress remains under
+`data/pregame/YYYY-MM-DD/sources/`; immutable output is committed separately
+at `data/pregame/YYYY-MM-DD/final/`. Treat that `final/` child as create-once
+output for the date.
+
+The published `v2-input/manifest.json` keeps bundle-relative source paths.
+Replay it with the published `final/v2-input` directory as the repository root;
+it must not depend on `cache/`, the finalize staging directory, or the mutable
+source ingress. Both `final/v2-input/SHA256SUMS` and the top-level
+`final/SHA256SUMS` must verify before accepting or replaying a publication.
 
 ## Parity Rule
 
@@ -103,14 +111,17 @@ cache defect, and rerun `finalize --verify-full-recompute`. Never waive the
 Never overwrite, delete, or edit an existing final publication to force a
 retry. Compare its input contract, V1 snapshot hashes, fitted/config hashes,
 root checksum manifest, and final marker with the requested run. Reuse it only
-when the complete contract matches. Otherwise correct the inputs and publish
-the resulting distinct run ID; retain the conflicting directory for audit.
+when the complete contract matches. A differing request for the same dated
+`final/` identity is a hard conflict; retain both the immutable publication
+and the conflicting temporary tree for audit.
 
 ### First-Pitch Cutoff
 
-The confirmed lineup capture, frozen manifest generation, and every selected
-source timestamp must be strictly earlier than every scheduled first pitch in
-the slate. Frozen sources must also match the exact declared schema, date,
+The confirmed lineup capture, actual frozen manifest generation time, actual
+publication time, and every selected source timestamp must be strictly earlier
+than every scheduled first pitch in the slate. Historical replay tests must
+inject an explicit replay clock; production never derives those times from the
+lineup capture. Frozen sources must also match the exact declared schema, date,
 phase, hash, and contained path. Filesystem modification time is never source
 provenance. A timestamp-free legacy source is eligible only under its exact
 approved dated path/schema contract, using the deterministic conservative

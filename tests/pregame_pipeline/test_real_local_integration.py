@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import hashlib
 import json
 from pathlib import Path
@@ -57,6 +57,9 @@ class RealLocalJuly23IntegrationTest(unittest.TestCase):
                 config_path=ROOT / "config" / "model_v2.yaml",
                 verify_full_recompute=True,
                 targeted_refresher=NoRefresh(),
+                clock=lambda: datetime.fromisoformat(
+                    "2026-07-23T17:15:00+09:00"
+                ),
             )
 
             prepared = prepare_day(options)

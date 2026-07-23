@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from datetime import date
+from dataclasses import replace
+from datetime import date, datetime
 import hashlib
 import json
 from pathlib import Path
+import shutil
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -30,9 +32,9 @@ class PublisherTest(unittest.TestCase):
         staging = (
             self.root / "cache" / "pregame" / "2026-07-23" / "staging" / run_id
         )
-        (staging / "sources").mkdir(parents=True)
-        (staging / "derived").mkdir()
-        (staging / "v2-input").mkdir()
+        (staging / "sources").mkdir(parents=True, exist_ok=True)
+        (staging / "derived").mkdir(exist_ok=True)
+        (staging / "v2-input").mkdir(exist_ok=True)
         (staging / "analysis-packet.json").write_text(
             '{"frozen_input_hash":"sha256:fixture","games":[]}',
             encoding="utf-8",
@@ -72,7 +74,13 @@ class PublisherTest(unittest.TestCase):
             "original",
         )
         self.assertTrue(
-            (self.root / "data" / "pregame" / ".2026-07-23.changed-run.tmp").is_dir()
+            (
+                self.root
+                / "data"
+                / "pregame"
+                / "2026-07-23"
+                / ".final.changed-run.tmp"
+            ).is_dir()
         )
 
     def test_existing_identical_output_is_idempotent(self):
@@ -83,6 +91,48 @@ class PublisherTest(unittest.TestCase):
 
         self.assertEqual(first.root, second.root)
         self.assertEqual(first.checksums, second.checksums)
+
+    def test_documented_ingress_topology_publishes_to_immutable_child(self):
+        ingress = (
+            self.root
+            / "data"
+            / "pregame"
+            / "2026-07-23"
+            / "sources"
+            / "confirmed-lineups.json"
+        )
+        ingress.parent.mkdir(parents=True)
+        ingress.write_text('{"phase":"FINAL"}\n', encoding="utf-8")
+
+        first = publish_run(
+            self.fixture_run(), repository_root=self.root
+        )
+        second = publish_run(
+            self.fixture_run(), repository_root=self.root
+        )
+
+        self.assertEqual(
+            first.root,
+            (
+                self.root
+                / "data"
+                / "pregame"
+                / "2026-07-23"
+                / "final"
+            ).resolve(),
+        )
+        self.assertEqual(second.root, first.root)
+        self.assertEqual(
+            ingress.read_text(encoding="utf-8"),
+            '{"phase":"FINAL"}\n',
+        )
+        with self.assertRaisesRegex(
+            FileExistsError, "immutable FINAL output differs"
+        ):
+            publish_run(
+                self.fixture_run(changed=True, run_id="changed-run"),
+                repository_root=self.root,
+            )
 
     def test_rejects_symlinks_and_final_markers_in_staging(self):
         run = self.fixture_run()
@@ -155,6 +205,9 @@ class PublisherTest(unittest.TestCase):
                     v1_root=v1_root,
                     fitted_path=fitted,
                     config_path=config,
+                    clock=lambda: datetime.fromisoformat(
+                        "2026-07-23T17:30:00+09:00"
+                    ),
                 )
             )
 
@@ -194,14 +247,35 @@ class PublisherTest(unittest.TestCase):
                 v1_root=v1_root,
                 fitted_path=fixture.fitted_path,
                 config_path=fixture.config_path,
+                clock=lambda: datetime.fromisoformat(
+                    "2026-07-23T17:30:00+09:00"
+                ),
             )
         )
 
         review = (published.root / "final-review.md").read_text(encoding="utf-8")
+        pipeline = json.loads(
+            (published.root / "pipeline-run.json").read_text(
+                encoding="utf-8"
+            )
+        )
         self.assertTrue(verify_checksums(published.root))
         self.assertIn("Validated V1 Narrative", review)
         self.assertIn("## Generated Evidence Tables", review)
         self.assertIn("V2 Prospective Supplement", review)
+        self.assertEqual(pipeline["status"], "complete")
+        self.assertEqual(
+            pipeline["publication"]["frozen_input_hash"],
+            packet["frozen_input_hash"],
+        )
+        self.assertEqual(
+            pipeline["publication"]["build_key"],
+            json.loads(
+                (
+                    published.root / "PUBLICATION-BUILD.json"
+                ).read_text(encoding="utf-8")
+            )["build_key"],
+        )
         self.assertTrue((published.root / "sources" / "v1" / f"{game['game_id']}.json").is_file())
         repeated = publish_day(
             PublishOptions(
@@ -211,10 +285,86 @@ class PublisherTest(unittest.TestCase):
                 v1_root=v1_root,
                 fitted_path=fixture.fitted_path,
                 config_path=fixture.config_path,
+                clock=lambda: datetime.fromisoformat(
+                    "2026-07-23T17:30:00+09:00"
+                ),
             )
         )
         self.assertEqual(repeated.root, published.root)
         self.assertEqual(repeated.checksums, published.checksums)
+
+        shutil.rmtree(fixture.root / "cache")
+        replay = publisher_module.project_live_slate(
+            manifest_path=published.root / "v2-input" / "manifest.json",
+            fitted_path=(
+                published.root
+                / "sources"
+                / "runtime"
+                / "fitted-artifact.json"
+            ),
+            config_path=(
+                published.root
+                / "sources"
+                / "runtime"
+                / "config-snapshot.yaml"
+            ),
+            repository_root=published.root / "v2-input",
+            mode="prospective",
+            output_root=fixture.root / "relocated-v2-output",
+            report_root=fixture.root / "relocated-v2-reports",
+            v1_root=published.root / "sources" / "v1",
+            shadow_start_path=None,
+        )
+        self.assertEqual(replay["projected"], 1)
+        self.assertEqual(replay["blocked"], 0)
+
+    def test_publication_clock_at_first_pitch_is_rejected(self):
+        options, _source = self._publish_options_fixture(self.root)
+        late = replace(
+            options,
+            clock=lambda: datetime.fromisoformat(
+                "2026-07-23T18:30:00+09:00"
+            ),
+        )
+
+        with (
+            patch.object(
+                publisher_module,
+                "project_live_slate",
+                return_value={"blocked": 0},
+            ),
+            patch.object(
+                publisher_module,
+                "render_live_slate_report",
+                return_value="# V2 supplement\n",
+            ),
+            self.assertRaisesRegex(
+                ValueError,
+                "publication time must be strictly before first pitch",
+            ),
+        ):
+            publish_day(late)
+
+    def test_publish_day_rejects_tampered_staging_bundle_checksum(self):
+        options, source = self._publish_options_fixture(self.root)
+        (source / "v2-input" / "final-snapshot.json").write_text(
+            '{"tampered":true}\n', encoding="utf-8"
+        )
+
+        with (
+            patch.object(
+                publisher_module,
+                "project_live_slate",
+                return_value={"blocked": 0},
+            ) as project,
+            self.assertRaisesRegex(
+                ValueError,
+                "checksum marker does not match bundle",
+            ),
+        ):
+            publish_day(options)
+
+        project.assert_not_called()
 
     def test_failed_v2_build_is_retained_but_retry_materializes_a_fresh_build(self):
         options, source = self._publish_options_fixture(self.root)
@@ -390,11 +540,34 @@ class PublisherTest(unittest.TestCase):
         (staging / "v2-input").mkdir(parents=True)
         for name, payload in (
             ("manifest.json", {"schema_version": "live-source-manifest.v1"}),
-            ("final-snapshot.json", {"games": []}),
+            (
+                "final-snapshot.json",
+                {
+                    "schema_version": "kbo-pregame-snapshot.v1",
+                    "game_date": "2026-07-23",
+                    "phase": "FINAL",
+                    "games": [
+                        {
+                            "game_id": game_id,
+                            "scheduled_first_pitch": (
+                                "2026-07-23T18:30:00+09:00"
+                            ),
+                        }
+                    ],
+                },
+            ),
         ):
             (staging / "v2-input" / name).write_text(
                 json.dumps(payload), encoding="utf-8"
             )
+        bundle_hashes = {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (staging / "v2-input").iterdir()
+            if path.is_file()
+        }
+        (staging / "v2-input" / "SHA256SUMS").write_bytes(
+            publisher_module._checksum_bytes(bundle_hashes)
+        )
         (staging / "analysis-packet.json").write_text(
             json.dumps(
                 {
@@ -451,6 +624,9 @@ class PublisherTest(unittest.TestCase):
                 v1_root=v1_root,
                 fitted_path=fitted,
                 config_path=config,
+                clock=lambda: datetime.fromisoformat(
+                    "2026-07-23T17:30:00+09:00"
+                ),
             ),
             staging,
         )

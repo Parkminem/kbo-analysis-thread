@@ -117,23 +117,103 @@ def _hitter_profile(row: dict[str, Any], lineup_row: dict[str, Any], *, source: 
     return {"team_id": lineup_row["team_id"], "player_id": lineup_row["player_id"], "name": lineup_row["name"], "slot": lineup_row["slot"], "expected_pa": EXPECTED_PA[lineup_row["slot"] - 1], "observed_pa": pa, "source": source, "stabilization": {"method": "beta-style league mean shrinkage", "prior_opportunities": 40}, **stabilized}
 
 
-def _starter_profile(raw: dict[str, Any], identity: dict[str, Any]) -> dict[str, Any]:
-    stats = raw["currentSeasonStats"]
-    outs = innings_to_outs(stats["inn"])
-    walks_hbp = int(stats["bb"]) + int(stats.get("hp", 0))
-    batters_faced = outs + int(stats["hit"]) + walks_hbp
-    return {
-        "starter_id": identity["player_id"], "team_id": identity["team_id"],
-        "name": identity["name"], "handedness": identity["handedness"],
-        "role": "established_starter" if int(stats["gameCount"]) >= 4 else "unknown_starter",
-        "appearances": int(stats["gameCount"]), "outs": outs, "batters_faced": batters_faced,
-        "hits": int(stats["hit"]), "walks_hbp": walks_hbp, "home_runs": int(stats["hr"]),
-        "strikeouts": int(stats["kk"]), "runs": int(stats["r"]),
-        "pitch_mix": [{"pitch_type": PITCH_NAMES.get(PITCH_TYPES.get(item["type"], item["type"]), item["type"]), "usage": float(item["pit_rt"]) / 100.0, "velocity_kph": float(item["speed"])} for item in raw.get("currentPitKindStats", [])],
-        "pitch_mix_opportunities": batters_faced,
-        "source_as_of": str(stats.get("gday", "")),
-        "batters_faced_derivation": "outs + hits + walks + hit_by_pitch; ROE and interference unavailable",
-    }
+def normalize_starter_profile(
+    raw: dict[str, Any],
+    identity: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Normalize raw or prepared starter evidence to one dual-mix contract."""
+
+    identity = identity or {}
+    if "currentSeasonStats" in raw:
+        stats = raw["currentSeasonStats"]
+        outs = innings_to_outs(stats["inn"])
+        walks_hbp = int(stats["bb"]) + int(stats.get("hp", 0))
+        batters_faced = outs + int(stats["hit"]) + walks_hbp
+        profile = {
+            "starter_id": identity["player_id"],
+            "player_id": identity["player_id"],
+            "team_id": identity["team_id"],
+            "name": identity["name"],
+            "handedness": identity["handedness"],
+            "role": (
+                "established_starter"
+                if int(stats["gameCount"]) >= 4
+                else "unknown_starter"
+            ),
+            "appearances": int(stats["gameCount"]),
+            "outs": outs,
+            "batters_faced": batters_faced,
+            "hits": int(stats["hit"]),
+            "walks_hbp": walks_hbp,
+            "home_runs": int(stats["hr"]),
+            "strikeouts": int(stats["kk"]),
+            "runs": int(stats["r"]),
+            "pitch_mix_opportunities": batters_faced,
+            "source_as_of": str(stats.get("gday", "")),
+            "batters_faced_derivation": (
+                "outs + hits + walks + hit_by_pitch; "
+                "ROE and interference unavailable"
+            ),
+        }
+        pitch_mix = [
+            {
+                "pitch_type": PITCH_NAMES.get(
+                    PITCH_TYPES.get(item["type"], item["type"]),
+                    item["type"],
+                ),
+                "usage": float(item["pit_rt"]) / 100.0,
+                "velocity_kph": float(item["speed"]),
+            }
+            for item in raw.get("currentPitKindStats", [])
+        ]
+    else:
+        profile = dict(raw)
+        for key, value in (
+            ("starter_id", identity.get("player_id")),
+            ("player_id", identity.get("player_id")),
+            ("team_id", identity.get("team_id")),
+            ("name", identity.get("name")),
+            ("handedness", identity.get("handedness")),
+        ):
+            if value is not None:
+                profile.setdefault(key, value)
+        pitch_mix = profile.get("full_pitch_mix", profile.get("pitch_mix"))
+
+    if not isinstance(pitch_mix, list) or not pitch_mix:
+        raise ValueError("starter full pitch mix is unavailable")
+    full_pitch_mix = []
+    for row in pitch_mix:
+        normalized = {
+            "pitch_type": str(row["pitch_type"]),
+            "usage": float(row["usage"]),
+        }
+        if row.get("velocity_kph") is not None:
+            normalized["velocity_kph"] = float(row["velocity_kph"])
+        full_pitch_mix.append(normalized)
+    velocity_mix = profile.get(
+        "top3_velocity_mix", profile.get("top_three_velocity_mix")
+    )
+    if velocity_mix is None:
+        velocity_mix = sorted(
+            full_pitch_mix,
+            key=lambda row: (-row["usage"], row["pitch_type"]),
+        )[:3]
+    if not isinstance(velocity_mix, list) or not velocity_mix:
+        raise ValueError("starter top-three velocity mix is unavailable")
+    top3_velocity_mix = []
+    for row in velocity_mix[:3]:
+        normalized = {
+            "pitch_type": str(row["pitch_type"]),
+            "usage": float(row["usage"]),
+        }
+        if row.get("velocity_kph") is not None:
+            normalized["velocity_kph"] = float(row["velocity_kph"])
+        top3_velocity_mix.append(normalized)
+    profile["pitch_mix"] = full_pitch_mix
+    profile["full_pitch_mix"] = full_pitch_mix
+    profile["top3_velocity_mix"] = top3_velocity_mix
+    profile.pop("top_three_velocity_mix", None)
+    return profile
 
 
 def _cycle_scope(cycle: dict[str, Any], team_id: str) -> dict[str, Any]:
@@ -225,11 +305,18 @@ def excluded_visual_names(payload: dict[str, Any]) -> set[str]:
     return {row["name"] for team in payload.get("teams", {}).values() for row in team.get("excluded_samples", []) if row.get("name")}
 
 
-def build_frozen_bundle(inputs: FrozenBundleInputs, output_root: Path) -> FrozenBundle:
+def build_frozen_bundle(
+    inputs: FrozenBundleInputs,
+    output_root: Path,
+    *,
+    clock=None,
+) -> FrozenBundle:
     _validate_inputs(inputs)
+    frozen_at = (clock or (lambda: datetime.now(KST)))()
+    _validate_freeze_time(inputs.final_slate, frozen_at)
     root = Path(output_root)
     root.mkdir(parents=True, exist_ok=True)
-    payloads = _bundle_payloads(inputs)
+    payloads = _bundle_payloads(inputs, generated_at=frozen_at)
     file_hashes = {}
     for filename, payload in payloads.items():
         data = canonical_json_bytes(payload)
@@ -237,12 +324,11 @@ def build_frozen_bundle(inputs: FrozenBundleInputs, output_root: Path) -> Frozen
         file_hashes[filename] = _hash_bytes(data)
     frozen_input_hash = _frozen_input_hash(file_hashes)
     fitted_bytes = Path(inputs.fitted_path).read_bytes()
-    generated_at = inputs.final_slate.captured_at.isoformat()
     manifest = {
         "schema_version": "live-source-manifest.v1",
         "game_date": inputs.final_slate.game_date.isoformat(),
         "phase": "FINAL",
-        "generated_at": generated_at,
+        "generated_at": frozen_at.isoformat(),
         "final_snapshot_source_id": "final",
         "fitted_contract": _fitted_contract(fitted_bytes),
         "sources": _manifest_sources(inputs, file_hashes),
@@ -265,11 +351,27 @@ def _validate_inputs(inputs: FrozenBundleInputs) -> None:
         raise ValueError("final slate game IDs must be unique")
 
 
-def _bundle_payloads(inputs: FrozenBundleInputs) -> dict[str, Any]:
+def _validate_freeze_time(slate: CanonicalSlate, frozen_at: datetime) -> None:
+    if not isinstance(frozen_at, datetime) or frozen_at.utcoffset() is None:
+        raise ValueError("freeze time must be timezone-aware")
+    if any(
+        frozen_at >= game.scheduled_first_pitch
+        for game in slate.games
+    ):
+        raise ValueError(
+            "freeze time must be strictly before first pitch"
+        )
+
+
+def _bundle_payloads(
+    inputs: FrozenBundleInputs, *, generated_at: datetime
+) -> dict[str, Any]:
     games = tuple(inputs.final_slate.games)
     game_date = inputs.final_slate.game_date.isoformat()
     payloads = {
-        "final-snapshot.json": _final_snapshot(inputs.final_slate),
+        "final-snapshot.json": _final_snapshot(
+            inputs.final_slate, generated_at
+        ),
         "baseball-evidence.json": {"schema_version": "baseball-evidence-bundle.v1", "game_date": game_date, "games": [_evidence_game(game, inputs) for game in games]},
         "visual-response.json": {"schema_version": "visual-response-bundle.v1", "game_date": game_date, "games": [_visual_game(game, inputs) for game in games]},
         "game-context.json": {"schema_version": "game-context-bundle.v1", "game_date": game_date, "games": [_context_game(game, inputs) for game in games]},
@@ -282,20 +384,25 @@ def _bundle_payloads(inputs: FrozenBundleInputs) -> dict[str, Any]:
         "game-context.json": "game-context",
         "thresholds.json": "market-thresholds",
     }
-    records = {record.source_kind: record for record in inputs.source_records}
+    records = _component_source_records(inputs.source_records)
     for filename, source_kind in source_kinds.items():
-        try:
-            record = records[source_kind]
-        except KeyError as error:
+        selected = records.get(source_kind, ())
+        if not selected:
             raise ValueError(
                 f"source record unavailable: {source_kind}"
-            ) from error
-        payloads[filename]["source_provenance"] = _source_provenance(record)
+            )
+        payloads[filename]["source_provenance"] = {
+            "selected_sources": [
+                _source_provenance(record) for record in selected
+            ]
+        }
     return payloads
 
 
-def _final_snapshot(slate: CanonicalSlate) -> dict[str, Any]:
-    return {"schema_version": "kbo-pregame-snapshot.v1", "game_date": slate.game_date.isoformat(), "phase": "FINAL", "generated_at": slate.captured_at.isoformat(), "games": [_snapshot_game(game, slate.captured_at) for game in slate.games]}
+def _final_snapshot(
+    slate: CanonicalSlate, generated_at: datetime
+) -> dict[str, Any]:
+    return {"schema_version": "kbo-pregame-snapshot.v1", "game_date": slate.game_date.isoformat(), "phase": "FINAL", "generated_at": generated_at.isoformat(), "games": [_snapshot_game(game, slate.captured_at) for game in slate.games]}
 
 
 def _snapshot_game(game: CanonicalGame, captured_at: datetime) -> dict[str, Any]:
@@ -316,7 +423,15 @@ def _team_evidence(team, starter, inputs):
         profile.update({"team_id": team.team_id, "player_id": player.player_id, "name": player.name, "slot": player.slot})
         profiles.append(profile)
     try:
-        starter_profile = dict(inputs.starter_profiles[starter.player_id])
+        starter_profile = normalize_starter_profile(
+            dict(inputs.starter_profiles[starter.player_id]),
+            {
+                "player_id": starter.player_id,
+                "team_id": team.team_id,
+                "name": starter.name,
+                "handedness": starter.hand,
+            },
+        )
         bullpen = dict(inputs.bullpen_profiles[team.team_id])
         cycle = dict(inputs.batting_cycles[team.team_id])
     except KeyError as error:
@@ -395,21 +510,24 @@ def _threshold_game(game, inputs):
 
 
 def _manifest_sources(inputs, file_hashes):
-    records = {record.source_kind: record for record in inputs.source_records}
+    records = _component_source_records(inputs.source_records)
     kinds = {"final": ("final", "final_snapshot", "final-snapshot.json"), "baseball-evidence": ("baseball-evidence", "baseball_evidence", "baseball-evidence.json"), "visual-response": ("visual-response", "visual_response", "visual-response.json"), "game-context": ("game-context", "game_context", "game-context.json"), "market-thresholds": ("market-thresholds", "market_thresholds", "thresholds.json")}
     sources = []
     for key, (source_id, kind, filename) in kinds.items():
-        record = records.get(key)
-        if record is None:
+        selected = records.get(key, ())
+        if not selected:
             raise ValueError(f"source record unavailable: {key}")
-        sources.append({"source_id": source_id, "kind": kind, "path": filename, "game_id": None, "captured_at": record.observed_at.isoformat(), "sha256": file_hashes[filename]})
+        captured_at = max(
+            record.observed_at for record in selected
+        )
+        sources.append({"source_id": source_id, "kind": kind, "path": filename, "game_id": None, "captured_at": captured_at.isoformat(), "sha256": file_hashes[filename]})
     return sources
 
 
 def _source_provenance(record):
     return {
         "source_kind": record.source_kind,
-        "original_path": str(record.path),
+        "path": str(record.path),
         "observed_at": record.observed_at.isoformat(),
         "statistics_through": (
             record.statistics_through.isoformat()
@@ -419,6 +537,63 @@ def _source_provenance(record):
         "content_hash": record.content_hash,
         "freshness_status": record.freshness_status,
     }
+
+
+def _component_source_records(records):
+    aliases = {
+        "final": {
+            "final",
+            "confirmed_lineups",
+            "final_lineups",
+        },
+        "baseball-evidence": {
+            "baseball-evidence",
+            "frozen_baseball_evidence",
+            "statiz",
+            "statiz_batters",
+            "naver",
+            "bullpen",
+            "batting_cycle",
+        },
+        "visual-response": {
+            "visual-response",
+            "visual_batter",
+            "visual_baseball",
+        },
+        "game-context": {
+            "game-context",
+            "game_context",
+            "park_weather",
+            "defense",
+            "defense_catcher",
+        },
+        "market-thresholds": {
+            "market-thresholds",
+            "market",
+        },
+    }
+    result = {}
+    for component, kinds in aliases.items():
+        selected = [
+            record
+            for record in records
+            if record.source_kind.casefold().replace("-", "_")
+            in {
+                value.casefold().replace("-", "_")
+                for value in kinds
+            }
+        ]
+        result[component] = tuple(
+            sorted(
+                selected,
+                key=lambda row: (
+                    row.source_kind,
+                    str(row.path),
+                    row.content_hash,
+                ),
+            )
+        )
+    return result
 
 
 def _context_estimate(raw, *, evidence_key, target_key):

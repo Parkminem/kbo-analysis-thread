@@ -95,6 +95,57 @@ class BullpenLedgerTest(unittest.TestCase):
             }],
         )
 
+    def test_malformed_record_is_ingested_after_source_is_corrected(self):
+        with TemporaryDirectory() as raw:
+            path = Path(raw) / "20260721-HH-KIA" / "record.json"
+            path.parent.mkdir()
+            path.write_text("not-json", encoding="utf-8")
+            existing = {
+                "schema_version": "bullpen-ledger.v1",
+                "season": 2026,
+                "through_date": "2026-07-20",
+                "processed_game_ids": [],
+                "source_notes": {
+                    "pitch_count_field": "Naver pitchersBoxscore.bf",
+                    "blank_numeric_policy": "null_at_collection_boundary",
+                    "issues": [],
+                },
+                "teams": {},
+                "pitchers": {},
+            }
+
+            malformed = update_bullpen_ledger(
+                existing, [path], cutoff=date(2026, 7, 23)
+            )
+            path.write_text(json.dumps({
+                "payload": {"result": {"recordData": {
+                    "pitchersBoxscore": {
+                        "away": [{
+                            "name": "corrected",
+                            "pcode": "P-CORRECTED",
+                            "gameCount": "5",
+                            "s": "1",
+                            "hld": "2",
+                            "era": "2.70",
+                            "bf": "13",
+                            "r": "0",
+                        }],
+                        "home": [],
+                    },
+                }}},
+            }), encoding="utf-8")
+            corrected = update_bullpen_ledger(
+                malformed, [path], cutoff=date(2026, 7, 23)
+            )
+
+        self.assertNotIn(
+            "20260721-HH-KIA", malformed["processed_game_ids"]
+        )
+        self.assertIn(
+            "20260721-HH-KIA", corrected["processed_game_ids"]
+        )
+        self.assertIn("P-CORRECTED", corrected["pitchers"])
+
     def test_unexpected_reader_error_is_not_swallowed(self):
         with TemporaryDirectory() as raw:
             path = Path(raw) / "20260721-HH-KIA" / "record.json"

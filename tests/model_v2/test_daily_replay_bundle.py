@@ -70,6 +70,9 @@ class DailyReplayBundleTest(unittest.TestCase):
                 Path(result["manifest"]).read_text(encoding="utf-8")
             )
             self.assertEqual(manifest["game_date"], "2026-08-14")
+            self.assertEqual(
+                result["generated_at"], manifest["generated_at"]
+            )
             self.assertNotIn(
                 "2026-07-21",
                 "".join(

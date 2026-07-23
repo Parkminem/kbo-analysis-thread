@@ -21,7 +21,7 @@ from analysis_tools.pregame_pipeline.bundle import (
     _bullpen_role_history,
     _cycle_scope,
     _hitter_profile,
-    _starter_profile,
+    normalize_starter_profile,
     build_frozen_bundle,
     build_bullpen_profile,
     build_game_context_bundle,
@@ -75,10 +75,13 @@ def build_bundle(repo: Path, date_root: Path, output: Path, fitted: Path) -> dic
 
     inputs = select_legacy_bundle_inputs(repo, date_root, fitted)
     result = build_frozen_bundle(inputs, output)
+    manifest = read_strict_json(
+        result.manifest_path, label="frozen bundle manifest"
+    )
     return {
         "manifest": str(result.manifest_path),
         "games": result.game_count,
-        "generated_at": inputs.final_slate.captured_at.isoformat(),
+        "generated_at": str(manifest["generated_at"]),
     }
 
 
@@ -233,7 +236,7 @@ def select_legacy_bundle_inputs(
                 "name": starter.name,
                 "handedness": starter.hand,
             }
-            starter_profiles[starter.player_id] = _starter_profile(
+            starter_profiles[starter.player_id] = normalize_starter_profile(
                 preview_starter, identity
             )
             team_context = legacy.get("team_context", {}).get(

@@ -354,13 +354,19 @@ def discover_sources(repo_root, game_date, *, first_pitch_cutoff=None):
 def _discover_frozen_sources(
     repo_root, game_date, *, first_pitch_cutoff=None
 ):
-    manifest_path = (
+    date_root = (
         Path(repo_root)
         / "data"
         / "pregame"
         / game_date.isoformat()
-        / "v2-input"
-        / "manifest.json"
+    )
+    candidates = (
+        date_root / "final" / "v2-input" / "manifest.json",
+        date_root / "v2-input" / "manifest.json",
+    )
+    manifest_path = next(
+        (path for path in candidates if path.is_file()),
+        candidates[0],
     )
     if not manifest_path.is_file():
         return (), ()

@@ -1,7 +1,8 @@
+import hashlib
 import json
 import unittest
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -121,13 +122,68 @@ class FrozenBundleTest(unittest.TestCase):
                 payload = json.loads(
                     (result.root / source["path"]).read_text(encoding="utf-8")
                 )
-                provenance = payload["source_provenance"]
+                provenance = payload["source_provenance"][
+                    "selected_sources"
+                ][0]
                 self.assertEqual(
-                    provenance["original_path"],
+                    provenance["path"],
                     f"upstream/{source['source_id']}/capture.json",
                 )
                 self.assertEqual(
                     provenance["statistics_through"], "2026-07-30"
+                )
+                self.assertEqual(
+                    provenance["content_hash"],
+                    next(
+                        record.content_hash
+                        for record in records
+                        if record.source_kind == source["source_id"]
+                    ),
+                )
+
+    def test_freeze_uses_injected_clock_and_checksum_covers_manifest(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            freeze_at = datetime.fromisoformat(
+                "2026-08-01T17:10:00+09:00"
+            )
+            result = build_frozen_bundle(
+                make_minimal_bundle_inputs("2026-08-01", root),
+                root / "bundle",
+                clock=lambda: freeze_at,
+            )
+
+            manifest = json.loads(
+                result.manifest_path.read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                manifest["generated_at"], freeze_at.isoformat()
+            )
+            declared = {
+                name: digest
+                for digest, name in (
+                    line.split("  ", 1)
+                    for line in (
+                        result.root / "SHA256SUMS"
+                    ).read_text(encoding="ascii").splitlines()
+                )
+            }
+            actual = {
+                path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in result.root.iterdir()
+                if path.is_file() and path.name != "SHA256SUMS"
+            }
+            self.assertEqual(declared, actual)
+
+            with self.assertRaisesRegex(
+                ValueError, "freeze time must be strictly before first pitch"
+            ):
+                build_frozen_bundle(
+                    make_minimal_bundle_inputs("2026-08-01", root),
+                    root / "late-bundle",
+                    clock=lambda: datetime.fromisoformat(
+                        "2026-08-01T18:30:00+09:00"
+                    ),
                 )
 
     def test_production_bundle_round_trips_through_source_discovery(self):
