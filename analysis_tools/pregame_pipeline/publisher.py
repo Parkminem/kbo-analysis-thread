@@ -242,9 +242,9 @@ def publish_run(
     temporary = parent / f".final.{run.run_id}.tmp"
     if temporary.exists():
         raise FileExistsError(f"staging publication exists: {temporary}")
-    shutil.copytree(staging, temporary, symlinks=False)
     preserve_conflict = False
     try:
+        shutil.copytree(staging, temporary, symlinks=False)
         if destination.exists() and prepare_commit is not None:
             if (
                 verify_checksums(destination)

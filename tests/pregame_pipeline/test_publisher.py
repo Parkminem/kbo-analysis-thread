@@ -401,6 +401,44 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(published.root, final_root.resolve())
         self.assertTrue(verify_checksums(published.root))
 
+    def test_partial_copytree_failure_cleans_temporary_and_retry_succeeds(self):
+        run = self.fixture_run(run_id="partial-copy-run")
+        temporary = (
+            self.root
+            / "data"
+            / "pregame"
+            / "2026-07-23"
+            / ".final.partial-copy-run.tmp"
+        )
+
+        def fail_after_creating_destination(_source, destination, **_kwargs):
+            destination = Path(destination)
+            destination.mkdir(parents=True)
+            (destination / "partial").write_text("incomplete", encoding="utf-8")
+            raise OSError("forced partial copytree failure")
+
+        with (
+            patch.object(
+                publisher_module.shutil,
+                "copytree",
+                side_effect=fail_after_creating_destination,
+            ),
+            self.assertRaisesRegex(OSError, "forced partial copytree failure"),
+        ):
+            publish_run(run, repository_root=self.root)
+
+        self.assertFalse(temporary.exists())
+
+        published = publish_run(run, repository_root=self.root)
+
+        self.assertEqual(
+            published.root,
+            (
+                self.root / "data" / "pregame" / "2026-07-23" / "final"
+            ).resolve(),
+        )
+        self.assertTrue(verify_checksums(published.root))
+
     def test_publish_run_cleans_every_retryable_commit_failure(self):
         phases = (
             "checksum",
