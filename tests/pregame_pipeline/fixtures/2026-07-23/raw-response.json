@@ -1,0 +1,4673 @@
+{
+  "approved_exclusions": [
+    {
+      "game_id": "20260723-HH-KIA",
+      "opponent_starter_id": "54843",
+      "player_id": "50709",
+      "reason": "approved_frozen_sample_exclusion",
+      "team_id": "HH"
+    },
+    {
+      "game_id": "20260723-HH-KIA",
+      "opponent_starter_id": "56719",
+      "player_id": "52667",
+      "reason": "approved_frozen_sample_exclusion",
+      "team_id": "KIA"
+    },
+    {
+      "game_id": "20260723-HH-KIA",
+      "opponent_starter_id": "56719",
+      "player_id": "69727",
+      "reason": "approved_frozen_sample_exclusion",
+      "team_id": "KIA"
+    },
+    {
+      "game_id": "20260723-NC-LG",
+      "opponent_starter_id": "56966",
+      "player_id": "52154",
+      "reason": "approved_frozen_sample_exclusion",
+      "team_id": "LG"
+    },
+    {
+      "game_id": "20260723-NC-LG",
+      "opponent_starter_id": "56966",
+      "player_id": "69100",
+      "reason": "approved_frozen_sample_exclusion",
+      "team_id": "LG"
+    },
+    {
+      "game_id": "20260723-NC-LG",
+      "opponent_starter_id": "55348",
+      "player_id": "56950",
+      "reason": "approved_frozen_sample_exclusion",
+      "team_id": "NC"
+    },
+    {
+      "game_id": "20260723-SS-WO",
+      "opponent_starter_id": "68415",
+      "player_id": "53344",
+      "reason": "approved_frozen_sample_exclusion",
+      "team_id": "WO"
+    },
+    {
+      "game_id": "20260723-SSG-LT",
+      "opponent_starter_id": "56531",
+      "player_id": "52807",
+      "reason": "approved_frozen_sample_exclusion",
+      "team_id": "SSG"
+    },
+    {
+      "game_id": "20260723-SSG-LT",
+      "opponent_starter_id": "56531",
+      "player_id": "55897",
+      "reason": "approved_frozen_sample_exclusion",
+      "team_id": "SSG"
+    },
+    {
+      "game_id": "20260723-SSG-LT",
+      "opponent_starter_id": "56531",
+      "player_id": "56813",
+      "reason": "approved_frozen_sample_exclusion",
+      "team_id": "SSG"
+    }
+  ],
+  "batters": {
+    "50458": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "50458",
+      "stuffStats": [
+        {
+          "avg": 0.263,
+          "stuff": "fastball",
+          "total": 579
+        },
+        {
+          "avg": 0.133,
+          "stuff": "slider",
+          "total": 166
+        },
+        {
+          "avg": 0.233,
+          "stuff": "two_seam",
+          "total": 117
+        },
+        {
+          "avg": 0.12,
+          "stuff": "forkball",
+          "total": 92
+        },
+        {
+          "avg": 0.313,
+          "stuff": "curveball",
+          "total": 88
+        },
+        {
+          "avg": 0.192,
+          "stuff": "changeup",
+          "total": 84
+        },
+        {
+          "avg": 0.526,
+          "stuff": "cutter",
+          "total": 71
+        },
+        {
+          "avg": 0.222,
+          "stuff": "sweeper",
+          "total": 25
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 11,
+          "avg": 0.364,
+          "label": "~120"
+        },
+        {
+          "abs": 71,
+          "avg": 0.169,
+          "label": "120~135"
+        },
+        {
+          "abs": 167,
+          "avg": 0.287,
+          "label": "135~150"
+        },
+        {
+          "abs": 24,
+          "avg": 0.125,
+          "label": "150+"
+        }
+      ]
+    },
+    "50500": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "50500",
+      "stuffStats": [
+        {
+          "avg": 0.245,
+          "stuff": "fastball",
+          "total": 498
+        },
+        {
+          "avg": 0.226,
+          "stuff": "slider",
+          "total": 109
+        },
+        {
+          "avg": 0.143,
+          "stuff": "changeup",
+          "total": 86
+        },
+        {
+          "avg": 0.25,
+          "stuff": "cutter",
+          "total": 82
+        },
+        {
+          "avg": 0.292,
+          "stuff": "forkball",
+          "total": 77
+        },
+        {
+          "avg": 0.105,
+          "stuff": "two_seam",
+          "total": 76
+        },
+        {
+          "avg": 0.1,
+          "stuff": "curveball",
+          "total": 56
+        },
+        {
+          "avg": 0.25,
+          "stuff": "sweeper",
+          "total": 32
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 10,
+          "avg": 0.1,
+          "label": "~120"
+        },
+        {
+          "abs": 59,
+          "avg": 0.237,
+          "label": "120~135"
+        },
+        {
+          "abs": 148,
+          "avg": 0.223,
+          "label": "135~150"
+        },
+        {
+          "abs": 26,
+          "avg": 0.231,
+          "label": "150+"
+        }
+      ]
+    },
+    "50820": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "50820",
+      "stuffStats": [
+        {
+          "avg": 0.279,
+          "stuff": "fastball",
+          "total": 187
+        },
+        {
+          "avg": 0.182,
+          "stuff": "slider",
+          "total": 62
+        },
+        {
+          "avg": 0.2,
+          "stuff": "changeup",
+          "total": 59
+        },
+        {
+          "avg": 0.133,
+          "stuff": "forkball",
+          "total": 58
+        },
+        {
+          "avg": 0.375,
+          "stuff": "cutter",
+          "total": 40
+        },
+        {
+          "avg": 0.25,
+          "stuff": "curveball",
+          "total": 37
+        },
+        {
+          "avg": 0.5,
+          "stuff": "two_seam",
+          "total": 33
+        },
+        {
+          "avg": 0.0,
+          "stuff": "sweeper",
+          "total": 14
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 3,
+          "avg": 0.333,
+          "label": "~120"
+        },
+        {
+          "abs": 29,
+          "avg": 0.207,
+          "label": "120~135"
+        },
+        {
+          "abs": 55,
+          "avg": 0.273,
+          "label": "135~150"
+        },
+        {
+          "abs": 13,
+          "avg": 0.231,
+          "label": "150+"
+        }
+      ]
+    },
+    "50854": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "50854",
+      "stuffStats": [
+        {
+          "avg": 0.222,
+          "stuff": "fastball",
+          "total": 563
+        },
+        {
+          "avg": 0.25,
+          "stuff": "slider",
+          "total": 197
+        },
+        {
+          "avg": 0.057,
+          "stuff": "forkball",
+          "total": 162
+        },
+        {
+          "avg": 0.316,
+          "stuff": "changeup",
+          "total": 133
+        },
+        {
+          "avg": 0.296,
+          "stuff": "two_seam",
+          "total": 114
+        },
+        {
+          "avg": 0.118,
+          "stuff": "curveball",
+          "total": 92
+        },
+        {
+          "avg": 0.45,
+          "stuff": "cutter",
+          "total": 86
+        },
+        {
+          "avg": 0.2,
+          "stuff": "sweeper",
+          "total": 49
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 8,
+          "avg": 0.25,
+          "label": "~120"
+        },
+        {
+          "abs": 89,
+          "avg": 0.236,
+          "label": "120~135"
+        },
+        {
+          "abs": 189,
+          "avg": 0.201,
+          "label": "135~150"
+        },
+        {
+          "abs": 33,
+          "avg": 0.394,
+          "label": "150+"
+        }
+      ]
+    },
+    "51344": {
+      "average_source_sha256": "sha256:2980fb653186efc331a4302b432d9e79a6225c9ea91beb4c8790a8511e93424a",
+      "player_id": "51344",
+      "stuffStats": [
+        {
+          "avg": 0.262,
+          "stuff": "fastball",
+          "total": 197
+        },
+        {
+          "avg": 0.182,
+          "stuff": "slider",
+          "total": 107
+        },
+        {
+          "avg": 0.333,
+          "stuff": "curveball",
+          "total": 39
+        },
+        {
+          "avg": 0.143,
+          "stuff": "forkball",
+          "total": 28
+        },
+        {
+          "avg": 0.4,
+          "stuff": "changeup",
+          "total": 28
+        },
+        {
+          "avg": 0.2,
+          "stuff": "sweeper",
+          "total": 21
+        },
+        {
+          "avg": 0.25,
+          "stuff": "two_seam",
+          "total": 21
+        },
+        {
+          "avg": 0.0,
+          "stuff": "cutter",
+          "total": 20
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 4,
+          "avg": 0.5,
+          "label": "~120"
+        },
+        {
+          "abs": 34,
+          "avg": 0.206,
+          "label": "120~135"
+        },
+        {
+          "abs": 53,
+          "avg": 0.245,
+          "label": "135~150"
+        },
+        {
+          "abs": 8,
+          "avg": 0.125,
+          "label": "150+"
+        }
+      ]
+    },
+    "51528": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "51528",
+      "stuffStats": [
+        {
+          "avg": 0.224,
+          "stuff": "fastball",
+          "total": 339
+        },
+        {
+          "avg": 0.458,
+          "stuff": "slider",
+          "total": 149
+        },
+        {
+          "avg": 0.074,
+          "stuff": "two_seam",
+          "total": 84
+        },
+        {
+          "avg": 0.167,
+          "stuff": "changeup",
+          "total": 75
+        },
+        {
+          "avg": 0.111,
+          "stuff": "curveball",
+          "total": 72
+        },
+        {
+          "avg": 0.286,
+          "stuff": "cutter",
+          "total": 47
+        },
+        {
+          "avg": 0.333,
+          "stuff": "sweeper",
+          "total": 41
+        },
+        {
+          "avg": 0.182,
+          "stuff": "forkball",
+          "total": 40
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.2,
+          "label": "~120"
+        },
+        {
+          "abs": 56,
+          "avg": 0.232,
+          "label": "120~135"
+        },
+        {
+          "abs": 108,
+          "avg": 0.231,
+          "label": "135~150"
+        },
+        {
+          "abs": 21,
+          "avg": 0.143,
+          "label": "150+"
+        }
+      ]
+    },
+    "51551": {
+      "average_source_sha256": "sha256:2980fb653186efc331a4302b432d9e79a6225c9ea91beb4c8790a8511e93424a",
+      "player_id": "51551",
+      "stuffStats": [
+        {
+          "avg": 0.206,
+          "stuff": "fastball",
+          "total": 295
+        },
+        {
+          "avg": 0.217,
+          "stuff": "slider",
+          "total": 108
+        },
+        {
+          "avg": 0.105,
+          "stuff": "forkball",
+          "total": 84
+        },
+        {
+          "avg": 0.294,
+          "stuff": "changeup",
+          "total": 78
+        },
+        {
+          "avg": 0.278,
+          "stuff": "curveball",
+          "total": 55
+        },
+        {
+          "avg": 0.556,
+          "stuff": "cutter",
+          "total": 53
+        },
+        {
+          "avg": 0.154,
+          "stuff": "two_seam",
+          "total": 41
+        },
+        {
+          "avg": 0.333,
+          "stuff": "sweeper",
+          "total": 26
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 11,
+          "avg": 0.273,
+          "label": "~120"
+        },
+        {
+          "abs": 49,
+          "avg": 0.224,
+          "label": "120~135"
+        },
+        {
+          "abs": 88,
+          "avg": 0.25,
+          "label": "135~150"
+        },
+        {
+          "abs": 22,
+          "avg": 0.136,
+          "label": "150+"
+        }
+      ]
+    },
+    "51865": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "51865",
+      "stuffStats": [
+        {
+          "avg": 0.221,
+          "stuff": "fastball",
+          "total": 320
+        },
+        {
+          "avg": 0.163,
+          "stuff": "slider",
+          "total": 141
+        },
+        {
+          "avg": 0.071,
+          "stuff": "changeup",
+          "total": 70
+        },
+        {
+          "avg": 0.227,
+          "stuff": "two_seam",
+          "total": 63
+        },
+        {
+          "avg": 0.231,
+          "stuff": "cutter",
+          "total": 62
+        },
+        {
+          "avg": 0.4,
+          "stuff": "curveball",
+          "total": 58
+        },
+        {
+          "avg": 0.273,
+          "stuff": "forkball",
+          "total": 52
+        },
+        {
+          "avg": 0.0,
+          "stuff": "sweeper",
+          "total": 45
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.286,
+          "label": "~120"
+        },
+        {
+          "abs": 56,
+          "avg": 0.179,
+          "label": "120~135"
+        },
+        {
+          "abs": 117,
+          "avg": 0.205,
+          "label": "135~150"
+        },
+        {
+          "abs": 15,
+          "avg": 0.267,
+          "label": "150+"
+        }
+      ]
+    },
+    "51907": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "51907",
+      "stuffStats": [
+        {
+          "avg": 0.333,
+          "stuff": "fastball",
+          "total": 647
+        },
+        {
+          "avg": 0.257,
+          "stuff": "slider",
+          "total": 193
+        },
+        {
+          "avg": 0.213,
+          "stuff": "changeup",
+          "total": 165
+        },
+        {
+          "avg": 0.162,
+          "stuff": "forkball",
+          "total": 140
+        },
+        {
+          "avg": 0.176,
+          "stuff": "curveball",
+          "total": 117
+        },
+        {
+          "avg": 0.474,
+          "stuff": "cutter",
+          "total": 92
+        },
+        {
+          "avg": 0.391,
+          "stuff": "two_seam",
+          "total": 64
+        },
+        {
+          "avg": 0.25,
+          "stuff": "sweeper",
+          "total": 36
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.429,
+          "label": "~120"
+        },
+        {
+          "abs": 89,
+          "avg": 0.202,
+          "label": "120~135"
+        },
+        {
+          "abs": 186,
+          "avg": 0.301,
+          "label": "135~150"
+        },
+        {
+          "abs": 42,
+          "avg": 0.405,
+          "label": "150+"
+        }
+      ]
+    },
+    "52121": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "52121",
+      "stuffStats": [
+        {
+          "avg": 0.423,
+          "stuff": "fastball",
+          "total": 129
+        },
+        {
+          "avg": 0.333,
+          "stuff": "slider",
+          "total": 103
+        },
+        {
+          "avg": 0.083,
+          "stuff": "changeup",
+          "total": 51
+        },
+        {
+          "avg": 0.4,
+          "stuff": "two_seam",
+          "total": 33
+        },
+        {
+          "avg": 0.286,
+          "stuff": "curveball",
+          "total": 30
+        },
+        {
+          "avg": 0.0,
+          "stuff": "sweeper",
+          "total": 22
+        },
+        {
+          "avg": 0.5,
+          "stuff": "cutter",
+          "total": 21
+        },
+        {
+          "avg": 0.4,
+          "stuff": "forkball",
+          "total": 21
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 1,
+          "avg": 0.0,
+          "label": "~120"
+        },
+        {
+          "abs": 36,
+          "avg": 0.25,
+          "label": "120~135"
+        },
+        {
+          "abs": 41,
+          "avg": 0.341,
+          "label": "135~150"
+        },
+        {
+          "abs": 8,
+          "avg": 0.5,
+          "label": "150+"
+        }
+      ]
+    },
+    "52415": {
+      "average_source_sha256": "sha256:72c7127e2373423e2e295190c03f2a2fac3725dc7f286ccb761e040b3c550dee",
+      "opportunity_metadata": {
+        "pitch_opportunities": 45,
+        "source_sha256": "sha256:3f200191d39689aa47168ab092390ff58cba626d2a561ce8a771ea7c839f5764",
+        "velocity_opportunities": 62
+      },
+      "player_id": "52415",
+      "stuffStats": [
+        {
+          "avg": 0.264,
+          "stuff": "fastball"
+        },
+        {
+          "avg": 0.28,
+          "stuff": "slider"
+        },
+        {
+          "avg": 0.231,
+          "stuff": "two_seam"
+        },
+        {
+          "avg": 0.143,
+          "stuff": "curveball"
+        },
+        {
+          "avg": 0.167,
+          "stuff": "changeup"
+        },
+        {
+          "avg": 0.2,
+          "stuff": "cutter"
+        },
+        {
+          "avg": 0.4,
+          "stuff": "sweeper"
+        },
+        {
+          "avg": 0.0,
+          "stuff": "forkball"
+        }
+      ],
+      "velocityAvg": [
+        {
+          "avg": 0.0,
+          "label": "~120"
+        },
+        {
+          "avg": 0.242,
+          "label": "120~135"
+        },
+        {
+          "avg": 0.296,
+          "label": "135~150"
+        },
+        {
+          "avg": 0.0,
+          "label": "150+"
+        }
+      ]
+    },
+    "52430": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "52430",
+      "stuffStats": [
+        {
+          "avg": 0.231,
+          "stuff": "fastball",
+          "total": 84
+        },
+        {
+          "avg": 0.25,
+          "stuff": "slider",
+          "total": 42
+        },
+        {
+          "avg": 0.125,
+          "stuff": "forkball",
+          "total": 37
+        },
+        {
+          "avg": 0.111,
+          "stuff": "curveball",
+          "total": 36
+        },
+        {
+          "avg": 0.5,
+          "stuff": "changeup",
+          "total": 32
+        },
+        {
+          "avg": 0.0,
+          "stuff": "two_seam",
+          "total": 26
+        },
+        {
+          "avg": 0.0,
+          "stuff": "cutter",
+          "total": 7
+        },
+        {
+          "avg": 0.0,
+          "stuff": "sweeper",
+          "total": 3
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 2,
+          "avg": 0.5,
+          "label": "~120"
+        },
+        {
+          "abs": 16,
+          "avg": 0.063,
+          "label": "120~135"
+        },
+        {
+          "abs": 37,
+          "avg": 0.189,
+          "label": "135~150"
+        },
+        {
+          "abs": 7,
+          "avg": 0.286,
+          "label": "150+"
+        }
+      ]
+    },
+    "52568": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "52568",
+      "stuffStats": [
+        {
+          "avg": 0.205,
+          "stuff": "fastball",
+          "total": 171
+        },
+        {
+          "avg": 0.063,
+          "stuff": "slider",
+          "total": 80
+        },
+        {
+          "avg": 0.308,
+          "stuff": "two_seam",
+          "total": 62
+        },
+        {
+          "avg": 0.231,
+          "stuff": "changeup",
+          "total": 60
+        },
+        {
+          "avg": 0.25,
+          "stuff": "sweeper",
+          "total": 42
+        },
+        {
+          "avg": 0.571,
+          "stuff": "curveball",
+          "total": 32
+        },
+        {
+          "avg": 0.625,
+          "stuff": "cutter",
+          "total": 30
+        },
+        {
+          "avg": 0.0,
+          "stuff": "forkball",
+          "total": 17
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 3,
+          "avg": 0.667,
+          "label": "~120"
+        },
+        {
+          "abs": 40,
+          "avg": 0.2,
+          "label": "120~135"
+        },
+        {
+          "abs": 58,
+          "avg": 0.241,
+          "label": "135~150"
+        },
+        {
+          "abs": 7,
+          "avg": 0.429,
+          "label": "150+"
+        }
+      ]
+    },
+    "52605": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "52605",
+      "stuffStats": [
+        {
+          "avg": 0.305,
+          "stuff": "fastball",
+          "total": 483
+        },
+        {
+          "avg": 0.25,
+          "stuff": "slider",
+          "total": 228
+        },
+        {
+          "avg": 0.267,
+          "stuff": "two_seam",
+          "total": 135
+        },
+        {
+          "avg": 0.364,
+          "stuff": "curveball",
+          "total": 111
+        },
+        {
+          "avg": 0.286,
+          "stuff": "forkball",
+          "total": 109
+        },
+        {
+          "avg": 0.16,
+          "stuff": "changeup",
+          "total": 109
+        },
+        {
+          "avg": 0.2,
+          "stuff": "cutter",
+          "total": 100
+        },
+        {
+          "avg": 0.1,
+          "stuff": "sweeper",
+          "total": 83
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.0,
+          "label": "~120"
+        },
+        {
+          "abs": 79,
+          "avg": 0.278,
+          "label": "120~135"
+        },
+        {
+          "abs": 200,
+          "avg": 0.255,
+          "label": "135~150"
+        },
+        {
+          "abs": 37,
+          "avg": 0.324,
+          "label": "150+"
+        }
+      ]
+    },
+    "52764": {
+      "average_source_sha256": "sha256:72c7127e2373423e2e295190c03f2a2fac3725dc7f286ccb761e040b3c550dee",
+      "opportunity_source_sha256": "sha256:322ede2d8007c71d710727851fff0466a1723630c9dc445226f4b405944fead4",
+      "player_id": "52764",
+      "stuffStats": [
+        {
+          "avg": 0.303,
+          "stuff": "fastball",
+          "total": 283
+        },
+        {
+          "avg": 0.281,
+          "stuff": "slider",
+          "total": 244
+        },
+        {
+          "avg": 0.368,
+          "stuff": "curveball",
+          "total": 83
+        },
+        {
+          "avg": 0.4,
+          "stuff": "two_seam",
+          "total": 87
+        },
+        {
+          "avg": 0.4,
+          "stuff": "forkball",
+          "total": 74
+        },
+        {
+          "avg": 0.067,
+          "stuff": "changeup",
+          "total": 70
+        },
+        {
+          "avg": 0.286,
+          "stuff": "sweeper",
+          "total": 57
+        },
+        {
+          "avg": 0.1,
+          "stuff": "cutter",
+          "total": 55
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.5,
+          "label": "~120"
+        },
+        {
+          "abs": 77,
+          "avg": 0.268,
+          "label": "120~135"
+        },
+        {
+          "abs": 107,
+          "avg": 0.304,
+          "label": "135~150"
+        },
+        {
+          "abs": 15,
+          "avg": 0.263,
+          "label": "150+"
+        }
+      ]
+    },
+    "53123": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "53123",
+      "stuffStats": [
+        {
+          "avg": 0.327,
+          "stuff": "fastball",
+          "total": 567
+        },
+        {
+          "avg": 0.274,
+          "stuff": "slider",
+          "total": 248
+        },
+        {
+          "avg": 0.357,
+          "stuff": "two_seam",
+          "total": 164
+        },
+        {
+          "avg": 0.31,
+          "stuff": "curveball",
+          "total": 130
+        },
+        {
+          "avg": 0.35,
+          "stuff": "changeup",
+          "total": 126
+        },
+        {
+          "avg": 0.292,
+          "stuff": "sweeper",
+          "total": 94
+        },
+        {
+          "avg": 0.333,
+          "stuff": "forkball",
+          "total": 85
+        },
+        {
+          "avg": 0.471,
+          "stuff": "cutter",
+          "total": 71
+        },
+        {
+          "avg": 0.0,
+          "stuff": "knuckleball",
+          "total": 2
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.4,
+          "label": "~120"
+        },
+        {
+          "abs": 105,
+          "avg": 0.286,
+          "label": "120~135"
+        },
+        {
+          "abs": 191,
+          "avg": 0.34,
+          "label": "135~150"
+        },
+        {
+          "abs": 27,
+          "avg": 0.37,
+          "label": "150+"
+        }
+      ]
+    },
+    "53764": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "53764",
+      "stuffStats": [
+        {
+          "avg": 0.31,
+          "stuff": "fastball",
+          "total": 529
+        },
+        {
+          "avg": 0.277,
+          "stuff": "slider",
+          "total": 239
+        },
+        {
+          "avg": 0.205,
+          "stuff": "forkball",
+          "total": 188
+        },
+        {
+          "avg": 0.2,
+          "stuff": "two_seam",
+          "total": 115
+        },
+        {
+          "avg": 0.273,
+          "stuff": "changeup",
+          "total": 108
+        },
+        {
+          "avg": 0.444,
+          "stuff": "curveball",
+          "total": 107
+        },
+        {
+          "avg": 0.444,
+          "stuff": "cutter",
+          "total": 83
+        },
+        {
+          "avg": 0.286,
+          "stuff": "sweeper",
+          "total": 46
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 6,
+          "avg": 0.5,
+          "label": "~120"
+        },
+        {
+          "abs": 97,
+          "avg": 0.309,
+          "label": "120~135"
+        },
+        {
+          "abs": 189,
+          "avg": 0.27,
+          "label": "135~150"
+        },
+        {
+          "abs": 30,
+          "avg": 0.333,
+          "label": "150+"
+        }
+      ]
+    },
+    "54400": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "54400",
+      "stuffStats": [
+        {
+          "avg": 0.295,
+          "stuff": "fastball",
+          "total": 560
+        },
+        {
+          "avg": 0.235,
+          "stuff": "slider",
+          "total": 251
+        },
+        {
+          "avg": 0.294,
+          "stuff": "forkball",
+          "total": 158
+        },
+        {
+          "avg": 0.28,
+          "stuff": "curveball",
+          "total": 155
+        },
+        {
+          "avg": 0.281,
+          "stuff": "changeup",
+          "total": 121
+        },
+        {
+          "avg": 0.387,
+          "stuff": "two_seam",
+          "total": 99
+        },
+        {
+          "avg": 0.167,
+          "stuff": "cutter",
+          "total": 92
+        },
+        {
+          "avg": 0.3,
+          "stuff": "sweeper",
+          "total": 49
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 10,
+          "avg": 0.3,
+          "label": "~120"
+        },
+        {
+          "abs": 96,
+          "avg": 0.323,
+          "label": "120~135"
+        },
+        {
+          "abs": 187,
+          "avg": 0.262,
+          "label": "135~150"
+        },
+        {
+          "abs": 37,
+          "avg": 0.297,
+          "label": "150+"
+        }
+      ]
+    },
+    "54529": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "54529",
+      "stuffStats": [
+        {
+          "avg": 0.33,
+          "stuff": "fastball",
+          "total": 613
+        },
+        {
+          "avg": 0.2,
+          "stuff": "changeup",
+          "total": 174
+        },
+        {
+          "avg": 0.421,
+          "stuff": "forkball",
+          "total": 143
+        },
+        {
+          "avg": 0.389,
+          "stuff": "slider",
+          "total": 133
+        },
+        {
+          "avg": 0.242,
+          "stuff": "curveball",
+          "total": 126
+        },
+        {
+          "avg": 0.5,
+          "stuff": "two_seam",
+          "total": 100
+        },
+        {
+          "avg": 0.28,
+          "stuff": "cutter",
+          "total": 94
+        },
+        {
+          "avg": 0.364,
+          "stuff": "sweeper",
+          "total": 36
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 13,
+          "avg": 0.385,
+          "label": "~120"
+        },
+        {
+          "abs": 113,
+          "avg": 0.31,
+          "label": "120~135"
+        },
+        {
+          "abs": 180,
+          "avg": 0.372,
+          "label": "135~150"
+        },
+        {
+          "abs": 30,
+          "avg": 0.1,
+          "label": "150+"
+        }
+      ]
+    },
+    "54730": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "54730",
+      "stuffStats": [
+        {
+          "avg": 0.336,
+          "stuff": "fastball",
+          "total": 568
+        },
+        {
+          "avg": 0.364,
+          "stuff": "slider",
+          "total": 217
+        },
+        {
+          "avg": 0.25,
+          "stuff": "forkball",
+          "total": 198
+        },
+        {
+          "avg": 0.275,
+          "stuff": "changeup",
+          "total": 163
+        },
+        {
+          "avg": 0.1,
+          "stuff": "curveball",
+          "total": 134
+        },
+        {
+          "avg": 0.273,
+          "stuff": "cutter",
+          "total": 107
+        },
+        {
+          "avg": 0.333,
+          "stuff": "two_seam",
+          "total": 82
+        },
+        {
+          "avg": 0.375,
+          "stuff": "sweeper",
+          "total": 40
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 8,
+          "avg": 0.25,
+          "label": "~120"
+        },
+        {
+          "abs": 102,
+          "avg": 0.216,
+          "label": "120~135"
+        },
+        {
+          "abs": 171,
+          "avg": 0.327,
+          "label": "135~150"
+        },
+        {
+          "abs": 25,
+          "avg": 0.48,
+          "label": "150+"
+        }
+      ]
+    },
+    "54812": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "54812",
+      "stuffStats": [
+        {
+          "avg": 0.244,
+          "stuff": "fastball",
+          "total": 598
+        },
+        {
+          "avg": 0.237,
+          "stuff": "slider",
+          "total": 203
+        },
+        {
+          "avg": 0.222,
+          "stuff": "forkball",
+          "total": 123
+        },
+        {
+          "avg": 0.371,
+          "stuff": "two_seam",
+          "total": 122
+        },
+        {
+          "avg": 0.233,
+          "stuff": "changeup",
+          "total": 110
+        },
+        {
+          "avg": 0.091,
+          "stuff": "curveball",
+          "total": 76
+        },
+        {
+          "avg": 0.3,
+          "stuff": "cutter",
+          "total": 75
+        },
+        {
+          "avg": 0.0,
+          "stuff": "sweeper",
+          "total": 49
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 3,
+          "avg": 0.333,
+          "label": "~120"
+        },
+        {
+          "abs": 66,
+          "avg": 0.212,
+          "label": "120~135"
+        },
+        {
+          "abs": 199,
+          "avg": 0.246,
+          "label": "135~150"
+        },
+        {
+          "abs": 31,
+          "avg": 0.323,
+          "label": "150+"
+        }
+      ]
+    },
+    "54944": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "54944",
+      "stuffStats": [
+        {
+          "avg": 0.244,
+          "stuff": "fastball",
+          "total": 460
+        },
+        {
+          "avg": 0.327,
+          "stuff": "slider",
+          "total": 206
+        },
+        {
+          "avg": 0.308,
+          "stuff": "changeup",
+          "total": 84
+        },
+        {
+          "avg": 0.278,
+          "stuff": "sweeper",
+          "total": 80
+        },
+        {
+          "avg": 0.333,
+          "stuff": "curveball",
+          "total": 69
+        },
+        {
+          "avg": 0.231,
+          "stuff": "forkball",
+          "total": 69
+        },
+        {
+          "avg": 0.25,
+          "stuff": "two_seam",
+          "total": 68
+        },
+        {
+          "avg": 0.2,
+          "stuff": "cutter",
+          "total": 44
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.286,
+          "label": "~120"
+        },
+        {
+          "abs": 89,
+          "avg": 0.326,
+          "label": "120~135"
+        },
+        {
+          "abs": 118,
+          "avg": 0.229,
+          "label": "135~150"
+        },
+        {
+          "abs": 29,
+          "avg": 0.31,
+          "label": "150+"
+        }
+      ]
+    },
+    "55371": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "55371",
+      "stuffStats": [
+        {
+          "avg": 0.127,
+          "stuff": "fastball",
+          "total": 217
+        },
+        {
+          "avg": 0.095,
+          "stuff": "slider",
+          "total": 97
+        },
+        {
+          "avg": 0.071,
+          "stuff": "two_seam",
+          "total": 60
+        },
+        {
+          "avg": 0.222,
+          "stuff": "curveball",
+          "total": 55
+        },
+        {
+          "avg": 0.2,
+          "stuff": "sweeper",
+          "total": 36
+        },
+        {
+          "avg": 0.333,
+          "stuff": "cutter",
+          "total": 32
+        },
+        {
+          "avg": 0.2,
+          "stuff": "forkball",
+          "total": 29
+        },
+        {
+          "avg": 0.429,
+          "stuff": "changeup",
+          "total": 28
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 4,
+          "avg": 0.0,
+          "label": "~120"
+        },
+        {
+          "abs": 33,
+          "avg": 0.152,
+          "label": "120~135"
+        },
+        {
+          "abs": 85,
+          "avg": 0.165,
+          "label": "135~150"
+        },
+        {
+          "abs": 13,
+          "avg": 0.154,
+          "label": "150+"
+        }
+      ]
+    },
+    "56305": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "56305",
+      "stuffStats": [
+        {
+          "avg": 0.273,
+          "stuff": "fastball",
+          "total": 312
+        },
+        {
+          "avg": 0.4,
+          "stuff": "slider",
+          "total": 100
+        },
+        {
+          "avg": 0.214,
+          "stuff": "curveball",
+          "total": 66
+        },
+        {
+          "avg": 0.286,
+          "stuff": "forkball",
+          "total": 53
+        },
+        {
+          "avg": 0.25,
+          "stuff": "two_seam",
+          "total": 53
+        },
+        {
+          "avg": 0.25,
+          "stuff": "changeup",
+          "total": 34
+        },
+        {
+          "avg": 0.286,
+          "stuff": "cutter",
+          "total": 31
+        },
+        {
+          "avg": 0.2,
+          "stuff": "sweeper",
+          "total": 28
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.2,
+          "label": "~120"
+        },
+        {
+          "abs": 35,
+          "avg": 0.314,
+          "label": "120~135"
+        },
+        {
+          "abs": 83,
+          "avg": 0.289,
+          "label": "135~150"
+        },
+        {
+          "abs": 12,
+          "avg": 0.167,
+          "label": "150+"
+        }
+      ]
+    },
+    "56626": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "56626",
+      "stuffStats": [
+        {
+          "avg": 0.339,
+          "stuff": "fastball",
+          "total": 285
+        },
+        {
+          "avg": 0.227,
+          "stuff": "slider",
+          "total": 105
+        },
+        {
+          "avg": 0.375,
+          "stuff": "forkball",
+          "total": 76
+        },
+        {
+          "avg": 0.417,
+          "stuff": "curveball",
+          "total": 51
+        },
+        {
+          "avg": 0.294,
+          "stuff": "two_seam",
+          "total": 49
+        },
+        {
+          "avg": 0.143,
+          "stuff": "cutter",
+          "total": 34
+        },
+        {
+          "avg": 0.333,
+          "stuff": "sweeper",
+          "total": 32
+        },
+        {
+          "avg": 0.111,
+          "stuff": "changeup",
+          "total": 30
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 6,
+          "avg": 0.833,
+          "label": "~120"
+        },
+        {
+          "abs": 50,
+          "avg": 0.24,
+          "label": "120~135"
+        },
+        {
+          "abs": 85,
+          "avg": 0.318,
+          "label": "135~150"
+        },
+        {
+          "abs": 21,
+          "avg": 0.286,
+          "label": "150+"
+        }
+      ]
+    },
+    "56754": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "56754",
+      "stuffStats": [
+        {
+          "avg": 0.185,
+          "stuff": "fastball",
+          "total": 255
+        },
+        {
+          "avg": 0.063,
+          "stuff": "slider",
+          "total": 65
+        },
+        {
+          "avg": 0.0,
+          "stuff": "forkball",
+          "total": 49
+        },
+        {
+          "avg": 0.111,
+          "stuff": "two_seam",
+          "total": 39
+        },
+        {
+          "avg": 0.25,
+          "stuff": "curveball",
+          "total": 31
+        },
+        {
+          "avg": 0.167,
+          "stuff": "changeup",
+          "total": 29
+        },
+        {
+          "avg": 0.4,
+          "stuff": "cutter",
+          "total": 15
+        },
+        {
+          "avg": 0.333,
+          "stuff": "sweeper",
+          "total": 15
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 3,
+          "avg": 0.667,
+          "label": "~120"
+        },
+        {
+          "abs": 34,
+          "avg": 0.059,
+          "label": "120~135"
+        },
+        {
+          "abs": 64,
+          "avg": 0.172,
+          "label": "135~150"
+        },
+        {
+          "abs": 15,
+          "avg": 0.2,
+          "label": "150+"
+        }
+      ]
+    },
+    "62234": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "62234",
+      "stuffStats": [
+        {
+          "avg": 0.256,
+          "stuff": "fastball",
+          "total": 559
+        },
+        {
+          "avg": 0.219,
+          "stuff": "slider",
+          "total": 189
+        },
+        {
+          "avg": 0.379,
+          "stuff": "two_seam",
+          "total": 134
+        },
+        {
+          "avg": 0.217,
+          "stuff": "forkball",
+          "total": 110
+        },
+        {
+          "avg": 0.25,
+          "stuff": "changeup",
+          "total": 94
+        },
+        {
+          "avg": 0.353,
+          "stuff": "curveball",
+          "total": 84
+        },
+        {
+          "avg": 0.25,
+          "stuff": "cutter",
+          "total": 77
+        },
+        {
+          "avg": 0.429,
+          "stuff": "sweeper",
+          "total": 46
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 9,
+          "avg": 0.333,
+          "label": "~120"
+        },
+        {
+          "abs": 63,
+          "avg": 0.302,
+          "label": "120~135"
+        },
+        {
+          "abs": 173,
+          "avg": 0.272,
+          "label": "135~150"
+        },
+        {
+          "abs": 28,
+          "avg": 0.179,
+          "label": "150+"
+        }
+      ]
+    },
+    "62404": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "62404",
+      "stuffStats": [
+        {
+          "avg": 0.378,
+          "stuff": "fastball",
+          "total": 431
+        },
+        {
+          "avg": 0.286,
+          "stuff": "slider",
+          "total": 190
+        },
+        {
+          "avg": 0.345,
+          "stuff": "forkball",
+          "total": 123
+        },
+        {
+          "avg": 0.273,
+          "stuff": "changeup",
+          "total": 113
+        },
+        {
+          "avg": 0.313,
+          "stuff": "curveball",
+          "total": 93
+        },
+        {
+          "avg": 0.409,
+          "stuff": "two_seam",
+          "total": 90
+        },
+        {
+          "avg": 0.143,
+          "stuff": "cutter",
+          "total": 59
+        },
+        {
+          "avg": 0.333,
+          "stuff": "sweeper",
+          "total": 52
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 8,
+          "avg": 0.375,
+          "label": "~120"
+        },
+        {
+          "abs": 75,
+          "avg": 0.293,
+          "label": "120~135"
+        },
+        {
+          "abs": 141,
+          "avg": 0.369,
+          "label": "135~150"
+        },
+        {
+          "abs": 23,
+          "avg": 0.217,
+          "label": "150+"
+        }
+      ]
+    },
+    "62415": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "62415",
+      "stuffStats": [
+        {
+          "avg": 0.266,
+          "stuff": "fastball",
+          "total": 585
+        },
+        {
+          "avg": 0.195,
+          "stuff": "slider",
+          "total": 203
+        },
+        {
+          "avg": 0.343,
+          "stuff": "forkball",
+          "total": 131
+        },
+        {
+          "avg": 0.256,
+          "stuff": "two_seam",
+          "total": 121
+        },
+        {
+          "avg": 0.222,
+          "stuff": "changeup",
+          "total": 106
+        },
+        {
+          "avg": 0.167,
+          "stuff": "cutter",
+          "total": 104
+        },
+        {
+          "avg": 0.333,
+          "stuff": "curveball",
+          "total": 82
+        },
+        {
+          "avg": 0.0,
+          "stuff": "sweeper",
+          "total": 45
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.2,
+          "label": "~120"
+        },
+        {
+          "abs": 71,
+          "avg": 0.268,
+          "label": "120~135"
+        },
+        {
+          "abs": 183,
+          "avg": 0.246,
+          "label": "135~150"
+        },
+        {
+          "abs": 41,
+          "avg": 0.244,
+          "label": "150+"
+        }
+      ]
+    },
+    "62907": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "62907",
+      "stuffStats": [
+        {
+          "avg": 0.336,
+          "stuff": "fastball",
+          "total": 554
+        },
+        {
+          "avg": 0.303,
+          "stuff": "slider",
+          "total": 221
+        },
+        {
+          "avg": 0.143,
+          "stuff": "forkball",
+          "total": 139
+        },
+        {
+          "avg": 0.071,
+          "stuff": "cutter",
+          "total": 103
+        },
+        {
+          "avg": 0.357,
+          "stuff": "changeup",
+          "total": 95
+        },
+        {
+          "avg": 0.286,
+          "stuff": "curveball",
+          "total": 86
+        },
+        {
+          "avg": 0.364,
+          "stuff": "two_seam",
+          "total": 68
+        },
+        {
+          "avg": 0.5,
+          "stuff": "sweeper",
+          "total": 42
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.0,
+          "label": "~120"
+        },
+        {
+          "abs": 64,
+          "avg": 0.375,
+          "label": "120~135"
+        },
+        {
+          "abs": 177,
+          "avg": 0.311,
+          "label": "135~150"
+        },
+        {
+          "abs": 32,
+          "avg": 0.219,
+          "label": "150+"
+        }
+      ]
+    },
+    "62947": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "62947",
+      "stuffStats": [
+        {
+          "avg": 0.398,
+          "stuff": "fastball",
+          "total": 608
+        },
+        {
+          "avg": 0.186,
+          "stuff": "slider",
+          "total": 200
+        },
+        {
+          "avg": 0.214,
+          "stuff": "forkball",
+          "total": 124
+        },
+        {
+          "avg": 0.19,
+          "stuff": "curveball",
+          "total": 93
+        },
+        {
+          "avg": 0.222,
+          "stuff": "cutter",
+          "total": 92
+        },
+        {
+          "avg": 0.333,
+          "stuff": "changeup",
+          "total": 75
+        },
+        {
+          "avg": 0.25,
+          "stuff": "two_seam",
+          "total": 72
+        },
+        {
+          "avg": 0.091,
+          "stuff": "sweeper",
+          "total": 56
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.286,
+          "label": "~120"
+        },
+        {
+          "abs": 86,
+          "avg": 0.209,
+          "label": "120~135"
+        },
+        {
+          "abs": 165,
+          "avg": 0.315,
+          "label": "135~150"
+        },
+        {
+          "abs": 27,
+          "avg": 0.444,
+          "label": "150+"
+        }
+      ]
+    },
+    "63260": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "63260",
+      "stuffStats": [
+        {
+          "avg": 0.366,
+          "stuff": "fastball",
+          "total": 483
+        },
+        {
+          "avg": 0.289,
+          "stuff": "slider",
+          "total": 218
+        },
+        {
+          "avg": 0.217,
+          "stuff": "changeup",
+          "total": 104
+        },
+        {
+          "avg": 0.296,
+          "stuff": "two_seam",
+          "total": 90
+        },
+        {
+          "avg": 0.125,
+          "stuff": "cutter",
+          "total": 80
+        },
+        {
+          "avg": 0.455,
+          "stuff": "curveball",
+          "total": 75
+        },
+        {
+          "avg": 0.294,
+          "stuff": "sweeper",
+          "total": 70
+        },
+        {
+          "avg": 0.294,
+          "stuff": "forkball",
+          "total": 56
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.4,
+          "label": "~120"
+        },
+        {
+          "abs": 83,
+          "avg": 0.301,
+          "label": "120~135"
+        },
+        {
+          "abs": 162,
+          "avg": 0.321,
+          "label": "135~150"
+        },
+        {
+          "abs": 37,
+          "avg": 0.324,
+          "label": "150+"
+        }
+      ]
+    },
+    "63963": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "63963",
+      "stuffStats": [
+        {
+          "avg": 0.319,
+          "stuff": "fastball",
+          "total": 293
+        },
+        {
+          "avg": 0.32,
+          "stuff": "slider",
+          "total": 135
+        },
+        {
+          "avg": 0.3,
+          "stuff": "two_seam",
+          "total": 56
+        },
+        {
+          "avg": 0.083,
+          "stuff": "curveball",
+          "total": 50
+        },
+        {
+          "avg": 0.0,
+          "stuff": "cutter",
+          "total": 45
+        },
+        {
+          "avg": 0.0,
+          "stuff": "forkball",
+          "total": 37
+        },
+        {
+          "avg": 0.5,
+          "stuff": "changeup",
+          "total": 33
+        },
+        {
+          "avg": 0.1,
+          "stuff": "sweeper",
+          "total": 29
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 2,
+          "avg": 0.5,
+          "label": "~120"
+        },
+        {
+          "abs": 42,
+          "avg": 0.167,
+          "label": "120~135"
+        },
+        {
+          "abs": 65,
+          "avg": 0.262,
+          "label": "135~150"
+        },
+        {
+          "abs": 16,
+          "avg": 0.375,
+          "label": "150+"
+        }
+      ]
+    },
+    "64006": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "64006",
+      "stuffStats": [
+        {
+          "avg": 0.276,
+          "stuff": "fastball",
+          "total": 456
+        },
+        {
+          "avg": 0.267,
+          "stuff": "slider",
+          "total": 270
+        },
+        {
+          "avg": 0.185,
+          "stuff": "two_seam",
+          "total": 116
+        },
+        {
+          "avg": 0.313,
+          "stuff": "forkball",
+          "total": 66
+        },
+        {
+          "avg": 0.214,
+          "stuff": "cutter",
+          "total": 65
+        },
+        {
+          "avg": 0.091,
+          "stuff": "curveball",
+          "total": 64
+        },
+        {
+          "avg": 0.0,
+          "stuff": "changeup",
+          "total": 50
+        },
+        {
+          "avg": 0.0,
+          "stuff": "sweeper",
+          "total": 41
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.0,
+          "label": "~120"
+        },
+        {
+          "abs": 64,
+          "avg": 0.219,
+          "label": "120~135"
+        },
+        {
+          "abs": 135,
+          "avg": 0.207,
+          "label": "135~150"
+        },
+        {
+          "abs": 27,
+          "avg": 0.407,
+          "label": "150+"
+        }
+      ]
+    },
+    "64022": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "64022",
+      "stuffStats": [
+        {
+          "avg": 0.364,
+          "stuff": "fastball",
+          "total": 128
+        },
+        {
+          "avg": 0.154,
+          "stuff": "slider",
+          "total": 71
+        },
+        {
+          "avg": 0.25,
+          "stuff": "curveball",
+          "total": 36
+        },
+        {
+          "avg": 0.5,
+          "stuff": "cutter",
+          "total": 27
+        },
+        {
+          "avg": 0.0,
+          "stuff": "changeup",
+          "total": 22
+        },
+        {
+          "avg": 0.0,
+          "stuff": "sweeper",
+          "total": 19
+        },
+        {
+          "avg": 0.0,
+          "stuff": "forkball",
+          "total": 17
+        },
+        {
+          "avg": 0.167,
+          "stuff": "two_seam",
+          "total": 17
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 2,
+          "avg": 0.0,
+          "label": "~120"
+        },
+        {
+          "abs": 23,
+          "avg": 0.261,
+          "label": "120~135"
+        },
+        {
+          "abs": 45,
+          "avg": 0.244,
+          "label": "135~150"
+        },
+        {
+          "abs": 10,
+          "avg": 0.3,
+          "label": "150+"
+        }
+      ]
+    },
+    "64346": {
+      "average_source_sha256": "sha256:2980fb653186efc331a4302b432d9e79a6225c9ea91beb4c8790a8511e93424a",
+      "player_id": "64346",
+      "stuffStats": [
+        {
+          "avg": 0.246,
+          "stuff": "fastball",
+          "total": 315
+        },
+        {
+          "avg": 0.4,
+          "stuff": "slider",
+          "total": 122
+        },
+        {
+          "avg": 0.0,
+          "stuff": "forkball",
+          "total": 84
+        },
+        {
+          "avg": 0.182,
+          "stuff": "curveball",
+          "total": 66
+        },
+        {
+          "avg": 0.2,
+          "stuff": "cutter",
+          "total": 51
+        },
+        {
+          "avg": 0.455,
+          "stuff": "changeup",
+          "total": 45
+        },
+        {
+          "avg": 0.286,
+          "stuff": "sweeper",
+          "total": 41
+        },
+        {
+          "avg": 0.308,
+          "stuff": "two_seam",
+          "total": 39
+        },
+        {
+          "avg": 0.0,
+          "stuff": "knuckleball",
+          "total": 1
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.286,
+          "label": "~120"
+        },
+        {
+          "abs": 50,
+          "avg": 0.2,
+          "label": "120~135"
+        },
+        {
+          "abs": 96,
+          "avg": 0.271,
+          "label": "135~150"
+        },
+        {
+          "abs": 10,
+          "avg": 0.2,
+          "label": "150+"
+        }
+      ]
+    },
+    "65207": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "65207",
+      "stuffStats": [
+        {
+          "avg": 0.213,
+          "stuff": "fastball",
+          "total": 535
+        },
+        {
+          "avg": 0.188,
+          "stuff": "slider",
+          "total": 185
+        },
+        {
+          "avg": 0.042,
+          "stuff": "two_seam",
+          "total": 102
+        },
+        {
+          "avg": 0.158,
+          "stuff": "changeup",
+          "total": 87
+        },
+        {
+          "avg": 0.333,
+          "stuff": "forkball",
+          "total": 84
+        },
+        {
+          "avg": 0.346,
+          "stuff": "cutter",
+          "total": 81
+        },
+        {
+          "avg": 0.222,
+          "stuff": "curveball",
+          "total": 39
+        },
+        {
+          "avg": 0.0,
+          "stuff": "sweeper",
+          "total": 27
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 1,
+          "avg": 1.0,
+          "label": "~120"
+        },
+        {
+          "abs": 51,
+          "avg": 0.176,
+          "label": "120~135"
+        },
+        {
+          "abs": 169,
+          "avg": 0.213,
+          "label": "135~150"
+        },
+        {
+          "abs": 28,
+          "avg": 0.179,
+          "label": "150+"
+        }
+      ]
+    },
+    "65653": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "65653",
+      "stuffStats": [
+        {
+          "avg": 0.207,
+          "stuff": "fastball",
+          "total": 590
+        },
+        {
+          "avg": 0.31,
+          "stuff": "slider",
+          "total": 242
+        },
+        {
+          "avg": 0.344,
+          "stuff": "two_seam",
+          "total": 114
+        },
+        {
+          "avg": 0.286,
+          "stuff": "forkball",
+          "total": 96
+        },
+        {
+          "avg": 0.176,
+          "stuff": "sweeper",
+          "total": 93
+        },
+        {
+          "avg": 0.313,
+          "stuff": "curveball",
+          "total": 92
+        },
+        {
+          "avg": 0.438,
+          "stuff": "cutter",
+          "total": 86
+        },
+        {
+          "avg": 0.19,
+          "stuff": "changeup",
+          "total": 78
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 3,
+          "avg": 0.0,
+          "label": "~120"
+        },
+        {
+          "abs": 90,
+          "avg": 0.322,
+          "label": "120~135"
+        },
+        {
+          "abs": 200,
+          "avg": 0.25,
+          "label": "135~150"
+        },
+        {
+          "abs": 40,
+          "avg": 0.175,
+          "label": "150+"
+        }
+      ]
+    },
+    "65703": {
+      "average_source_sha256": "sha256:2980fb653186efc331a4302b432d9e79a6225c9ea91beb4c8790a8511e93424a",
+      "player_id": "65703",
+      "stuffStats": [
+        {
+          "avg": 0.28,
+          "stuff": "fastball",
+          "total": 427
+        },
+        {
+          "avg": 0.167,
+          "stuff": "slider",
+          "total": 154
+        },
+        {
+          "avg": 0.19,
+          "stuff": "forkball",
+          "total": 107
+        },
+        {
+          "avg": 0.222,
+          "stuff": "two_seam",
+          "total": 77
+        },
+        {
+          "avg": 0.261,
+          "stuff": "changeup",
+          "total": 62
+        },
+        {
+          "avg": 0.357,
+          "stuff": "cutter",
+          "total": 60
+        },
+        {
+          "avg": 0.067,
+          "stuff": "curveball",
+          "total": 57
+        },
+        {
+          "avg": 0.0,
+          "stuff": "sweeper",
+          "total": 21
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 6,
+          "avg": 0.0,
+          "label": "~120"
+        },
+        {
+          "abs": 61,
+          "avg": 0.18,
+          "label": "120~135"
+        },
+        {
+          "abs": 149,
+          "avg": 0.268,
+          "label": "135~150"
+        },
+        {
+          "abs": 24,
+          "avg": 0.208,
+          "label": "150+"
+        }
+      ]
+    },
+    "65898": {
+      "average_source_sha256": "sha256:72c7127e2373423e2e295190c03f2a2fac3725dc7f286ccb761e040b3c550dee",
+      "opportunity_metadata": {
+        "pitch_opportunities": 54,
+        "source_sha256": "sha256:3f200191d39689aa47168ab092390ff58cba626d2a561ce8a771ea7c839f5764",
+        "velocity_opportunities": 74
+      },
+      "player_id": "65898",
+      "stuffStats": [
+        {
+          "avg": 0.286,
+          "stuff": "fastball"
+        },
+        {
+          "avg": 0.208,
+          "stuff": "slider"
+        },
+        {
+          "avg": 0.25,
+          "stuff": "forkball"
+        },
+        {
+          "avg": 0.133,
+          "stuff": "changeup"
+        },
+        {
+          "avg": 0.176,
+          "stuff": "cutter"
+        },
+        {
+          "avg": 0.571,
+          "stuff": "curveball"
+        },
+        {
+          "avg": 0.0,
+          "stuff": "two_seam"
+        },
+        {
+          "avg": 0.0,
+          "stuff": "sweeper"
+        }
+      ],
+      "velocityAvg": [
+        {
+          "avg": 0.75,
+          "label": "~120"
+        },
+        {
+          "avg": 0.2,
+          "label": "120~135"
+        },
+        {
+          "avg": 0.247,
+          "label": "135~150"
+        },
+        {
+          "avg": 0.083,
+          "label": "150+"
+        }
+      ]
+    },
+    "66108": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "66108",
+      "stuffStats": [
+        {
+          "avg": 0.313,
+          "stuff": "fastball",
+          "total": 762
+        },
+        {
+          "avg": 0.114,
+          "stuff": "slider",
+          "total": 188
+        },
+        {
+          "avg": 0.143,
+          "stuff": "cutter",
+          "total": 153
+        },
+        {
+          "avg": 0.174,
+          "stuff": "two_seam",
+          "total": 129
+        },
+        {
+          "avg": 0.118,
+          "stuff": "forkball",
+          "total": 99
+        },
+        {
+          "avg": 0.263,
+          "stuff": "changeup",
+          "total": 85
+        },
+        {
+          "avg": 0.364,
+          "stuff": "curveball",
+          "total": 70
+        },
+        {
+          "avg": 0.375,
+          "stuff": "sweeper",
+          "total": 49
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 4,
+          "avg": 0.5,
+          "label": "~120"
+        },
+        {
+          "abs": 60,
+          "avg": 0.2,
+          "label": "120~135"
+        },
+        {
+          "abs": 177,
+          "avg": 0.237,
+          "label": "135~150"
+        },
+        {
+          "abs": 28,
+          "avg": 0.357,
+          "label": "150+"
+        }
+      ]
+    },
+    "66614": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "66614",
+      "stuffStats": [
+        {
+          "avg": 0.239,
+          "stuff": "fastball",
+          "total": 282
+        },
+        {
+          "avg": 0.286,
+          "stuff": "forkball",
+          "total": 90
+        },
+        {
+          "avg": 0.118,
+          "stuff": "slider",
+          "total": 81
+        },
+        {
+          "avg": 0.333,
+          "stuff": "two_seam",
+          "total": 53
+        },
+        {
+          "avg": 0.3,
+          "stuff": "curveball",
+          "total": 40
+        },
+        {
+          "avg": 0.125,
+          "stuff": "changeup",
+          "total": 40
+        },
+        {
+          "avg": 0.25,
+          "stuff": "cutter",
+          "total": 37
+        },
+        {
+          "avg": 0.0,
+          "stuff": "sweeper",
+          "total": 26
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 2,
+          "avg": 0.0,
+          "label": "~120"
+        },
+        {
+          "abs": 41,
+          "avg": 0.244,
+          "label": "120~135"
+        },
+        {
+          "abs": 87,
+          "avg": 0.218,
+          "label": "135~150"
+        },
+        {
+          "abs": 19,
+          "avg": 0.263,
+          "label": "150+"
+        }
+      ]
+    },
+    "66704": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "66704",
+      "stuffStats": [
+        {
+          "avg": 0.304,
+          "stuff": "fastball",
+          "total": 371
+        },
+        {
+          "avg": 0.283,
+          "stuff": "slider",
+          "total": 215
+        },
+        {
+          "avg": 0.1,
+          "stuff": "two_seam",
+          "total": 86
+        },
+        {
+          "avg": 0.357,
+          "stuff": "forkball",
+          "total": 65
+        },
+        {
+          "avg": 0.5,
+          "stuff": "changeup",
+          "total": 63
+        },
+        {
+          "avg": 0.1,
+          "stuff": "sweeper",
+          "total": 54
+        },
+        {
+          "avg": 0.364,
+          "stuff": "curveball",
+          "total": 54
+        },
+        {
+          "avg": 0.182,
+          "stuff": "cutter",
+          "total": 48
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 2,
+          "avg": 0.5,
+          "label": "~120"
+        },
+        {
+          "abs": 69,
+          "avg": 0.29,
+          "label": "120~135"
+        },
+        {
+          "abs": 134,
+          "avg": 0.269,
+          "label": "135~150"
+        },
+        {
+          "abs": 16,
+          "avg": 0.313,
+          "label": "150+"
+        }
+      ]
+    },
+    "67449": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "67449",
+      "stuffStats": [
+        {
+          "avg": 0.244,
+          "stuff": "fastball",
+          "total": 396
+        },
+        {
+          "avg": 0.304,
+          "stuff": "slider",
+          "total": 164
+        },
+        {
+          "avg": 0.143,
+          "stuff": "forkball",
+          "total": 95
+        },
+        {
+          "avg": 0.192,
+          "stuff": "two_seam",
+          "total": 89
+        },
+        {
+          "avg": 0.316,
+          "stuff": "cutter",
+          "total": 72
+        },
+        {
+          "avg": 0.278,
+          "stuff": "changeup",
+          "total": 72
+        },
+        {
+          "avg": 0.444,
+          "stuff": "curveball",
+          "total": 52
+        },
+        {
+          "avg": 0.25,
+          "stuff": "sweeper",
+          "total": 36
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.429,
+          "label": "~120"
+        },
+        {
+          "abs": 69,
+          "avg": 0.275,
+          "label": "120~135"
+        },
+        {
+          "abs": 131,
+          "avg": 0.252,
+          "label": "135~150"
+        },
+        {
+          "abs": 22,
+          "avg": 0.182,
+          "label": "150+"
+        }
+      ]
+    },
+    "67893": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "67893",
+      "stuffStats": [
+        {
+          "avg": 0.352,
+          "stuff": "fastball",
+          "total": 760
+        },
+        {
+          "avg": 0.388,
+          "stuff": "slider",
+          "total": 175
+        },
+        {
+          "avg": 0.27,
+          "stuff": "changeup",
+          "total": 151
+        },
+        {
+          "avg": 0.207,
+          "stuff": "forkball",
+          "total": 133
+        },
+        {
+          "avg": 0.375,
+          "stuff": "two_seam",
+          "total": 120
+        },
+        {
+          "avg": 0.318,
+          "stuff": "cutter",
+          "total": 120
+        },
+        {
+          "avg": 0.143,
+          "stuff": "curveball",
+          "total": 103
+        },
+        {
+          "avg": 0.154,
+          "stuff": "sweeper",
+          "total": 69
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 10,
+          "avg": 0.2,
+          "label": "~120"
+        },
+        {
+          "abs": 106,
+          "avg": 0.274,
+          "label": "120~135"
+        },
+        {
+          "abs": 167,
+          "avg": 0.353,
+          "label": "135~150"
+        },
+        {
+          "abs": 37,
+          "avg": 0.27,
+          "label": "150+"
+        }
+      ]
+    },
+    "67905": {
+      "average_source_sha256": "sha256:2980fb653186efc331a4302b432d9e79a6225c9ea91beb4c8790a8511e93424a",
+      "player_id": "67905",
+      "stuffStats": [
+        {
+          "avg": 0.085,
+          "stuff": "fastball",
+          "total": 253
+        },
+        {
+          "avg": 0.432,
+          "stuff": "slider",
+          "total": 142
+        },
+        {
+          "avg": 0.222,
+          "stuff": "curveball",
+          "total": 40
+        },
+        {
+          "avg": 0.333,
+          "stuff": "two_seam",
+          "total": 37
+        },
+        {
+          "avg": 0.333,
+          "stuff": "changeup",
+          "total": 31
+        },
+        {
+          "avg": 0.25,
+          "stuff": "forkball",
+          "total": 22
+        },
+        {
+          "avg": 0.333,
+          "stuff": "cutter",
+          "total": 20
+        },
+        {
+          "avg": 0.2,
+          "stuff": "sweeper",
+          "total": 14
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 3,
+          "avg": 0.333,
+          "label": "~120"
+        },
+        {
+          "abs": 49,
+          "avg": 0.327,
+          "label": "120~135"
+        },
+        {
+          "abs": 59,
+          "avg": 0.22,
+          "label": "135~150"
+        },
+        {
+          "abs": 13,
+          "avg": 0.077,
+          "label": "150+"
+        }
+      ]
+    },
+    "68119": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "68119",
+      "stuffStats": [
+        {
+          "avg": 0.301,
+          "stuff": "fastball",
+          "total": 321
+        },
+        {
+          "avg": 0.242,
+          "stuff": "slider",
+          "total": 112
+        },
+        {
+          "avg": 0.278,
+          "stuff": "two_seam",
+          "total": 82
+        },
+        {
+          "avg": 0.167,
+          "stuff": "forkball",
+          "total": 60
+        },
+        {
+          "avg": 0.222,
+          "stuff": "cutter",
+          "total": 54
+        },
+        {
+          "avg": 0.364,
+          "stuff": "changeup",
+          "total": 50
+        },
+        {
+          "avg": 0.5,
+          "stuff": "curveball",
+          "total": 34
+        },
+        {
+          "avg": 0.286,
+          "stuff": "sweeper",
+          "total": 24
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 1,
+          "avg": 0.0,
+          "label": "~120"
+        },
+        {
+          "abs": 47,
+          "avg": 0.277,
+          "label": "120~135"
+        },
+        {
+          "abs": 105,
+          "avg": 0.267,
+          "label": "135~150"
+        },
+        {
+          "abs": 18,
+          "avg": 0.333,
+          "label": "150+"
+        }
+      ]
+    },
+    "68205": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "68205",
+      "stuffStats": [
+        {
+          "avg": 0.239,
+          "stuff": "fastball",
+          "total": 421
+        },
+        {
+          "avg": 0.319,
+          "stuff": "slider",
+          "total": 220
+        },
+        {
+          "avg": 0.229,
+          "stuff": "two_seam",
+          "total": 115
+        },
+        {
+          "avg": 0.263,
+          "stuff": "curveball",
+          "total": 96
+        },
+        {
+          "avg": 0.188,
+          "stuff": "changeup",
+          "total": 82
+        },
+        {
+          "avg": 0.2,
+          "stuff": "forkball",
+          "total": 67
+        },
+        {
+          "avg": 0.5,
+          "stuff": "cutter",
+          "total": 58
+        },
+        {
+          "avg": 0.2,
+          "stuff": "sweeper",
+          "total": 43
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 10,
+          "avg": 0.3,
+          "label": "~120"
+        },
+        {
+          "abs": 60,
+          "avg": 0.217,
+          "label": "120~135"
+        },
+        {
+          "abs": 170,
+          "avg": 0.253,
+          "label": "135~150"
+        },
+        {
+          "abs": 26,
+          "avg": 0.423,
+          "label": "150+"
+        }
+      ]
+    },
+    "68362": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "68362",
+      "stuffStats": [
+        {
+          "avg": 0.185,
+          "stuff": "fastball",
+          "total": 138
+        },
+        {
+          "avg": 0.333,
+          "stuff": "slider",
+          "total": 65
+        },
+        {
+          "avg": 0.231,
+          "stuff": "forkball",
+          "total": 53
+        },
+        {
+          "avg": 0.5,
+          "stuff": "cutter",
+          "total": 40
+        },
+        {
+          "avg": 0.3,
+          "stuff": "two_seam",
+          "total": 30
+        },
+        {
+          "avg": 0.0,
+          "stuff": "curveball",
+          "total": 26
+        },
+        {
+          "avg": 0.333,
+          "stuff": "sweeper",
+          "total": 22
+        },
+        {
+          "avg": 0.4,
+          "stuff": "changeup",
+          "total": 19
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 2,
+          "avg": 0.5,
+          "label": "~120"
+        },
+        {
+          "abs": 22,
+          "avg": 0.273,
+          "label": "120~135"
+        },
+        {
+          "abs": 54,
+          "avg": 0.296,
+          "label": "135~150"
+        },
+        {
+          "abs": 6,
+          "avg": 0.167,
+          "label": "150+"
+        }
+      ]
+    },
+    "68525": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "68525",
+      "stuffStats": [
+        {
+          "avg": 0.225,
+          "stuff": "fastball",
+          "total": 266
+        },
+        {
+          "avg": 0.333,
+          "stuff": "slider",
+          "total": 187
+        },
+        {
+          "avg": 0.273,
+          "stuff": "changeup",
+          "total": 72
+        },
+        {
+          "avg": 0.167,
+          "stuff": "two_seam",
+          "total": 64
+        },
+        {
+          "avg": 0.286,
+          "stuff": "curveball",
+          "total": 57
+        },
+        {
+          "avg": 0.167,
+          "stuff": "sweeper",
+          "total": 47
+        },
+        {
+          "avg": 0.5,
+          "stuff": "cutter",
+          "total": 34
+        },
+        {
+          "avg": 0.333,
+          "stuff": "forkball",
+          "total": 31
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.286,
+          "label": "~120"
+        },
+        {
+          "abs": 52,
+          "avg": 0.288,
+          "label": "120~135"
+        },
+        {
+          "abs": 103,
+          "avg": 0.272,
+          "label": "135~150"
+        },
+        {
+          "abs": 20,
+          "avg": 0.15,
+          "label": "150+"
+        }
+      ]
+    },
+    "68646": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "68646",
+      "stuffStats": [
+        {
+          "avg": 0.299,
+          "stuff": "fastball",
+          "total": 470
+        },
+        {
+          "avg": 0.188,
+          "stuff": "forkball",
+          "total": 160
+        },
+        {
+          "avg": 0.194,
+          "stuff": "slider",
+          "total": 155
+        },
+        {
+          "avg": 0.429,
+          "stuff": "changeup",
+          "total": 79
+        },
+        {
+          "avg": 0.438,
+          "stuff": "curveball",
+          "total": 74
+        },
+        {
+          "avg": 0.273,
+          "stuff": "two_seam",
+          "total": 62
+        },
+        {
+          "avg": 0.7,
+          "stuff": "cutter",
+          "total": 62
+        },
+        {
+          "avg": 0.333,
+          "stuff": "sweeper",
+          "total": 34
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.286,
+          "label": "~120"
+        },
+        {
+          "abs": 66,
+          "avg": 0.288,
+          "label": "120~135"
+        },
+        {
+          "abs": 124,
+          "avg": 0.339,
+          "label": "135~150"
+        },
+        {
+          "abs": 20,
+          "avg": 0.15,
+          "label": "150+"
+        }
+      ]
+    },
+    "69517": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "69517",
+      "stuffStats": [
+        {
+          "avg": 0.229,
+          "stuff": "fastball",
+          "total": 376
+        },
+        {
+          "avg": 0.2,
+          "stuff": "slider",
+          "total": 142
+        },
+        {
+          "avg": 0.207,
+          "stuff": "forkball",
+          "total": 116
+        },
+        {
+          "avg": 0.455,
+          "stuff": "changeup",
+          "total": 106
+        },
+        {
+          "avg": 0.308,
+          "stuff": "curveball",
+          "total": 70
+        },
+        {
+          "avg": 0.333,
+          "stuff": "cutter",
+          "total": 68
+        },
+        {
+          "avg": 0.286,
+          "stuff": "two_seam",
+          "total": 59
+        },
+        {
+          "avg": 0.231,
+          "stuff": "sweeper",
+          "total": 48
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 6,
+          "avg": 0.333,
+          "label": "~120"
+        },
+        {
+          "abs": 76,
+          "avg": 0.289,
+          "label": "120~135"
+        },
+        {
+          "abs": 120,
+          "avg": 0.217,
+          "label": "135~150"
+        },
+        {
+          "abs": 19,
+          "avg": 0.368,
+          "label": "150+"
+        }
+      ]
+    },
+    "69737": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "69737",
+      "stuffStats": [
+        {
+          "avg": 0.311,
+          "stuff": "fastball",
+          "total": 488
+        },
+        {
+          "avg": 0.267,
+          "stuff": "slider",
+          "total": 307
+        },
+        {
+          "avg": 0.286,
+          "stuff": "two_seam",
+          "total": 165
+        },
+        {
+          "avg": 0.263,
+          "stuff": "curveball",
+          "total": 102
+        },
+        {
+          "avg": 0.0,
+          "stuff": "forkball",
+          "total": 97
+        },
+        {
+          "avg": 0.067,
+          "stuff": "changeup",
+          "total": 90
+        },
+        {
+          "avg": 0.118,
+          "stuff": "sweeper",
+          "total": 77
+        },
+        {
+          "avg": 0.2,
+          "stuff": "cutter",
+          "total": 69
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.2,
+          "label": "~120"
+        },
+        {
+          "abs": 96,
+          "avg": 0.177,
+          "label": "120~135"
+        },
+        {
+          "abs": 169,
+          "avg": 0.296,
+          "label": "135~150"
+        },
+        {
+          "abs": 31,
+          "avg": 0.194,
+          "label": "150+"
+        }
+      ]
+    },
+    "72443": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "72443",
+      "stuffStats": [
+        {
+          "avg": 0.333,
+          "stuff": "fastball",
+          "total": 560
+        },
+        {
+          "avg": 0.255,
+          "stuff": "slider",
+          "total": 202
+        },
+        {
+          "avg": 0.289,
+          "stuff": "forkball",
+          "total": 136
+        },
+        {
+          "avg": 0.36,
+          "stuff": "changeup",
+          "total": 124
+        },
+        {
+          "avg": 0.476,
+          "stuff": "two_seam",
+          "total": 103
+        },
+        {
+          "avg": 0.286,
+          "stuff": "cutter",
+          "total": 101
+        },
+        {
+          "avg": 0.429,
+          "stuff": "curveball",
+          "total": 96
+        },
+        {
+          "avg": 0.294,
+          "stuff": "sweeper",
+          "total": 67
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.429,
+          "label": "~120"
+        },
+        {
+          "abs": 92,
+          "avg": 0.304,
+          "label": "120~135"
+        },
+        {
+          "abs": 162,
+          "avg": 0.315,
+          "label": "135~150"
+        },
+        {
+          "abs": 27,
+          "avg": 0.407,
+          "label": "150+"
+        }
+      ]
+    },
+    "74540": {
+      "average_source_sha256": "sha256:322ede2d8007c71d710727851fff0466a1723630c9dc445226f4b405944fead4",
+      "player_id": "74540",
+      "stuffStats": [
+        {
+          "avg": 0.241,
+          "stuff": "fastball",
+          "total": 251
+        },
+        {
+          "avg": 0.259,
+          "stuff": "slider",
+          "total": 155
+        },
+        {
+          "avg": 0.111,
+          "stuff": "two_seam",
+          "total": 84
+        },
+        {
+          "avg": 0.222,
+          "stuff": "curveball",
+          "total": 82
+        },
+        {
+          "avg": 0.375,
+          "stuff": "forkball",
+          "total": 61
+        },
+        {
+          "avg": 0.2,
+          "stuff": "changeup",
+          "total": 56
+        },
+        {
+          "avg": 0.545,
+          "stuff": "cutter",
+          "total": 56
+        },
+        {
+          "avg": 0.1,
+          "stuff": "sweeper",
+          "total": 41
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.2,
+          "label": "~120"
+        },
+        {
+          "abs": 58,
+          "avg": 0.207,
+          "label": "120~135"
+        },
+        {
+          "abs": 90,
+          "avg": 0.244,
+          "label": "135~150"
+        },
+        {
+          "abs": 12,
+          "avg": 0.417,
+          "label": "150+"
+        }
+      ]
+    },
+    "78168": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "78168",
+      "stuffStats": [
+        {
+          "avg": 0.292,
+          "stuff": "fastball",
+          "total": 466
+        },
+        {
+          "avg": 0.29,
+          "stuff": "slider",
+          "total": 128
+        },
+        {
+          "avg": 0.182,
+          "stuff": "forkball",
+          "total": 81
+        },
+        {
+          "avg": 0.429,
+          "stuff": "two_seam",
+          "total": 71
+        },
+        {
+          "avg": 0.0,
+          "stuff": "changeup",
+          "total": 59
+        },
+        {
+          "avg": 0.25,
+          "stuff": "cutter",
+          "total": 49
+        },
+        {
+          "avg": 0.333,
+          "stuff": "curveball",
+          "total": 33
+        },
+        {
+          "avg": 0.0,
+          "stuff": "sweeper",
+          "total": 28
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 2,
+          "avg": 0.0,
+          "label": "~120"
+        },
+        {
+          "abs": 59,
+          "avg": 0.186,
+          "label": "120~135"
+        },
+        {
+          "abs": 129,
+          "avg": 0.318,
+          "label": "135~150"
+        },
+        {
+          "abs": 20,
+          "avg": 0.15,
+          "label": "150+"
+        }
+      ]
+    },
+    "78224": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "78224",
+      "stuffStats": [
+        {
+          "avg": 0.235,
+          "stuff": "fastball",
+          "total": 422
+        },
+        {
+          "avg": 0.184,
+          "stuff": "changeup",
+          "total": 179
+        },
+        {
+          "avg": 0.2,
+          "stuff": "slider",
+          "total": 171
+        },
+        {
+          "avg": 0.148,
+          "stuff": "forkball",
+          "total": 154
+        },
+        {
+          "avg": 0.3,
+          "stuff": "cutter",
+          "total": 101
+        },
+        {
+          "avg": 0.2,
+          "stuff": "two_seam",
+          "total": 84
+        },
+        {
+          "avg": 0.111,
+          "stuff": "curveball",
+          "total": 79
+        },
+        {
+          "avg": 0.091,
+          "stuff": "sweeper",
+          "total": 50
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.2,
+          "label": "~120"
+        },
+        {
+          "abs": 69,
+          "avg": 0.174,
+          "label": "120~135"
+        },
+        {
+          "abs": 141,
+          "avg": 0.213,
+          "label": "135~150"
+        },
+        {
+          "abs": 32,
+          "avg": 0.25,
+          "label": "150+"
+        }
+      ]
+    },
+    "78513": {
+      "average_source_sha256": "sha256:72c7127e2373423e2e295190c03f2a2fac3725dc7f286ccb761e040b3c550dee",
+      "opportunity_metadata": {
+        "pitch_opportunities": 69,
+        "source_sha256": "sha256:3f200191d39689aa47168ab092390ff58cba626d2a561ce8a771ea7c839f5764",
+        "velocity_opportunities": 92
+      },
+      "player_id": "78513",
+      "stuffStats": [
+        {
+          "avg": 0.203,
+          "stuff": "fastball"
+        },
+        {
+          "avg": 0.115,
+          "stuff": "slider"
+        },
+        {
+          "avg": 0.357,
+          "stuff": "changeup"
+        },
+        {
+          "avg": 0.25,
+          "stuff": "curveball"
+        },
+        {
+          "avg": 0.154,
+          "stuff": "cutter"
+        },
+        {
+          "avg": 0.5,
+          "stuff": "two_seam"
+        },
+        {
+          "avg": 0.0,
+          "stuff": "sweeper"
+        },
+        {
+          "avg": 0.333,
+          "stuff": "forkball"
+        }
+      ],
+      "velocityAvg": [
+        {
+          "avg": 0.667,
+          "label": "~120"
+        },
+        {
+          "avg": 0.192,
+          "label": "120~135"
+        },
+        {
+          "avg": 0.208,
+          "label": "135~150"
+        },
+        {
+          "avg": 0.214,
+          "label": "150+"
+        }
+      ]
+    },
+    "78603": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "78603",
+      "stuffStats": [
+        {
+          "avg": 0.255,
+          "stuff": "fastball",
+          "total": 655
+        },
+        {
+          "avg": 0.259,
+          "stuff": "slider",
+          "total": 233
+        },
+        {
+          "avg": 0.257,
+          "stuff": "two_seam",
+          "total": 159
+        },
+        {
+          "avg": 0.318,
+          "stuff": "cutter",
+          "total": 95
+        },
+        {
+          "avg": 0.286,
+          "stuff": "curveball",
+          "total": 74
+        },
+        {
+          "avg": 0.067,
+          "stuff": "sweeper",
+          "total": 72
+        },
+        {
+          "avg": 0.25,
+          "stuff": "changeup",
+          "total": 69
+        },
+        {
+          "avg": 0.0,
+          "stuff": "forkball",
+          "total": 66
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.4,
+          "label": "~120"
+        },
+        {
+          "abs": 54,
+          "avg": 0.13,
+          "label": "120~135"
+        },
+        {
+          "abs": 194,
+          "avg": 0.253,
+          "label": "135~150"
+        },
+        {
+          "abs": 28,
+          "avg": 0.286,
+          "label": "150+"
+        }
+      ]
+    },
+    "79109": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "79109",
+      "stuffStats": [
+        {
+          "avg": 0.33,
+          "stuff": "fastball",
+          "total": 372
+        },
+        {
+          "avg": 0.229,
+          "stuff": "slider",
+          "total": 171
+        },
+        {
+          "avg": 0.174,
+          "stuff": "changeup",
+          "total": 130
+        },
+        {
+          "avg": 0.179,
+          "stuff": "forkball",
+          "total": 122
+        },
+        {
+          "avg": 0.0,
+          "stuff": "curveball",
+          "total": 101
+        },
+        {
+          "avg": 0.24,
+          "stuff": "two_seam",
+          "total": 99
+        },
+        {
+          "avg": 0.308,
+          "stuff": "cutter",
+          "total": 91
+        },
+        {
+          "avg": 0.111,
+          "stuff": "sweeper",
+          "total": 50
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 2,
+          "avg": 0.0,
+          "label": "~120"
+        },
+        {
+          "abs": 73,
+          "avg": 0.137,
+          "label": "120~135"
+        },
+        {
+          "abs": 141,
+          "avg": 0.284,
+          "label": "135~150"
+        },
+        {
+          "abs": 29,
+          "avg": 0.31,
+          "label": "150+"
+        }
+      ]
+    },
+    "79215": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "79215",
+      "stuffStats": [
+        {
+          "avg": 0.306,
+          "stuff": "fastball",
+          "total": 479
+        },
+        {
+          "avg": 0.21,
+          "stuff": "slider",
+          "total": 268
+        },
+        {
+          "avg": 0.235,
+          "stuff": "changeup",
+          "total": 103
+        },
+        {
+          "avg": 0.158,
+          "stuff": "two_seam",
+          "total": 83
+        },
+        {
+          "avg": 0.588,
+          "stuff": "curveball",
+          "total": 70
+        },
+        {
+          "avg": 0.5,
+          "stuff": "cutter",
+          "total": 65
+        },
+        {
+          "avg": 0.25,
+          "stuff": "forkball",
+          "total": 65
+        },
+        {
+          "avg": 0.308,
+          "stuff": "sweeper",
+          "total": 63
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 4,
+          "avg": 0.5,
+          "label": "~120"
+        },
+        {
+          "abs": 97,
+          "avg": 0.32,
+          "label": "120~135"
+        },
+        {
+          "abs": 142,
+          "avg": 0.268,
+          "label": "135~150"
+        },
+        {
+          "abs": 28,
+          "avg": 0.286,
+          "label": "150+"
+        }
+      ]
+    },
+    "79608": {
+      "average_source_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "player_id": "79608",
+      "stuffStats": [
+        {
+          "avg": 0.256,
+          "stuff": "fastball",
+          "total": 507
+        },
+        {
+          "avg": 0.25,
+          "stuff": "slider",
+          "total": 231
+        },
+        {
+          "avg": 0.32,
+          "stuff": "curveball",
+          "total": 99
+        },
+        {
+          "avg": 0.214,
+          "stuff": "changeup",
+          "total": 92
+        },
+        {
+          "avg": 0.333,
+          "stuff": "two_seam",
+          "total": 89
+        },
+        {
+          "avg": 0.286,
+          "stuff": "sweeper",
+          "total": 75
+        },
+        {
+          "avg": 0.154,
+          "stuff": "cutter",
+          "total": 62
+        },
+        {
+          "avg": 0.353,
+          "stuff": "forkball",
+          "total": 60
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 10,
+          "avg": 0.3,
+          "label": "~120"
+        },
+        {
+          "abs": 82,
+          "avg": 0.293,
+          "label": "120~135"
+        },
+        {
+          "abs": 164,
+          "avg": 0.262,
+          "label": "135~150"
+        },
+        {
+          "abs": 23,
+          "avg": 0.174,
+          "label": "150+"
+        }
+      ]
+    }
+  },
+  "game_date": "2026-07-23",
+  "observed_at": "2026-07-23T14:43:37+09:00",
+  "schema_version": "raw-response-evidence.v1",
+  "source_files": [
+    {
+      "path": "cache/visualbaseball/2026-07-09/confirmed/raw/batter_savant_local_confirmed.json",
+      "sha256": "sha256:322ede2d8007c71d710727851fff0466a1723630c9dc445226f4b405944fead4"
+    },
+    {
+      "path": "cache/visualbaseball/2026-07-18/prelineup/raw/visual_api_raw.json",
+      "sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0"
+    },
+    {
+      "path": "cache/visualbaseball/2026-07-21/prelineup/raw/expected_lineup_batter_addendum.json",
+      "sha256": "sha256:2980fb653186efc331a4302b432d9e79a6225c9ea91beb4c8790a8511e93424a"
+    },
+    {
+      "path": "cache/visualbaseball/2026-07-22/confirmed/raw/confirmed_addendum.json",
+      "sha256": "sha256:72c7127e2373423e2e295190c03f2a2fac3725dc7f286ccb761e040b3c550dee"
+    },
+    {
+      "path": "cache/visualbaseball/2026-07-23/prelineup/expected_response.json",
+      "sha256": "sha256:3f200191d39689aa47168ab092390ff58cba626d2a561ce8a771ea7c839f5764"
+    }
+  ],
+  "starters": {
+    "54843": {
+      "full_pitch_mix": [
+        {
+          "pitch_type": "fastball",
+          "usage": 0.483
+        },
+        {
+          "pitch_type": "curveball",
+          "usage": 0.204
+        },
+        {
+          "pitch_type": "forkball",
+          "usage": 0.16399999999999998
+        },
+        {
+          "pitch_type": "slider",
+          "usage": 0.09
+        },
+        {
+          "pitch_type": "cutter",
+          "usage": 0.046
+        },
+        {
+          "pitch_type": "changeup",
+          "usage": 0.013000000000000001
+        }
+      ],
+      "player_id": "54843",
+      "source_sha256": "sha256:3f200191d39689aa47168ab092390ff58cba626d2a561ce8a771ea7c839f5764",
+      "top_three_velocity_mix": [
+        {
+          "pitch_type": "fastball",
+          "usage": 0.452,
+          "velocity_kph": 144.0
+        },
+        {
+          "pitch_type": "slider",
+          "usage": 0.215,
+          "velocity_kph": 127.0
+        },
+        {
+          "pitch_type": "forkball",
+          "usage": 0.185,
+          "velocity_kph": 133.0
+        }
+      ]
+    },
+    "55348": {
+      "full_pitch_mix": [
+        {
+          "pitch_type": "fastball",
+          "usage": 0.5
+        },
+        {
+          "pitch_type": "slider",
+          "usage": 0.28300000000000003
+        },
+        {
+          "pitch_type": "changeup",
+          "usage": 0.157
+        },
+        {
+          "pitch_type": "curveball",
+          "usage": 0.06
+        }
+      ],
+      "player_id": "55348",
+      "source_sha256": "sha256:3f200191d39689aa47168ab092390ff58cba626d2a561ce8a771ea7c839f5764",
+      "top_three_velocity_mix": [
+        {
+          "pitch_type": "fastball",
+          "usage": 0.503,
+          "velocity_kph": 143.0
+        },
+        {
+          "pitch_type": "changeup",
+          "usage": 0.2,
+          "velocity_kph": 134.0
+        },
+        {
+          "pitch_type": "curveball",
+          "usage": 0.17300000000000001,
+          "velocity_kph": 121.0
+        }
+      ]
+    },
+    "56531": {
+      "full_pitch_mix": [
+        {
+          "pitch_type": "fastball",
+          "usage": 0.406
+        },
+        {
+          "pitch_type": "sweeper",
+          "usage": 0.213
+        },
+        {
+          "pitch_type": "cutter",
+          "usage": 0.203
+        },
+        {
+          "pitch_type": "curveball",
+          "usage": 0.114
+        },
+        {
+          "pitch_type": "changeup",
+          "usage": 0.05
+        },
+        {
+          "pitch_type": "two_seam",
+          "usage": 0.012
+        },
+        {
+          "pitch_type": "slider",
+          "usage": 0.001
+        },
+        {
+          "pitch_type": "forkball",
+          "usage": 0.001
+        }
+      ],
+      "player_id": "56531",
+      "source_sha256": "sha256:3f200191d39689aa47168ab092390ff58cba626d2a561ce8a771ea7c839f5764",
+      "top_three_velocity_mix": [
+        {
+          "pitch_type": "fastball",
+          "usage": 0.41600000000000004,
+          "velocity_kph": 150.0
+        },
+        {
+          "pitch_type": "sweeper",
+          "usage": 0.225,
+          "velocity_kph": 132.0
+        },
+        {
+          "pitch_type": "cutter",
+          "usage": 0.19899999999999998,
+          "velocity_kph": 141.0
+        }
+      ]
+    },
+    "56719": {
+      "full_pitch_mix": [
+        {
+          "pitch_type": "fastball",
+          "usage": 0.441
+        },
+        {
+          "pitch_type": "two_seam",
+          "usage": 0.198
+        },
+        {
+          "pitch_type": "slider",
+          "usage": 0.153
+        },
+        {
+          "pitch_type": "sweeper",
+          "usage": 0.127
+        },
+        {
+          "pitch_type": "forkball",
+          "usage": 0.043
+        },
+        {
+          "pitch_type": "curveball",
+          "usage": 0.034
+        },
+        {
+          "pitch_type": "changeup",
+          "usage": 0.003
+        }
+      ],
+      "player_id": "56719",
+      "source_sha256": "sha256:3f200191d39689aa47168ab092390ff58cba626d2a561ce8a771ea7c839f5764",
+      "top_three_velocity_mix": [
+        {
+          "pitch_type": "fastball",
+          "usage": 0.44,
+          "velocity_kph": 144.0
+        },
+        {
+          "pitch_type": "two_seam",
+          "usage": 0.205,
+          "velocity_kph": 144.0
+        },
+        {
+          "pitch_type": "slider",
+          "usage": 0.166,
+          "velocity_kph": 124.0
+        }
+      ]
+    },
+    "56840": {
+      "full_pitch_mix": [
+        {
+          "pitch_type": "fastball",
+          "usage": 0.49700000000000005
+        },
+        {
+          "pitch_type": "forkball",
+          "usage": 0.29100000000000004
+        },
+        {
+          "pitch_type": "slider",
+          "usage": 0.14400000000000002
+        },
+        {
+          "pitch_type": "curveball",
+          "usage": 0.068
+        }
+      ],
+      "player_id": "56840",
+      "source_sha256": "sha256:3f200191d39689aa47168ab092390ff58cba626d2a561ce8a771ea7c839f5764",
+      "top_three_velocity_mix": [
+        {
+          "pitch_type": "fastball",
+          "usage": 0.505,
+          "velocity_kph": 142.0
+        },
+        {
+          "pitch_type": "forkball",
+          "usage": 0.28600000000000003,
+          "velocity_kph": 129.0
+        },
+        {
+          "pitch_type": "slider",
+          "usage": 0.142,
+          "velocity_kph": 129.0
+        }
+      ]
+    },
+    "56966": {
+      "full_pitch_mix": [
+        {
+          "pitch_type": "fastball",
+          "usage": 0.272
+        },
+        {
+          "pitch_type": "sweeper",
+          "usage": 0.245
+        },
+        {
+          "pitch_type": "two_seam",
+          "usage": 0.174
+        },
+        {
+          "pitch_type": "changeup",
+          "usage": 0.16399999999999998
+        },
+        {
+          "pitch_type": "cutter",
+          "usage": 0.146
+        }
+      ],
+      "player_id": "56966",
+      "source_sha256": "sha256:3f200191d39689aa47168ab092390ff58cba626d2a561ce8a771ea7c839f5764",
+      "top_three_velocity_mix": [
+        {
+          "pitch_type": "fastball",
+          "usage": 0.273,
+          "velocity_kph": 147.0
+        },
+        {
+          "pitch_type": "sweeper",
+          "usage": 0.24,
+          "velocity_kph": 133.0
+        },
+        {
+          "pitch_type": "two_seam",
+          "usage": 0.17300000000000001,
+          "velocity_kph": 146.0
+        }
+      ]
+    },
+    "64350": {
+      "full_pitch_mix": [
+        {
+          "pitch_type": "fastball",
+          "usage": 0.439
+        },
+        {
+          "pitch_type": "changeup",
+          "usage": 0.218
+        },
+        {
+          "pitch_type": "slider",
+          "usage": 0.204
+        },
+        {
+          "pitch_type": "curveball",
+          "usage": 0.11800000000000001
+        },
+        {
+          "pitch_type": "two_seam",
+          "usage": 0.015
+        },
+        {
+          "pitch_type": "forkball",
+          "usage": 0.003
+        },
+        {
+          "pitch_type": "cutter",
+          "usage": 0.003
+        }
+      ],
+      "player_id": "64350",
+      "source_sha256": "sha256:3f200191d39689aa47168ab092390ff58cba626d2a561ce8a771ea7c839f5764",
+      "top_three_velocity_mix": [
+        {
+          "pitch_type": "fastball",
+          "usage": 0.326,
+          "velocity_kph": 144.0
+        },
+        {
+          "pitch_type": "forkball",
+          "usage": 0.275,
+          "velocity_kph": 131.0
+        },
+        {
+          "pitch_type": "sweeper",
+          "usage": 0.155,
+          "velocity_kph": 124.0
+        }
+      ]
+    },
+    "68415": {
+      "full_pitch_mix": [
+        {
+          "pitch_type": "fastball",
+          "usage": 0.505
+        },
+        {
+          "pitch_type": "slider",
+          "usage": 0.251
+        },
+        {
+          "pitch_type": "forkball",
+          "usage": 0.146
+        },
+        {
+          "pitch_type": "curveball",
+          "usage": 0.098
+        }
+      ],
+      "player_id": "68415",
+      "source_sha256": "sha256:3f200191d39689aa47168ab092390ff58cba626d2a561ce8a771ea7c839f5764",
+      "top_three_velocity_mix": [
+        {
+          "pitch_type": "fastball",
+          "usage": 0.276,
+          "velocity_kph": 144.0
+        },
+        {
+          "pitch_type": "slider",
+          "usage": 0.247,
+          "velocity_kph": 129.0
+        },
+        {
+          "pitch_type": "two_seam",
+          "usage": 0.19899999999999998,
+          "velocity_kph": 141.0
+        }
+      ]
+    }
+  }
+}

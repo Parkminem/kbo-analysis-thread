@@ -38,6 +38,7 @@ class RealLocalJuly23IntegrationTest(unittest.TestCase):
             repository_root = Path(raw)
             expected_path, final_path = self._write_lineups(repository_root)
             self._write_frozen_sources(repository_root)
+            self._write_raw_response_evidence(repository_root)
             self._write_response_envelopes(repository_root)
             self._write_exact_bullpen_usage(repository_root)
             options = PipelineOptions(
@@ -78,10 +79,29 @@ class RealLocalJuly23IntegrationTest(unittest.TestCase):
                 {"completed": 4, "blocked": 0, "partial": 0},
             )
             self.assertEqual(finalized.parity["status"], "passed")
+            self.assertEqual(
+                finalized.metrics["parity_response_recomputes"], 62
+            )
+            self.assertEqual(
+                finalized.metrics["cache"]["response_reads"], 0
+            )
             self.assertEqual(finalized.v2_counts["projected"], 4)
             self.assertEqual(finalized.v2_counts["blocked"], 0)
             self.assertEqual(finalized.metrics["targeted_refreshes"], [])
             self.assertNotIn("20260723-OB-KT", finalized.games)
+
+    def _write_raw_response_evidence(self, root):
+        payload = self._fixture("raw-response.json")
+        payload["source_kind"] = "visual_batter"
+        self._write_json(
+            root
+            / "data"
+            / "pregame"
+            / GAME_DATE.isoformat()
+            / "sources"
+            / "visual-raw-response.json",
+            payload,
+        )
 
     def _write_lineups(self, root):
         fixture = self._fixture("lineups.json")

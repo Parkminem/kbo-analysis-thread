@@ -38,10 +38,20 @@ def velocity_band(speed: float) -> str:
 
 
 def starter_fingerprint(starter_profile: dict[str, Any]) -> str:
+    pitch_mix, velocity_mix = _response_mixes(starter_profile)
     payload = {
         "player_id": starter_profile["player_id"],
-        "pitch_mix": sorted(
-            starter_profile["pitch_mix"],
+        "full_pitch_mix": sorted(
+            pitch_mix,
+            key=lambda row: json.dumps(
+                row,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        ),
+        "top_three_velocity_mix": sorted(
+            velocity_mix,
             key=lambda row: json.dumps(
                 row,
                 ensure_ascii=False,
@@ -75,44 +85,101 @@ def plan_response_work(
     return ResponseWorkPlan(requested, True)
 
 
+def _response_mixes(starter):
+    explicit_pitch = starter.get("full_pitch_mix")
+    explicit_velocity = starter.get("top_three_velocity_mix")
+    if explicit_pitch is None and explicit_velocity is None:
+        legacy = starter.get("pitch_mix")
+        if not isinstance(legacy, list) or not legacy:
+            raise ValueError("starter response pitch mix is unavailable")
+        return legacy, legacy
+    if (
+        not isinstance(explicit_pitch, list)
+        or not explicit_pitch
+        or not isinstance(explicit_velocity, list)
+        or not explicit_velocity
+    ):
+        raise ValueError(
+            "starter full pitch mix and top-three velocity mix are required"
+        )
+    return explicit_pitch, explicit_velocity
+
+
+def _validated_usage(pitch):
+    usage = float(pitch["usage"])
+    if not math.isfinite(usage) or usage < 0:
+        raise ValueError("starter pitch usage must be finite and nonnegative")
+    return usage
+
+
 def compute_player_response(batter, starter):
     stuff = {
-        str(row["stuff"]): (float(row["avg"]), int(row["total"]))
+        str(row["stuff"]): (
+            float(row["avg"]),
+            int(row["total"]) if row.get("total") is not None else None,
+        )
         for row in batter.get("stuffStats", ())
     }
     velocity = {
-        str(row["label"]): (float(row["avg"]), int(row["abs"]))
+        str(row["label"]): (
+            float(row["avg"]),
+            int(row["abs"]) if row.get("abs") is not None else None,
+        )
         for row in batter.get("velocityAvg", ())
     }
+    pitch_mix, velocity_mix = _response_mixes(starter)
     pitch_sum = pitch_weight = velocity_sum = velocity_weight = 0.0
     used_pitch = set()
+    opportunity_pitch = set()
     used_velocity = set()
-    for pitch in starter["pitch_mix"]:
-        usage = float(pitch["usage"])
-        if not math.isfinite(usage) or usage < 0:
-            raise ValueError("starter pitch usage must be finite and nonnegative")
+    for pitch in pitch_mix:
+        usage = _validated_usage(pitch)
         pitch_type = str(pitch["pitch_type"])
-        band = velocity_band(float(pitch["velocity_kph"]))
         if pitch_type in stuff:
             pitch_sum += usage * stuff[pitch_type][0]
             pitch_weight += usage
             used_pitch.add(pitch_type)
+    for pitch in velocity_mix:
+        usage = _validated_usage(pitch)
+        pitch_type = str(pitch["pitch_type"])
+        band = velocity_band(float(pitch["velocity_kph"]))
+        if pitch_type in stuff:
+            opportunity_pitch.add(pitch_type)
         if band in velocity:
             velocity_sum += usage * velocity[band][0]
             velocity_weight += usage
             used_velocity.add(band)
     if pitch_weight <= 0 or velocity_weight <= 0:
         raise ValueError("response coverage is empty")
-    if any(stuff[label][1] <= 0 for label in used_pitch):
+    metadata = batter.get("opportunity_metadata", {})
+    if not isinstance(metadata, dict):
+        raise ValueError("response opportunity metadata must be an object")
+    if opportunity_pitch and all(
+        stuff[label][1] is not None for label in opportunity_pitch
+    ):
+        pitch_opportunities = sum(
+            stuff[label][1] for label in opportunity_pitch
+        )
+    else:
+        pitch_opportunities = int(metadata["pitch_opportunities"])
+    if used_velocity and all(
+        velocity[label][1] is not None for label in used_velocity
+    ):
+        velocity_opportunities = sum(
+            velocity[label][1] for label in used_velocity
+        )
+    else:
+        velocity_opportunities = int(metadata["velocity_opportunities"])
+    if pitch_opportunities <= 0:
         raise ValueError("pitch response samples must be positive")
-    if any(velocity[label][1] <= 0 for label in used_velocity):
+    if velocity_opportunities <= 0:
         raise ValueError("velocity response samples must be positive")
     return PlayerResponse(
         player_id=str(batter["player_id"]),
-        pitch_avg=pitch_sum / pitch_weight,
-        velocity_avg=velocity_sum / velocity_weight,
-        pitch_opportunities=sum(stuff[label][1] for label in used_pitch),
-        velocity_opportunities=sum(velocity[label][1] for label in used_velocity),
+        pitch_avg=round(pitch_sum / pitch_weight, 3),
+        velocity_avg=round(velocity_sum / velocity_weight, 3),
+        pitch_opportunities=pitch_opportunities,
+        velocity_opportunities=velocity_opportunities,
         pitch_types=tuple(sorted(used_pitch)),
         velocity_bands=tuple(sorted(used_velocity)),
     )

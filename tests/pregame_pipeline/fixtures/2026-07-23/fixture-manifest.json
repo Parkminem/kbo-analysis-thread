@@ -13,6 +13,19 @@
   ],
   "expected_hitter_count": 72,
   "game_date": "2026-07-23",
+  "raw_response_fixture": {
+    "approved_exclusion_count": 10,
+    "batter_row_count": 62,
+    "file": "raw-response.json",
+    "source_files": {
+      "cache/visualbaseball/2026-07-09/confirmed/raw/batter_savant_local_confirmed.json": "sha256:322ede2d8007c71d710727851fff0466a1723630c9dc445226f4b405944fead4",
+      "cache/visualbaseball/2026-07-18/prelineup/raw/visual_api_raw.json": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "cache/visualbaseball/2026-07-21/prelineup/raw/expected_lineup_batter_addendum.json": "sha256:2980fb653186efc331a4302b432d9e79a6225c9ea91beb4c8790a8511e93424a",
+      "cache/visualbaseball/2026-07-22/confirmed/raw/confirmed_addendum.json": "sha256:72c7127e2373423e2e295190c03f2a2fac3725dc7f286ccb761e040b3c550dee",
+      "cache/visualbaseball/2026-07-23/prelineup/expected_response.json": "sha256:3f200191d39689aa47168ab092390ff58cba626d2a561ce8a771ea7c839f5764"
+    },
+    "starter_mix_count": 8
+  },
   "schema_version": "pregame-golden-fixture.v1",
   "source_hashes": {
     "confirmed_lineups": "sha256:872515ed13145f5e0ef696b7a3617a94e6f375e57359e20491bf86faa9d4059c",

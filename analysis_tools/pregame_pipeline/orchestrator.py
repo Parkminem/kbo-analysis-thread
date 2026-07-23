@@ -326,13 +326,30 @@ def prepare_day(options: PipelineOptions) -> PipelineRun:
     root = _validate_options(options, require_lineup=False)
     if options.expected_lineup_path is None:
         raise ValueError("expected lineup path is required")
+    expected_preview = _read_input_json(options.expected_lineup_path)
+    expected_preview_slate = normalize_lineup_document(
+        expected_preview,
+        game_date=options.game_date,
+        phase="EXPECTED",
+    )
+    first_pitch_cutoff = min(
+        (
+            game.scheduled_first_pitch
+            for game in expected_preview_slate.games
+        ),
+        default=None,
+    )
     metrics = _metrics_root()
     issues: list[PipelineIssue] = []
     cache = PreparedCache(root / "cache" / "pregame")
     payloads: dict[str, dict[str, Any]] = {}
 
     with measured_stage(metrics, PREPARE_STAGES[0]):
-        discovered = discover_sources_with_issues(root, options.game_date)
+        discovered = discover_sources_with_issues(
+            root,
+            options.game_date,
+            first_pitch_cutoff=first_pitch_cutoff,
+        )
         issues.extend(discovered.issues)
         source_documents = _load_source_documents(
             discovered.records, options.game_date
@@ -371,6 +388,7 @@ def prepare_day(options: PipelineOptions) -> PipelineRun:
             visual_hashes,
             precomputed_responses,
             precomputed_exclusions,
+            approved_exclusions,
         ) = _prepare_player_index(expected_slate, source_documents)
         payloads["player-index"] = {
             "schema_version": "pregame-player-index.v1",
@@ -379,6 +397,7 @@ def prepare_day(options: PipelineOptions) -> PipelineRun:
             "visual_source_hashes": visual_hashes,
             "precomputed_responses": precomputed_responses,
             "precomputed_response_exclusions": precomputed_exclusions,
+            "approved_response_exclusions": approved_exclusions,
         }
 
     with measured_stage(metrics, PREPARE_STAGES[3]):
@@ -412,7 +431,13 @@ def prepare_day(options: PipelineOptions) -> PipelineRun:
         }
 
     with measured_stage(metrics, PREPARE_STAGES[6]):
-        responses, aggregates, response_issues, recomputes = _calculate_responses(
+        (
+            responses,
+            aggregates,
+            response_issues,
+            recomputes,
+            response_cache_metrics,
+        ) = _calculate_responses(
             expected_slate,
             payloads["player-index"],
             payloads["starter-index"],
@@ -421,15 +446,11 @@ def prepare_day(options: PipelineOptions) -> PipelineRun:
         )
         issues.extend(response_issues)
         metrics["visual_player_recomputes"] = recomputes
-        expected_hitter_count = sum(
-            len(side.players)
-            for game in expected_slate.games
-            for side in (game.away, game.home)
-        )
         metrics["cache"].update(
             {
-                "response_hits": max(0, expected_hitter_count - recomputes),
-                "response_misses": recomputes,
+                "response_reads": response_cache_metrics["reads"],
+                "response_hits": response_cache_metrics["hits"],
+                "response_misses": response_cache_metrics["misses"],
             }
         )
         payloads["expected-response"] = {
@@ -614,7 +635,13 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
 
     eligible_slate = _slate_without_blocked(final_slate, game_rows)
     with measured_stage(metrics, FINALIZE_STAGES[4]):
-        responses, aggregates, response_issues, recomputes = _calculate_responses(
+        (
+            responses,
+            aggregates,
+            response_issues,
+            recomputes,
+            response_cache_metrics,
+        ) = _calculate_responses(
             eligible_slate,
             prepared["player-index"],
             prepared["starter-index"],
@@ -622,15 +649,11 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
             use_cache=True,
         )
         metrics["visual_player_recomputes"] = recomputes
-        requested_responses = sum(
-            len(side.players)
-            for game in eligible_slate.games
-            for side in (game.away, game.home)
-        )
         metrics["cache"].update(
             {
-                "response_hits": max(0, requested_responses - recomputes),
-                "response_misses": recomputes,
+                "response_reads": response_cache_metrics["reads"],
+                "response_hits": response_cache_metrics["hits"],
+                "response_misses": response_cache_metrics["misses"],
             }
         )
         all_issues.extend(response_issues)
@@ -734,7 +757,13 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
         parity_started = time.perf_counter()
         if effective_verify and eligible_slate.games:
             try:
-                full_responses, full_aggregates, full_issues, _ = (
+                (
+                    full_responses,
+                    full_aggregates,
+                    full_issues,
+                    full_recomputes,
+                    _full_cache_metrics,
+                ) = (
                     _calculate_responses(
                         eligible_slate,
                         prepared["player-index"],
@@ -743,6 +772,7 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
                         use_cache=False,
                     )
                 )
+                metrics["parity_response_recomputes"] = full_recomputes
                 if full_issues:
                     raise ValueError("full recompute contains response issues")
                 full_inputs = _bundle_inputs(
@@ -890,6 +920,7 @@ def _metrics_root():
         "parity": {},
         "limitations": [],
         "visual_player_recomputes": 0,
+        "parity_response_recomputes": 0,
         "v2_baseball_recomputes": 0,
         "v2_market_retranslations": 0,
     }
@@ -1623,12 +1654,16 @@ def _calculate_responses(
     precomputed_exclusions = player_index.get(
         "precomputed_response_exclusions", {}
     )
+    approved_exclusions = player_index.get(
+        "approved_response_exclusions", {}
+    )
     starter_profiles = starter_index.get("profiles", {})
     cache = ResponseCache(Path(cache_root))
     responses: dict[str, PlayerResponse] = {}
     aggregates = {}
     issues = []
     recomputes = 0
+    cache_metrics = {"reads": 0, "hits": 0, "misses": 0}
     for game in final_slate.games:
         try:
             (
@@ -1636,6 +1671,7 @@ def _calculate_responses(
                 game_aggregates,
                 game_issues,
                 game_recomputes,
+                game_cache_metrics,
             ) = _calculate_game_responses(
                 final_slate.game_date,
                 game,
@@ -1643,6 +1679,7 @@ def _calculate_responses(
                 visual_hashes,
                 precomputed,
                 precomputed_exclusions,
+                approved_exclusions,
                 starter_profiles,
                 cache,
                 use_cache=use_cache,
@@ -1660,6 +1697,8 @@ def _calculate_responses(
             continue
         responses.update(game_responses)
         recomputes += game_recomputes
+        for key in cache_metrics:
+            cache_metrics[key] += game_cache_metrics[key]
         issues.extend(game_issues)
         if set(game_aggregates) == {"away", "home"}:
             aggregates[game.game_id] = game_aggregates
@@ -1675,7 +1714,7 @@ def _calculate_responses(
                     quality_impact="partial_response_aggregate",
                 )
             )
-    return responses, aggregates, tuple(issues), recomputes
+    return responses, aggregates, tuple(issues), recomputes, cache_metrics
 
 
 def _calculate_game_responses(
@@ -1685,6 +1724,7 @@ def _calculate_game_responses(
     visual_hashes,
     precomputed,
     precomputed_exclusions,
+    approved_exclusions,
     starter_profiles,
     cache,
     *,
@@ -1694,6 +1734,7 @@ def _calculate_game_responses(
     aggregates = {}
     issues = []
     recomputes = 0
+    cache_metrics = {"reads": 0, "hits": 0, "misses": 0}
     for side_name, team, opponent_starter in (
         ("away", game.away, game.home_starter),
         ("home", game.home, game.away_starter),
@@ -1704,19 +1745,28 @@ def _calculate_game_responses(
         slots = {}
         excluded_count = 0
         for player in team.players:
-            precomputed_row, excluded = _precomputed_response_entry(
-                {
-                    "precomputed_responses": precomputed,
-                    "precomputed_response_exclusions": (
-                        precomputed_exclusions
-                    ),
-                },
-                phase="FINAL" if team.final_lineup else "EXPECTED",
+            precomputed_row = None
+            excluded = _approved_response_exclusion(
+                approved_exclusions,
                 game_id=game.game_id,
                 team_id=team.team_id,
                 player_id=player.player_id,
                 opponent_starter_id=opponent_starter.player_id,
             )
+            if use_cache and not excluded:
+                precomputed_row, excluded = _precomputed_response_entry(
+                    {
+                        "precomputed_responses": precomputed,
+                        "precomputed_response_exclusions": (
+                            precomputed_exclusions
+                        ),
+                    },
+                    phase="FINAL" if team.final_lineup else "EXPECTED",
+                    game_id=game.game_id,
+                    team_id=team.team_id,
+                    player_id=player.player_id,
+                    opponent_starter_id=opponent_starter.player_id,
+                )
             if precomputed_row is not None:
                 response = _player_response_from_precomputed(
                     precomputed_row, player.player_id
@@ -1770,10 +1820,13 @@ def _calculate_game_responses(
             )
             response = None
             if use_cache:
+                cache_metrics["reads"] += 1
                 try:
                     response = cache.read(game_date, key)
                 except FileNotFoundError:
-                    pass
+                    cache_metrics["misses"] += 1
+                else:
+                    cache_metrics["hits"] += 1
             if response is None:
                 response = compute_player_response(batter, starter)
                 recomputes += 1
@@ -1797,7 +1850,13 @@ def _calculate_game_responses(
             aggregates[side_name] = aggregate_team_response(
                 team_responses, slots
             )
-    return responses, aggregates, tuple(issues), recomputes
+    return (
+        responses,
+        aggregates,
+        tuple(issues),
+        recomputes,
+        cache_metrics,
+    )
 
 
 def _precomputed_response_entry(
@@ -1831,15 +1890,30 @@ def _precomputed_response_entry(
             if isinstance(exclusion, Mapping)
             else None
         )
-        if (
-            candidate_phase == "EXPECTED"
-            and candidate_starter != opponent_starter_id
-        ):
+        if candidate_starter != opponent_starter_id:
             continue
         if isinstance(row, Mapping):
             return row, False
         return None, True
     return None, False
+
+
+def _approved_response_exclusion(
+    exclusions,
+    *,
+    game_id,
+    team_id,
+    player_id,
+    opponent_starter_id,
+):
+    key = _precomputed_response_key(
+        "FINAL", game_id, team_id, player_id
+    )
+    row = exclusions.get(key)
+    return (
+        isinstance(row, Mapping)
+        and row.get("opponent_starter_id") == opponent_starter_id
+    )
 
 
 def _player_response_from_precomputed(row, expected_player_id):
@@ -1888,7 +1962,14 @@ def _bundle_inputs(slate, prepared, responses, fitted_path):
             "cycles": source_index.get("batting_cycles", {}),
         },
         "visual-response": {
-            key: asdict(value) for key, value in sorted(responses.items())
+            key: {
+                "player_id": value.player_id,
+                "pitch_avg": value.pitch_avg,
+                "velocity_avg": value.velocity_avg,
+                "pitch_opportunities": value.pitch_opportunities,
+                "velocity_opportunities": value.velocity_opportunities,
+            }
+            for key, value in sorted(responses.items())
         },
         "game-context": source_index.get("contexts", {}),
         "market-thresholds": prepared["market"].get("games", {}),
@@ -2635,20 +2716,40 @@ def _collect_starter_profiles(documents):
         if isinstance(document.get("payload"), dict):
             containers.append(document["payload"])
         for container in containers:
-            for key in ("starter_profiles", "starters"):
+            for key in (
+                "starter_profiles",
+                "starters",
+                "response_starter_profiles",
+            ):
                 candidates = container.get(key)
                 if not isinstance(candidates, Mapping):
                     continue
                 for player_id, row in candidates.items():
+                    legacy_mix = (
+                        isinstance(row, Mapping)
+                        and isinstance(row.get("pitch_mix"), list)
+                        and bool(row["pitch_mix"])
+                    )
+                    dual_mix = (
+                        isinstance(row, Mapping)
+                        and isinstance(row.get("full_pitch_mix"), list)
+                        and bool(row["full_pitch_mix"])
+                        and isinstance(
+                            row.get("top_three_velocity_mix"), list
+                        )
+                        and bool(row["top_three_velocity_mix"])
+                    )
                     if (
                         not isinstance(row, Mapping)
-                        or not isinstance(row.get("pitch_mix"), list)
-                        or not row["pitch_mix"]
+                        or not (legacy_mix or dual_mix)
                     ):
                         continue
                     normalized = copy.deepcopy(dict(row))
                     normalized.setdefault("player_id", str(player_id))
-                    profiles[str(player_id)] = normalized
+                    profiles[str(player_id)] = {
+                        **profiles.get(str(player_id), {}),
+                        **normalized,
+                    }
     return profiles
 
 
@@ -2660,6 +2761,9 @@ def _prepare_player_index(slate, documents):
     )
     exclusions = _collect_mapping(
         documents, "precomputed_response_exclusions"
+    )
+    approved_exclusions = _collect_mapping(
+        documents, "approved_response_exclusions"
     )
     hashes = {
         player_id: canonical_json_hash(row)
@@ -2678,7 +2782,14 @@ def _prepare_player_index(slate, documents):
                         "slot": player.slot,
                     },
                 )
-    return players, visual, hashes, precomputed, exclusions
+    return (
+        players,
+        visual,
+        hashes,
+        precomputed,
+        exclusions,
+        approved_exclusions,
+    )
 
 
 def _collect_market_games(documents, slate):
@@ -2745,6 +2856,44 @@ def _normalize_local_source_document(document, source_kind):
         result["starter_profiles"] = starters
         result["bullpen_profiles"] = bullpens
         result["batting_cycles"] = cycles
+    elif schema == "raw-response-evidence.v1":
+        batters = result.get("batters")
+        starters = result.get("starters")
+        exclusions = result.get("approved_exclusions")
+        if not isinstance(batters, Mapping):
+            raise ValueError("raw response batters must be an object")
+        if not isinstance(starters, Mapping):
+            raise ValueError("raw response starters must be an object")
+        if not isinstance(exclusions, list):
+            raise ValueError("raw response exclusions must be a list")
+        result["visual_batters"] = copy.deepcopy(dict(batters))
+        result["response_starter_profiles"] = copy.deepcopy(
+            dict(starters)
+        )
+        approved = {}
+        for row in exclusions:
+            if not isinstance(row, Mapping):
+                raise ValueError(
+                    "raw response exclusion must be an object"
+                )
+            required = (
+                "game_id",
+                "team_id",
+                "player_id",
+                "opponent_starter_id",
+            )
+            if any(not row.get(key) for key in required):
+                raise ValueError(
+                    "raw response exclusion identity is incomplete"
+                )
+            key = _precomputed_response_key(
+                "FINAL",
+                str(row["game_id"]),
+                str(row["team_id"]),
+                str(row["player_id"]),
+            )
+            approved[key] = copy.deepcopy(dict(row))
+        result["approved_response_exclusions"] = approved
     elif schema in {
         "visual-response-bundle.v1",
         "visual-response-expected.v3",

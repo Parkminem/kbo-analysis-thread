@@ -175,9 +175,124 @@ class ResponseCacheTest(unittest.TestCase):
             ],
         }
         result = compute_player_response(batter, starter)
-        self.assertAlmostEqual(result.pitch_avg, 0.2502, places=12)
-        self.assertAlmostEqual(result.velocity_avg, 0.3012, places=12)
+        self.assertEqual(result.pitch_avg, 0.250)
+        self.assertEqual(result.velocity_avg, 0.301)
         self.assertEqual(result.pitch_types, ("스위퍼", "포크"))
+
+    def test_explicit_pitch_and_velocity_mixes_are_weighted_separately(self):
+        batter = {
+            "player_id": "P1",
+            "stuffStats": [
+                {"stuff": "forkball", "avg": 0.200, "total": 20},
+                {"stuff": "sweeper", "avg": 0.300, "total": 30},
+                {"stuff": "cutter", "avg": 0.500, "total": 50},
+            ],
+            "velocityAvg": [
+                {"label": "120~135", "avg": 0.250, "abs": 40},
+                {"label": "135~150", "avg": 0.400, "abs": 60},
+            ],
+        }
+        starter = {
+            "player_id": "SP1",
+            "full_pitch_mix": [
+                {"pitch_type": "forkball", "usage": 0.50},
+                {"pitch_type": "sweeper", "usage": 0.30},
+                {"pitch_type": "cutter", "usage": 0.20},
+            ],
+            "top_three_velocity_mix": [
+                {
+                    "pitch_type": "forkball",
+                    "usage": 0.60,
+                    "velocity_kph": 132.0,
+                },
+                {
+                    "pitch_type": "sweeper",
+                    "usage": 0.40,
+                    "velocity_kph": 142.0,
+                },
+            ],
+        }
+
+        result = compute_player_response(batter, starter)
+
+        self.assertAlmostEqual(result.pitch_avg, 0.29, places=12)
+        self.assertAlmostEqual(result.velocity_avg, 0.31, places=12)
+        self.assertEqual(result.pitch_opportunities, 50)
+        self.assertEqual(result.velocity_opportunities, 100)
+        self.assertEqual(result.pitch_types, ("cutter", "forkball", "sweeper"))
+
+    def test_explicit_mix_fingerprint_invalidates_each_response_mix(self):
+        starter = {
+            "player_id": "SP1",
+            "full_pitch_mix": [
+                {"pitch_type": "forkball", "usage": 0.60},
+                {"pitch_type": "sweeper", "usage": 0.40},
+            ],
+            "top_three_velocity_mix": [
+                {
+                    "pitch_type": "forkball",
+                    "usage": 0.60,
+                    "velocity_kph": 142.0,
+                },
+                {
+                    "pitch_type": "sweeper",
+                    "usage": 0.40,
+                    "velocity_kph": 151.0,
+                },
+            ],
+        }
+        baseline = starter_fingerprint(starter)
+
+        changed_pitch = json.loads(json.dumps(starter))
+        changed_pitch["full_pitch_mix"][0]["usage"] = 0.50
+        changed_velocity = json.loads(json.dumps(starter))
+        changed_velocity["top_three_velocity_mix"][0]["velocity_kph"] = 133.0
+
+        self.assertNotEqual(baseline, starter_fingerprint(changed_pitch))
+        self.assertNotEqual(baseline, starter_fingerprint(changed_velocity))
+
+    def test_opportunity_metadata_never_supplies_response_averages(self):
+        batter = {
+            "player_id": "P1",
+            "stuffStats": [
+                {"stuff": "forkball", "avg": 0.200},
+                {"stuff": "sweeper", "avg": 0.300},
+            ],
+            "velocityAvg": [
+                {"label": "120~135", "avg": 0.250},
+                {"label": "135~150", "avg": 0.400},
+            ],
+            "opportunity_metadata": {
+                "pitch_opportunities": 123,
+                "velocity_opportunities": 45,
+            },
+        }
+        starter = {
+            "player_id": "SP1",
+            "full_pitch_mix": [
+                {"pitch_type": "forkball", "usage": 0.50},
+                {"pitch_type": "sweeper", "usage": 0.50},
+            ],
+            "top_three_velocity_mix": [
+                {
+                    "pitch_type": "forkball",
+                    "usage": 0.60,
+                    "velocity_kph": 132.0,
+                },
+                {
+                    "pitch_type": "sweeper",
+                    "usage": 0.40,
+                    "velocity_kph": 142.0,
+                },
+            ],
+        }
+
+        result = compute_player_response(batter, starter)
+
+        self.assertAlmostEqual(result.pitch_avg, 0.25, places=12)
+        self.assertAlmostEqual(result.velocity_avg, 0.31, places=12)
+        self.assertEqual(result.pitch_opportunities, 123)
+        self.assertEqual(result.velocity_opportunities, 45)
 
     def test_reorder_reaggregates_without_recomputing_players(self):
         work = plan_response_work(

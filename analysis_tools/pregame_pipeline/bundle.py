@@ -337,9 +337,18 @@ def _visual_team(team, inputs):
     for player in team.players:
         response = inputs.visual_responses.get(player.player_id)
         if response is not None:
-            row = asdict(response)
-            row["source_player_code"] = row["player_id"]
-            players.append(row)
+            players.append(
+                {
+                    "player_id": response.player_id,
+                    "source_player_code": response.player_id,
+                    "pitch_avg": response.pitch_avg,
+                    "velocity_avg": response.velocity_avg,
+                    "pitch_opportunities": response.pitch_opportunities,
+                    "velocity_opportunities": (
+                        response.velocity_opportunities
+                    ),
+                }
+            )
     return {"team_id": team.team_id, "players": players}
 
 

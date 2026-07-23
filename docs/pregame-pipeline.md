@@ -15,7 +15,9 @@ pitch, and publishes immutable V1/V2 review artifacts.
 Every run records stage elapsed times, cache hits and misses, lineup deltas,
 targeted refreshes, V1 state, V2 counts, parity, and limitations in
 `pipeline-run.json`. Record observed warm and cold times with the run ID during
-daily operation; do not infer them from the targets.
+daily operation; do not infer them from the targets. Response cache metrics
+count only actual response-row reads, hits, and misses; approved exclusions
+are reported separately and never count as cache hits.
 
 ## Daily Flow
 
@@ -66,11 +68,16 @@ create-once output.
 ## Parity Rule
 
 Run `finalize --verify-full-recompute` every day for five consecutive distinct
-FINAL slates. Incremental and full pitch and velocity averages must agree
-within `1e-9`, and V2 input and projection hashes must match. Only after five
-consecutive FINAL dates pass may full recomputation become optional. Any
-parity failure resets the operational confidence sequence; resume the daily
-verification rule until five new consecutive FINAL slates pass.
+FINAL slates. Full verification bypasses response caches and precomputed
+response rows and exclusions, so every non-excluded hitter must have enough
+raw evidence to recompute. Pitch averages use the opponent starter's full
+pitch usage mix; velocity averages and both opportunity counts use the
+starter's top-three velocity mix. Incremental and full pitch and velocity
+averages must agree within `1e-9`, and V2 input and projection hashes must
+match. Only after five consecutive FINAL dates pass may full recomputation
+become optional. Any parity failure resets the operational confidence
+sequence; resume the daily verification rule until five new consecutive FINAL
+slates pass.
 
 ## Recovery
 
@@ -101,11 +108,15 @@ the resulting distinct run ID; retain the conflicting directory for audit.
 
 ### First-Pitch Cutoff
 
-The confirmed lineup capture and every selected source timestamp must be
-strictly earlier than every scheduled first pitch in the slate. At or after
-the cutoff, do not backdate, fabricate, or silently replace a source. Stop the
-prospective run, record the exact late or missing path, and resume on the next
-eligible slate.
+The confirmed lineup capture, frozen manifest generation, and every selected
+source timestamp must be strictly earlier than every scheduled first pitch in
+the slate. Frozen sources must also match the exact declared schema, date,
+phase, hash, and contained path. Filesystem modification time is never source
+provenance. A timestamp-free legacy source is eligible only under its exact
+approved dated path/schema contract, using the deterministic conservative
+upper bound derived from first pitch. At or after the cutoff, do not backdate,
+fabricate, or silently replace a source. Stop the prospective run, record the
+exact late or missing path, and resume on the next eligible slate.
 
 ## Verification Commands
 

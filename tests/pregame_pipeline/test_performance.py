@@ -19,6 +19,8 @@ class PregamePerformanceTest(unittest.TestCase):
         elapsed = time.perf_counter() - started
         self.assertLess(elapsed, 15.0)
         self.assertEqual(result.metrics["visual_player_recomputes"], 0)
+        self.assertEqual(result.metrics["parity_response_recomputes"], 0)
+        self.assertEqual(result.metrics["cache"]["response_misses"], 0)
 
     def test_market_only_change_skips_baseball_work(self):
         baseline = run_golden_fixture("2026-07-23")
@@ -27,6 +29,7 @@ class PregamePerformanceTest(unittest.TestCase):
         )
         self.assertEqual(baseline.baseball_hashes, changed.baseball_hashes)
         self.assertEqual(changed.metrics["visual_player_recomputes"], 0)
+        self.assertEqual(changed.metrics["parity_response_recomputes"], 0)
         self.assertEqual(changed.metrics["v2_baseball_recomputes"], 0)
 
 

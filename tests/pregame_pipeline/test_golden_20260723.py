@@ -1,26 +1,30 @@
 from __future__ import annotations
 
-from copy import deepcopy
-from dataclasses import dataclass
-from datetime import datetime
-import hashlib
+from dataclasses import replace
+from datetime import date, datetime
 import json
-import math
 from pathlib import Path
-from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import analysis_tools.pregame_pipeline as public_api
-from analysis_tools.model_v2.config import load_config
-from analysis_tools.model_v2.live_pipeline import project_live_slate
+from analysis_tools.pregame_pipeline import orchestrator as orchestrator_module
 from analysis_tools.pregame_pipeline.orchestrator import (
-    compare_incremental_full,
-    reprice_cached_v2_game,
+    PipelineOptions,
+    finalize_day,
+    prepare_day,
 )
 from analysis_tools.pregame_pipeline.prepared_cache import (
+    PreparedCache,
+    atomic_replace,
     canonical_json_bytes,
     read_strict_json,
+)
+from analysis_tools.pregame_pipeline.response import compute_player_response
+from tests.pregame_pipeline.test_real_local_integration import (
+    NoRefresh,
+    RealLocalJuly23IntegrationTest,
 )
 
 
@@ -72,19 +76,32 @@ FORBIDDEN_FIXTURE_KEYS = {
     "session_id",
     "token",
 }
+RAW_SOURCE_HASHES = {
+    (
+        "cache/visualbaseball/2026-07-09/confirmed/raw/"
+        "batter_savant_local_confirmed.json"
+    ): "sha256:322ede2d8007c71d710727851fff0466a1723630c9dc445226f4b405944fead4",
+    (
+        "cache/visualbaseball/2026-07-18/prelineup/raw/"
+        "visual_api_raw.json"
+    ): "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+    (
+        "cache/visualbaseball/2026-07-21/prelineup/raw/"
+        "expected_lineup_batter_addendum.json"
+    ): "sha256:2980fb653186efc331a4302b432d9e79a6225c9ea91beb4c8790a8511e93424a",
+    (
+        "cache/visualbaseball/2026-07-22/confirmed/raw/"
+        "confirmed_addendum.json"
+    ): "sha256:72c7127e2373423e2e295190c03f2a2fac3725dc7f286ccb761e040b3c550dee",
+    (
+        "cache/visualbaseball/2026-07-23/prelineup/"
+        "expected_response.json"
+    ): "sha256:3f200191d39689aa47168ab092390ff58cba626d2a561ce8a771ea7c839f5764",
+}
 
-_WARM_ARTIFACTS: dict[str, dict] | None = None
-
-
-@dataclass(frozen=True)
-class GoldenResult:
-    counts: dict[str, int]
-    hitter_count: int
-    parity: dict[str, object]
-    v2_counts: dict[str, int]
-    games: dict[str, dict]
-    baseball_hashes: dict[str, str]
-    metrics: dict[str, int]
+_GOLDEN_TEMPORARY: TemporaryDirectory | None = None
+_GOLDEN_OPTIONS: PipelineOptions | None = None
+_GOLDEN_FINAL_PATH: Path | None = None
 
 
 def _load_fixture(name: str) -> dict:
@@ -103,154 +120,81 @@ def _without_fixture_metadata(value):
     return value
 
 
-def _fixture_payloads(*, market_total_delta: float = 0.0) -> dict[str, dict]:
-    payloads = {
-        name: _without_fixture_metadata(_load_fixture(name))
-        for name in PAYLOAD_FILES
+def _reset_golden_repository():
+    global _GOLDEN_TEMPORARY, _GOLDEN_OPTIONS, _GOLDEN_FINAL_PATH
+    if _GOLDEN_TEMPORARY is not None:
+        _GOLDEN_TEMPORARY.cleanup()
+    _GOLDEN_TEMPORARY = TemporaryDirectory()
+    repository_root = Path(_GOLDEN_TEMPORARY.name)
+    writer = RealLocalJuly23IntegrationTest()
+    expected_path, final_path = writer._write_lineups(repository_root)
+    writer._write_frozen_sources(repository_root)
+    writer._write_raw_response_evidence(repository_root)
+    writer._write_response_envelopes(repository_root)
+    writer._write_exact_bullpen_usage(repository_root)
+    _GOLDEN_OPTIONS = PipelineOptions(
+        repository_root=repository_root,
+        game_date=date(2026, 7, 23),
+        lineup_path=None,
+        expected_lineup_path=expected_path,
+        v1_root=None,
+        fitted_path=(
+            ROOT / "tests/fixtures/model_v2/live_slate/fitted.json"
+        ),
+        config_path=ROOT / "config/model_v2.yaml",
+        verify_full_recompute=False,
+        targeted_refresher=NoRefresh(),
+    )
+    _GOLDEN_FINAL_PATH = final_path
+    prepare_day(_GOLDEN_OPTIONS)
+
+
+def _set_market_delta(delta):
+    if _GOLDEN_OPTIONS is None:
+        raise RuntimeError("golden repository is unavailable")
+    cache = PreparedCache(
+        _GOLDEN_OPTIONS.repository_root / "cache" / "pregame"
+    )
+    market = cache.read(date(2026, 7, 23), "market").payload
+    baseline = {
+        row["game_id"]: row["thresholds"]
+        for row in _without_fixture_metadata(
+            _load_fixture("thresholds.json")
+        )["games"]
     }
-    if market_total_delta:
-        thresholds = deepcopy(payloads["thresholds.json"])
-        for game in thresholds["games"]:
-            game["thresholds"]["full_game_total"] += market_total_delta
-        payloads["thresholds.json"] = thresholds
-    return payloads
+    market["games"] = baseline
+    for thresholds in market["games"].values():
+        thresholds["full_game_total"] += delta
+    cache.write(date(2026, 7, 23), "market", market)
 
 
-def _sha256(data: bytes) -> str:
-    return "sha256:" + hashlib.sha256(data).hexdigest()
-
-
-def _project_fixture(*, market_total_delta: float = 0.0):
-    payloads = _fixture_payloads(market_total_delta=market_total_delta)
-    with TemporaryDirectory() as temporary:
-        temp_root = Path(temporary)
-        bundle_root = temp_root / "v2-input"
-        bundle_root.mkdir(parents=True)
-        hashes = {}
-        for name, payload in payloads.items():
-            data = canonical_json_bytes(payload)
-            (bundle_root / name).write_bytes(data)
-            hashes[name] = _sha256(data)
-
-        fitted_path = ROOT / "tests/fixtures/model_v2/live_slate/fitted.json"
-        fitted_manifest = read_strict_json(
-            ROOT / "tests/fixtures/model_v2/live_slate/manifest.json"
-        )
-        captured_at = {
-            "lineups.json": "2026-07-23T17:36:17+09:00",
-            "baseball-evidence.json": "2026-07-23T18:04:46+09:00",
-            "visual-response.json": "2026-07-23T14:43:37+09:00",
-            "game-context.json": "2026-07-23T18:04:46+09:00",
-            "thresholds.json": "2026-07-23T15:14:14+09:00",
-        }
-        source_contract = {
-            "lineups.json": ("final", "final_snapshot"),
-            "baseball-evidence.json": (
-                "baseball-evidence",
-                "baseball_evidence",
-            ),
-            "visual-response.json": ("visual-response", "visual_response"),
-            "game-context.json": ("game-context", "game_context"),
-            "thresholds.json": ("market-thresholds", "market_thresholds"),
-        }
-        manifest = {
-            "schema_version": "live-source-manifest.v1",
-            "game_date": "2026-07-23",
-            "phase": "FINAL",
-            "generated_at": "2026-07-23T18:04:46+09:00",
-            "final_snapshot_source_id": "final",
-            "fitted_contract": fitted_manifest["fitted_contract"],
-            "sources": [
-                {
-                    "source_id": source_id,
-                    "kind": kind,
-                    "path": name,
-                    "sha256": hashes[name],
-                    "captured_at": captured_at[name],
-                    "game_id": None,
-                }
-                for name, (source_id, kind) in source_contract.items()
-            ],
-        }
-        manifest_path = bundle_root / "manifest.json"
-        manifest_path.write_bytes(canonical_json_bytes(manifest))
-        output_root = temp_root / "output"
-        result = project_live_slate(
-            manifest_path=manifest_path,
-            fitted_path=fitted_path,
-            config_path=ROOT / "config/model_v2.yaml",
-            repository_root=bundle_root,
-            mode="prospective",
-            output_root=output_root,
-            report_root=temp_root / "reports",
-            v1_root=None,
-            shadow_start_path=None,
-        )
-        artifacts = {
-            game_id: read_strict_json(Path(row["artifact_path"]))
-            for game_id, row in result["games"].items()
-            if row["status"] == "projected"
-        }
-    return result, artifacts
-
-
-def _response_aggregates(*, use_fsum: bool) -> dict:
-    visual = _load_fixture("visual-response.json")
-    add = math.fsum if use_fsum else sum
-    aggregates = {}
-    for game in visual["games"]:
-        sides = {}
-        for side in ("away", "home"):
-            players = game[side]["players"]
-            top_six = players[:6]
-            sides[side] = {
-                "all": {
-                    "pitch_avg": add(row["pitch_avg"] for row in players)
-                    / len(players),
-                    "velocity_avg": add(
-                        row["velocity_avg"] for row in players
-                    )
-                    / len(players),
-                },
-                "top_six": {
-                    "pitch_avg": add(row["pitch_avg"] for row in top_six)
-                    / len(top_six),
-                    "velocity_avg": add(
-                        row["velocity_avg"] for row in top_six
-                    )
-                    / len(top_six),
-                },
+def _disable_forced_parity_gate():
+    if _GOLDEN_OPTIONS is None:
+        raise RuntimeError("golden repository is unavailable")
+    path = (
+        _GOLDEN_OPTIONS.repository_root
+        / "cache"
+        / "pregame"
+        / "shared"
+        / "parity-state.json"
+    )
+    atomic_replace(
+        path,
+        canonical_json_bytes(
+            {
+                "schema_version": "pregame-parity-state.v1",
+                "passed_final_dates": [
+                    f"2026-07-{day:02d}" for day in range(1, 6)
+                ],
             }
-        aggregates[game["game_id"]] = sides
-    return aggregates
-
-
-def _reprice_warm(market_total_delta: float):
-    if _WARM_ARTIFACTS is None:
-        raise RuntimeError("golden cache is not warm")
-    thresholds = _fixture_payloads(
-        market_total_delta=market_total_delta
-    )["thresholds.json"]
-    threshold_by_game = {
-        game["game_id"]: game["thresholds"] for game in thresholds["games"]
-    }
-    policy = load_config(
-        ROOT / "config/model_v2.yaml"
-    ).market.side_priority.model_dump(mode="python")
-    return {
-        game_id: reprice_cached_v2_game(
-            artifact,
-            threshold_by_game[game_id],
-            priority_policy=policy,
-            priority_context=artifact.get("priority_context"),
-        )
-        for game_id, artifact in _WARM_ARTIFACTS.items()
-    }
+        ),
+    )
 
 
 def warm_golden_cache() -> None:
-    global _WARM_ARTIFACTS
-    _result, _WARM_ARTIFACTS = _project_fixture()
+    _reset_golden_repository()
+    run_golden_fixture("2026-07-23", verify_full_recompute=True)
+    _disable_forced_parity_gate()
 
 
 def run_golden_fixture(
@@ -258,92 +202,24 @@ def run_golden_fixture(
     *,
     verify_full_recompute: bool = False,
     market_total_delta: float = 0.0,
-) -> GoldenResult:
-    global _WARM_ARTIFACTS
+):
     if game_date != "2026-07-23":
         raise ValueError("golden fixture date must be 2026-07-23")
-
-    if verify_full_recompute:
-        incremental_result, incremental_artifacts = _project_fixture(
-            market_total_delta=market_total_delta
+    if verify_full_recompute or _GOLDEN_OPTIONS is None:
+        _reset_golden_repository()
+    if _GOLDEN_OPTIONS is None or _GOLDEN_FINAL_PATH is None:
+        raise RuntimeError("golden repository is unavailable")
+    _set_market_delta(market_total_delta)
+    result = finalize_day(
+        replace(
+            _GOLDEN_OPTIONS,
+            lineup_path=_GOLDEN_FINAL_PATH,
+            verify_full_recompute=verify_full_recompute,
         )
-        full_result, full_artifacts = _project_fixture(
-            market_total_delta=market_total_delta
-        )
-        incremental = SimpleNamespace(
-            lineup_identity=_load_fixture("lineups.json")["games"],
-            source_hashes=SOURCE_HASHES,
-            response=_response_aggregates(use_fsum=False),
-            v2_input_hashes={
-                game_id: row["baseball_input_hash"]
-                for game_id, row in incremental_artifacts.items()
-            },
-            v2_projection_hashes={
-                game_id: row["baseball_hash"]
-                for game_id, row in incremental_artifacts.items()
-            },
-        )
-        full = SimpleNamespace(
-            lineup_identity=_load_fixture("lineups.json")["games"],
-            source_hashes=SOURCE_HASHES,
-            response=_response_aggregates(use_fsum=True),
-            v2_input_hashes={
-                game_id: row["baseball_input_hash"]
-                for game_id, row in full_artifacts.items()
-            },
-            v2_projection_hashes={
-                game_id: row["baseball_hash"]
-                for game_id, row in full_artifacts.items()
-            },
-        )
-        compare_incremental_full(incremental, full)
-        artifacts = incremental_artifacts
-        result = incremental_result
-        parity = {"status": "passed", "tolerance": 1e-9}
-        v2_recomputes = 1
-        _WARM_ARTIFACTS = deepcopy(incremental_artifacts)
-    else:
-        if _WARM_ARTIFACTS is None:
-            result, artifacts = _project_fixture(
-                market_total_delta=market_total_delta
-            )
-            _WARM_ARTIFACTS = deepcopy(artifacts)
-            v2_recomputes = 1
-        else:
-            artifacts = _reprice_warm(market_total_delta)
-            result = {"projected": len(artifacts), "blocked": 0}
-            v2_recomputes = 0
-        parity = {"status": "not_required"}
-
-    lineups = _load_fixture("lineups.json")
-    hitter_count = sum(
-        len(game[side]["players"])
-        for game in lineups["games"]
-        for side in ("away_lineup", "home_lineup")
     )
-    projected = int(result.get("projected", 0))
-    blocked = int(result.get("blocked", 0))
-    return GoldenResult(
-        counts={
-            "completed": projected,
-            "blocked": blocked,
-            "partial": 0,
-        },
-        hitter_count=hitter_count,
-        parity=parity,
-        v2_counts={"projected": projected, "blocked": blocked},
-        games={
-            game_id: {"status": "completed"} for game_id in artifacts
-        },
-        baseball_hashes={
-            game_id: row["baseball_hash"]
-            for game_id, row in artifacts.items()
-        },
-        metrics={
-            "visual_player_recomputes": 0,
-            "v2_baseball_recomputes": v2_recomputes,
-        },
-    )
+    if result.parity["status"] == "passed":
+        _disable_forced_parity_gate()
+    return result
 
 
 def _fixture_keys(value):
@@ -364,6 +240,16 @@ class July23FixtureContractTest(unittest.TestCase):
         self.assertEqual(tuple(manifest["expected_game_ids"]), GAME_IDS)
         self.assertEqual(manifest["expected_hitter_count"], 72)
         self.assertEqual(manifest["source_hashes"], SOURCE_HASHES)
+        self.assertEqual(
+            manifest["raw_response_fixture"],
+            {
+                "approved_exclusion_count": 10,
+                "batter_row_count": 62,
+                "file": "raw-response.json",
+                "source_files": RAW_SOURCE_HASHES,
+                "starter_mix_count": 8,
+            },
+        )
         self.assertEqual(
             manifest["excluded_games"],
             [
@@ -446,6 +332,82 @@ class July23FixtureContractTest(unittest.TestCase):
         }
         self.assertTrue({"forkball", "sweeper"} <= pitch_types)
 
+    def test_raw_response_fixture_recomputes_all_sixty_two_rows(self):
+        raw = _load_fixture("raw-response.json")
+        visual = _load_fixture("visual-response.json")
+        lineups = {
+            game["game_id"]: game
+            for game in _load_fixture("lineups.json")["games"]
+        }
+        self.assertEqual(
+            raw["schema_version"], "raw-response-evidence.v1"
+        )
+        self.assertEqual(raw["game_date"], "2026-07-23")
+        self.assertEqual(
+            {
+                row["path"]: row["sha256"]
+                for row in raw["source_files"]
+            },
+            RAW_SOURCE_HASHES,
+        )
+        self.assertEqual(len(raw["batters"]), 62)
+        self.assertEqual(len(raw["starters"]), 8)
+        self.assertEqual(len(raw["approved_exclusions"]), 10)
+        self.assertEqual(
+            sum(
+                "opportunity_metadata" in batter
+                for batter in raw["batters"].values()
+            ),
+            3,
+        )
+        expected_ids = {
+            player["player_id"]
+            for game in visual["games"]
+            for side in ("away", "home")
+            for player in game[side]["players"]
+        }
+        self.assertEqual(set(raw["batters"]), expected_ids)
+        self.assertFalse(
+            FORBIDDEN_FIXTURE_KEYS & set(_fixture_keys(raw))
+        )
+
+        recomputed = 0
+        for game in visual["games"]:
+            lineup = lineups[game["game_id"]]
+            for side in ("away", "home"):
+                opponent = lineup[
+                    "home_starter" if side == "away" else "away_starter"
+                ]
+                starter = raw["starters"][opponent["player_id"]]
+                for frozen in game[side]["players"]:
+                    computed = compute_player_response(
+                        raw["batters"][frozen["player_id"]],
+                        starter,
+                    )
+                    self.assertLessEqual(
+                        abs(computed.pitch_avg - frozen["pitch_avg"]),
+                        0.000500001,
+                        frozen["player_id"],
+                    )
+                    self.assertLessEqual(
+                        abs(
+                            computed.velocity_avg
+                            - frozen["velocity_avg"]
+                        ),
+                        0.000500001,
+                        frozen["player_id"],
+                    )
+                    self.assertEqual(
+                        computed.pitch_opportunities,
+                        frozen["pitch_opportunities"],
+                    )
+                    self.assertEqual(
+                        computed.velocity_opportunities,
+                        frozen["velocity_opportunities"],
+                    )
+                    recomputed += 1
+        self.assertEqual(recomputed, 62)
+
 
 class July23GoldenTest(unittest.TestCase):
     def test_incremental_matches_full_and_v2_projects_four_games(self):
@@ -454,11 +416,30 @@ class July23GoldenTest(unittest.TestCase):
         )
         self.assertEqual(result.counts["completed"], 4)
         self.assertEqual(result.counts["blocked"], 0)
+        self.assertEqual(result.counts["partial"], 0)
         self.assertEqual(result.hitter_count, 72)
         self.assertEqual(result.parity["status"], "passed")
         self.assertEqual(result.v2_counts["projected"], 4)
         self.assertEqual(result.v2_counts["blocked"], 0)
+        self.assertEqual(result.v2_counts["market_partial"], 0)
+        self.assertEqual(
+            result.metrics["parity_response_recomputes"], 62
+        )
         self.assertNotIn("20260723-OB-KT", result.games)
+
+    def test_full_parity_fails_when_raw_response_path_raises(self):
+        with patch.object(
+            orchestrator_module,
+            "compute_player_response",
+            side_effect=ValueError("raw response sentinel"),
+        ) as compute:
+            result = run_golden_fixture(
+                "2026-07-23", verify_full_recompute=True
+            )
+
+        self.assertGreater(compute.call_count, 0)
+        self.assertEqual(result.status, "parity_failure")
+        self.assertEqual(result.parity["status"], "failed")
 
     def test_public_package_exports_only_supported_api(self):
         self.assertEqual(

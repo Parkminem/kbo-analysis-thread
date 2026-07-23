@@ -365,6 +365,173 @@ class OrchestratorTest(unittest.TestCase):
             },
         )
 
+    def test_full_verification_fails_when_raw_response_computation_fails(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        options = self._options(
+            expected_path=expected_path, final_path=final_path
+        )
+        finalize_day(options)
+
+        with patch.object(
+            orchestrator_module,
+            "compute_player_response",
+            side_effect=ValueError("raw response sentinel"),
+        ) as compute:
+            result = finalize_day(
+                replace(options, verify_full_recompute=True)
+            )
+
+        self.assertGreater(compute.call_count, 0)
+        self.assertEqual(result.status, "parity_failure")
+        self.assertEqual(result.parity["status"], "failed")
+        self.assertIn("full recompute", result.parity["reason"])
+
+    def test_full_verification_recomputes_every_nonexcluded_response(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        options = self._options(
+            expected_path=expected_path, final_path=final_path
+        )
+        finalize_day(options)
+        real_compute = orchestrator_module.compute_player_response
+
+        with patch.object(
+            orchestrator_module,
+            "compute_player_response",
+            wraps=real_compute,
+        ) as compute:
+            result = finalize_day(
+                replace(options, verify_full_recompute=True)
+            )
+
+        self.assertEqual(result.parity["status"], "passed")
+        self.assertEqual(compute.call_count, 18)
+        self.assertEqual(
+            result.metrics["parity_response_recomputes"], 18
+        )
+
+    def test_stale_final_precomputed_starter_runs_raw_recompute(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        cache = PreparedCache(self.root / "cache" / "pregame")
+        player_index = cache.read(GAME_DATE, "player-index").payload
+        player_index["precomputed_responses"] = {
+            "FINAL:20260723-NC-LG:NC:NC-H1": {
+                "player_id": "NC-H1",
+                "opponent_starter_id": "OLD",
+                "pitch_avg": 0.999,
+                "velocity_avg": 0.999,
+                "pitch_opportunities": 1,
+                "velocity_opportunities": 1,
+            }
+        }
+        cache.write(GAME_DATE, "player-index", player_index)
+        real_compute = orchestrator_module.compute_player_response
+
+        with patch.object(
+            orchestrator_module,
+            "compute_player_response",
+            wraps=real_compute,
+        ) as compute:
+            result = finalize_day(
+                self._options(
+                    expected_path=expected_path,
+                    final_path=final_path,
+                )
+            )
+
+        self.assertGreater(compute.call_count, 0)
+        packet = json.loads(
+            (result.staging_root / "analysis-packet.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertNotEqual(
+            packet["hitter_responses"][
+                "20260723-NC-LG:away:NC-H1"
+            ]["pitch_avg"],
+            0.999,
+        )
+
+    def test_stale_final_precomputed_exclusion_runs_raw_recompute(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        cache = PreparedCache(self.root / "cache" / "pregame")
+        player_index = cache.read(GAME_DATE, "player-index").payload
+        player_index["precomputed_response_exclusions"] = {
+            "FINAL:20260723-NC-LG:NC:NC-H1": {
+                "player_id": "NC-H1",
+                "opponent_starter_id": "OLD",
+                "reason": "stale",
+            }
+        }
+        cache.write(GAME_DATE, "player-index", player_index)
+        real_compute = orchestrator_module.compute_player_response
+
+        with patch.object(
+            orchestrator_module,
+            "compute_player_response",
+            wraps=real_compute,
+        ) as compute:
+            result = finalize_day(
+                self._options(
+                    expected_path=expected_path,
+                    final_path=final_path,
+                )
+            )
+
+        self.assertGreater(compute.call_count, 0)
+        packet = json.loads(
+            (result.staging_root / "analysis-packet.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertIn(
+            "20260723-NC-LG:away:NC-H1",
+            packet["hitter_responses"],
+        )
+
+    def test_response_cache_metrics_count_only_actual_reads(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        cache = PreparedCache(self.root / "cache" / "pregame")
+        player_index = cache.read(GAME_DATE, "player-index").payload
+        player_index["precomputed_responses"] = {}
+        player_index["precomputed_response_exclusions"] = {}
+        player_index["approved_response_exclusions"] = {}
+        for side, team_id, starter_id in (
+            ("away_lineup", "NC", "LG-SP"),
+            ("home_lineup", "LG", "NC-SP"),
+        ):
+            excluded = game[side][-1]
+            key = (
+                f"FINAL:{game['game_id']}:{team_id}:"
+                f"{excluded['player_id']}"
+            )
+            player_index["approved_response_exclusions"][key] = {
+                "player_id": excluded["player_id"],
+                "opponent_starter_id": starter_id,
+                "reason": "approved",
+            }
+        cache.write(GAME_DATE, "player-index", player_index)
+
+        options = self._options(
+            expected_path=expected_path,
+            final_path=final_path,
+        )
+        finalize_day(options)
+        result = finalize_day(options)
+
+        self.assertEqual(result.metrics["cache"]["response_reads"], 16)
+        self.assertEqual(result.metrics["cache"]["response_hits"], 16)
+        self.assertEqual(result.metrics["cache"]["response_misses"], 0)
+
     def test_invalid_game_cannot_hide_at_or_after_first_pitch_capture(self):
         valid = self._game("20260723-NC-LG", "NC", "LG")
         invalid = self._game("20260723-HH-KIA", "HH", "KIA")
