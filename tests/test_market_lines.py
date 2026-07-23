@@ -2,10 +2,13 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from analysis_tools.market_lines import (
     MarketLinesCache,
+    build_market_lines_snapshot,
     extract_betman_kbo_markets,
+    fetch_betman_kbo_markets,
     parse_oddsportal_asian_handicap_rows,
     parse_oddsportal_home_away_rows,
 )
@@ -159,6 +162,81 @@ Asian Handicap +2.5
             self.assertTrue(path.exists())
             self.assertEqual(cache.load("2026-06-25"), payload)
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), payload)
+
+    def test_market_snapshot_uses_one_total_deadline_across_sources(self):
+        now = [0.0]
+
+        def slow_betman(*, timeout_seconds):
+            self.assertEqual(timeout_seconds, 5.0)
+            now[0] = 5.1
+            return {}, {}
+
+        with (
+            patch(
+                "analysis_tools.market_lines.fetch_betman_kbo_markets",
+                side_effect=slow_betman,
+            ),
+            patch(
+                "analysis_tools.market_lines.fetch_oddsportal_kbo_markets"
+            ) as oddsportal,
+            self.assertRaisesRegex(
+                TimeoutError, "market refresh deadline exceeded"
+            ),
+        ):
+            build_market_lines_snapshot(
+                "2026-07-23",
+                timeout_seconds=5.0,
+                monotonic_clock=lambda: now[0],
+            )
+
+        oddsportal.assert_not_called()
+
+    def test_betman_requests_share_one_total_deadline(self):
+        now = [0.0]
+        post_calls = []
+        test_case = self
+
+        class Response:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def json(self):
+                return self.payload
+
+        class Session:
+            def get(self, *_args, **kwargs):
+                test_case.assertEqual(kwargs["timeout"], 5.0)
+                now[0] = 2.0
+                return Response({})
+
+            def post(self, *_args, **kwargs):
+                post_calls.append(kwargs["timeout"])
+                now[0] = 5.1
+                return Response(
+                    {
+                        "currentLottery": {
+                            "gmId": "1",
+                            "gmTs": "2",
+                        }
+                    }
+                )
+
+        session = Session()
+        with (
+            patch(
+                "analysis_tools.market_lines.requests.Session",
+                return_value=session,
+            ),
+            self.assertRaisesRegex(
+                TimeoutError, "market refresh deadline exceeded"
+            ),
+        ):
+            fetch_betman_kbo_markets(
+                timeout_seconds=5.0,
+                monotonic_clock=lambda: now[0],
+            )
+
+        self.assertEqual(post_calls, [3.0])
 
     def test_threshold_snapshot_keeps_only_exact_handicap_and_fills_missing_total_manually(self):
         market_snapshot = {

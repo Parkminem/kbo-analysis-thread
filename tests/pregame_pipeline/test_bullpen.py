@@ -63,6 +63,132 @@ class BullpenLedgerTest(unittest.TestCase):
             }],
         )
 
+    def test_semantic_record_failures_are_retryable_and_game_isolated(self):
+        malformed_payloads = (
+            {},
+            {
+                "payload": {
+                    "result": {
+                        "recordData": {
+                            "pitchersBoxscore": {
+                                "away": [
+                                    {
+                                        "name": "bad numeric",
+                                        "pcode": "P-BAD",
+                                        "gameCount": "not-a-number",
+                                    }
+                                ],
+                                "home": [],
+                            }
+                        }
+                    }
+                }
+            },
+            {
+                "payload": {
+                    "result": {
+                        "recordData": {
+                            "pitchersBoxscore": {
+                                "away": {"wrong": "shape"},
+                                "home": [],
+                            }
+                        }
+                    }
+                }
+            },
+            {
+                "payload": {
+                    "result": {
+                        "recordData": {
+                            "pitchersBoxscore": {
+                                "away": [{}],
+                                "home": [],
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        for malformed_payload in malformed_payloads:
+            with self.subTest(payload=malformed_payload), TemporaryDirectory() as raw:
+                root = Path(raw)
+                malformed = root / "20260720-HH-KIA" / "record.json"
+                malformed.parent.mkdir()
+                malformed.write_text(
+                    json.dumps(malformed_payload), encoding="utf-8"
+                )
+                valid = root / "20260721-NC-LG" / "record.json"
+                valid.parent.mkdir()
+                valid.write_text(
+                    json.dumps(self._record_payload("P-VALID")),
+                    encoding="utf-8",
+                )
+
+                ledger = build_bullpen_ledger(
+                    [malformed, valid],
+                    season=2026,
+                    cutoff=date(2026, 7, 23),
+                )
+
+                self.assertNotIn(
+                    "20260720-HH-KIA",
+                    ledger["processed_game_ids"],
+                )
+                self.assertIn(
+                    "20260721-NC-LG",
+                    ledger["processed_game_ids"],
+                )
+                self.assertIn("P-VALID", ledger["pitchers"])
+                self.assertEqual(
+                    ledger["source_notes"]["issues"],
+                    [
+                        {
+                            "game_id": "20260720-HH-KIA",
+                            "source": "record.json",
+                            "reason": "malformed_record",
+                        }
+                    ],
+                )
+
+    def test_semantically_invalid_record_is_accepted_after_correction(self):
+        with TemporaryDirectory() as raw:
+            path = Path(raw) / "20260721-HH-KIA" / "record.json"
+            path.parent.mkdir()
+            path.write_text("{}", encoding="utf-8")
+            existing = {
+                "schema_version": "bullpen-ledger.v1",
+                "season": 2026,
+                "through_date": "2026-07-20",
+                "processed_game_ids": [],
+                "source_notes": {
+                    "pitch_count_field": "Naver pitchersBoxscore.bf",
+                    "blank_numeric_policy": "null_at_collection_boundary",
+                    "issues": [],
+                },
+                "teams": {},
+                "pitchers": {},
+            }
+
+            malformed = update_bullpen_ledger(
+                existing, [path], cutoff=date(2026, 7, 23)
+            )
+            path.write_text(
+                json.dumps(self._record_payload("P-CORRECTED")),
+                encoding="utf-8",
+            )
+            corrected = update_bullpen_ledger(
+                malformed, [path], cutoff=date(2026, 7, 23)
+            )
+
+        self.assertNotIn(
+            "20260721-HH-KIA", malformed["processed_game_ids"]
+        )
+        self.assertIn(
+            "20260721-HH-KIA", corrected["processed_game_ids"]
+        )
+        self.assertIn("P-CORRECTED", corrected["pitchers"])
+        self.assertEqual(corrected["source_notes"]["issues"], [])
+
     def test_incremental_update_preserves_malformed_record_issue(self):
         with TemporaryDirectory() as raw:
             path = Path(raw) / "20260721-HH-KIA" / "record.json"
@@ -266,6 +392,32 @@ class BullpenLedgerTest(unittest.TestCase):
                 "roster_game_date": "2026-07-22",
             },
         )
+
+    @staticmethod
+    def _record_payload(player_id):
+        return {
+            "payload": {
+                "result": {
+                    "recordData": {
+                        "pitchersBoxscore": {
+                            "away": [
+                                {
+                                    "name": player_id,
+                                    "pcode": player_id,
+                                    "gameCount": "5",
+                                    "s": "1",
+                                    "hld": "2",
+                                    "era": "2.70",
+                                    "bf": "13",
+                                    "r": "0",
+                                }
+                            ],
+                            "home": [],
+                        }
+                    }
+                }
+            }
+        }
 
 
 if __name__ == "__main__":

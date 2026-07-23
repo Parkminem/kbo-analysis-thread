@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 import copy
 from datetime import date, datetime, timedelta
+import math
 from pathlib import Path
 import re
 
@@ -11,6 +13,8 @@ from .prepared_cache import atomic_replace, canonical_json_bytes, read_strict_js
 def optional_nonnegative_int(value):
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
+    if isinstance(value, bool):
+        raise ValueError("bullpen numeric field must be numeric")
     parsed = int(value)
     if parsed < 0:
         raise ValueError("bullpen numeric field must be nonnegative")
@@ -20,8 +24,10 @@ def optional_nonnegative_int(value):
 def optional_nonnegative_float(value):
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
+    if isinstance(value, bool):
+        raise ValueError("bullpen numeric field must be numeric")
     parsed = float(value)
-    if parsed < 0:
+    if not math.isfinite(parsed) or parsed < 0:
         raise ValueError("bullpen numeric field must be nonnegative")
     return parsed
 
@@ -63,65 +69,34 @@ def build_bullpen_ledger(record_paths, *, season, cutoff):
                 ),
             })
             continue
-        seen_games.add(game_id)
-        record = payload.get("payload", payload).get("result", {}).get(
-            "recordData", {}
+        try:
+            game_pitchers, game_teams = _parse_game_record(
+                payload,
+                game_id=game_id,
+                game_day=game_day,
+                away_team_id=match.group("away"),
+                home_team_id=match.group("home"),
+                cutoff=cutoff,
+            )
+        except (KeyError, TypeError, ValueError, OverflowError):
+            issues.append({
+                "game_id": game_id,
+                "source": path.name,
+                "reason": "malformed_record",
+            })
+            continue
+        _merge_game_state(
+            pitchers,
+            teams,
+            game_pitchers=game_pitchers,
+            game_teams=game_teams,
         )
-        boxes = record.get("pitchersBoxscore", {})
-        for side, team_id in (
-            ("away", match.group("away")),
-            ("home", match.group("home")),
-        ):
-            roster = []
-            for row in boxes.get(side, ()):
-                player_id = str(row.get("pcode", "")).strip()
-                if not player_id:
-                    continue
-                roster.append(player_id)
-                item = pitchers.setdefault(player_id, {
-                    "name": str(row.get("name", player_id)),
-                    "team_id": team_id,
-                    "appearances": None,
-                    "saves": None,
-                    "holds": None,
-                    "season_era": None,
-                    "source_tier": "non_core",
-                    "source_date": None,
-                    "recent_appearances": [],
-                })
-                if item["source_date"] is None or game_day.isoformat() >= item["source_date"]:
-                    appearances = optional_nonnegative_int(row.get("gameCount"))
-                    saves = optional_nonnegative_int(row.get("s"))
-                    holds = optional_nonnegative_int(row.get("hld"))
-                    era = optional_nonnegative_float(row.get("era"))
-                    item.update({
-                        "name": str(row.get("name", item["name"])),
-                        "team_id": team_id,
-                        "appearances": appearances,
-                        "saves": saves,
-                        "holds": holds,
-                        "season_era": era,
-                        "source_date": game_day.isoformat(),
-                    })
-                pitches = optional_nonnegative_int(row.get("bf"))
-                if pitches is not None and (cutoff - game_day).days <= 7:
-                    item["recent_appearances"].append({
-                        "game_date": game_day.isoformat(),
-                        "game_id": game_id,
-                        "pitches": pitches,
-                        "runs": optional_nonnegative_int(row.get("r")),
-                    })
-            roster_row = {
-                "latest_roster_player_ids": roster,
-                "roster_game_date": game_day.isoformat(),
-            }
-            previous_roster = teams.get(team_id)
-            if (
-                previous_roster is None
-                or roster_row["roster_game_date"]
-                >= previous_roster["roster_game_date"]
-            ):
-                teams[team_id] = roster_row
+        seen_games.add(game_id)
+        issues = [
+            issue
+            for issue in issues
+            if issue["game_id"] != game_id
+        ]
     for item in pitchers.values():
         item["recent_appearances"].sort(
             key=lambda row: (row["game_date"], row["game_id"])
@@ -155,6 +130,131 @@ def _trailing_consecutive_days(days):
     return count
 
 
+def _parse_game_record(
+    payload,
+    *,
+    game_id,
+    game_day,
+    away_team_id,
+    home_team_id,
+    cutoff,
+):
+    if not isinstance(payload, Mapping):
+        raise ValueError("bullpen record must be an object")
+    envelope = payload.get("payload", payload)
+    if not isinstance(envelope, Mapping):
+        raise ValueError("bullpen record payload must be an object")
+    result = envelope.get("result")
+    if not isinstance(result, Mapping):
+        raise ValueError("bullpen record result must be an object")
+    record = result.get("recordData")
+    if not isinstance(record, Mapping) or not record:
+        raise ValueError("bullpen recordData must be a nonempty object")
+    boxes = record.get("pitchersBoxscore")
+    if not isinstance(boxes, Mapping) or not boxes:
+        raise ValueError(
+            "bullpen pitchersBoxscore must be a nonempty object"
+        )
+
+    pitchers = {}
+    teams = {}
+    valid_rows = 0
+    for side, team_id in (
+        ("away", away_team_id),
+        ("home", home_team_id),
+    ):
+        rows = boxes.get(side)
+        if not isinstance(rows, list):
+            raise ValueError(
+                f"bullpen pitchersBoxscore.{side} must be a list"
+            )
+        roster = []
+        for row in rows:
+            if not isinstance(row, Mapping):
+                raise ValueError("bullpen pitcher row must be an object")
+            player_id = str(row.get("pcode", "")).strip()
+            if not player_id:
+                continue
+            valid_rows += 1
+            appearances = optional_nonnegative_int(
+                row.get("gameCount")
+            )
+            saves = optional_nonnegative_int(row.get("s"))
+            holds = optional_nonnegative_int(row.get("hld"))
+            era = optional_nonnegative_float(row.get("era"))
+            pitches = optional_nonnegative_int(row.get("bf"))
+            runs = optional_nonnegative_int(row.get("r"))
+            roster.append(player_id)
+            item = {
+                "name": str(row.get("name", player_id)),
+                "team_id": team_id,
+                "appearances": appearances,
+                "saves": saves,
+                "holds": holds,
+                "season_era": era,
+                "source_tier": "non_core",
+                "source_date": game_day.isoformat(),
+                "recent_appearances": [],
+            }
+            if pitches is not None and (cutoff - game_day).days <= 7:
+                item["recent_appearances"].append({
+                    "game_date": game_day.isoformat(),
+                    "game_id": game_id,
+                    "pitches": pitches,
+                    "runs": runs,
+                })
+            pitchers[player_id] = item
+        teams[team_id] = {
+            "latest_roster_player_ids": roster,
+            "roster_game_date": game_day.isoformat(),
+        }
+    if valid_rows == 0:
+        raise ValueError("bullpen record contains no pitcher rows")
+    return pitchers, teams
+
+
+def _merge_game_state(
+    pitchers,
+    teams,
+    *,
+    game_pitchers,
+    game_teams,
+):
+    for team_id, row in game_teams.items():
+        previous = teams.get(team_id)
+        if (
+            previous is None
+            or row["roster_game_date"]
+            >= previous["roster_game_date"]
+        ):
+            teams[team_id] = copy.deepcopy(row)
+    for player_id, row in game_pitchers.items():
+        previous = pitchers.get(player_id)
+        if previous is None:
+            pitchers[player_id] = copy.deepcopy(row)
+            continue
+        recent = {
+            (
+                appearance["game_date"],
+                appearance.get("game_id", ""),
+            ): copy.deepcopy(appearance)
+            for appearance in (
+                *previous.get("recent_appearances", ()),
+                *row.get("recent_appearances", ()),
+            )
+        }
+        replacement = (
+            copy.deepcopy(row)
+            if (row.get("source_date") or "")
+            >= (previous.get("source_date") or "")
+            else copy.deepcopy(previous)
+        )
+        replacement["recent_appearances"] = [
+            recent[key] for key in sorted(recent)
+        ]
+        pitchers[player_id] = replacement
+
+
 def update_bullpen_ledger(existing, record_paths, *, cutoff):
     processed = set(existing.get("processed_game_ids", ()))
     new_paths = tuple(
@@ -177,10 +277,17 @@ def _merge_ledgers(existing, delta):
         set(existing.get("processed_game_ids", ()))
         | set(delta.get("processed_game_ids", ()))
     )
+    corrected_game_ids = set(delta.get("processed_game_ids", ()))
     issues = {
         (row["game_id"], row["source"], row["reason"]): copy.deepcopy(row)
         for row in (
-            *existing.get("source_notes", {}).get("issues", ()),
+            *(
+                row
+                for row in existing.get(
+                    "source_notes", {}
+                ).get("issues", ())
+                if row.get("game_id") not in corrected_game_ids
+            ),
             *delta.get("source_notes", {}).get("issues", ()),
         )
     }

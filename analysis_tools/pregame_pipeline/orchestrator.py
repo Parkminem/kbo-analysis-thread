@@ -32,7 +32,6 @@ from analysis_tools.model_v2.sources import (
     SourceSnapshotCache,
     TEAM_ALIASES,
 )
-from analysis_tools.model_v2.v1_shadow import validate_v1_for_comparison
 
 from .bundle import (
     FrozenBundleInputs,
@@ -62,7 +61,7 @@ from .response import (
     starter_fingerprint,
 )
 from .source_index import discover_sources_with_issues
-from .v1_adapter import load_v1_root
+from .v1_adapter import load_v1_root, validate_v1_binding
 
 
 KST = timezone(timedelta(hours=9))
@@ -190,7 +189,18 @@ class DefaultTargetedRefresher:
     ) -> RefreshResult:
         normalized = source_kind.casefold().replace("-", "_")
         if normalized == "naver":
-            result = self.naver_adapter.cache_date_result(self.game_date)
+            cache_arguments = {}
+            cache_date_result = self.naver_adapter.cache_date_result
+            if (
+                timeout_seconds is not None
+                and _accepts_keyword(
+                    cache_date_result, "timeout_seconds"
+                )
+            ):
+                cache_arguments["timeout_seconds"] = timeout_seconds
+            result = cache_date_result(
+                self.game_date, **cache_arguments
+            )
             cache = getattr(self.naver_adapter, "cache", None)
             if isinstance(cache, SourceSnapshotCache):
                 records = _cached_naver_records(
@@ -203,10 +213,19 @@ class DefaultTargetedRefresher:
                 )
             return RefreshResult(tuple(records), ())
         if normalized == "market":
+            market_arguments = {
+                "game_date": self.game_date.isoformat(),
+                "cache_root": (
+                    self.repository_root
+                    / "cache"
+                    / "market-lines"
+                ),
+                "refresh": True,
+            }
+            if timeout_seconds is not None:
+                market_arguments["timeout_seconds"] = timeout_seconds
             payload, path, _cache_hit = fetch_or_load_market_lines(
-                game_date=self.game_date.isoformat(),
-                cache_root=self.repository_root / "cache" / "market-lines",
-                refresh=True,
+                **market_arguments
             )
             observed_at = _payload_timestamp(payload)
             return RefreshResult(
@@ -245,6 +264,20 @@ class DefaultTargetedRefresher:
                 ),
             )
         raise ValueError(f"unsupported targeted source: {source_kind}")
+
+
+def _accepts_keyword(callable_object, keyword):
+    try:
+        parameters = inspect.signature(callable_object).parameters
+    except (TypeError, ValueError):
+        return False
+    return (
+        keyword in parameters
+        or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+    )
 
 
 @contextmanager
@@ -638,6 +671,7 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
             for game_id, delta in slate_delta.games.items()
         }
 
+    refresh_deadline_stage = None
     with measured_stage(metrics, FINALIZE_STAGES[3]):
         refresh_requests = _refresh_requests(
             final_slate,
@@ -658,23 +692,46 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
                 )
             except Exception as error:
                 refreshed = _failed_refresh(request, error)
+            refresh_deadline_crossed = (
+                any(
+                    issue.reason == "cold_path_deadline_exceeded"
+                    for issue in refreshed.issues
+                )
+                or options.monotonic_clock() >= deadline
+            )
             refresh_issues = [
-                *_scope_refresh_issues(request, refreshed.issues),
-                *_consume_refresh_records(
-                    cache,
-                    options.game_date,
-                    prepared,
-                    request,
-                    refreshed.records,
-                    final_slate,
-                ),
+                *_scope_refresh_issues(request, refreshed.issues)
             ]
-            unresolved = _refresh_issues_for_request(
-                request, final_slate, prepared
-            )
-            refresh_issues.extend(
-                issue for issue in unresolved if issue not in refresh_issues
-            )
+            if refresh_deadline_crossed:
+                if not any(
+                    issue.reason == "cold_path_deadline_exceeded"
+                    for issue in refresh_issues
+                ):
+                    refresh_issues.extend(
+                        _scope_refresh_issues(
+                            request,
+                            (_deadline_issue(request.source_kind),),
+                        )
+                    )
+            else:
+                refresh_issues.extend(
+                    _consume_refresh_records(
+                        cache,
+                        options.game_date,
+                        prepared,
+                        request,
+                        refreshed.records,
+                        final_slate,
+                    )
+                )
+                unresolved = _refresh_issues_for_request(
+                    request, final_slate, prepared
+                )
+                refresh_issues.extend(
+                    issue
+                    for issue in unresolved
+                    if issue not in refresh_issues
+                )
             all_issues.extend(refresh_issues)
             _apply_issues(game_rows, refresh_issues, blocking=False)
             metrics["targeted_refreshes"].append(
@@ -686,6 +743,20 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
                     "issues": [issue.to_dict() for issue in refresh_issues],
                 }
             )
+            if refresh_deadline_crossed:
+                refresh_deadline_stage = request.source_kind
+                break
+
+    if refresh_deadline_stage is not None:
+        return _deadline_partial_run(
+            root=root,
+            options=options,
+            metrics=metrics,
+            game_rows=game_rows,
+            all_issues=all_issues,
+            slate=_slate_without_blocked(final_slate, game_rows),
+            stage=refresh_deadline_stage,
+        )
 
     eligible_slate = _slate_without_blocked(final_slate, game_rows)
     with measured_stage(metrics, FINALIZE_STAGES[4]):
@@ -749,58 +820,21 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
         eligible_slate.games
         and options.monotonic_clock() >= deadline
     ):
-        deadline_issues = tuple(
-            _deadline_issue(
-                "assemble_frozen_bundle", game_id=game.game_id
-            )
-            for game in eligible_slate.games
-        )
-        all_issues.extend(deadline_issues)
-        _apply_issues(game_rows, deadline_issues, blocking=False)
-        metrics["limitations"] = [
-            issue.to_dict() for issue in all_issues
-        ]
-        run_id = canonical_json_hash(
-            {
-                "date": options.game_date.isoformat(),
-                "lineup": _lineup_identity(eligible_slate),
-                "status": "cold_path_deadline_exceeded",
-            }
-        ).removeprefix("sha256:")[:20]
-        staging_root = (
-            root
-            / "cache"
-            / "pregame"
-            / options.game_date.isoformat()
-            / "staging"
-            / run_id
-        )
-        staging_root.mkdir(parents=True, exist_ok=True)
-        run = PipelineRun(
-            status="partial",
-            run_id=run_id,
-            game_date=options.game_date,
-            staging_root=staging_root,
-            games=game_rows,
-            counts=_game_counts(game_rows),
+        return _deadline_partial_run(
+            root=root,
+            options=options,
             metrics=metrics,
-            parity={"status": "not_run"},
-            baseball_hashes={},
+            game_rows=game_rows,
+            all_issues=all_issues,
+            slate=eligible_slate,
+            stage="assemble_frozen_bundle",
             threshold_hashes=threshold_hashes,
             v2_counts={
                 "projected": 0,
                 "blocked": len(eligible_slate.games),
                 "market_partial": 0,
             },
-            hitter_count=sum(
-                len(side.players)
-                for game in eligible_slate.games
-                for side in (game.away, game.home)
-            ),
-            generated_at=_clock_timestamp(options.clock),
         )
-        _write_pipeline_run(run)
-        return run
     freeze_at = options.clock()
     _validate_generation_time(
         eligible_slate, freeze_at, label="freeze time"
@@ -828,6 +862,29 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
         )
         source_hashes = _bundle_source_hashes(bundle.root)
 
+    if (
+        eligible_slate.games
+        and options.monotonic_clock() >= deadline
+    ):
+        return _deadline_partial_run(
+            root=root,
+            options=options,
+            metrics=metrics,
+            game_rows=game_rows,
+            all_issues=all_issues,
+            slate=eligible_slate,
+            stage="assemble_frozen_bundle",
+            run_id=run_id,
+            staging_root=staging_root,
+            threshold_hashes=threshold_hashes,
+            v2_counts={
+                "projected": 0,
+                "blocked": len(eligible_slate.games),
+                "market_partial": 0,
+            },
+            generated_at=freeze_at.isoformat(),
+        )
+
     with measured_stage(metrics, FINALIZE_STAGES[6]):
         v2_started = time.perf_counter()
         v2_result, artifacts, used_cache = _project_or_reprice(
@@ -851,6 +908,31 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
             game_id: str(artifact["baseball_hash"])
             for game_id, artifact in artifacts.items()
         }
+
+    v2_counts = {
+        "projected": int(v2_result.get("projected", 0)),
+        "blocked": int(v2_result.get("blocked", 0)),
+        "market_partial": int(v2_result.get("market_partial", 0)),
+    }
+    if (
+        eligible_slate.games
+        and options.monotonic_clock() >= deadline
+    ):
+        return _deadline_partial_run(
+            root=root,
+            options=options,
+            metrics=metrics,
+            game_rows=game_rows,
+            all_issues=all_issues,
+            slate=eligible_slate,
+            stage="project_v2",
+            run_id=run_id,
+            staging_root=staging_root,
+            threshold_hashes=threshold_hashes,
+            baseball_hashes=baseball_hashes,
+            v2_counts=v2_counts,
+            generated_at=freeze_at.isoformat(),
+        )
 
     bullpen_issues = _bullpen_date_issues(
         eligible_slate, bundle_inputs.bullpen_profiles
@@ -982,6 +1064,39 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
         )
         metrics["parity"] = parity
 
+    if (
+        eligible_slate.games
+        and options.monotonic_clock() >= deadline
+    ):
+        _record_parity_result(
+            root,
+            parity_state,
+            options.game_date,
+            passed=False,
+        )
+        parity = {
+            **parity,
+            "status": "incomplete",
+            "reason": "cold_path_deadline_exceeded",
+        }
+        metrics["parity"] = parity
+        return _deadline_partial_run(
+            root=root,
+            options=options,
+            metrics=metrics,
+            game_rows=game_rows,
+            all_issues=all_issues,
+            slate=eligible_slate,
+            stage="verify_parity",
+            run_id=run_id,
+            staging_root=staging_root,
+            parity=parity,
+            threshold_hashes=threshold_hashes,
+            baseball_hashes=baseball_hashes,
+            v2_counts=v2_counts,
+            generated_at=freeze_at.isoformat(),
+        )
+
     with measured_stage(metrics, FINALIZE_STAGES[8]):
         metrics["limitations"] = [issue.to_dict() for issue in all_issues]
         packet = _analysis_packet(
@@ -1005,11 +1120,6 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
         )
 
     counts = _game_counts(game_rows)
-    v2_counts = {
-        "projected": int(v2_result.get("projected", 0)),
-        "blocked": int(v2_result.get("blocked", 0)),
-        "market_partial": int(v2_result.get("market_partial", 0)),
-    }
     if parity_failed:
         status = "parity_failure"
     elif counts["completed"] == 0 and counts["partial"] == 0:
@@ -1020,10 +1130,40 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
         v1_started = time.perf_counter()
         status = _v1_status(
             options.v1_root,
-            tuple(sorted(artifacts)),
+            tuple(
+                game
+                for game in eligible_slate.games
+                if game.game_id in artifacts
+            ),
             bundle.frozen_input_hash,
         )
         metrics["v1_seconds"] = round(time.perf_counter() - v1_started, 6)
+    if (
+        status == "complete"
+        and options.monotonic_clock() >= deadline
+    ):
+        _record_parity_result(
+            root,
+            parity_state,
+            options.game_date,
+            passed=False,
+        )
+        return _deadline_partial_run(
+            root=root,
+            options=options,
+            metrics=metrics,
+            game_rows=game_rows,
+            all_issues=all_issues,
+            slate=eligible_slate,
+            stage="finalize",
+            run_id=run_id,
+            staging_root=staging_root,
+            parity=parity,
+            threshold_hashes=threshold_hashes,
+            baseball_hashes=baseball_hashes,
+            v2_counts=v2_counts,
+            generated_at=freeze_at.isoformat(),
+        )
     run = PipelineRun(
         status,
         run_id,
@@ -1042,6 +1182,102 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
             for side in (game.away, game.home)
         ),
         freeze_at.isoformat(),
+    )
+    _write_pipeline_run(run)
+    return run
+
+
+def _deadline_partial_run(
+    *,
+    root,
+    options,
+    metrics,
+    game_rows,
+    all_issues,
+    slate,
+    stage,
+    run_id=None,
+    staging_root=None,
+    parity=None,
+    threshold_hashes=None,
+    baseball_hashes=None,
+    v2_counts=None,
+    generated_at=None,
+):
+    deadline_issues = []
+    for game in slate.games:
+        if any(
+            issue.reason == "cold_path_deadline_exceeded"
+            and issue.game_id == game.game_id
+            for issue in all_issues
+        ):
+            continue
+        deadline_issues.append(
+            _deadline_issue(stage, game_id=game.game_id)
+        )
+    all_issues.extend(deadline_issues)
+    _apply_issues(game_rows, deadline_issues, blocking=False)
+    metrics["limitations"] = [
+        issue.to_dict() for issue in all_issues
+    ]
+    if run_id is None:
+        run_id = canonical_json_hash(
+            {
+                "date": options.game_date.isoformat(),
+                "lineup": _lineup_identity(slate),
+                "status": "cold_path_deadline_exceeded",
+                "stage": stage,
+            }
+        ).removeprefix("sha256:")[:20]
+    if staging_root is None:
+        staging_root = (
+            root
+            / "cache"
+            / "pregame"
+            / options.game_date.isoformat()
+            / "staging"
+            / run_id
+        )
+    staging_root.mkdir(parents=True, exist_ok=True)
+    parity = parity or {"status": "not_run"}
+    packet_path = staging_root / "analysis-packet.json"
+    if packet_path.exists():
+        packet = read_strict_json(
+            packet_path, label="analysis packet"
+        )
+        packet["data_limitations"] = metrics["limitations"]
+        packet["parity"] = parity
+        atomic_replace(
+            packet_path,
+            canonical_json_bytes(packet),
+        )
+        atomic_replace(
+            staging_root / "analysis-packet.md",
+            _analysis_packet_markdown(packet).encode("utf-8"),
+        )
+    run = PipelineRun(
+        status="partial",
+        run_id=run_id,
+        game_date=options.game_date,
+        staging_root=staging_root,
+        games=game_rows,
+        counts=_game_counts(game_rows),
+        metrics=metrics,
+        parity=parity,
+        baseball_hashes=baseball_hashes or {},
+        threshold_hashes=threshold_hashes or {},
+        v2_counts=v2_counts
+        or {
+            "projected": 0,
+            "blocked": len(slate.games),
+            "market_partial": 0,
+        },
+        hitter_count=sum(
+            len(side.players)
+            for game in slate.games
+            for side in (game.away, game.home)
+        ),
+        generated_at=generated_at or _clock_timestamp(options.clock),
     )
     _write_pipeline_run(run)
     return run
@@ -2927,60 +3163,23 @@ def _validated_v1_payload(v1_root, game, frozen_input_hash):
     if not existing:
         return None
     path = existing[0]
-    payload = validate_v1_for_comparison(
-        read_strict_json(path, label="V1 comparison input")
+    return validate_v1_binding(
+        read_strict_json(path, label="V1 comparison input"),
+        game_identity=game,
+        frozen_input_hash=frozen_input_hash,
     )
-    if payload["game_id"] != game.game_id:
-        raise ValueError(f"{game.game_id}: V1 game ID mismatch")
-    if payload["scheduled_first_pitch"] != (
-        game.scheduled_first_pitch.isoformat()
-    ):
-        raise ValueError(f"{game.game_id}: V1 scheduled first pitch mismatch")
-    if payload["narrative"]["source_hash"] != frozen_input_hash:
-        raise ValueError(f"{game.game_id}: frozen input hash mismatch")
-    _validate_v1_team_identity(payload, game)
-    return payload
 
 
-def _validate_v1_team_identity(payload, game):
-    categorical = payload.get("categorical", payload)
-    if not isinstance(categorical, Mapping):
-        raise ValueError("V1 categorical selections must be an object")
-    selections = [
-        categorical[key]
-        for key in ("side", "first_five", "handicap_side")
-        if key in categorical
-    ]
-    for key in ("run_line", "handicap"):
-        value = categorical.get(key)
-        if isinstance(value, Mapping):
-            selections.append(value.get("team_id", value.get("selection")))
-    allowed = {
-        "home",
-        "away",
-        game.home.team_id.casefold(),
-        game.away.team_id.casefold(),
-    }
-    for selection in selections:
-        if not isinstance(selection, str):
-            raise ValueError("V1 team selection is invalid")
-        cleaned = selection.strip()
-        for suffix in ("5\uc774\ub2dd \uc2b9", "\uc2b9", " win"):
-            if cleaned.casefold().endswith(suffix.casefold()):
-                cleaned = cleaned[: -len(suffix)].strip()
-        if cleaned.casefold() not in allowed:
-            raise ValueError("V1 team identity mismatch")
-
-
-def _v1_status(v1_root, game_ids, frozen_input_hash):
-    if not game_ids:
+def _v1_status(v1_root, games, frozen_input_hash):
+    if not games:
         return "blocked"
     if v1_root is None:
         return "v1_input_required"
     return load_v1_root(
         v1_root,
-        game_ids=game_ids,
+        game_ids=tuple(game.game_id for game in games),
         frozen_input_hash=frozen_input_hash,
+        game_identities=games,
     ).status
 
 
@@ -3468,7 +3667,9 @@ def _source_record_from_cached_snapshot(snapshot):
         source_kind="naver",
         path=path,
         observed_at=observed_at,
-        statistics_through=observed_at.date(),
+        statistics_through=_naver_statistics_through(
+            envelope.get("payload")
+        ),
         content_hash=_hash_file(path),
         freshness_status="fresh",
     )
@@ -3486,12 +3687,67 @@ def _cached_naver_records(cache, game_date, game_ids):
                 source_kind="naver",
                 path=path,
                 observed_at=envelope.fetched_at,
-                statistics_through=envelope.fetched_at.date(),
+                statistics_through=_naver_statistics_through(
+                    envelope.payload
+                ),
                 content_hash=_hash_file(path),
                 freshness_status="fresh",
             )
         )
     return tuple(records)
+
+
+_NAVER_STATISTICS_DATE_FIELDS = {
+    "gday",
+    "sourceasof",
+    "statdate",
+    "statisticsdate",
+    "statisticsthrough",
+    "statsdate",
+    "statsthrough",
+}
+
+
+def _naver_statistics_through(payload):
+    declared_dates = []
+
+    def visit(value):
+        if isinstance(value, Mapping):
+            for key, child in value.items():
+                normalized_key = re.sub(
+                    r"[^a-z0-9]", "", str(key).casefold()
+                )
+                if (
+                    normalized_key
+                    in _NAVER_STATISTICS_DATE_FIELDS
+                    and child not in (None, "")
+                ):
+                    declared_dates.append(
+                        _parse_naver_statistics_date(child)
+                    )
+                else:
+                    visit(child)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                visit(child)
+
+    visit(payload)
+    return min(declared_dates) if declared_dates else None
+
+
+def _parse_naver_statistics_date(value):
+    text = str(value).strip()
+    if re.fullmatch(r"\d{8}", text):
+        return datetime.strptime(text, "%Y%m%d").date()
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        try:
+            return datetime.fromisoformat(text).date()
+        except ValueError as error:
+            raise ValueError(
+                f"invalid Naver statistical coverage date: {value!r}"
+            ) from error
 
 
 def _payload_timestamp(payload):

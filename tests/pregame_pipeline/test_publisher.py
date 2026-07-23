@@ -286,12 +286,21 @@ class PublisherTest(unittest.TestCase):
                 fitted_path=fixture.fitted_path,
                 config_path=fixture.config_path,
                 clock=lambda: datetime.fromisoformat(
-                    "2026-07-23T17:30:00+09:00"
+                    "2026-07-23T17:35:00+09:00"
                 ),
             )
         )
         self.assertEqual(repeated.root, published.root)
         self.assertEqual(repeated.checksums, published.checksums)
+        repeated_pipeline = json.loads(
+            (repeated.root / "pipeline-run.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(
+            repeated_pipeline["publication"]["published_at"],
+            "2026-07-23T17:30:00+09:00",
+        )
 
         shutil.rmtree(fixture.root / "cache")
         replay = publisher_module.project_live_slate(
@@ -365,6 +374,81 @@ class PublisherTest(unittest.TestCase):
             publish_day(options)
 
         project.assert_not_called()
+        self.assertEqual(
+            [
+                path
+                for path in source.parent.iterdir()
+                if path.name.startswith(".publish-")
+                and path.name.endswith(".tmp")
+            ],
+            [],
+        )
+
+    def test_publish_day_rejects_every_canonical_v1_binding_before_commit(self):
+        cases = (
+            ("scheduled_first_pitch", "scheduled first pitch mismatch"),
+            ("away_team_id", "team identity mismatch"),
+            ("home_team_id", "team identity mismatch"),
+        )
+        for field, message in cases:
+            with self.subTest(field=field), TemporaryDirectory() as raw:
+                root = Path(raw)
+                options, source = self._publish_options_fixture(root)
+                capture_path = (
+                    options.v1_root / "20260723-NC-LG.json"
+                )
+                capture = json.loads(
+                    capture_path.read_text(encoding="utf-8")
+                )
+                snapshot_path = (
+                    source / "v2-input" / "final-snapshot.json"
+                )
+                snapshot = json.loads(
+                    snapshot_path.read_text(encoding="utf-8")
+                )
+                if field == "scheduled_first_pitch":
+                    capture["scheduled_first_pitch"] = (
+                        "2026-07-23T18:00:00+09:00"
+                    )
+                    self._write_json(capture_path, capture)
+                elif field == "away_team_id":
+                    capture = json.loads(
+                        json.dumps(capture).replace('"LG"', '"NC"')
+                    )
+                    self._write_json(capture_path, capture)
+                    snapshot["games"][0]["away_team_id"] = "HH"
+                    self._rewrite_frozen_snapshot(source, snapshot)
+                else:
+                    snapshot["games"][0]["home_team_id"] = "KIA"
+                    self._rewrite_frozen_snapshot(source, snapshot)
+
+                with (
+                    patch.object(
+                        publisher_module, "project_live_slate"
+                    ) as project,
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    publish_day(options)
+
+                project.assert_not_called()
+                self.assertFalse(
+                    (
+                        root
+                        / "data"
+                        / "pregame"
+                        / "2026-07-23"
+                        / "final"
+                    ).exists()
+                )
+                self.assertEqual(
+                    [
+                        path
+                        for path in source.parent.iterdir()
+                        if path.name.startswith(".publish-")
+                        and path.name.endswith(".tmp")
+                    ],
+                    [],
+                )
 
     def test_failed_v2_build_is_retained_but_retry_materializes_a_fresh_build(self):
         options, source = self._publish_options_fixture(self.root)
@@ -470,6 +554,88 @@ class PublisherTest(unittest.TestCase):
 
                 self.assertEqual(project.call_count, 2)
 
+    def test_recovered_build_is_restamped_with_commit_time_and_stable_path(self):
+        options, source = self._publish_options_fixture(self.root)
+        attempts = iter(
+            (
+                datetime.fromisoformat("2026-07-23T17:20:00+09:00"),
+                datetime.fromisoformat("2026-07-23T17:35:00+09:00"),
+            )
+        )
+        options = replace(options, clock=lambda: next(attempts))
+        with (
+            patch.object(
+                publisher_module,
+                "project_live_slate",
+                return_value={"blocked": 0},
+            ),
+            patch.object(
+                publisher_module,
+                "render_live_slate_report",
+                return_value="# V2 supplement\n",
+            ),
+            patch.object(
+                publisher_module,
+                "publish_run",
+                side_effect=RuntimeError("interrupted before commit"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "interrupted before commit"),
+        ):
+            publish_day(options)
+
+        completed_builds = [
+            path
+            for path in source.parent.iterdir()
+            if path.name.startswith("publish-fixture-run-")
+        ]
+        self.assertEqual(len(completed_builds), 1)
+
+        with (
+            patch.object(
+                publisher_module,
+                "project_live_slate",
+                return_value={"blocked": 0},
+            ) as project,
+            patch.object(
+                publisher_module,
+                "render_live_slate_report",
+                return_value="# V2 supplement\n",
+            ),
+        ):
+            published = publish_day(options)
+
+        project.assert_not_called()
+        pipeline = json.loads(
+            (published.root / "pipeline-run.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        finalized = json.loads(
+            (published.root / "FINALIZED").read_text(encoding="utf-8")
+        )
+        marker = json.loads(
+            (published.root / "PUBLICATION-BUILD.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(
+            pipeline["publication"]["published_at"],
+            "2026-07-23T17:35:00+09:00",
+        )
+        self.assertEqual(
+            finalized["published_at"],
+            "2026-07-23T17:35:00+09:00",
+        )
+        self.assertEqual(Path(pipeline["staging_root"]), published.root)
+        self.assertTrue(Path(pipeline["staging_root"]).is_dir())
+        self.assertEqual(
+            marker["artifact_checksums"]["pipeline-run.json"],
+            hashlib.sha256(
+                (published.root / "pipeline-run.json").read_bytes()
+            ).hexdigest(),
+        )
+        self.assertTrue(verify_checksums(published.root))
+
     def test_v1_source_replacement_after_validation_cannot_change_publication(self):
         options, _source = self._publish_options_fixture(self.root)
         game_id = "20260723-NC-LG"
@@ -549,6 +715,8 @@ class PublisherTest(unittest.TestCase):
                     "games": [
                         {
                             "game_id": game_id,
+                            "away_team_id": "NC",
+                            "home_team_id": "LG",
                             "scheduled_first_pitch": (
                                 "2026-07-23T18:30:00+09:00"
                             ),
@@ -612,6 +780,14 @@ class PublisherTest(unittest.TestCase):
             game_id=game_id,
             frozen_input_hash=frozen_hash,
         )
+        capture_path = v1_root / f"{game_id}.json"
+        capture = json.loads(
+            capture_path.read_text(encoding="utf-8")
+        )
+        capture = json.loads(
+            json.dumps(capture).replace('"DOO"', '"LG"')
+        )
+        self._write_json(capture_path, capture)
         fitted = root / "fitted.json"
         config = root / "config.yaml"
         fitted.write_text("fitted", encoding="utf-8")
@@ -629,6 +805,30 @@ class PublisherTest(unittest.TestCase):
                 ),
             ),
             staging,
+        )
+
+    @staticmethod
+    def _write_json(path, payload):
+        path.write_text(
+            json.dumps(payload, sort_keys=True, separators=(",", ":"))
+            + "\n",
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def _rewrite_frozen_snapshot(source, payload):
+        bundle = source / "v2-input"
+        snapshot_path = bundle / "final-snapshot.json"
+        snapshot_path.write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+        hashes = {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in bundle.iterdir()
+            if path.is_file() and path.name != "SHA256SUMS"
+        }
+        (bundle / "SHA256SUMS").write_bytes(
+            publisher_module._checksum_bytes(hashes)
         )
 
 

@@ -116,53 +116,77 @@ def publish_day(options: PublishOptions) -> PublishedRun:
             dir=source.parent,
         )
     )
-    snapshot_v1_root = temporary / "sources" / "v1"
-    _snapshot_v1_inputs(options.v1_root, snapshot_v1_root, game_ids)
-    v1_inputs = load_v1_root(
-        snapshot_v1_root,
-        game_ids=game_ids,
-        frozen_input_hash=frozen_hash,
-    )
-    if v1_inputs.missing_game_ids:
-        shutil.rmtree(temporary)
-        raise V1InputRequiredError(analysis_packet_path, v1_inputs.missing_game_ids)
-    _validate_nested_bundle_checksum(source, required=True)
-    first_pitches = _publication_first_pitches(
-        source / "v2-input" / "final-snapshot.json"
-    )
-
-    input_contract = _build_input_contract(
-        options=options,
-        source=source,
-        frozen_input_hash=frozen_hash,
-        game_ids=game_ids,
-        v1_root=snapshot_v1_root,
-    )
-    build_key = hashlib.sha256(
-        canonical_json_bytes(input_contract)
-    ).hexdigest()
-    build_root = source.parent / f"publish-{options.run_id}-{build_key[:20]}"
-    if build_root.exists():
-        _validate_completed_build(
-            build_root,
-            build_key=build_key,
-            input_contract=input_contract,
-            game_ids=game_ids,
+    preserve_failed_build = False
+    try:
+        snapshot_v1_root = temporary / "sources" / "v1"
+        _snapshot_v1_inputs(
+            options.v1_root, snapshot_v1_root, game_ids
         )
-        shutil.rmtree(temporary)
-    else:
-        build_root = _materialize_publication_build(
-            source=source,
-            build_root=build_root,
-            temporary=temporary,
-            options=options,
-            packet=packet,
+        v1_inputs = load_v1_root(
+            snapshot_v1_root,
             game_ids=game_ids,
             frozen_input_hash=frozen_hash,
-            build_key=build_key,
-            input_contract=input_contract,
-            first_pitches=first_pitches,
         )
+        if v1_inputs.missing_game_ids:
+            raise V1InputRequiredError(
+                analysis_packet_path, v1_inputs.missing_game_ids
+            )
+        _validate_nested_bundle_checksum(source, required=True)
+        game_identities = _publication_game_identities(
+            source / "v2-input" / "final-snapshot.json",
+            expected_game_ids=game_ids,
+        )
+        v1_inputs = load_v1_root(
+            snapshot_v1_root,
+            game_ids=game_ids,
+            frozen_input_hash=frozen_hash,
+            game_identities=game_identities,
+        )
+        first_pitches = tuple(
+            datetime.fromisoformat(
+                identity["scheduled_first_pitch"]
+            )
+            for identity in game_identities
+        )
+        input_contract = _build_input_contract(
+            options=options,
+            source=source,
+            frozen_input_hash=frozen_hash,
+            game_ids=game_ids,
+            v1_root=snapshot_v1_root,
+        )
+        build_key = hashlib.sha256(
+            canonical_json_bytes(input_contract)
+        ).hexdigest()
+        build_root = (
+            source.parent
+            / f"publish-{options.run_id}-{build_key[:20]}"
+        )
+        if build_root.exists():
+            _validate_completed_build(
+                build_root,
+                build_key=build_key,
+                input_contract=input_contract,
+                game_ids=game_ids,
+            )
+            shutil.rmtree(temporary)
+        else:
+            preserve_failed_build = True
+            build_root = _materialize_publication_build(
+                source=source,
+                build_root=build_root,
+                temporary=temporary,
+                options=options,
+                packet=packet,
+                game_ids=game_ids,
+                frozen_input_hash=frozen_hash,
+                build_key=build_key,
+                input_contract=input_contract,
+                first_pitches=first_pitches,
+            )
+    finally:
+        if temporary.exists() and not preserve_failed_build:
+            shutil.rmtree(temporary)
     completed_payload = read_strict_json(
         build_root / "pipeline-run.json",
         label="completed pipeline run",
@@ -173,8 +197,16 @@ def publish_day(options: PublishOptions) -> PublishedRun:
     return publish_run(
         run,
         repository_root=root,
-        before_commit=lambda: _validate_publication_time(
-            options.clock(), first_pitches
+        prepare_commit=lambda temporary_root, destination: (
+            _restamp_publication_for_commit(
+                temporary_root,
+                destination=destination,
+                options=options,
+                frozen_input_hash=frozen_hash,
+                build_key=build_key,
+                input_contract=input_contract,
+                first_pitches=first_pitches,
+            )
         ),
     )
 
@@ -184,6 +216,7 @@ def publish_run(
     *,
     repository_root,
     before_commit=None,
+    prepare_commit=None,
 ) -> PublishedRun:
     """Atomically publish a complete staging tree exactly once."""
 
@@ -207,8 +240,28 @@ def publish_run(
     if temporary.exists():
         raise FileExistsError(f"staging publication exists: {temporary}")
     shutil.copytree(staging, temporary, symlinks=False)
+    if destination.exists() and prepare_commit is not None:
+        if (
+            verify_checksums(destination)
+            and _same_publication_build(temporary, destination)
+        ):
+            checksums = _checksums_for(destination)
+            shutil.rmtree(temporary)
+            return PublishedRun(destination, run.run_id, checksums)
+        raise FileExistsError("immutable FINAL output differs")
+    if prepare_commit is not None:
+        prepare_commit(temporary, destination)
     checksums = _checksums_for(temporary)
     atomic_replace(temporary / "SHA256SUMS", _checksum_bytes(checksums))
+    published_at = (run.publication or {}).get("published_at")
+    pipeline_path = temporary / "pipeline-run.json"
+    if pipeline_path.is_file():
+        pipeline_payload = read_strict_json(
+            pipeline_path, label="committed pipeline run"
+        )
+        publication = pipeline_payload.get("publication")
+        if isinstance(publication, dict):
+            published_at = publication.get("published_at")
     atomic_replace(
         temporary / "FINALIZED",
         canonical_json_bytes(
@@ -216,9 +269,7 @@ def publish_run(
                 "schema_version": "pregame-final-marker.v1",
                 "run_id": run.run_id,
                 "game_date": run.game_date.isoformat(),
-                "published_at": (
-                    run.publication or {}
-                ).get("published_at"),
+                "published_at": published_at,
             }
         ),
     )
@@ -273,6 +324,7 @@ def _materialize_publication_build(
         build_key=build_key,
         input_contract=input_contract,
         published_at=published_at,
+        staging_root=build_root,
     )
     artifact_checksums = _tree_checksums(
         temporary, excluded_root_names={_BUILD_MARKER}
@@ -366,11 +418,12 @@ def _write_completed_pipeline_run(
     build_key,
     input_contract,
     published_at,
+    staging_root,
 ):
     path = Path(build_root) / "pipeline-run.json"
     payload = read_strict_json(path, label="pipeline run")
     payload["status"] = "complete"
-    payload["staging_root"] = str(build_root)
+    payload["staging_root"] = str(staging_root)
     payload["publication"] = {
         "published_at": published_at.isoformat(),
         "immutable_root": (
@@ -389,6 +442,58 @@ def _write_completed_pipeline_run(
         "config_hash": input_contract["config_hash"],
     }
     atomic_replace(path, canonical_json_bytes(payload))
+
+
+def _restamp_publication_for_commit(
+    root,
+    *,
+    destination,
+    options,
+    frozen_input_hash,
+    build_key,
+    input_contract,
+    first_pitches,
+):
+    published_at = options.clock()
+    _validate_publication_time(published_at, first_pitches)
+    _write_completed_pipeline_run(
+        root,
+        options=options,
+        frozen_input_hash=frozen_input_hash,
+        build_key=build_key,
+        input_contract=input_contract,
+        published_at=published_at,
+        staging_root=destination,
+    )
+    marker_path = Path(root) / _BUILD_MARKER
+    marker = read_strict_json(
+        marker_path, label="publication build marker"
+    )
+    marker["artifact_checksums"] = _tree_checksums(
+        root, excluded_root_names={_BUILD_MARKER}
+    )
+    atomic_replace(marker_path, canonical_json_bytes(marker))
+
+
+def _same_publication_build(left, right):
+    try:
+        left_marker = read_strict_json(
+            Path(left) / _BUILD_MARKER,
+            label="publication build marker",
+        )
+        right_marker = read_strict_json(
+            Path(right) / _BUILD_MARKER,
+            label="publication build marker",
+        )
+    except (OSError, UnicodeError, ValueError):
+        return False
+    return (
+        left_marker.get("schema_version") == _BUILD_SCHEMA_VERSION
+        and right_marker.get("schema_version") == _BUILD_SCHEMA_VERSION
+        and left_marker.get("build_key")
+        == right_marker.get("build_key")
+        and left_marker.get("inputs") == right_marker.get("inputs")
+    )
 
 
 def _final_review(packet, v1_root, game_ids, supplement):
@@ -666,7 +771,9 @@ def _packet_game_ids(packet):
     return games
 
 
-def _publication_first_pitches(snapshot_path):
+def _publication_game_identities(
+    snapshot_path, *, expected_game_ids
+):
     snapshot = read_strict_json(
         Path(snapshot_path), label="final snapshot"
     )
@@ -675,10 +782,23 @@ def _publication_first_pitches(snapshot_path):
         raise ValueError(
             "publication requires scheduled first pitches"
         )
-    first_pitches = []
+    identities = []
+    seen = set()
     for game in games:
         if not isinstance(game, dict):
             raise ValueError("final snapshot game is invalid")
+        game_id = game.get("game_id")
+        away_team_id = game.get("away_team_id")
+        home_team_id = game.get("home_team_id")
+        if (
+            not isinstance(game_id, str)
+            or not isinstance(away_team_id, str)
+            or not away_team_id
+            or not isinstance(home_team_id, str)
+            or not home_team_id
+            or game_id in seen
+        ):
+            raise ValueError("final snapshot game identity is invalid")
         try:
             first_pitch = datetime.fromisoformat(
                 str(game["scheduled_first_pitch"])
@@ -691,8 +811,20 @@ def _publication_first_pitches(snapshot_path):
             raise ValueError(
                 "publication first pitch must be timezone-aware"
             )
-        first_pitches.append(first_pitch)
-    return tuple(first_pitches)
+        seen.add(game_id)
+        identities.append(
+            {
+                "game_id": game_id,
+                "away_team_id": away_team_id,
+                "home_team_id": home_team_id,
+                "scheduled_first_pitch": first_pitch.isoformat(),
+            }
+        )
+    if seen != set(expected_game_ids):
+        raise ValueError(
+            "final snapshot games do not match analysis packet"
+        )
+    return tuple(identities)
 
 
 def _validate_publication_time(value, first_pitches):

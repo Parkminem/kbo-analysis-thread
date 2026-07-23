@@ -1654,6 +1654,152 @@ class OrchestratorTest(unittest.TestCase):
             {row["reason"] for row in result.metrics["limitations"]},
         )
 
+    def test_market_refresh_deadline_stops_before_downstream_work(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        cache = PreparedCache(self.root / "cache" / "pregame")
+        market = cache.read(GAME_DATE, "market").payload
+        market["games"].pop(game["game_id"])
+        cache.write(GAME_DATE, "market", market)
+        now = [0.0]
+
+        class CrossingMarketRefresher:
+            def refresh(self, **_kwargs):
+                now[0] = 301.0
+                return RefreshResult((), ())
+
+        options = replace(
+            self._options(
+                expected_path=expected_path,
+                final_path=final_path,
+                targeted_refresher=CrossingMarketRefresher(),
+            ),
+            monotonic_clock=lambda: now[0],
+        )
+        real_calculate = orchestrator_module._calculate_responses
+        with patch.object(
+            orchestrator_module,
+            "_calculate_responses",
+            wraps=real_calculate,
+        ) as calculate:
+            result = finalize_day(options)
+
+        calculate.assert_not_called()
+        self.assertEqual(result.status, "partial")
+        self.assertEqual(
+            result.games[game["game_id"]]["status"], "partial"
+        )
+        self.assertIn(
+            "cold_path_deadline_exceeded",
+            {row["reason"] for row in result.metrics["limitations"]},
+        )
+
+    def test_bundle_construction_crossing_deadline_skips_v2(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        now = [0.0]
+        options = replace(
+            self._options(
+                expected_path=expected_path, final_path=final_path
+            ),
+            monotonic_clock=lambda: now[0],
+        )
+        real_build = orchestrator_module.build_frozen_bundle
+
+        def crossing_build(*args, **kwargs):
+            bundle = real_build(*args, **kwargs)
+            now[0] = 301.0
+            return bundle
+
+        with (
+            patch.object(
+                orchestrator_module,
+                "build_frozen_bundle",
+                side_effect=crossing_build,
+            ),
+            patch.object(
+                orchestrator_module,
+                "_project_or_reprice",
+                wraps=orchestrator_module._project_or_reprice,
+            ) as project,
+        ):
+            result = finalize_day(options)
+
+        project.assert_not_called()
+        self.assertEqual(result.status, "partial")
+        self.assertEqual(
+            result.games[game["game_id"]]["status"], "partial"
+        )
+
+    def test_v2_projection_crossing_deadline_returns_partial(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        now = [0.0]
+        options = replace(
+            self._options(
+                expected_path=expected_path, final_path=final_path
+            ),
+            monotonic_clock=lambda: now[0],
+        )
+        real_project = orchestrator_module._project_or_reprice
+
+        def crossing_project(*args, **kwargs):
+            result = real_project(*args, **kwargs)
+            now[0] = 301.0
+            return result
+
+        with patch.object(
+            orchestrator_module,
+            "_project_or_reprice",
+            side_effect=crossing_project,
+        ):
+            result = finalize_day(options)
+
+        self.assertEqual(result.status, "partial")
+        self.assertEqual(
+            result.games[game["game_id"]]["status"], "partial"
+        )
+        self.assertIn(
+            "cold_path_deadline_exceeded",
+            {row["reason"] for row in result.metrics["limitations"]},
+        )
+
+    def test_parity_crossing_deadline_returns_partial(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        now = [0.0]
+        options = replace(
+            self._options(
+                expected_path=expected_path, final_path=final_path
+            ),
+            monotonic_clock=lambda: now[0],
+        )
+        real_compare = orchestrator_module.compare_incremental_full
+
+        def crossing_compare(*args, **kwargs):
+            real_compare(*args, **kwargs)
+            now[0] = 301.0
+
+        with patch.object(
+            orchestrator_module,
+            "compare_incremental_full",
+            side_effect=crossing_compare,
+        ):
+            result = finalize_day(options)
+
+        self.assertEqual(result.status, "partial")
+        self.assertEqual(
+            result.games[game["game_id"]]["status"], "partial"
+        )
+        self.assertIn(
+            "cold_path_deadline_exceeded",
+            {row["reason"] for row in result.metrics["limitations"]},
+        )
+
     def test_corrupted_duplicate_parity_dates_are_rejected(self):
         game = self._game("20260723-NC-LG", "NC", "LG")
         expected_path, final_path = self._write_lineups([game])
@@ -2146,6 +2292,85 @@ class OrchestratorContractTest(unittest.TestCase):
         self.assertEqual(result, RefreshResult((), ()))
         self.assertEqual(refresher.timeout_seconds, 2.0)
 
+    def test_default_network_adapters_receive_the_remaining_timeout(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            snapshot_path = root / "naver-preview.json"
+            snapshot_path.write_text(
+                json.dumps(
+                    {
+                        "fetched_at": "2026-07-23T16:00:00+09:00",
+                        "payload": {
+                            "result": {
+                                "previewData": {
+                                    "awayStarter": {
+                                        "currentSeasonStats": {
+                                            "gday": "20260722"
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            class Adapter:
+                def __init__(self):
+                    self.timeout_seconds = None
+
+                def cache_date_result(
+                    self, game_date, *, timeout_seconds=None
+                ):
+                    self.timeout_seconds = timeout_seconds
+                    return SimpleNamespace(
+                        snapshots=(SimpleNamespace(path=snapshot_path),)
+                    )
+
+            adapter = Adapter()
+            DefaultTargetedRefresher(
+                root, GAME_DATE, naver_adapter=adapter
+            ).refresh(
+                source_kind="naver",
+                game_ids=("G1",),
+                player_ids=(),
+                timeout_seconds=12.5,
+            )
+            self.assertEqual(adapter.timeout_seconds, 12.5)
+
+            market_path = root / "market.json"
+            market_path.write_text('{"games": {}}\n', encoding="utf-8")
+            with patch.object(
+                orchestrator_module,
+                "fetch_or_load_market_lines",
+                return_value=(
+                    {
+                        "metadata": {
+                            "fetched_at": (
+                                "2026-07-23T16:00:00+09:00"
+                            )
+                        },
+                        "games": {},
+                    },
+                    market_path,
+                    False,
+                ),
+            ) as loader:
+                DefaultTargetedRefresher(root, GAME_DATE).refresh(
+                    source_kind="market",
+                    game_ids=("G1",),
+                    player_ids=(),
+                    timeout_seconds=9.25,
+                )
+
+            loader.assert_called_once_with(
+                game_date=GAME_DATE.isoformat(),
+                cache_root=root / "cache" / "market-lines",
+                refresh=True,
+                timeout_seconds=9.25,
+            )
+
     def test_visual_miss_requires_one_operator_session_without_browser_fanout(self):
         result = DefaultTargetedRefresher(
             Path("/unused"), GAME_DATE
@@ -2199,6 +2424,76 @@ class OrchestratorContractTest(unittest.TestCase):
                 result.records[0].observed_at.isoformat(),
                 "2026-07-23T16:00:00+09:00",
             )
+
+    def test_naver_statistical_coverage_uses_declared_dates_not_observation(self):
+        cases = (
+            (
+                "earlier-gday",
+                {
+                    "result": {
+                        "previewData": {
+                            "awayStarter": {
+                                "currentSeasonStats": {
+                                    "gday": "20260721"
+                                }
+                            }
+                        }
+                    }
+                },
+                date(2026, 7, 21),
+            ),
+            (
+                "conservative-multiple",
+                {
+                    "result": {
+                        "previewData": {
+                            "awayStarter": {
+                                "currentSeasonStats": {
+                                    "gday": "2026-07-22"
+                                }
+                            },
+                            "homeStarter": {
+                                "currentSeasonStats": {
+                                    "gday": "20260720"
+                                }
+                            },
+                        }
+                    }
+                },
+                date(2026, 7, 20),
+            ),
+            (
+                "non-statistical",
+                {"result": {"lineUpData": []}},
+                None,
+            ),
+        )
+        for label, payload, expected in cases:
+            with self.subTest(label=label), TemporaryDirectory() as temporary:
+                path = Path(temporary) / f"{label}.json"
+                path.write_text(
+                    json.dumps(
+                        {
+                            "fetched_at": (
+                                "2026-07-23T16:00:00+09:00"
+                            ),
+                            "payload": payload,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                record = (
+                    orchestrator_module._source_record_from_cached_snapshot(
+                        SimpleNamespace(path=path)
+                    )
+                )
+
+                self.assertEqual(
+                    record.observed_at.isoformat(),
+                    "2026-07-23T16:00:00+09:00",
+                )
+                self.assertEqual(record.statistics_through, expected)
 
     def test_default_market_refresher_returns_loader_record(self):
         with TemporaryDirectory() as temporary:

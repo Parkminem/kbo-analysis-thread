@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from io import StringIO
 from itertools import permutations
+import inspect
 import json
 import os
 import subprocess
@@ -1070,6 +1071,38 @@ class NaverHttpClientTest(unittest.TestCase):
         self.assertIn("KBO-Model-Audit", transport.calls[0][2]["User-Agent"])
         self.assertEqual(sleeps, [0.25])
         self.assertNotIn("x-unbounded-ignored", result.http_metadata)
+
+    def test_adapter_forwards_one_runtime_timeout_to_naver_http(self):
+        self.assertIn(
+            "timeout_seconds",
+            inspect.signature(
+                NaverSourceAdapter.cache_date_result
+            ).parameters,
+        )
+        self.assertIn(
+            "timeout_seconds",
+            inspect.signature(NaverHttpClient.get_json).parameters,
+        )
+        transport = FakeTransport(
+            [FakeResponse({"result": {"games": []}})]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = NaverSourceAdapter(
+                SourceSnapshotCache(tmp),
+                NaverHttpClient(
+                    transport=transport,
+                    max_attempts=1,
+                    rate_limit_seconds=0,
+                ),
+            )
+
+            adapter.cache_date_result(
+                date(2026, 7, 9), timeout_seconds=2.5
+            )
+
+        self.assertEqual(len(transport.calls), 1)
+        self.assertGreater(transport.calls[0][3], 0)
+        self.assertLessEqual(transport.calls[0][3], 2.5)
 
     def test_status_content_type_json_and_response_size_are_checked(self):
         cases = [

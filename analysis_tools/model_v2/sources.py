@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time as time_module
 from types import MappingProxyType
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -615,6 +616,7 @@ class NaverHttpClient:
         rate_limit_seconds: float = 0.1,
         sleep: Callable[[float], None] | None = None,
         max_response_bytes: int = MAX_RESPONSE_BYTES,
+        monotonic_clock: Callable[[], float] | None = None,
     ) -> None:
         if not (0 < connect_timeout <= 30 and 0 < read_timeout <= 120):
             raise ValueError("HTTP timeouts are out of bounds")
@@ -631,26 +633,62 @@ class NaverHttpClient:
         self.rate_limit_seconds = float(rate_limit_seconds)
         self.sleep = sleep or __import__("time").sleep
         self.max_response_bytes = max_response_bytes
+        self.monotonic_clock = (
+            monotonic_clock or time_module.monotonic
+        )
 
-    def get_json(self, endpoint: str, params: Mapping[str, Any]) -> HttpJsonResult:
+    def get_json(
+        self,
+        endpoint: str,
+        params: Mapping[str, Any],
+        *,
+        timeout_seconds: float | None = None,
+    ) -> HttpJsonResult:
         if type(endpoint) is not str or not endpoint.startswith(NAVER_BASE_URL):
             raise SourceValidationError("Naver endpoint is not allowlisted")
+        deadline = None
+        if timeout_seconds is not None:
+            if (
+                isinstance(timeout_seconds, bool)
+                or not isinstance(timeout_seconds, (int, float))
+                or not math.isfinite(float(timeout_seconds))
+                or float(timeout_seconds) <= 0
+            ):
+                raise SourceValidationError(
+                    "Naver runtime timeout must be positive"
+                )
+            timeout_seconds = float(timeout_seconds)
+            deadline = self.monotonic_clock() + timeout_seconds
         last_error: Exception | None = None
         for attempt in range(self.max_attempts):
             if attempt:
-                self.sleep(self.backoff_seconds * (2 ** (attempt - 1)))
+                self._bounded_sleep(
+                    self.backoff_seconds * (2 ** (attempt - 1)),
+                    deadline,
+                )
             try:
                 if self.rate_limit_seconds:
-                    self.sleep(self.rate_limit_seconds)
+                    self._bounded_sleep(
+                        self.rate_limit_seconds, deadline
+                    )
+                if deadline is None:
+                    request_timeout = self.timeout
+                elif attempt == 0 and not self.rate_limit_seconds:
+                    request_timeout = timeout_seconds
+                else:
+                    request_timeout = self._remaining(deadline)
                 response = self.transport.get(
                     endpoint,
                     params=dict(params),
                     headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
-                    timeout=self.timeout,
+                    timeout=request_timeout,
                     stream=True,
                 )
                 try:
-                    return self._validate(response)
+                    result = self._validate(response)
+                    if deadline is not None:
+                        self._remaining(deadline)
+                    return result
                 finally:
                     close = getattr(response, "close", None)
                     if callable(close):
@@ -664,6 +702,19 @@ class NaverHttpClient:
                 if attempt + 1 == self.max_attempts:
                     raise HttpResponseError(f"Naver request failed after {self.max_attempts} attempt(s): {error}") from error
         raise HttpResponseError(f"Naver request failed: {last_error}")
+
+    def _bounded_sleep(self, seconds, deadline):
+        if deadline is not None and seconds >= self._remaining(deadline):
+            raise TimeoutError("Naver refresh deadline exceeded")
+        self.sleep(seconds)
+        if deadline is not None:
+            self._remaining(deadline)
+
+    def _remaining(self, deadline):
+        remaining = deadline - self.monotonic_clock()
+        if remaining <= 0:
+            raise TimeoutError("Naver refresh deadline exceeded")
+        return remaining
 
     def _validate(self, response: Any) -> HttpJsonResult:
         status = getattr(response, "status_code", None)
@@ -717,19 +768,86 @@ class NaverHttpClient:
         return HttpJsonResult(payload, MappingProxyType(metadata))
 
 
+def _source_deadline(
+    timeout_seconds: float | None,
+    clock: Callable[[], float],
+) -> float | None:
+    if timeout_seconds is None:
+        return None
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(float(timeout_seconds))
+        or float(timeout_seconds) <= 0
+    ):
+        raise SourceValidationError(
+            "Naver runtime timeout must be positive"
+        )
+    return clock() + float(timeout_seconds)
+
+
+def _source_remaining(
+    deadline: float,
+    clock: Callable[[], float],
+) -> float:
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise TimeoutError("Naver refresh deadline exceeded")
+    return remaining
+
+
 class NaverSourceAdapter:
     KINDS = ("lineup", "preview", "record", "relay")
 
-    def __init__(self, cache: SourceSnapshotCache, client: NaverHttpClient) -> None:
+    def __init__(
+        self,
+        cache: SourceSnapshotCache,
+        client: NaverHttpClient,
+        *,
+        monotonic_clock: Callable[[], float] | None = None,
+    ) -> None:
         self.cache = cache
         self.client = client
+        self.monotonic_clock = (
+            monotonic_clock or time_module.monotonic
+        )
 
-    def cache_date(self, game_date: date) -> tuple[CachedSnapshot, ...]:
-        return self.cache_date_result(game_date).snapshots
+    def cache_date(
+        self,
+        game_date: date,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> tuple[CachedSnapshot, ...]:
+        return self.cache_date_result(
+            game_date, timeout_seconds=timeout_seconds
+        ).snapshots
 
-    def cache_date_result(self, game_date: date) -> CacheFillResult:
+    def cache_date_result(
+        self,
+        game_date: date,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> CacheFillResult:
         if type(game_date) is not date:
             raise SourceValidationError("game date must be a date")
+        deadline = _source_deadline(
+            timeout_seconds, self.monotonic_clock
+        )
+
+        def fetch(endpoint, params):
+            if deadline is None:
+                return self.client.get_json(endpoint, params)
+            remaining = _source_remaining(
+                deadline, self.monotonic_clock
+            )
+            result = self.client.get_json(
+                endpoint,
+                params,
+                timeout_seconds=remaining,
+            )
+            _source_remaining(deadline, self.monotonic_clock)
+            return result
+
         stored: list[CachedSnapshot] = []
         snapshots_available = 0
         cache_hits = 0
@@ -747,7 +865,7 @@ class NaverSourceAdapter:
             cache_hits += 1
         else:
             params = {"categoryId": "kbo", "fromDate": game_date.isoformat(), "toDate": game_date.isoformat()}
-            result = self.client.get_json(NAVER_BASE_URL, params)
+            result = fetch(NAVER_BASE_URL, params)
             schedule = normalize_schedule(result.payload)
             snapshot = self.cache.store(source="naver", game_date=game_date, game_id="_daily", kind="schedule", endpoint=NAVER_BASE_URL, params=params, payload=result.payload, http_metadata=result.http_metadata, normalized=schedule)
             stored.append(snapshot)
@@ -755,6 +873,8 @@ class NaverSourceAdapter:
             cache_hits += not snapshot.written
 
         for game in schedule:
+            if deadline is not None:
+                _source_remaining(deadline, self.monotonic_clock)
             kinds = self.KINDS if game.official_status == "final" else ("lineup", "preview")
             for kind in kinds:
                 if self.cache.exists("naver", game.game_date, game.game_id, kind):
@@ -769,7 +889,7 @@ class NaverSourceAdapter:
                     cache_hits += 1
                     continue
                 endpoint = f"{NAVER_BASE_URL}/{game.source_game_id}/{kind}"
-                result = self.client.get_json(endpoint, {})
+                result = fetch(endpoint, {})
                 if kind == "lineup":
                     normalized: tuple[Any, ...] = normalize_lineup(result.payload, game)
                 elif kind == "preview":
@@ -792,6 +912,10 @@ class NaverSourceAdapter:
                 continue
             endpoint = f"{NAVER_BASE_URL}/{game.source_game_id}/relay"
             for inning in range(1, final_inning + 1):
+                if deadline is not None:
+                    _source_remaining(
+                        deadline, self.monotonic_clock
+                    )
                 page_kind = f"relay-inning-{inning:02d}"
                 if self.cache.exists("naver", game.game_date, game.game_id, page_kind):
                     page_envelope = self.cache.read("naver", game.game_date, game.game_id, page_kind)
@@ -810,7 +934,7 @@ class NaverSourceAdapter:
                     cache_hits += 1
                     continue
                 params = {"inning": inning}
-                result = self.client.get_json(endpoint, params)
+                result = fetch(endpoint, params)
                 _validate_relay_inning_page(result.payload, game, inning)
                 normalized = normalize_relay(result.payload, game) + normalize_relay_pitch_events(result.payload)
                 snapshot = self.cache.store(
@@ -827,6 +951,8 @@ class NaverSourceAdapter:
                 stored.append(snapshot)
                 snapshots_available += 1
                 cache_hits += not snapshot.written
+        if deadline is not None:
+            _source_remaining(deadline, self.monotonic_clock)
         return CacheFillResult(tuple(stored), snapshots_available, cache_hits)
 
 

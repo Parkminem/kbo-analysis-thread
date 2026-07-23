@@ -3,10 +3,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import re
+import time as time_module
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
@@ -151,28 +153,44 @@ def parse_oddsportal_asian_handicap_rows(text: str) -> dict[str, dict[str, Any]]
     return rows
 
 
-def fetch_betman_kbo_markets(timeout_seconds: int = 20) -> tuple[dict[str, Any], dict[str, Any]]:
+def fetch_betman_kbo_markets(
+    timeout_seconds: float = 20,
+    *,
+    monotonic_clock: Callable[[], float] = time_module.monotonic,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    deadline = _market_deadline(timeout_seconds, monotonic_clock)
     session = requests.Session()
-    session.get(BETMAN_BASE_URL + "/", headers=BETMAN_HEADERS, timeout=timeout_seconds)
+    session.get(
+        BETMAN_BASE_URL + "/",
+        headers=BETMAN_HEADERS,
+        timeout=_market_remaining(deadline, monotonic_clock),
+    )
+    _market_remaining(deadline, monotonic_clock)
     payload = {"_sbmInfo": {"_sbmInfo": {"debugMode": "false"}}}
-    lottery = session.post(
+    lottery_response = session.post(
         BETMAN_BASE_URL + "/matchinfo/inqMainGameInfo.do",
         headers=BETMAN_HEADERS,
         json=payload,
-        timeout=timeout_seconds,
-    ).json()["currentLottery"]
+        timeout=_market_remaining(deadline, monotonic_clock),
+    )
+    _market_remaining(deadline, monotonic_clock)
+    lottery = lottery_response.json()["currentLottery"]
+    _market_remaining(deadline, monotonic_clock)
     game_payload = {
         "gmId": lottery["gmId"],
         "gmTs": lottery["gmTs"],
         "gameYear": "",
         "_sbmInfo": {"_sbmInfo": {"debugMode": "false"}},
     }
-    data = session.post(
+    game_response = session.post(
         BETMAN_BASE_URL + "/buyPsblGame/gameInfoInq.do",
         headers=BETMAN_HEADERS,
         json=game_payload,
-        timeout=timeout_seconds,
-    ).json()
+        timeout=_market_remaining(deadline, monotonic_clock),
+    )
+    _market_remaining(deadline, monotonic_clock)
+    data = game_response.json()
+    _market_remaining(deadline, monotonic_clock)
     compressed = data["compSchedules"]
     rows = [dict(zip(compressed["keys"], values)) for values in compressed["datas"]]
     metadata = {
@@ -368,10 +386,36 @@ def _event_game_key(event: dict[str, str]) -> str:
     return f"{home}:{away}"
 
 
-def build_market_lines_snapshot(game_date: str) -> dict[str, Any]:
+def build_market_lines_snapshot(
+    game_date: str,
+    *,
+    timeout_seconds: float | None = None,
+    monotonic_clock: Callable[[], float] = time_module.monotonic,
+) -> dict[str, Any]:
+    deadline = _market_deadline(timeout_seconds, monotonic_clock)
     fetched_at = datetime.now().astimezone().isoformat(timespec="seconds")
-    betman_games, betman_meta = fetch_betman_kbo_markets()
-    oddsportal_games = asyncio.run(fetch_oddsportal_kbo_markets())
+    if deadline is None:
+        betman_games, betman_meta = fetch_betman_kbo_markets()
+        oddsportal_games = asyncio.run(fetch_oddsportal_kbo_markets())
+    else:
+        betman_games, betman_meta = fetch_betman_kbo_markets(
+            timeout_seconds=_market_remaining(
+                deadline, monotonic_clock
+            )
+        )
+        remaining = _market_remaining(deadline, monotonic_clock)
+        try:
+            oddsportal_games = asyncio.run(
+                asyncio.wait_for(
+                    fetch_oddsportal_kbo_markets(),
+                    timeout=remaining,
+                )
+            )
+        except TimeoutError as error:
+            raise TimeoutError(
+                "market refresh deadline exceeded"
+            ) from error
+        _market_remaining(deadline, monotonic_clock)
 
     games: dict[str, dict[str, Any]] = {}
     for game_key, markets in betman_games.items():
@@ -402,14 +446,46 @@ def fetch_or_load_market_lines(
     cache_root: Path | str = Path("cache/market-lines"),
     refresh: bool = False,
     ttl_minutes: int = 10,
+    timeout_seconds: float | None = None,
+    monotonic_clock: Callable[[], float] = time_module.monotonic,
 ) -> tuple[dict[str, Any], Path, bool]:
     cache = MarketLinesCache(cache_root)
     if not refresh and cache.is_fresh(game_date, ttl_minutes):
         return cache.load(game_date), cache.path_for(game_date), True
 
-    snapshot = build_market_lines_snapshot(game_date)
+    snapshot = build_market_lines_snapshot(
+        game_date,
+        timeout_seconds=timeout_seconds,
+        monotonic_clock=monotonic_clock,
+    )
     path = cache.save(game_date, snapshot)
     return snapshot, path, False
+
+
+def _market_deadline(
+    timeout_seconds: float | None,
+    clock: Callable[[], float],
+) -> float | None:
+    if timeout_seconds is None:
+        return None
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(float(timeout_seconds))
+        or float(timeout_seconds) <= 0
+    ):
+        raise ValueError("market timeout must be positive")
+    return clock() + float(timeout_seconds)
+
+
+def _market_remaining(
+    deadline: float,
+    clock: Callable[[], float],
+) -> float:
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise TimeoutError("market refresh deadline exceeded")
+    return remaining
 
 
 def _betman_total_market(row: dict[str, Any], *, scope: str) -> dict[str, Any]:
