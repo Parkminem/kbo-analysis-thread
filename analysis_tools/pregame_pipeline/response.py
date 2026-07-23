@@ -42,7 +42,12 @@ def starter_fingerprint(starter_profile: dict[str, Any]) -> str:
         "player_id": starter_profile["player_id"],
         "pitch_mix": sorted(
             starter_profile["pitch_mix"],
-            key=lambda row: (row["pitch_type"], row["velocity_kph"]),
+            key=lambda row: json.dumps(
+                row,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
         ),
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))

@@ -1,13 +1,160 @@
+import json
 import unittest
+from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from analysis_tools.pregame_pipeline.response import (
+    PlayerResponse,
+    ResponseCache,
+    aggregate_team_response,
     compute_player_response,
     plan_response_work,
+    response_key,
     starter_fingerprint,
 )
 
 
 class ResponseCacheTest(unittest.TestCase):
+    def test_starter_fingerprint_is_invariant_to_complete_row_order(self):
+        first = {
+            "player_id": "SP1",
+            "pitch_mix": [
+                {
+                    "pitch_type": "forkball",
+                    "usage": 0.20,
+                    "velocity_kph": 142.0,
+                    "spin_rpm": 1800,
+                },
+                {
+                    "pitch_type": "forkball",
+                    "usage": 0.30,
+                    "velocity_kph": 142.0,
+                    "spin_rpm": 1900,
+                },
+                {
+                    "pitch_type": "sweeper",
+                    "usage": 0.50,
+                    "velocity_kph": 151.0,
+                    "spin_rpm": 2500,
+                },
+            ],
+        }
+        reordered = {
+            "player_id": "SP1",
+            "pitch_mix": [
+                first["pitch_mix"][1],
+                first["pitch_mix"][2],
+                first["pitch_mix"][0],
+            ],
+        }
+
+        self.assertEqual(
+            starter_fingerprint(first),
+            starter_fingerprint(reordered),
+        )
+
+    def test_response_key_is_deterministic_and_invalidates_each_baseball_input(self):
+        inputs = {
+            "batter_id": "P1",
+            "starter_fingerprint": "sha256:" + "a" * 64,
+            "visual_source_hash": "sha256:" + "b" * 64,
+        }
+        baseline = response_key(**inputs)
+        self.assertEqual(baseline, response_key(**inputs))
+
+        replacements = {
+            "batter_id": "P2",
+            "starter_fingerprint": "sha256:" + "c" * 64,
+            "visual_source_hash": "sha256:" + "d" * 64,
+        }
+        for field, replacement in replacements.items():
+            with self.subTest(field=field):
+                changed = {**inputs, field: replacement}
+                self.assertNotEqual(baseline, response_key(**changed))
+
+    def test_response_cache_round_trip_and_rejects_invalid_key_paths(self):
+        game_date = date(2026, 7, 23)
+        key = "a" * 64
+        response = self._response("P1", 0.275, 0.300)
+        with TemporaryDirectory() as raw:
+            cache = ResponseCache(Path(raw))
+            path = cache.write(
+                game_date,
+                key,
+                response,
+                source_hashes=("sha256:" + "b" * 64, "sha256:" + "a" * 64),
+            )
+
+            self.assertEqual(cache.read(game_date, key), response)
+            self.assertEqual(
+                path,
+                Path(raw)
+                / "2026-07-23"
+                / "prepared"
+                / "responses"
+                / f"{key}.json",
+            )
+            for invalid_key in ("../escape", "A" * 64, "a" * 63):
+                with self.subTest(key=invalid_key), self.assertRaisesRegex(
+                    ValueError, "invalid response cache key"
+                ):
+                    cache.path_for(game_date, invalid_key)
+
+    def test_response_cache_rejects_schema_and_key_mismatch(self):
+        game_date = date(2026, 7, 23)
+        key = "a" * 64
+        response = self._response("P1", 0.275, 0.300)
+        with TemporaryDirectory() as raw:
+            cache = ResponseCache(Path(raw))
+            path = cache.write(
+                game_date,
+                key,
+                response,
+                source_hashes=("sha256:" + "b" * 64,),
+            )
+            payload = json.loads(path.read_text(encoding="utf-8"))
+
+            payload["schema_version"] = "player-response.v2"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "schema mismatch"):
+                cache.read(game_date, key)
+
+            payload["schema_version"] = "player-response.v1"
+            payload["cache_key"] = "b" * 64
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "key mismatch"):
+                cache.read(game_date, key)
+
+    def test_aggregate_team_response_uses_lineup_order_for_top_six(self):
+        players = {
+            f"P{slot}": self._response(
+                f"P{slot}",
+                float(slot),
+                float(slot * 10),
+            )
+            for slot in range(1, 10)
+        }
+        slots = {
+            7: "P3",
+            2: "P8",
+            9: "P1",
+            4: "P6",
+            1: "P9",
+            8: "P2",
+            6: "P4",
+            3: "P7",
+            5: "P5",
+        }
+
+        result = aggregate_team_response(players, slots)
+
+        self.assertEqual(result["all"], {"pitch_avg": 5.0, "velocity_avg": 50.0})
+        self.assertEqual(
+            result["top_six"],
+            {"pitch_avg": 6.5, "velocity_avg": 65.0},
+        )
+
     def test_weights_fork_and_sweeper_and_velocity_bands(self):
         batter = {
             "player_id": "66606",
@@ -50,6 +197,18 @@ class ResponseCacheTest(unittest.TestCase):
             cached_player_ids=frozenset({"P1", "P2"}),
         )
         self.assertEqual(work.compute_player_ids, ("P1", "P2"))
+
+    @staticmethod
+    def _response(player_id, pitch_avg, velocity_avg):
+        return PlayerResponse(
+            player_id=player_id,
+            pitch_avg=pitch_avg,
+            velocity_avg=velocity_avg,
+            pitch_opportunities=10,
+            velocity_opportunities=12,
+            pitch_types=("forkball",),
+            velocity_bands=("135~150",),
+        )
 
 
 if __name__ == "__main__":
