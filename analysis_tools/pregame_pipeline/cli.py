@@ -26,14 +26,15 @@ def main(argv=None) -> int:
             run = finalize_day(_pipeline_options(args, lineup_path=Path(args.lineups)))
             payload = _run_payload(run)
         else:
+            repository_root, fitted_path, config_path = _runtime_paths(args)
             published = publish_day(
                 PublishOptions(
-                    repository_root=Path(args.repo),
+                    repository_root=repository_root,
                     game_date=_game_date(args.date),
                     run_id=args.run_id,
                     v1_root=Path(args.v1_root),
-                    fitted_path=Path(args.fitted),
-                    config_path=Path(args.config),
+                    fitted_path=fitted_path,
+                    config_path=config_path,
                 )
             )
             payload = {
@@ -65,32 +66,48 @@ def _parser():
     for command in (prepare, finalize):
         command.add_argument("--date", required=True)
         command.add_argument("--expected-lineups", required=True)
-        command.add_argument("--repo", required=True)
-        command.add_argument("--fitted", required=True)
-        command.add_argument("--config", required=True)
+        command.add_argument("--repo")
+        command.add_argument("--fitted")
+        command.add_argument("--config")
     finalize.add_argument("--lineups", required=True)
     finalize.add_argument("--v1-root")
     finalize.add_argument("--verify-full-recompute", action="store_true")
     publish.add_argument("--date", required=True)
     publish.add_argument("--run-id", required=True)
     publish.add_argument("--v1-root", required=True)
-    publish.add_argument("--repo", required=True)
-    publish.add_argument("--fitted", required=True)
-    publish.add_argument("--config", required=True)
+    publish.add_argument("--repo")
+    publish.add_argument("--fitted")
+    publish.add_argument("--config")
     return parser
 
 
 def _pipeline_options(args, *, lineup_path):
+    repository_root, fitted_path, config_path = _runtime_paths(args)
     return PipelineOptions(
-        repository_root=Path(args.repo),
+        repository_root=repository_root,
         game_date=_game_date(args.date),
         lineup_path=lineup_path,
         expected_lineup_path=Path(args.expected_lineups),
         v1_root=Path(args.v1_root) if getattr(args, "v1_root", None) else None,
-        fitted_path=Path(args.fitted),
-        config_path=Path(args.config),
+        fitted_path=fitted_path,
+        config_path=config_path,
         verify_full_recompute=bool(getattr(args, "verify_full_recompute", False)),
     )
+
+
+def _runtime_paths(args):
+    repository_root = Path(args.repo) if args.repo else Path.cwd()
+    fitted_path = (
+        Path(args.fitted)
+        if args.fitted
+        else repository_root / "data/fitted/v2-initial.json"
+    )
+    config_path = (
+        Path(args.config)
+        if args.config
+        else repository_root / "config/model_v2.yaml"
+    )
+    return repository_root, fitted_path, config_path
 
 
 def _game_date(value):
