@@ -488,3 +488,108 @@ changed.
 
 None. No dependency installation, network access, browser use, or main
 working-tree modification occurred.
+
+# Task 9 Failed-Review Fix
+
+Implementation commit: `43868e7` (`fix: address Task 9 review findings`).
+
+## RED Evidence
+
+The first focused regression command exercised the new starter-mix,
+bundle/discovery round-trip, frozen causality, legacy provenance, and partial
+failure cache-metric cases. It ran nine test methods and failed as intended
+with 12 failing subtests and one error:
+
+- both fingerprinting and response computation accepted a four-pitch legacy
+  mix;
+- production bundle discovery reported four top-level `game_date` mismatches;
+- the same-day timestamp-free legacy response was accepted;
+- the prior-day exact dated response was not discovered;
+- post-pitch frozen records and manifests bypassed the authoritative cutoff
+  when the final snapshot was missing, empty, or invalid;
+- frozen records were accepted without a valid nonempty final snapshot;
+- a later player failure erased 18 reads, 17 hits, and one miss.
+
+After those fixes, a second focused RED run proved the explicit
+`top3_velocity_mix` and FINAL-manifest contracts were not yet enforced: two
+tests produced one error and one failure. Both RED selections were rerun
+green before broader verification.
+
+## Changed Files
+
+- `analysis_tools/pregame_pipeline/source_index.py`
+- `analysis_tools/pregame_pipeline/bundle.py`
+- `analysis_tools/pregame_pipeline/response.py`
+- `analysis_tools/pregame_pipeline/orchestrator.py`
+- `tests/pregame_pipeline/test_source_index.py`
+- `tests/pregame_pipeline/test_bundle.py`
+- `tests/pregame_pipeline/test_response.py`
+- `tests/pregame_pipeline/test_orchestrator.py`
+- `tests/pregame_pipeline/test_real_local_integration.py`
+- `tests/pregame_pipeline/test_performance.py`
+
+## Verification Evidence
+
+Required focused command:
+
+```bash
+.venv/bin/python -m unittest \
+  tests.pregame_pipeline.test_response \
+  tests.pregame_pipeline.test_source_index \
+  tests.pregame_pipeline.test_bundle \
+  tests.pregame_pipeline.test_orchestrator \
+  tests.pregame_pipeline.test_real_local_integration \
+  tests.pregame_pipeline.test_golden_20260723 \
+  tests.pregame_pipeline.test_performance -v
+```
+
+Result: 86 tests passed in 27.931 seconds with zero failures or errors.
+
+Required complete pregame command:
+
+```bash
+.venv/bin/python -m unittest discover \
+  -s tests/pregame_pipeline -p 'test_*.py' -v
+```
+
+Result: 123 tests passed in 31.390 seconds with zero failures or errors.
+
+`py_compile` passed for the four changed production modules and six changed
+test modules. `git diff --check` passed.
+
+## Causality And Round Trip
+
+Frozen discovery now receives the caller's authoritative cutoff. It rejects a
+manifest generated at or after that cutoff and individually rejects every
+source captured at or after it, even when the final snapshot is missing,
+empty, or invalid. Without an authoritative cutoff, only a FINAL manifest
+containing a valid nonempty final snapshot with timezone-aware first pitches
+can authorize frozen records.
+
+Production `build_frozen_bundle` now writes top-level `game_date` to all five
+reader-validated payloads. The production build-then-discover regression
+returns confirmed lineups, baseball evidence, visual response, game context,
+and market thresholds with no schema, date, phase, or causality issue.
+
+Timestamp-free same-day legacy files are rejected. The only bounded fallback
+covered here is the exact prior-day
+`cache/visualbaseball/YYYY-MM-DD/prelineup/expected_response.json` contract;
+its conservative end-of-date bound is marked `bounded_legacy`. The July 23
+response and bullpen fixtures now carry explicit trusted `observed_at`
+metadata and no longer depend on mtime or a cutoff-derived timestamp.
+
+Four-plus legacy starter mixes are rejected by the shared mix resolver used
+by both fingerprinting and computation. Compact mixes remain compatible, and
+explicit `full_pitch_mix` plus `top3_velocity_mix` is preferred while the
+existing `top_three_velocity_mix` spelling remains compatible.
+
+Cache counters are accumulated through a shared tracker, so activity before a
+later player failure remains visible. Approved exclusions still perform no
+cache activity. Warm and market-only tests now prove 4/0/0 game completion,
+4/0 V2 projection, changed threshold hashes, unchanged baseball hashes, and
+zero response or V2 baseball recomputation.
+
+## Remaining Concerns
+
+None. No model scoring semantics, dependencies, network/browser state, or
+main working tree files were changed.
