@@ -722,3 +722,60 @@ working-tree files changed.
 ## Concerns
 
 None.
+
+# Task 9 Fourth Review Fix
+
+## RED Evidence
+
+The focused read-spy regression command was:
+
+```bash
+.venv/bin/python -m unittest -v \
+  tests.pregame_pipeline.test_source_index.SourceIndexTest.test_legacy_fallback_stops_reading_after_first_valid_candidate
+```
+
+Result: one test failed in 0.003 seconds. Discovery opened all three historical
+files in oldest-first order instead of reading the newer invalid candidate,
+selecting the next valid candidate, and leaving older history unopened.
+
+## Implementation
+
+- Eligible dated roots are traversed newest first.
+- Invalid candidates still surface discovery issues and allow fallback to the
+  next older date.
+- Discovery returns immediately after the first fully validated candidate, so
+  older files are not read, hashed, validated, or reported.
+- The read-spy regression preserves real filesystem behavior and proves the
+  exact two-file read sequence while asserting that the older sentinel file
+  produces no issue.
+
+## Changed Files
+
+- `analysis_tools/pregame_pipeline/source_index.py`
+- `tests/pregame_pipeline/test_source_index.py`
+- `.superpowers/sdd/task-9-report.md`
+
+## GREEN Evidence
+
+Required source-index command:
+
+```bash
+.venv/bin/python -m unittest tests.pregame_pipeline.test_source_index -v
+```
+
+Result: 19 tests passed in 0.032 seconds with zero failures or errors.
+
+Required complete pregame command:
+
+```bash
+.venv/bin/python -m unittest discover -s tests/pregame_pipeline -p 'test_*.py' -v
+```
+
+Result: 127 tests passed in 31.276 seconds with zero failures or errors.
+
+No dependencies, network/browser access, model scoring code, or main
+working-tree files changed.
+
+## Concerns
+
+None.

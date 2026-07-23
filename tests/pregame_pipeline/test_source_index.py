@@ -4,6 +4,7 @@ import unittest
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from analysis_tools.pregame_pipeline.contracts import SourceRecord
 from analysis_tools.pregame_pipeline.source_index import (
@@ -698,6 +699,64 @@ class SourceIndexTest(unittest.TestCase):
                 issue_text = " ".join(issue.reason for issue in result.issues)
                 self.assertIn(invalid_path.as_posix(), issue_text)
                 self.assertIn(issue_reason, issue_text)
+
+    def test_legacy_fallback_stops_reading_after_first_valid_candidate(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            paths = {
+                source_date: (
+                    root
+                    / "cache"
+                    / "visualbaseball"
+                    / source_date
+                    / "prelineup"
+                    / "expected_response.json"
+                )
+                for source_date in (
+                    "2026-07-20",
+                    "2026-07-21",
+                    "2026-07-22",
+                )
+            }
+            for source_date in ("2026-07-20", "2026-07-21"):
+                self._write_json(
+                    paths[source_date],
+                    {
+                        "schema_version": "visual-response-expected.v3",
+                        "game_date": source_date,
+                        "phase": "EXPECTED",
+                        "teams": {},
+                    },
+                )
+            paths["2026-07-22"].parent.mkdir(parents=True)
+            paths["2026-07-22"].write_text("{invalid", encoding="utf-8")
+            read_paths = []
+            original_read_bytes = Path.read_bytes
+
+            def read_spy(path):
+                read_paths.append(path)
+                return original_read_bytes(path)
+
+            with patch.object(Path, "read_bytes", read_spy):
+                result = discover_sources_with_issues(
+                    root,
+                    date(2026, 7, 23),
+                    first_pitch_cutoff=datetime.fromisoformat(
+                        "2026-07-23T18:30:00+09:00"
+                    ),
+                )
+
+            self.assertEqual(
+                {record.path for record in result.records},
+                {paths["2026-07-21"]},
+            )
+            self.assertEqual(
+                read_paths,
+                [paths["2026-07-22"], paths["2026-07-21"]],
+            )
+            issue_text = " ".join(issue.reason for issue in result.issues)
+            self.assertIn(paths["2026-07-22"].as_posix(), issue_text)
+            self.assertNotIn(paths["2026-07-20"].as_posix(), issue_text)
 
     def test_authoritative_cutoff_rejects_post_pitch_frozen_source_even_without_valid_snapshot(self):
         cutoff = datetime.fromisoformat("2026-07-23T18:30:00+09:00")

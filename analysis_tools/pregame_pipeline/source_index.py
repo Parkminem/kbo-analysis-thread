@@ -181,11 +181,10 @@ def _discover_prior_day_legacy_expected_response(
     root = Path(repo_root) / "cache" / "visualbaseball"
     try:
         dated_roots = tuple(
-            sorted(root.iterdir(), key=lambda path: path.name)
+            sorted(root.iterdir(), key=lambda path: path.name, reverse=True)
         )
     except OSError:
         return None, ()
-    candidates = []
     issues = []
     for dated_root in dated_roots:
         path = dated_root / "prelineup" / "expected_response.json"
@@ -222,20 +221,18 @@ def _discover_prior_day_legacy_expected_response(
             observed_at, provenance_status = _observed_at(
                 payload, path, game_date, first_pitch_cutoff
             )
-            candidates.append(
-                (
-                    path_date,
-                    SourceRecord(
-                        source_kind="visual_batter",
-                        path=path,
-                        observed_at=observed_at,
-                        statistics_through=_statistics_through(payload),
-                        content_hash=(
-                            "sha256:" + hashlib.sha256(raw).hexdigest()
-                        ),
-                        freshness_status=provenance_status,
+            return (
+                SourceRecord(
+                    source_kind="visual_batter",
+                    path=path,
+                    observed_at=observed_at,
+                    statistics_through=_statistics_through(payload),
+                    content_hash=(
+                        "sha256:" + hashlib.sha256(raw).hexdigest()
                     ),
-                )
+                    freshness_status=provenance_status,
+                ),
+                tuple(issues),
             )
         except json.JSONDecodeError:
             issues.append(_discovery_issue(path, "invalid JSON"))
@@ -245,10 +242,7 @@ def _discover_prior_day_legacy_expected_response(
             issues.append(_discovery_issue(path, "source could not be read"))
         except ValueError as exc:
             issues.append(_discovery_issue(path, str(exc)))
-    if not candidates:
-        return None, tuple(issues)
-    selected = max(candidates, key=lambda candidate: candidate[0])[1]
-    return selected, tuple(issues)
+    return None, tuple(issues)
 
 
 def _observed_at(payload, path, game_date, first_pitch_cutoff):
