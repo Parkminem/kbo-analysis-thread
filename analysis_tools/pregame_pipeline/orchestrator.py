@@ -1683,6 +1683,7 @@ def _calculate_responses(
                 starter_profiles,
                 cache,
                 use_cache=use_cache,
+                cache_metrics=cache_metrics,
             )
         except (KeyError, OSError, TypeError, ValueError) as error:
             issues.append(
@@ -1697,8 +1698,6 @@ def _calculate_responses(
             continue
         responses.update(game_responses)
         recomputes += game_recomputes
-        for key in cache_metrics:
-            cache_metrics[key] += game_cache_metrics[key]
         issues.extend(game_issues)
         if set(game_aggregates) == {"away", "home"}:
             aggregates[game.game_id] = game_aggregates
@@ -1729,12 +1728,12 @@ def _calculate_game_responses(
     cache,
     *,
     use_cache,
+    cache_metrics,
 ):
     responses = {}
     aggregates = {}
     issues = []
     recomputes = 0
-    cache_metrics = {"reads": 0, "hits": 0, "misses": 0}
     for side_name, team, opponent_starter in (
         ("away", game.away, game.home_starter),
         ("home", game.home, game.away_starter),
@@ -2735,9 +2734,18 @@ def _collect_starter_profiles(documents):
                         and isinstance(row.get("full_pitch_mix"), list)
                         and bool(row["full_pitch_mix"])
                         and isinstance(
-                            row.get("top_three_velocity_mix"), list
+                            row.get(
+                                "top3_velocity_mix",
+                                row.get("top_three_velocity_mix"),
+                            ),
+                            list,
                         )
-                        and bool(row["top_three_velocity_mix"])
+                        and bool(
+                            row.get(
+                                "top3_velocity_mix",
+                                row.get("top_three_velocity_mix"),
+                            )
+                        )
                     )
                     if (
                         not isinstance(row, Mapping)

@@ -6,6 +6,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from analysis_tools.pregame_pipeline.bundle import build_frozen_bundle
+from analysis_tools.pregame_pipeline.source_index import (
+    discover_sources_with_issues,
+)
 from analysis_tools.model_v2.live_input import compile_live_game
 from analysis_tools.model_v2.live_priors import load_live_prior_snapshot
 from analysis_tools.model_v2.live_sources import load_live_source_manifest
@@ -126,3 +129,32 @@ class FrozenBundleTest(unittest.TestCase):
                 self.assertEqual(
                     provenance["statistics_through"], "2026-07-30"
                 )
+
+    def test_production_bundle_round_trips_through_source_discovery(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            inputs = make_minimal_bundle_inputs("2026-08-01", root)
+            output_root = (
+                root / "data" / "pregame" / "2026-08-01" / "v2-input"
+            )
+
+            build_frozen_bundle(inputs, output_root)
+            discovered = discover_sources_with_issues(
+                root,
+                date(2026, 8, 1),
+                first_pitch_cutoff=inputs.final_slate.games[
+                    0
+                ].scheduled_first_pitch,
+            )
+
+            self.assertEqual(discovered.issues, ())
+            self.assertEqual(
+                {record.source_kind for record in discovered.records},
+                {
+                    "confirmed_lineups",
+                    "frozen_baseball_evidence",
+                    "visual_batter",
+                    "park_weather",
+                    "market",
+                },
+            )

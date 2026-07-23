@@ -87,11 +87,15 @@ def plan_response_work(
 
 def _response_mixes(starter):
     explicit_pitch = starter.get("full_pitch_mix")
-    explicit_velocity = starter.get("top_three_velocity_mix")
+    explicit_velocity = starter.get("top3_velocity_mix")
+    if explicit_velocity is None:
+        explicit_velocity = starter.get("top_three_velocity_mix")
     if explicit_pitch is None and explicit_velocity is None:
         legacy = starter.get("pitch_mix")
         if not isinstance(legacy, list) or not legacy:
             raise ValueError("starter response pitch mix is unavailable")
+        if len(legacy) > 3:
+            raise ValueError("legacy starter pitch mix is ambiguous")
         return legacy, legacy
     if (
         not isinstance(explicit_pitch, list)

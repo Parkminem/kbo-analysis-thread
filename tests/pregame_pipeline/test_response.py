@@ -199,7 +199,7 @@ class ResponseCacheTest(unittest.TestCase):
                 {"pitch_type": "sweeper", "usage": 0.30},
                 {"pitch_type": "cutter", "usage": 0.20},
             ],
-            "top_three_velocity_mix": [
+            "top3_velocity_mix": [
                 {
                     "pitch_type": "forkball",
                     "usage": 0.60,
@@ -250,6 +250,72 @@ class ResponseCacheTest(unittest.TestCase):
 
         self.assertNotEqual(baseline, starter_fingerprint(changed_pitch))
         self.assertNotEqual(baseline, starter_fingerprint(changed_velocity))
+
+    def test_legacy_pitch_mix_longer_than_three_is_rejected_consistently(self):
+        batter = {
+            "player_id": "P1",
+            "stuffStats": [
+                {"stuff": f"pitch-{index}", "avg": 0.250, "total": 10}
+                for index in range(4)
+            ],
+            "velocityAvg": [
+                {"label": "135~150", "avg": 0.275, "abs": 40},
+            ],
+        }
+        starter = {
+            "player_id": "SP1",
+            "pitch_mix": [
+                {
+                    "pitch_type": f"pitch-{index}",
+                    "usage": 0.25,
+                    "velocity_kph": 140.0,
+                }
+                for index in range(4)
+            ],
+        }
+
+        for operation in (
+            lambda: starter_fingerprint(starter),
+            lambda: compute_player_response(batter, starter),
+        ):
+            with self.subTest(operation=operation), self.assertRaisesRegex(
+                ValueError, "legacy starter pitch mix is ambiguous"
+            ):
+                operation()
+
+    def test_compact_legacy_pitch_mix_remains_supported(self):
+        batter = {
+            "player_id": "P1",
+            "stuffStats": [
+                {"stuff": "forkball", "avg": 0.200, "total": 20},
+                {"stuff": "sweeper", "avg": 0.300, "total": 30},
+            ],
+            "velocityAvg": [
+                {"label": "135~150", "avg": 0.250, "abs": 40},
+                {"label": "150+", "avg": 0.400, "abs": 60},
+            ],
+        }
+        starter = {
+            "player_id": "SP1",
+            "pitch_mix": [
+                {
+                    "pitch_type": "forkball",
+                    "usage": 0.60,
+                    "velocity_kph": 142.0,
+                },
+                {
+                    "pitch_type": "sweeper",
+                    "usage": 0.40,
+                    "velocity_kph": 151.0,
+                },
+            ],
+        }
+
+        result = compute_player_response(batter, starter)
+
+        self.assertTrue(starter_fingerprint(starter).startswith("sha256:"))
+        self.assertAlmostEqual(result.pitch_avg, 0.24, places=12)
+        self.assertAlmostEqual(result.velocity_avg, 0.31, places=12)
 
     def test_opportunity_metadata_never_supplies_response_averages(self):
         batter = {

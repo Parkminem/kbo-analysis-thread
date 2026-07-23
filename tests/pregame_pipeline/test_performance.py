@@ -18,6 +18,12 @@ class PregamePerformanceTest(unittest.TestCase):
         )
         elapsed = time.perf_counter() - started
         self.assertLess(elapsed, 15.0)
+        self.assertEqual(
+            result.counts,
+            {"completed": 4, "blocked": 0, "partial": 0},
+        )
+        self.assertEqual(result.v2_counts["projected"], 4)
+        self.assertEqual(result.v2_counts["blocked"], 0)
         self.assertEqual(result.metrics["visual_player_recomputes"], 0)
         self.assertEqual(result.metrics["parity_response_recomputes"], 0)
         self.assertEqual(result.metrics["cache"]["response_misses"], 0)
@@ -26,6 +32,21 @@ class PregamePerformanceTest(unittest.TestCase):
         baseline = run_golden_fixture("2026-07-23")
         changed = run_golden_fixture(
             "2026-07-23", market_total_delta=0.5
+        )
+        self.assertEqual(
+            baseline.counts,
+            {"completed": 4, "blocked": 0, "partial": 0},
+        )
+        self.assertEqual(baseline.v2_counts["projected"], 4)
+        self.assertEqual(baseline.v2_counts["blocked"], 0)
+        self.assertEqual(
+            changed.counts,
+            {"completed": 4, "blocked": 0, "partial": 0},
+        )
+        self.assertEqual(changed.v2_counts["projected"], 4)
+        self.assertEqual(changed.v2_counts["blocked"], 0)
+        self.assertNotEqual(
+            baseline.threshold_hashes, changed.threshold_hashes
         )
         self.assertEqual(baseline.baseball_hashes, changed.baseball_hashes)
         self.assertEqual(changed.metrics["visual_player_recomputes"], 0)

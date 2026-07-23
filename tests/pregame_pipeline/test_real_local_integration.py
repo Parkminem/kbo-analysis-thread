@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 import hashlib
 import json
-import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -268,13 +267,10 @@ class RealLocalJuly23IntegrationTest(unittest.TestCase):
                 "schema_version": "visual-response-expected.v3",
                 "game_date": GAME_DATE.isoformat(),
                 "phase": "EXPECTED",
+                "observed_at": "2026-07-23T14:43:37+09:00",
                 "teams": teams,
             },
         )
-        timestamp = datetime.fromisoformat(
-            "2026-07-23T14:43:37+09:00"
-        ).timestamp()
-        os.utime(expected_path, (timestamp, timestamp))
         confirmed_path = (
             root
             / "data"
@@ -356,14 +352,11 @@ class RealLocalJuly23IntegrationTest(unittest.TestCase):
             {
                 "schema_version": "kbo-bullpen-pregame.v2",
                 "game_date": GAME_DATE.isoformat(),
+                "observed_at": "2026-07-23T18:03:36+09:00",
                 "through": "2026-07-22",
                 "teams": teams,
             },
         )
-        timestamp = datetime.fromisoformat(
-            "2026-07-23T18:03:36+09:00"
-        ).timestamp()
-        os.utime(path, (timestamp, timestamp))
 
     @staticmethod
     def _lineup_player(row):

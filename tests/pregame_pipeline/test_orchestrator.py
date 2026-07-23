@@ -4,7 +4,6 @@ from dataclasses import replace
 from datetime import date, datetime
 import hashlib
 import json
-import os
 from pathlib import Path
 from types import SimpleNamespace
 from tempfile import TemporaryDirectory
@@ -234,14 +233,9 @@ class OrchestratorTest(unittest.TestCase):
                 "schema_version": "visual-response-expected.v3",
                 "game_date": GAME_DATE.isoformat(),
                 "phase": "EXPECTED",
+                "observed_at": "2026-07-23T14:43:37+09:00",
                 "teams": teams,
             },
-        )
-        response_timestamp = datetime.fromisoformat(
-            "2026-07-23T14:43:37+09:00"
-        ).timestamp()
-        os.utime(
-            response_path, (response_timestamp, response_timestamp)
         )
 
         result = prepare_day(
@@ -531,6 +525,32 @@ class OrchestratorTest(unittest.TestCase):
         self.assertEqual(result.metrics["cache"]["response_reads"], 16)
         self.assertEqual(result.metrics["cache"]["response_hits"], 16)
         self.assertEqual(result.metrics["cache"]["response_misses"], 0)
+
+    def test_response_cache_metrics_survive_later_player_failure(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        options = self._options(
+            expected_path=expected_path,
+            final_path=final_path,
+        )
+        finalize_day(options)
+
+        cache = PreparedCache(self.root / "cache" / "pregame")
+        player_index = cache.read(GAME_DATE, "player-index").payload
+        failing_id = game["home_lineup"][-1]["player_id"]
+        player_index["visual_batters"][failing_id]["stuffStats"] = []
+        player_index["visual_source_hashes"][failing_id] = (
+            "sha256:" + "c" * 64
+        )
+        cache.write(GAME_DATE, "player-index", player_index)
+
+        result = finalize_day(options)
+
+        self.assertEqual(result.counts["blocked"], 1)
+        self.assertEqual(result.metrics["cache"]["response_reads"], 18)
+        self.assertEqual(result.metrics["cache"]["response_hits"], 17)
+        self.assertEqual(result.metrics["cache"]["response_misses"], 1)
 
     def test_invalid_game_cannot_hide_at_or_after_first_pitch_capture(self):
         valid = self._game("20260723-NC-LG", "NC", "LG")

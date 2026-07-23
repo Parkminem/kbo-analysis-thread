@@ -1,6 +1,5 @@
 import json
 import hashlib
-import os
 import unittest
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -198,15 +197,10 @@ class SourceIndexTest(unittest.TestCase):
                 {
                     "schema_version": "kbo-bullpen-pregame.v2",
                     "game_date": "2026-07-23",
+                    "observed_at": "2026-07-23T18:03:36+09:00",
                     "through": "2026-07-22",
                     "teams": {},
                 },
-            )
-            bullpen_timestamp = datetime.fromisoformat(
-                "2026-07-23T18:03:36+09:00"
-            ).timestamp()
-            os.utime(
-                bullpen_path, (bullpen_timestamp, bullpen_timestamp)
             )
             expected_response_path = (
                 root
@@ -222,15 +216,9 @@ class SourceIndexTest(unittest.TestCase):
                     "schema_version": "visual-response-expected.v3",
                     "game_date": "2026-07-23",
                     "phase": "EXPECTED",
+                    "observed_at": "2026-07-23T14:43:37+09:00",
                     "teams": {},
                 },
-            )
-            response_timestamp = datetime.fromisoformat(
-                "2026-07-23T14:43:37+09:00"
-            ).timestamp()
-            os.utime(
-                expected_response_path,
-                (response_timestamp, response_timestamp),
             )
             self._write_json(
                 root / "cache" / "team_bullpen_2026-07-17_pregame.json",
@@ -269,9 +257,7 @@ class SourceIndexTest(unittest.TestCase):
             )
             self.assertEqual(
                 records[bullpen_path].observed_at,
-                datetime.fromisoformat(
-                    "2026-07-23T18:29:59.999999+09:00"
-                ),
+                datetime.fromisoformat("2026-07-23T18:03:36+09:00"),
             )
             self.assertEqual(
                 records[bullpen_path].statistics_through,
@@ -279,9 +265,7 @@ class SourceIndexTest(unittest.TestCase):
             )
             self.assertEqual(
                 records[expected_response_path].observed_at,
-                datetime.fromisoformat(
-                    "2026-07-23T18:29:59.999999+09:00"
-                ),
+                datetime.fromisoformat("2026-07-23T14:43:37+09:00"),
             )
             self.assertIn(
                 "team_bullpen_2026-07-17_pregame.json",
@@ -300,7 +284,14 @@ class SourceIndexTest(unittest.TestCase):
                     "schema_version": "kbo-pregame-snapshot.v1",
                     "game_date": "2026-07-23",
                     "phase": "FINAL",
-                    "games": [],
+                    "games": [
+                        {
+                            "game_id": "G1",
+                            "scheduled_first_pitch": (
+                                "2026-07-23T18:30:00+09:00"
+                            ),
+                        }
+                    ],
                 },
                 "baseball-evidence.json": {
                     "schema_version": "baseball-evidence-bundle.v1",
@@ -477,7 +468,7 @@ class SourceIndexTest(unittest.TestCase):
                     " ".join(issue.reason for issue in result.issues),
                 )
 
-    def test_legacy_timestamp_is_deterministic_and_never_uses_mtime(self):
+    def test_timestamp_free_same_day_legacy_source_is_rejected(self):
         with TemporaryDirectory() as raw:
             root = Path(raw)
             path = (
@@ -497,14 +488,39 @@ class SourceIndexTest(unittest.TestCase):
                     "teams": {},
                 },
             )
-            os.utime(
+            result = discover_sources_with_issues(
+                root,
+                date(2026, 7, 23),
+                first_pitch_cutoff=datetime.fromisoformat(
+                    "2026-07-23T18:30:00+09:00"
+                ),
+            )
+
+            self.assertNotIn(path, {row.path for row in result.records})
+            self.assertIn(
+                "source observed_at metadata is required",
+                " ".join(issue.reason for issue in result.issues),
+            )
+
+    def test_prior_day_dated_legacy_source_uses_bounded_provenance(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            path = (
+                root
+                / "cache"
+                / "visualbaseball"
+                / "2026-07-22"
+                / "prelineup"
+                / "expected_response.json"
+            )
+            self._write_json(
                 path,
-                (
-                    datetime.fromisoformat(
-                        "2026-07-24T12:00:00+09:00"
-                    ).timestamp(),
-                )
-                * 2,
+                {
+                    "schema_version": "visual-response-expected.v3",
+                    "game_date": "2026-07-22",
+                    "phase": "EXPECTED",
+                    "teams": {},
+                },
             )
 
             result = discover_sources_with_issues(
@@ -518,8 +534,185 @@ class SourceIndexTest(unittest.TestCase):
             record = next(row for row in result.records if row.path == path)
             self.assertEqual(
                 record.observed_at,
-                datetime.fromisoformat("2026-07-23T18:29:59.999999+09:00"),
+                datetime.fromisoformat("2026-07-22T23:59:59.999999+09:00"),
             )
+            self.assertEqual(record.freshness_status, "bounded_legacy")
+
+    def test_authoritative_cutoff_rejects_post_pitch_frozen_source_even_without_valid_snapshot(self):
+        cutoff = datetime.fromisoformat("2026-07-23T18:30:00+09:00")
+        snapshot_variants = (
+            None,
+            {
+                "schema_version": "kbo-pregame-snapshot.v1",
+                "game_date": "2026-07-23",
+                "phase": "FINAL",
+                "games": [],
+            },
+            {
+                "schema_version": "wrong.v1",
+                "game_date": "2026-07-23",
+                "phase": "FINAL",
+                "games": [],
+            },
+        )
+        for snapshot in snapshot_variants:
+            with self.subTest(snapshot=snapshot), TemporaryDirectory() as raw:
+                payloads = [
+                    (
+                        "baseball_evidence",
+                        "baseball.json",
+                        {
+                            "schema_version": "baseball-evidence-bundle.v1",
+                            "game_date": "2026-07-23",
+                            "games": [],
+                        },
+                        "2026-07-23T18:30:00+09:00",
+                    )
+                ]
+                if snapshot is not None:
+                    payloads.append(
+                        (
+                            "final_snapshot",
+                            "final.json",
+                            snapshot,
+                            "2026-07-23T18:00:00+09:00",
+                        )
+                    )
+
+                result = self._discover_frozen(
+                    Path(raw),
+                    payloads,
+                    first_pitch_cutoff=cutoff,
+                )
+
+                self.assertNotIn(
+                    "baseball.json",
+                    {record.path.name for record in result.records},
+                )
+                self.assertIn(
+                    "captured_at must be strictly before first pitch",
+                    " ".join(issue.reason for issue in result.issues),
+                )
+
+    def test_authoritative_cutoff_rejects_post_pitch_frozen_manifest(self):
+        with TemporaryDirectory() as raw:
+            result = self._discover_frozen(
+                Path(raw),
+                [
+                    (
+                        "baseball_evidence",
+                        "baseball.json",
+                        {
+                            "schema_version": "baseball-evidence-bundle.v1",
+                            "game_date": "2026-07-23",
+                            "games": [],
+                        },
+                        "2026-07-23T18:00:00+09:00",
+                    )
+                ],
+                generated_at="2026-07-23T18:30:00+09:00",
+                first_pitch_cutoff=datetime.fromisoformat(
+                    "2026-07-23T18:30:00+09:00"
+                ),
+            )
+
+            self.assertEqual(result.records, ())
+            self.assertIn(
+                "generated_at must be strictly before first pitch",
+                " ".join(issue.reason for issue in result.issues),
+            )
+
+    def test_frozen_discovery_rejects_non_final_manifest_phase(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            result = self._discover_frozen(
+                root,
+                [
+                    (
+                        "final_snapshot",
+                        "final.json",
+                        {
+                            "schema_version": "kbo-pregame-snapshot.v1",
+                            "game_date": "2026-07-23",
+                            "phase": "EXPECTED",
+                            "games": [
+                                {
+                                    "game_id": "G1",
+                                    "scheduled_first_pitch": (
+                                        "2026-07-23T18:30:00+09:00"
+                                    ),
+                                }
+                            ],
+                        },
+                        "2026-07-23T18:00:00+09:00",
+                    )
+                ],
+                manifest_phase="EXPECTED",
+            )
+
+            self.assertEqual(result.records, ())
+            self.assertIn(
+                "frozen manifest phase must be FINAL",
+                " ".join(issue.reason for issue in result.issues),
+            )
+
+    def test_without_authoritative_cutoff_requires_valid_nonempty_final_snapshot(self):
+        variants = (
+            [],
+            [
+                (
+                    "final_snapshot",
+                    "final.json",
+                    {
+                        "schema_version": "kbo-pregame-snapshot.v1",
+                        "game_date": "2026-07-23",
+                        "phase": "FINAL",
+                        "games": [],
+                    },
+                    "2026-07-23T18:00:00+09:00",
+                )
+            ],
+            [
+                (
+                    "final_snapshot",
+                    "final.json",
+                    {
+                        "schema_version": "kbo-pregame-snapshot.v1",
+                        "game_date": "2026-07-23",
+                        "phase": "FINAL",
+                        "games": [
+                            {
+                                "game_id": "G1",
+                                "scheduled_first_pitch": (
+                                    "2026-07-23T18:30:00"
+                                ),
+                            }
+                        ],
+                    },
+                    "2026-07-23T18:00:00+09:00",
+                )
+            ],
+        )
+        baseball = (
+            "baseball_evidence",
+            "baseball.json",
+            {
+                "schema_version": "baseball-evidence-bundle.v1",
+                "game_date": "2026-07-23",
+                "games": [],
+            },
+            "2026-07-23T18:00:00+09:00",
+        )
+        for variant in variants:
+            with self.subTest(variant=variant), TemporaryDirectory() as raw:
+                result = self._discover_frozen(
+                    Path(raw), [*variant, baseball]
+                )
+                self.assertEqual(result.records, ())
+                self.assertIn(
+                    "valid nonempty final snapshot",
+                    " ".join(issue.reason for issue in result.issues),
+                )
 
     def _discover_single_frozen(
         self,
@@ -530,36 +723,59 @@ class SourceIndexTest(unittest.TestCase):
         captured_at="2026-07-23T18:00:00+09:00",
         generated_at="2026-07-23T18:00:00+09:00",
     ):
+        return self._discover_frozen(
+            root,
+            [(kind, "source.json", payload, captured_at)],
+            generated_at=generated_at,
+        )
+
+    def _discover_frozen(
+        self,
+        root,
+        payloads,
+        *,
+        generated_at="2026-07-23T18:00:00+09:00",
+        first_pitch_cutoff=None,
+        manifest_phase="FINAL",
+    ):
         bundle_root = (
             root / "data" / "pregame" / "2026-07-23" / "v2-input"
         )
         bundle_root.mkdir(parents=True)
-        source_path = bundle_root / "source.json"
-        self._write_json(source_path, payload)
-        digest = (
-            "sha256:" + hashlib.sha256(source_path.read_bytes()).hexdigest()
-        )
+        sources = []
+        for kind, filename, payload, captured_at in payloads:
+            source_path = bundle_root / filename
+            self._write_json(source_path, payload)
+            digest = (
+                "sha256:"
+                + hashlib.sha256(source_path.read_bytes()).hexdigest()
+            )
+            sources.append(
+                {
+                    "source_id": filename,
+                    "kind": kind,
+                    "path": filename,
+                    "sha256": digest,
+                    "captured_at": captured_at,
+                    "game_id": None,
+                }
+            )
         self._write_json(
             bundle_root / "manifest.json",
             {
                 "schema_version": "live-source-manifest.v1",
                 "game_date": "2026-07-23",
-                "phase": "FINAL",
+                "phase": manifest_phase,
                 "generated_at": generated_at,
-                "final_snapshot_source_id": "source",
-                "sources": [
-                    {
-                        "source_id": "source",
-                        "kind": kind,
-                        "path": "source.json",
-                        "sha256": digest,
-                        "captured_at": captured_at,
-                        "game_id": None,
-                    }
-                ],
+                "final_snapshot_source_id": "final.json",
+                "sources": sources,
             },
         )
-        return discover_sources_with_issues(root, date(2026, 7, 23))
+        return discover_sources_with_issues(
+            root,
+            date(2026, 7, 23),
+            first_pitch_cutoff=first_pitch_cutoff,
+        )
 
     @staticmethod
     def _write_json(path, payload):

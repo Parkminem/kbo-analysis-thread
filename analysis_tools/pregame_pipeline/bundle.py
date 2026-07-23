@@ -267,12 +267,13 @@ def _validate_inputs(inputs: FrozenBundleInputs) -> None:
 
 def _bundle_payloads(inputs: FrozenBundleInputs) -> dict[str, Any]:
     games = tuple(inputs.final_slate.games)
+    game_date = inputs.final_slate.game_date.isoformat()
     payloads = {
         "final-snapshot.json": _final_snapshot(inputs.final_slate),
-        "baseball-evidence.json": {"schema_version": "baseball-evidence-bundle.v1", "games": [_evidence_game(game, inputs) for game in games]},
-        "visual-response.json": {"schema_version": "visual-response-bundle.v1", "games": [_visual_game(game, inputs) for game in games]},
-        "game-context.json": {"schema_version": "game-context-bundle.v1", "games": [_context_game(game, inputs) for game in games]},
-        "thresholds.json": {"schema_version": "market-thresholds-bundle.v1", "games": [_threshold_game(game, inputs) for game in games]},
+        "baseball-evidence.json": {"schema_version": "baseball-evidence-bundle.v1", "game_date": game_date, "games": [_evidence_game(game, inputs) for game in games]},
+        "visual-response.json": {"schema_version": "visual-response-bundle.v1", "game_date": game_date, "games": [_visual_game(game, inputs) for game in games]},
+        "game-context.json": {"schema_version": "game-context-bundle.v1", "game_date": game_date, "games": [_context_game(game, inputs) for game in games]},
+        "thresholds.json": {"schema_version": "market-thresholds-bundle.v1", "game_date": game_date, "games": [_threshold_game(game, inputs) for game in games]},
     }
     source_kinds = {
         "final-snapshot.json": "final",
