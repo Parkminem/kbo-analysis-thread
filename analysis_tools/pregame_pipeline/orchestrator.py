@@ -3,24 +3,35 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 import time
 from typing import Any, Protocol
 
 from analysis_tools.market_lines import fetch_or_load_market_lines
+from analysis_tools.model_v2.comparison import compare_v1_v2
 from analysis_tools.model_v2.config import load_config
 from analysis_tools.model_v2.live_pipeline import project_live_slate
 from analysis_tools.model_v2.market import (
+    MarketThresholdError,
+    build_threshold_snapshot,
     canonical_json_hash,
     translate_thresholds,
 )
+from analysis_tools.model_v2.sources import (
+    NaverHttpClient,
+    NaverSourceAdapter,
+    SourceSnapshotCache,
+)
+from analysis_tools.model_v2.v1_shadow import validate_v1_for_comparison
 
-from .bundle import FrozenBundleInputs, build_frozen_bundle
+from .bundle import FrozenBundleInputs, _starter_profile, build_frozen_bundle
 from .contracts import (
     CanonicalGame,
     CanonicalSlate,
@@ -81,6 +92,7 @@ class PipelineOptions:
     config_path: Path
     verify_full_recompute: bool
     max_cold_seconds: float = 300.0
+    targeted_refresher: TargetedRefresher | None = None
 
 
 @dataclass(frozen=True)
@@ -144,7 +156,12 @@ class DefaultTargetedRefresher:
     ) -> None:
         self.repository_root = Path(repository_root)
         self.game_date = game_date
-        self.naver_adapter = naver_adapter
+        self.naver_adapter = naver_adapter or NaverSourceAdapter(
+            SourceSnapshotCache(
+                self.repository_root / "cache" / "model-v2-sources"
+            ),
+            NaverHttpClient(),
+        )
 
     def refresh(
         self,
@@ -155,20 +172,6 @@ class DefaultTargetedRefresher:
     ) -> RefreshResult:
         normalized = source_kind.casefold().replace("-", "_")
         if normalized == "naver":
-            if self.naver_adapter is None:
-                return RefreshResult(
-                    (),
-                    tuple(
-                        PipelineIssue(
-                            stage="naver_delta",
-                            game_id=game_id,
-                            reason="naver_adapter_unavailable",
-                            retry="none",
-                            quality_impact="partial_naver",
-                        )
-                        for game_id in game_ids
-                    ),
-                )
             result = self.naver_adapter.cache_date_result(self.game_date)
             records = tuple(
                 _source_record_from_cached_snapshot(row)
@@ -543,36 +546,48 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
     with measured_stage(metrics, FINALIZE_STAGES[3]):
         refresh_requests = _refresh_requests(
             final_slate,
-            slate_delta.games,
             prepared["player-index"],
             prepared["starter-index"],
+            prepared["market"],
         )
-        refresher = DefaultTargetedRefresher(root, options.game_date)
+        refresher = options.targeted_refresher or DefaultTargetedRefresher(
+            root, options.game_date
+        )
         for request in refresh_requests:
-            refreshed = refresh_with_budget(
-                refresher, request, deadline=deadline
+            try:
+                refreshed = refresh_with_budget(
+                    refresher, request, deadline=deadline
+                )
+            except Exception as error:
+                refreshed = _failed_refresh(request, error)
+            refresh_issues = [
+                *_scope_refresh_issues(request, refreshed.issues),
+                *_consume_refresh_records(
+                    cache,
+                    options.game_date,
+                    prepared,
+                    request,
+                    refreshed.records,
+                    final_slate,
+                ),
+            ]
+            unresolved = _refresh_issues_for_request(
+                request, final_slate, prepared
             )
-            all_issues.extend(refreshed.issues)
+            refresh_issues.extend(
+                issue for issue in unresolved if issue not in refresh_issues
+            )
+            all_issues.extend(refresh_issues)
+            _apply_issues(game_rows, refresh_issues, blocking=False)
             metrics["targeted_refreshes"].append(
                 {
                     "source_kind": request.source_kind,
                     "game_ids": list(request.game_ids),
                     "player_ids": list(request.player_ids),
                     "record_count": len(refreshed.records),
-                    "issues": [issue.to_dict() for issue in refreshed.issues],
+                    "issues": [issue.to_dict() for issue in refresh_issues],
                 }
             )
-        _apply_issues(
-            game_rows,
-            [
-                issue
-                for request in refresh_requests
-                for issue in _refresh_issues_for_request(
-                    request, final_slate, prepared
-                )
-            ],
-            blocking=False,
-        )
 
     eligible_slate = _slate_without_blocked(final_slate, game_rows)
     with measured_stage(metrics, FINALIZE_STAGES[4]):
@@ -680,9 +695,9 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
         baseball_hashes,
     )
     parity_state = _load_parity_state(root)
-    effective_verify = (
-        options.verify_full_recompute
-        or len(parity_state["passed_final_dates"]) < 5
+    effective_verify = _effective_parity_verify(
+        options.verify_full_recompute,
+        parity_state["passed_final_dates"],
     )
     parity: dict[str, Any]
     parity_failed = False
@@ -772,6 +787,11 @@ def finalize_day(options: PipelineOptions) -> PipelineRun:
         metrics["parity"] = parity
 
     with measured_stage(metrics, FINALIZE_STAGES[8]):
+        all_issues.extend(
+            _bullpen_date_issues(
+                eligible_slate, bundle_inputs.bullpen_profiles
+            )
+        )
         metrics["limitations"] = [issue.to_dict() for issue in all_issues]
         packet = _analysis_packet(
             options.game_date,
@@ -862,10 +882,15 @@ def _validate_options(options, *, require_lineup):
         raise ValueError("repository root must be a real directory")
     if type(options.game_date) is not date:
         raise ValueError("game_date must be a date")
-    if not isinstance(options.max_cold_seconds, (int, float)):
-        raise ValueError("max_cold_seconds must be numeric")
-    if options.max_cold_seconds <= 0:
-        raise ValueError("max_cold_seconds must be positive")
+    if (
+        isinstance(options.max_cold_seconds, bool)
+        or not isinstance(options.max_cold_seconds, (int, float))
+        or not math.isfinite(float(options.max_cold_seconds))
+        or not 0 < float(options.max_cold_seconds) <= 300.0
+    ):
+        raise ValueError(
+            "max_cold_seconds must be greater than zero and at most 300.0"
+        )
     for label, path in (
         ("fitted artifact", options.fitted_path),
         ("configuration", options.config_path),
@@ -953,10 +978,16 @@ def _normalize_final_games(document, *, game_date, starter_fallbacks):
             not raw.get("away_starter") or not raw.get("home_starter")
         ):
             starter_events.add(game_id)
+        normalized_raw = raw
+        if isinstance(raw, dict):
+            normalized_raw = dict(raw)
+            for starter_key in ("away_starter", "home_starter"):
+                if not normalized_raw.get(starter_key):
+                    normalized_raw.pop(starter_key, None)
         single = {
             "game_date": game_date.isoformat(),
             "captured_at": captured_at.isoformat(),
-            "games": [raw],
+            "games": [normalized_raw],
         }
         try:
             slate = normalize_lineup_document(
@@ -1091,15 +1122,16 @@ def _validate_identities(expected, final, player_index, starter_index):
     return tuple(issues)
 
 
-def _refresh_requests(final_slate, deltas, player_index, starter_index):
+def _refresh_requests(final_slate, player_index, starter_index, market):
     players = player_index.get("players", {})
     visual = player_index.get("visual_batters", {})
     starter_profiles = starter_index.get("profiles", {})
+    market_games = market.get("games", {})
     statiz_by_game = {}
     visual_by_game = {}
     naver_games = set()
+    missing_market_games = set()
     for game in final_slate.games:
-        delta = deltas[game.game_id]
         missing_profiles = tuple(
             player.player_id
             for side in (game.away, game.home)
@@ -1119,8 +1151,10 @@ def _refresh_requests(final_slate, deltas, player_index, starter_index):
         if any(
             starter.player_id not in starter_profiles
             for starter in (game.away_starter, game.home_starter)
-        ) or delta.starter_changed:
+        ):
             naver_games.add(game.game_id)
+        if game.game_id not in market_games:
+            missing_market_games.add(game.game_id)
     requests = []
     for source_kind, rows in (
         ("statiz", statiz_by_game),
@@ -1134,11 +1168,16 @@ def _refresh_requests(final_slate, deltas, player_index, starter_index):
         requests.append(
             RefreshRequest("naver", tuple(sorted(naver_games)), ())
         )
+    if missing_market_games:
+        requests.append(
+            RefreshRequest("market", tuple(sorted(missing_market_games)), ())
+        )
     return tuple(requests)
 
 
 def _refresh_issues_for_request(request, final_slate, prepared):
     if request.source_kind == "statiz":
+        profiles = prepared["player-index"].get("players", {})
         return tuple(
             PipelineIssue(
                 stage="statiz_delta",
@@ -1150,8 +1189,10 @@ def _refresh_issues_for_request(request, final_slate, prepared):
             )
             for game_id in request.game_ids
             for player_id in request.player_ids
+            if player_id not in profiles
         )
     if request.source_kind == "visual_batter":
+        visual = prepared["player-index"].get("visual_batters", {})
         return tuple(
             PipelineIssue(
                 stage="visual_batter_delta",
@@ -1163,6 +1204,20 @@ def _refresh_issues_for_request(request, final_slate, prepared):
             )
             for game_id in request.game_ids
             for player_id in request.player_ids
+            if player_id not in visual
+        )
+    if request.source_kind == "market":
+        market_games = prepared["market"].get("games", {})
+        return tuple(
+            PipelineIssue(
+                stage="market_delta",
+                game_id=game_id,
+                reason="market_cache_miss",
+                retry="refresh_market",
+                quality_impact="blocked_missing_market_thresholds",
+            )
+            for game_id in request.game_ids
+            if game_id not in market_games
         )
     profiles = prepared["starter-index"].get("profiles", {})
     games = {game.game_id: game for game in final_slate.games}
@@ -1185,6 +1240,282 @@ def _refresh_issues_for_request(request, final_slate, prepared):
     )
 
 
+def _failed_refresh(request, error):
+    reason = f"{type(error).__name__}: {error}"
+    return RefreshResult(
+        (),
+        tuple(
+            PipelineIssue(
+                stage=f"{request.source_kind}_delta",
+                game_id=game_id,
+                reason=reason,
+                retry="none",
+                quality_impact=f"partial_{request.source_kind}",
+            )
+            for game_id in request.game_ids
+        ),
+    )
+
+
+def _scope_refresh_issues(request, issues):
+    scoped = []
+    for issue in issues:
+        if issue.game_id is not None:
+            scoped.append(issue)
+            continue
+        scoped.extend(
+            replace(issue, game_id=game_id)
+            for game_id in request.game_ids
+        )
+    return tuple(scoped)
+
+
+def _consume_refresh_records(
+    cache,
+    game_date,
+    prepared,
+    request,
+    records,
+    final_slate,
+):
+    issues = []
+    changed = set()
+    selected = prepared["source-index"].setdefault("records", [])
+    selected_keys = {
+        (
+            row.get("source_kind"),
+            row.get("path"),
+            row.get("content_hash"),
+        )
+        for row in selected
+        if isinstance(row, dict)
+    }
+    for record in records:
+        if record.observed_at.utcoffset() is None:
+            raise ValueError("refreshed source timestamp must be timezone-aware")
+        if any(
+            record.observed_at >= game.scheduled_first_pitch
+            for game in final_slate.games
+        ):
+            raise ValueError(
+                "refreshed source timestamp must be strictly before "
+                "every first pitch"
+            )
+        document = None
+        try:
+            document = read_strict_json(
+                record.path, label=f"{request.source_kind} refresh"
+            )
+            _merge_refreshed_document(
+                prepared,
+                request,
+                record,
+                document,
+                final_slate,
+                changed,
+            )
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            affected_game_ids = _refresh_record_game_ids(
+                request, record, document
+            )
+            issues.extend(
+                PipelineIssue(
+                    stage=f"{request.source_kind}_delta",
+                    game_id=game_id,
+                    reason=f"refresh record unusable: {error}",
+                    retry="refresh_prepared_source",
+                    quality_impact=f"partial_{request.source_kind}",
+                )
+                for game_id in affected_game_ids
+            )
+            continue
+        row = _source_record_dict(record)
+        key = (row["source_kind"], row["path"], row["content_hash"])
+        if key not in selected_keys:
+            selected.append(row)
+            selected_keys.add(key)
+            changed.add("source-index")
+    for name in sorted(changed):
+        cache.write(game_date, name, prepared[name])
+    return tuple(issues)
+
+
+def _refresh_record_game_ids(request, record, document):
+    requested = set(request.game_ids)
+    path_matches = tuple(
+        game_id for game_id in request.game_ids if game_id in record.path.parts
+    )
+    if path_matches:
+        return path_matches
+    if isinstance(document, Mapping):
+        normalized = document.get("normalized")
+        if isinstance(normalized, list):
+            found = {
+                str(row.get("game_id"))
+                for row in normalized
+                if isinstance(row, Mapping) and row.get("game_id") in requested
+            }
+            if found:
+                return tuple(sorted(found))
+    return request.game_ids
+
+
+def _merge_refreshed_document(
+    prepared,
+    request,
+    record,
+    document,
+    final_slate,
+    changed,
+):
+    source_kind = request.source_kind
+    documents = (document,)
+    if source_kind == "statiz":
+        profiles = _collect_mapping(
+            documents, "player_profiles", "hitters", "players"
+        )
+        if profiles:
+            prepared["player-index"].setdefault("players", {}).update(profiles)
+            changed.add("player-index")
+        return
+    if source_kind == "visual_batter":
+        visual = _collect_mapping(documents, "visual_batters", "batters")
+        if visual:
+            player_index = prepared["player-index"]
+            player_index.setdefault("visual_batters", {}).update(visual)
+            hashes = player_index.setdefault("visual_source_hashes", {})
+            hashes.update(
+                {
+                    player_id: record.content_hash
+                    for player_id in visual
+                }
+            )
+            changed.add("player-index")
+        return
+    if source_kind == "naver":
+        profiles = _collect_mapping(
+            documents, "starter_profiles"
+        )
+        profiles.update(
+            _naver_starter_profiles(document, final_slate, request.game_ids)
+        )
+        games = _collect_mapping(documents, "starter_games")
+        if profiles:
+            prepared["starter-index"].setdefault("profiles", {}).update(
+                profiles
+            )
+            changed.add("starter-index")
+        if games:
+            prepared["starter-index"].setdefault("games", {}).update(games)
+            changed.add("starter-index")
+        return
+    if source_kind == "market":
+        games = _refreshed_market_games(
+            document, final_slate, request.game_ids
+        )
+        if games:
+            prepared["market"].setdefault("games", {}).update(games)
+            changed.add("market")
+        return
+    raise ValueError(f"unsupported refreshed source: {source_kind}")
+
+
+def _naver_starter_profiles(document, slate, game_ids):
+    payload = document.get("payload", document)
+    if not isinstance(payload, Mapping):
+        return {}
+    result = payload.get("result")
+    preview = result.get("previewData") if isinstance(result, Mapping) else None
+    if not isinstance(preview, Mapping):
+        return {}
+    games = {game.game_id: game for game in slate.games}
+    normalized = document.get("normalized")
+    document_game_id = None
+    if (
+        isinstance(normalized, list)
+        and normalized
+        and isinstance(normalized[0], Mapping)
+    ):
+        document_game_id = normalized[0].get("game_id")
+    candidates = (
+        (str(document_game_id),)
+        if document_game_id in games
+        else tuple(game_ids)
+    )
+    profiles = {}
+    for game_id in candidates:
+        game = games.get(game_id)
+        if game is None:
+            continue
+        for side_name, starter, team_id in (
+            ("awayStarter", game.away_starter, game.away.team_id),
+            ("homeStarter", game.home_starter, game.home.team_id),
+        ):
+            raw = preview.get(side_name)
+            if not isinstance(raw, Mapping):
+                continue
+            stats = raw.get("currentSeasonStats")
+            if not isinstance(stats, Mapping):
+                continue
+            identity = {
+                "player_id": starter.player_id,
+                "team_id": team_id,
+                "name": starter.name,
+                "handedness": starter.hand,
+            }
+            profile = _starter_profile(dict(raw), identity)
+            profile["player_id"] = starter.player_id
+            profiles[starter.player_id] = profile
+    return profiles
+
+
+def _refreshed_market_games(document, slate, game_ids):
+    candidate = document.get("payload", document)
+    if not isinstance(candidate, Mapping):
+        return {}
+    games = candidate.get("games")
+    if not isinstance(games, Mapping):
+        return {}
+    canonical_games = {game.game_id: game for game in slate.games}
+    prepared = {}
+    for game_id in game_ids:
+        source_game_id = game_id
+        row = games.get(source_game_id)
+        if not isinstance(row, Mapping):
+            game = canonical_games.get(game_id)
+            matches = [
+                (key, value)
+                for key, value in games.items()
+                if isinstance(value, Mapping)
+                and game is not None
+                and str(value.get("home", "")).casefold()
+                == game.home.team_id.casefold()
+                and str(value.get("away", "")).casefold()
+                == game.away.team_id.casefold()
+            ]
+            if len(matches) == 1:
+                source_game_id, row = matches[0]
+        if isinstance(row, Mapping) and any(
+            key in row
+            for key in (
+                "full_game_total",
+                "first_five_total",
+                "full_game_handicap",
+                "side",
+            )
+        ):
+            prepared[game_id] = dict(row)
+            continue
+        try:
+            snapshot = build_threshold_snapshot(
+                candidate, game_id=source_game_id
+            )
+        except MarketThresholdError:
+            continue
+        prepared[game_id] = snapshot["thresholds"]
+    return prepared
+
+
 def _calculate_responses(
     final_slate,
     player_index,
@@ -1202,86 +1533,39 @@ def _calculate_responses(
     issues = []
     recomputes = 0
     for game in final_slate.games:
-        game_aggregates = {}
-        for side_name, team, opponent_starter in (
-            ("away", game.away, game.home_starter),
-            ("home", game.home, game.away_starter),
-        ):
-            starter = starter_profiles.get(opponent_starter.player_id)
-            if not isinstance(starter, dict):
-                issues.append(
-                    PipelineIssue(
-                        stage="calculate_responses",
-                        game_id=game.game_id,
-                        reason=(
-                            "starter profile unavailable: "
-                            f"{opponent_starter.player_id}"
-                        ),
-                        retry="refresh_naver",
-                        quality_impact="blocked_game",
-                    )
+        try:
+            (
+                game_responses,
+                game_aggregates,
+                game_issues,
+                game_recomputes,
+            ) = _calculate_game_responses(
+                final_slate.game_date,
+                game,
+                visual,
+                visual_hashes,
+                starter_profiles,
+                cache,
+                use_cache=use_cache,
+            )
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            issues.append(
+                PipelineIssue(
+                    stage="calculate_responses",
+                    game_id=game.game_id,
+                    reason=f"{type(error).__name__}: {error}",
+                    retry="refresh_response_source",
+                    quality_impact="blocked_game",
                 )
-                continue
-            fingerprint = starter_fingerprint(starter)
-            team_responses = {}
-            slots = {}
-            for player in team.players:
-                batter = visual.get(player.player_id)
-                if not isinstance(batter, dict):
-                    issues.append(
-                        PipelineIssue(
-                            stage="calculate_responses",
-                            game_id=game.game_id,
-                            player_id=player.player_id,
-                            reason="visual response unavailable",
-                            retry="operator_source_session",
-                            quality_impact="partial_visual_batter_player",
-                        )
-                    )
-                    continue
-                key = response_key(
-                    batter_id=player.player_id,
-                    starter_fingerprint=fingerprint,
-                    visual_source_hash=visual_hashes.get(
-                        player.player_id,
-                        canonical_json_hash(batter),
-                    ),
-                )
-                response = None
-                if use_cache:
-                    try:
-                        response = cache.read(final_slate.game_date, key)
-                    except FileNotFoundError:
-                        pass
-                if response is None:
-                    response = compute_player_response(batter, starter)
-                    recomputes += 1
-                    if use_cache:
-                        cache.write(
-                            final_slate.game_date,
-                            key,
-                            response,
-                            source_hashes=(
-                                visual_hashes.get(
-                                    player.player_id,
-                                    canonical_json_hash(batter),
-                                ),
-                                fingerprint,
-                            ),
-                        )
-                responses[f"{game.game_id}:{side_name}:{player.player_id}"] = response
-                team_responses[player.player_id] = response
-                slots[player.slot] = player.player_id
-            if len(team_responses) == len(team.players):
-                game_aggregates[side_name] = aggregate_team_response(
-                    team_responses, slots
-                )
+            )
+            continue
+        responses.update(game_responses)
+        recomputes += game_recomputes
+        issues.extend(game_issues)
         if set(game_aggregates) == {"away", "home"}:
             aggregates[game.game_id] = game_aggregates
         elif not any(
-            issue.game_id == game.game_id
-            and issue.quality_impact == "blocked_game"
-            for issue in issues
+            issue.quality_impact == "blocked_game" for issue in game_issues
         ):
             issues.append(
                 PipelineIssue(
@@ -1291,6 +1575,93 @@ def _calculate_responses(
                     retry="operator_source_session",
                     quality_impact="partial_response_aggregate",
                 )
+            )
+    return responses, aggregates, tuple(issues), recomputes
+
+
+def _calculate_game_responses(
+    game_date,
+    game,
+    visual,
+    visual_hashes,
+    starter_profiles,
+    cache,
+    *,
+    use_cache,
+):
+    responses = {}
+    aggregates = {}
+    issues = []
+    recomputes = 0
+    for side_name, team, opponent_starter in (
+        ("away", game.away, game.home_starter),
+        ("home", game.home, game.away_starter),
+    ):
+        starter = starter_profiles.get(opponent_starter.player_id)
+        if not isinstance(starter, dict):
+            issues.append(
+                PipelineIssue(
+                    stage="calculate_responses",
+                    game_id=game.game_id,
+                    reason=(
+                        "starter profile unavailable: "
+                        f"{opponent_starter.player_id}"
+                    ),
+                    retry="refresh_naver",
+                    quality_impact="blocked_game",
+                )
+            )
+            continue
+        fingerprint = starter_fingerprint(starter)
+        team_responses = {}
+        slots = {}
+        for player in team.players:
+            batter = visual.get(player.player_id)
+            if not isinstance(batter, dict):
+                issues.append(
+                    PipelineIssue(
+                        stage="calculate_responses",
+                        game_id=game.game_id,
+                        player_id=player.player_id,
+                        reason="visual response unavailable",
+                        retry="operator_source_session",
+                        quality_impact="partial_visual_batter_player",
+                    )
+                )
+                continue
+            visual_hash = visual_hashes.get(
+                player.player_id,
+                canonical_json_hash(batter),
+            )
+            key = response_key(
+                batter_id=player.player_id,
+                starter_fingerprint=fingerprint,
+                visual_source_hash=visual_hash,
+            )
+            response = None
+            if use_cache:
+                try:
+                    response = cache.read(game_date, key)
+                except FileNotFoundError:
+                    pass
+            if response is None:
+                response = compute_player_response(batter, starter)
+                recomputes += 1
+                if use_cache:
+                    cache.write(
+                        game_date,
+                        key,
+                        response,
+                        source_hashes=(visual_hash, fingerprint),
+                    )
+            responses[
+                f"{game.game_id}:{side_name}:{player.player_id}"
+            ] = response
+            team_responses[player.player_id] = response
+            slots[player.slot] = player.player_id
+        if len(team_responses) == len(team.players):
+            aggregates[side_name] = aggregate_team_response(
+                team_responses, slots
             )
     return responses, aggregates, tuple(issues), recomputes
 
@@ -1460,20 +1831,19 @@ def _project_or_reprice(
     ):
         raise ValueError("prepared V2 cache index schema mismatch")
     cached = {}
-    if options.v1_root is None:
-        for game in slate.games:
-            artifact_hash = index.get("baseball_keys", {}).get(
-                baseball_keys[game.game_id]
+    for game in slate.games:
+        artifact_hash = index.get("baseball_keys", {}).get(
+            baseball_keys[game.game_id]
+        )
+        if not artifact_hash:
+            break
+        path = shared / f"{artifact_hash.removeprefix('sha256:')}.json"
+        try:
+            cached[game.game_id] = read_strict_json(
+                path, label="prepared V2 artifact"
             )
-            if not artifact_hash:
-                break
-            path = shared / f"{artifact_hash.removeprefix('sha256:')}.json"
-            try:
-                cached[game.game_id] = read_strict_json(
-                    path, label="prepared V2 artifact"
-                )
-            except FileNotFoundError:
-                break
+        except (FileNotFoundError, OSError, ValueError):
+            break
     if len(cached) == len(slate.games) and cached:
         config = load_config(Path(options.config_path))
         policy = config.market.side_priority.model_dump(mode="python")
@@ -1484,38 +1854,79 @@ def _project_or_reprice(
         games = {}
         artifacts = {}
         market_partial = 0
+        blocked = 0
         for game in slate.games:
             game_id = game.game_id
-            artifact = reprice_cached_v2_game(
-                cached[game_id],
-                thresholds[game_id],
-                priority_policy=policy,
-                priority_context=cached[game_id].get("priority_context"),
-            )
-            path = output_date / f"{game_id}.json"
-            atomic_replace(path, canonical_json_bytes(artifact))
-            artifacts[game_id] = artifact
-            market_status = artifact["market_evaluation"]["status"]
-            market_partial += market_status != "available"
-            games[game_id] = {
-                "game_id": game_id,
-                "status": "projected",
-                "market_status": market_status,
-                "artifact_path": str(path),
-                "artifact_hash": artifact["artifact_hash"],
-                "baseball_hash": artifact["baseball_hash"],
-            }
+            try:
+                artifact = reprice_cached_v2_game(
+                    cached[game_id],
+                    thresholds[game_id],
+                    priority_policy=policy,
+                    priority_context=cached[game_id].get("priority_context"),
+                )
+                v1_payload = _validated_v1_payload(
+                    options.v1_root,
+                    game,
+                    bundle.frozen_input_hash,
+                )
+                artifact["comparison"] = compare_v1_v2(
+                    v1_payload, artifact
+                )
+                artifact["artifact_hash"] = canonical_json_hash(
+                    {
+                        key: value
+                        for key, value in artifact.items()
+                        if key != "artifact_hash"
+                    }
+                )
+                path = output_date / f"{game_id}.json"
+                atomic_replace(path, canonical_json_bytes(artifact))
+                artifacts[game_id] = artifact
+                market_status = artifact["market_evaluation"]["status"]
+                market_partial += market_status != "available"
+                games[game_id] = {
+                    "game_id": game_id,
+                    "status": "projected",
+                    "market_status": market_status,
+                    "prospective_eligible": True,
+                    "artifact_path": str(path),
+                    "artifact_hash": artifact["artifact_hash"],
+                    "baseball_hash": artifact["baseball_hash"],
+                    "shadow": {
+                        "eligible": False,
+                        "enrolled": False,
+                        "reason": "shadow_start_unavailable",
+                    },
+                }
+            except (KeyError, OSError, TypeError, ValueError) as error:
+                blocked += 1
+                games[game_id] = {
+                    "game_id": game_id,
+                    "status": "blocked",
+                    "market_status": "not_evaluated",
+                    "prospective_eligible": False,
+                    "artifact_path": None,
+                    "error": {
+                        "type": type(error).__name__,
+                        "message": str(error),
+                    },
+                    "shadow": {
+                        "eligible": False,
+                        "enrolled": False,
+                        "reason": "game_blocked",
+                    },
+                }
         result = {
             "schema_version": "v2-live-slate.v1",
             "game_date": options.game_date.isoformat(),
             "mode": "prospective",
             "artifact_root": str(staging_root / "v2-output"),
             "projected": len(artifacts),
-            "blocked": 0,
+            "blocked": blocked,
             "market_partial": market_partial,
             "counts": {
                 "projected": len(artifacts),
-                "blocked": 0,
+                "blocked": blocked,
                 "market_partial": market_partial,
             },
             "games": games,
@@ -1527,7 +1938,7 @@ def _project_or_reprice(
         metrics["v2_market_retranslations"] = len(artifacts)
         metrics["cache"].update(
             {
-                "v2_artifact_hits": len(artifacts),
+                "v2_artifact_hits": len(cached),
                 "v2_artifact_misses": 0,
             }
         )
@@ -1634,7 +2045,7 @@ def _analysis_packet(
         "response_aggregates": aggregates,
         "batting_cycles": inputs.batting_cycles,
         "bullpen": {
-            team_id: _bullpen_with_actual_dates(profile, game_date)
+            team_id: _bullpen_with_actual_dates(profile)
             for team_id, profile in inputs.bullpen_profiles.items()
         },
         "market_thresholds": inputs.thresholds,
@@ -1691,31 +2102,45 @@ def _analysis_packet_markdown(packet):
     return "\n".join(lines) + "\n"
 
 
-def _bullpen_with_actual_dates(profile, game_date):
-    result = copy.deepcopy(profile)
-    for reliever in result.get("relievers", []):
-        if "recent_appearances" in reliever:
-            for row in reliever["recent_appearances"]:
-                if "game_date" not in row and "days_ago" in row:
-                    row["game_date"] = (
-                        game_date - timedelta(days=int(row["days_ago"]))
-                    ).isoformat()
-        elif "recent_pitches" in reliever:
-            reliever["recent_appearances"] = [
-                {
-                    "game_date": (
-                        game_date - timedelta(days=index + 1)
-                    ).isoformat(),
-                    "pitches": pitches,
-                    "runs": (
-                        reliever.get("recent_runs", [None] * 3)[index]
-                        if index < len(reliever.get("recent_runs", []))
-                        else None
-                    ),
-                }
-                for index, pitches in enumerate(reliever["recent_pitches"])
-            ]
-    return result
+def _bullpen_with_actual_dates(profile):
+    return copy.deepcopy(profile)
+
+
+def _bullpen_date_issues(slate, bullpen_profiles):
+    issues = []
+    games_by_team = {}
+    for game in slate.games:
+        games_by_team.setdefault(game.away.team_id, set()).add(game.game_id)
+        games_by_team.setdefault(game.home.team_id, set()).add(game.game_id)
+    for team_id, game_ids in games_by_team.items():
+        profile = bullpen_profiles.get(team_id)
+        if not isinstance(profile, Mapping):
+            continue
+        unavailable = False
+        for reliever in profile.get("relievers", ()):
+            appearances = (
+                reliever.get("recent_appearances")
+                if isinstance(reliever, Mapping)
+                else None
+            )
+            if not isinstance(appearances, list) or any(
+                not isinstance(row, Mapping) or not row.get("game_date")
+                for row in appearances
+            ):
+                unavailable = True
+                break
+        if unavailable:
+            issues.extend(
+                PipelineIssue(
+                    stage="write_analysis_packet",
+                    game_id=game_id,
+                    reason="bullpen appearance date unavailable",
+                    retry="refresh_bullpen_ledger",
+                    quality_impact="partial_bullpen_dates",
+                )
+                for game_id in sorted(game_ids)
+            )
+    return tuple(issues)
 
 
 def _write_pipeline_run(run):
@@ -1780,9 +2205,22 @@ def _load_parity_state(root):
         not isinstance(value, str) for value in dates
     ):
         raise ValueError("parity state dates must be a list of strings")
+    if len(dates) != len(set(dates)):
+        raise ValueError("parity state contains duplicate successful dates")
+    for value in dates:
+        try:
+            parsed = date.fromisoformat(value)
+        except ValueError as error:
+            raise ValueError("parity state contains an invalid date") from error
+        if parsed.isoformat() != value:
+            raise ValueError("parity state dates must be canonical ISO dates")
     if not path.exists():
         atomic_replace(path, canonical_json_bytes(payload))
     return payload
+
+
+def _effective_parity_verify(requested, passed_final_dates):
+    return bool(requested) or len(set(passed_final_dates)) < 5
 
 
 def _record_passed_date(root, state, game_date):
@@ -1792,6 +2230,73 @@ def _record_passed_date(root, state, game_date):
         state["passed_final_dates"].sort()
     path = Path(root) / "cache" / "pregame" / "shared" / "parity-state.json"
     atomic_replace(path, canonical_json_bytes(state))
+
+
+def _validated_v1_payload(v1_root, game, frozen_input_hash):
+    if v1_root is None:
+        return None
+    root = Path(v1_root).resolve(strict=True)
+    candidates = [
+        root / f"{game.game_id}.json",
+        *root.glob(f"*/{game.game_id}.json"),
+    ]
+    existing = []
+    for candidate in candidates:
+        if not candidate.exists():
+            continue
+        resolved = candidate.resolve(strict=True)
+        if not resolved.is_relative_to(root) or not resolved.is_file():
+            raise ValueError("V1 input escapes V1 root")
+        existing.append(resolved)
+    existing = tuple(dict.fromkeys(existing))
+    if len(existing) > 1:
+        raise ValueError(f"multiple V1 inputs exist: {game.game_id}")
+    if not existing:
+        return None
+    path = existing[0]
+    payload = validate_v1_for_comparison(
+        read_strict_json(path, label="V1 comparison input")
+    )
+    if payload["game_id"] != game.game_id:
+        raise ValueError(f"{game.game_id}: V1 game ID mismatch")
+    if payload["scheduled_first_pitch"] != (
+        game.scheduled_first_pitch.isoformat()
+    ):
+        raise ValueError(f"{game.game_id}: V1 scheduled first pitch mismatch")
+    if payload["narrative"]["source_hash"] != frozen_input_hash:
+        raise ValueError(f"{game.game_id}: frozen input hash mismatch")
+    _validate_v1_team_identity(payload, game)
+    return payload
+
+
+def _validate_v1_team_identity(payload, game):
+    categorical = payload.get("categorical", payload)
+    if not isinstance(categorical, Mapping):
+        raise ValueError("V1 categorical selections must be an object")
+    selections = [
+        categorical[key]
+        for key in ("side", "first_five", "handicap_side")
+        if key in categorical
+    ]
+    for key in ("run_line", "handicap"):
+        value = categorical.get(key)
+        if isinstance(value, Mapping):
+            selections.append(value.get("team_id", value.get("selection")))
+    allowed = {
+        "home",
+        "away",
+        game.home.team_id.casefold(),
+        game.away.team_id.casefold(),
+    }
+    for selection in selections:
+        if not isinstance(selection, str):
+            raise ValueError("V1 team selection is invalid")
+        cleaned = selection.strip()
+        for suffix in ("5\uc774\ub2dd \uc2b9", "\uc2b9", " win"):
+            if cleaned.casefold().endswith(suffix.casefold()):
+                cleaned = cleaned[: -len(suffix)].strip()
+        if cleaned.casefold() not in allowed:
+            raise ValueError("V1 team identity mismatch")
 
 
 def _v1_status(v1_root, game_ids, frozen_input_hash):
@@ -1944,7 +2449,13 @@ def _collect_market_games(documents):
 
 def _source_record_from_cached_snapshot(snapshot):
     path = Path(getattr(snapshot, "path"))
-    observed_at = getattr(snapshot, "fetched_at", datetime.now(KST))
+    envelope = read_strict_json(path, label="Naver source snapshot")
+    fetched_at = envelope.get("fetched_at")
+    if not fetched_at:
+        raise ValueError("Naver source snapshot is missing fetched_at")
+    observed_at = datetime.fromisoformat(str(fetched_at))
+    if observed_at.utcoffset() is None:
+        raise ValueError("Naver source timestamp must be timezone-aware")
     return SourceRecord(
         source_kind="naver",
         path=path,

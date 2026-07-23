@@ -1,13 +1,17 @@
 from __future__ import annotations
 
-from datetime import date
+from dataclasses import replace
+from datetime import date, datetime
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from analysis_tools.pregame_pipeline.contracts import PipelineIssue
+from analysis_tools.pregame_pipeline import orchestrator as orchestrator_module
+from analysis_tools.pregame_pipeline.contracts import PipelineIssue, SourceRecord
 from analysis_tools.pregame_pipeline.orchestrator import (
     DefaultTargetedRefresher,
     PipelineOptions,
@@ -20,6 +24,7 @@ from analysis_tools.pregame_pipeline.orchestrator import (
     refresh_with_budget,
 )
 from analysis_tools.pregame_pipeline.prepared_cache import PreparedCache
+from tests.pregame_pipeline.test_v1_adapter import write_valid_v1_fixture
 from tests.model_v2.live_test_support import (
     batting_cycle,
     bullpen_profile,
@@ -33,6 +38,17 @@ from tests.model_v2.live_test_support import (
 GAME_DATE = date(2026, 7, 23)
 CAPTURED_AT = "2026-07-23T17:00:00+09:00"
 FIRST_PITCH = "2026-07-23T18:30:00+09:00"
+
+
+class FixtureRefresher:
+    def __init__(self, results):
+        self.results = results
+        self.calls = []
+
+    def refresh(self, *, source_kind, game_ids, player_ids):
+        self.calls.append((source_kind, game_ids, player_ids))
+        result = self.results[source_kind]
+        return result() if callable(result) else result
 
 
 class OrchestratorTest(unittest.TestCase):
@@ -210,16 +226,23 @@ class OrchestratorTest(unittest.TestCase):
             set(packet["response_aggregates"]["20260723-NC-LG"]),
             {"away", "home"},
         )
-        self.assertTrue(packet["bullpen"]["NC"]["relievers"][0]["recent_appearances"])
         self.assertEqual(
-            packet["frozen_input_hash"],
-            json.loads(
-                (second.staging_root / "pipeline-run.json").read_text(
-                    encoding="utf-8"
-                )
-            )["metrics"]["parity"].get(
-                "frozen_input_hash", packet["frozen_input_hash"]
-            ),
+            set(packet),
+            {
+                "schema_version",
+                "game_date",
+                "frozen_input_hash",
+                "confirmed_lineups",
+                "starter_pitch_mixes",
+                "hitter_responses",
+                "response_aggregates",
+                "batting_cycles",
+                "bullpen",
+                "market_thresholds",
+                "v2",
+                "data_limitations",
+                "parity",
+            },
         )
 
     def test_invalid_game_cannot_hide_at_or_after_first_pitch_capture(self):
@@ -252,18 +275,35 @@ class OrchestratorTest(unittest.TestCase):
         market = cache.read(GAME_DATE, "market").payload
         del market["games"]["20260723-HH-KIA"]
         cache.write(GAME_DATE, "market", market)
+        issue = PipelineIssue(
+            stage="market_delta",
+            game_id="20260723-HH-KIA",
+            reason="market_refresh_failed",
+            retry="refresh_market",
+            quality_impact="partial_market",
+        )
+        refresher = FixtureRefresher(
+            {"market": RefreshResult((), (issue,))}
+        )
 
         result = finalize_day(
-            self._options(expected_path=expected_path, final_path=final_path)
+            self._options(
+                expected_path=expected_path,
+                final_path=final_path,
+                targeted_refresher=refresher,
+            )
         )
 
         self.assertEqual(
             result.counts, {"completed": 1, "blocked": 1, "partial": 0}
         )
         self.assertEqual(result.games["20260723-NC-LG"]["status"], "completed")
-        self.assertEqual(
-            result.games["20260723-HH-KIA"]["issues"][-1]["stage"],
-            "assemble_frozen_bundle",
+        self.assertIn(
+            "market_delta",
+            {
+                row["stage"]
+                for row in result.games["20260723-HH-KIA"]["issues"]
+            },
         )
 
     def test_symlinked_lineup_input_is_rejected_as_unsafe(self):
@@ -322,16 +362,505 @@ class OrchestratorTest(unittest.TestCase):
                 )
             )
 
-    def _options(self, *, expected_path, final_path):
+    def test_naver_refresh_repairs_missing_starter_and_persists_source(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        cache = PreparedCache(self.root / "cache" / "pregame")
+        starter_index = cache.read(GAME_DATE, "starter-index").payload
+        repaired = starter_index["profiles"].pop("LG-SP")
+        cache.write(GAME_DATE, "starter-index", starter_index)
+        record = self._source_record(
+            "naver-refresh.json",
+            "naver",
+            {"starter_profiles": {"LG-SP": repaired}},
+        )
+        refresher = FixtureRefresher(
+            {"naver": RefreshResult((record,), ())}
+        )
+
+        result = finalize_day(
+            self._options(
+                expected_path=expected_path,
+                final_path=final_path,
+                targeted_refresher=refresher,
+            )
+        )
+
+        self.assertEqual(result.counts["completed"], 1)
+        self.assertEqual(refresher.calls[0][0], "naver")
+        persisted = cache.read(GAME_DATE, "starter-index").payload
+        self.assertIn("LG-SP", persisted["profiles"])
+        selected = cache.read(GAME_DATE, "source-index").payload["records"]
+        self.assertIn(record.content_hash, {row["content_hash"] for row in selected})
+
+    def test_naver_refresh_repairs_from_cached_preview_envelope(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        cache = PreparedCache(self.root / "cache" / "pregame")
+        starter_index = cache.read(GAME_DATE, "starter-index").payload
+        starter_index["profiles"].pop("LG-SP")
+        cache.write(GAME_DATE, "starter-index", starter_index)
+        record = self._source_record(
+            "naver-preview.json",
+            "naver",
+            {
+                "payload": {
+                    "result": {
+                        "previewData": {
+                            "homeStarter": {
+                                "playerInfo": {
+                                    "pCode": "LG-SP",
+                                    "name": "LG Starter",
+                                },
+                                "currentSeasonStats": {
+                                    "inn": "30.0",
+                                    "bb": 8,
+                                    "hp": 1,
+                                    "hit": 24,
+                                    "gameCount": 6,
+                                    "hr": 3,
+                                    "kk": 31,
+                                    "r": 10,
+                                    "gday": "2026-07-22",
+                                },
+                                "currentPitKindStats": [
+                                    {
+                                        "type": "FORK",
+                                        "pit_rt": 100,
+                                        "speed": 142,
+                                    }
+                                ],
+                            }
+                        }
+                    }
+                },
+                "normalized": [{"game_id": game["game_id"]}],
+            },
+        )
+        refresher = FixtureRefresher(
+            {"naver": RefreshResult((record,), ())}
+        )
+
+        result = finalize_day(
+            self._options(
+                expected_path=expected_path,
+                final_path=final_path,
+                targeted_refresher=refresher,
+            )
+        )
+
+        self.assertEqual(result.counts["completed"], 1)
+        repaired = cache.read(GAME_DATE, "starter-index").payload[
+            "profiles"
+        ]["LG-SP"]
+        self.assertEqual(repaired["pitch_mix"][0]["velocity_kph"], 142.0)
+
+    def test_market_refresh_repairs_missing_threshold_and_persists_source(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        cache = PreparedCache(self.root / "cache" / "pregame")
+        market = cache.read(GAME_DATE, "market").payload
+        threshold = market["games"].pop(game["game_id"])
+        cache.write(GAME_DATE, "market", market)
+        record = self._source_record(
+            "market-refresh.json",
+            "market",
+            {"games": {game["game_id"]: threshold}},
+        )
+        refresher = FixtureRefresher(
+            {"market": RefreshResult((record,), ())}
+        )
+
+        result = finalize_day(
+            self._options(
+                expected_path=expected_path,
+                final_path=final_path,
+                targeted_refresher=refresher,
+            )
+        )
+
+        self.assertEqual(result.counts["completed"], 1)
+        self.assertEqual(refresher.calls[0][0], "market")
+        persisted = cache.read(GAME_DATE, "market").payload
+        self.assertEqual(persisted["games"][game["game_id"]], threshold)
+
+    def test_market_refresh_maps_team_pair_snapshot_to_canonical_game(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        cache = PreparedCache(self.root / "cache" / "pregame")
+        market = cache.read(GAME_DATE, "market").payload
+        market["games"].pop(game["game_id"])
+        cache.write(GAME_DATE, "market", market)
+        record = self._source_record(
+            "market-team-pair.json",
+            "market",
+            {
+                "metadata": {"fetched_at": CAPTURED_AT},
+                "games": {
+                    "LG:NC": {
+                        "home": "LG",
+                        "away": "NC",
+                        "betman": {
+                            "full_game_total": {"line": 8.5},
+                            "first5_total": {"line": 4.5},
+                        },
+                        "oddsportal": {
+                            "asian_handicap_1_5": {
+                                "-1.5": {"line": -1.5}
+                            }
+                        },
+                    }
+                },
+            },
+        )
+        refresher = FixtureRefresher(
+            {"market": RefreshResult((record,), ())}
+        )
+
+        result = finalize_day(
+            self._options(
+                expected_path=expected_path,
+                final_path=final_path,
+                targeted_refresher=refresher,
+            )
+        )
+
+        self.assertEqual(result.counts["completed"], 1)
+        threshold = cache.read(GAME_DATE, "market").payload["games"][
+            game["game_id"]
+        ]
+        self.assertEqual(threshold["full_game_total"], 8.5)
+        self.assertEqual(
+            threshold["full_game_handicap"],
+            {"team_id": "LG", "line": -1.5},
+        )
+
+    def test_refresh_issue_is_attached_to_game_and_packet_limitations(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        cache = PreparedCache(self.root / "cache" / "pregame")
+        market = cache.read(GAME_DATE, "market").payload
+        del market["games"][game["game_id"]]
+        cache.write(GAME_DATE, "market", market)
+        issue = PipelineIssue(
+            stage="market_delta",
+            reason="market_refresh_failed",
+            retry="refresh_market",
+            quality_impact="partial_market",
+        )
+        refresher = FixtureRefresher(
+            {"market": RefreshResult((), (issue,))}
+        )
+
+        result = finalize_day(
+            self._options(
+                expected_path=expected_path,
+                final_path=final_path,
+                targeted_refresher=refresher,
+            )
+        )
+
+        self.assertIn(
+            "market_delta",
+            {row["stage"] for row in result.games[game["game_id"]]["issues"]},
+        )
+        self.assertIn(
+            "market_refresh_failed",
+            {
+                row["reason"]
+                for row in result.games[game["game_id"]]["issues"]
+            },
+        )
+        packet = json.loads(
+            (result.staging_root / "analysis-packet.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertIn(
+            "market_refresh_failed",
+            {row["reason"] for row in packet["data_limitations"]},
+        )
+
+    def test_malformed_batter_response_blocks_only_its_game(self):
+        valid = self._game("20260723-NC-LG", "NC", "LG")
+        malformed = self._game("20260723-HH-KIA", "HH", "KIA")
+        expected_path, final_path = self._write_lineups([valid, malformed])
+        self._write_prepared([valid, malformed])
+        cache = PreparedCache(self.root / "cache" / "pregame")
+        players = cache.read(GAME_DATE, "player-index").payload
+        players["visual_batters"]["HH-H1"]["stuffStats"][0]["avg"] = "bad"
+        cache.write(GAME_DATE, "player-index", players)
+
+        result = finalize_day(
+            self._options(expected_path=expected_path, final_path=final_path)
+        )
+
+        self.assertEqual(
+            result.counts, {"completed": 1, "blocked": 1, "partial": 0}
+        )
+        self.assertEqual(result.games[valid["game_id"]]["status"], "completed")
+        self.assertEqual(
+            result.games[malformed["game_id"]]["issues"][-1]["stage"],
+            "calculate_responses",
+        )
+
+    def test_corrupt_response_cache_blocks_only_its_game(self):
+        valid = self._game("20260723-NC-LG", "NC", "LG")
+        corrupt = self._game("20260723-HH-KIA", "HH", "KIA")
+        expected_path, final_path = self._write_lineups([valid, corrupt])
+        self._write_prepared([valid, corrupt])
+        options = self._options(
+            expected_path=expected_path, final_path=final_path
+        )
+        finalize_day(options)
+        response_root = (
+            self.root
+            / "cache"
+            / "pregame"
+            / GAME_DATE.isoformat()
+            / "prepared"
+            / "responses"
+        )
+        for path in response_root.glob("*.json"):
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if payload["response"]["player_id"] == "HH-H1":
+                payload["schema_version"] = "player-response.corrupt"
+                self._write_json(path, payload)
+                break
+
+        result = finalize_day(options)
+
+        self.assertEqual(result.games[valid["game_id"]]["status"], "completed")
+        self.assertEqual(result.games[corrupt["game_id"]]["status"], "blocked")
+        self.assertIn(
+            "schema mismatch",
+            result.games[corrupt["game_id"]]["issues"][-1]["reason"],
+        )
+
+    def test_cached_reprice_failure_blocks_only_unsupported_market_game(self):
+        valid = self._game("20260723-NC-LG", "NC", "LG")
+        unsupported = self._game("20260723-HH-KIA", "HH", "KIA")
+        expected_path, final_path = self._write_lineups([valid, unsupported])
+        self._write_prepared([valid, unsupported])
+        options = self._options(
+            expected_path=expected_path, final_path=final_path
+        )
+        finalize_day(options)
+        self._write_parity_dates(5)
+        cache = PreparedCache(self.root / "cache" / "pregame")
+        market = cache.read(GAME_DATE, "market").payload
+        market["games"][unsupported["game_id"]]["full_game_handicap"][
+            "line"
+        ] = -2.5
+        cache.write(GAME_DATE, "market", market)
+
+        result = finalize_day(options)
+
+        self.assertEqual(result.metrics["v2_baseball_recomputes"], 0)
+        self.assertEqual(result.games[valid["game_id"]]["status"], "completed")
+        self.assertEqual(
+            result.games[unsupported["game_id"]]["status"], "blocked"
+        )
+        self.assertEqual(result.v2_counts["projected"], 1)
+        self.assertEqual(result.v2_counts["blocked"], 1)
+
+    def test_null_and_empty_final_starters_use_fallback_and_remain_delta(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        payload = json.loads(final_path.read_text(encoding="utf-8"))
+        payload["games"][0]["away_starter"] = None
+        payload["games"][0]["home_starter"] = {}
+        self._write_json(final_path, payload)
+
+        result = finalize_day(
+            self._options(expected_path=expected_path, final_path=final_path)
+        )
+
+        self.assertEqual(result.counts["completed"], 1)
+        self.assertTrue(
+            result.metrics["lineup_deltas"][game["game_id"]][
+                "starter_changed"
+            ]
+        )
+
+    def test_cold_budget_must_be_positive_and_at_most_five_minutes(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        baseline = self._options(
+            expected_path=expected_path, final_path=final_path
+        )
+        for invalid in (0, -1, 300.0001):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(
+                ValueError, "max_cold_seconds"
+            ):
+                finalize_day(replace(baseline, max_cold_seconds=invalid))
+
+    def test_cached_baseball_reuse_with_v1_revalidates_comparison_and_citation(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        baseline = self._options(
+            expected_path=expected_path, final_path=final_path
+        )
+        first = finalize_day(baseline)
+        packet = json.loads(
+            (first.staging_root / "analysis-packet.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        v1_root = self.root / "v1"
+        v1_root.mkdir()
+        self._write_v1(
+            v1_root,
+            game_id=game["game_id"],
+            frozen_input_hash=packet["frozen_input_hash"],
+            home_team="LG",
+        )
+        self._write_parity_dates(5)
+
+        result = finalize_day(replace(baseline, v1_root=v1_root))
+
+        self.assertEqual(result.status, "complete")
+        self.assertEqual(result.metrics["v2_baseball_recomputes"], 0)
+        artifact = json.loads(
+            (
+                result.staging_root
+                / "v2-output"
+                / GAME_DATE.isoformat()
+                / f"{game['game_id']}.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertTrue(
+            artifact["comparison"]["authority"]["production_available"]
+        )
+        cited = json.loads(
+            (v1_root / f"{game['game_id']}.json").read_text(encoding="utf-8")
+        )["narrative"]["source_hash"]
+        final_packet = json.loads(
+            (result.staging_root / "analysis-packet.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(cited, final_packet["frozen_input_hash"])
+        self.assertEqual(cited, packet["frozen_input_hash"])
+
+    def test_bullpen_packet_preserves_exact_dates_and_never_invents_missing(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        cache = PreparedCache(self.root / "cache" / "pregame")
+        bullpens = cache.read(GAME_DATE, "bullpen-index").payload
+        exact = bullpens["teams"]["NC"]["relievers"][0]
+        exact["recent_appearances"] = [
+            {"game_date": "2026-07-19", "pitches": 11, "runs": 0}
+        ]
+        missing = bullpens["teams"]["LG"]["relievers"][0]
+        missing.pop("recent_appearances", None)
+        cache.write(GAME_DATE, "bullpen-index", bullpens)
+
+        result = finalize_day(
+            self._options(expected_path=expected_path, final_path=final_path)
+        )
+        packet = json.loads(
+            (result.staging_root / "analysis-packet.json").read_text(
+                encoding="utf-8"
+            )
+        )
+
+        self.assertEqual(
+            packet["bullpen"]["NC"]["relievers"][0][
+                "recent_appearances"
+            ][0]["game_date"],
+            "2026-07-19",
+        )
+        self.assertNotIn(
+            "recent_appearances",
+            packet["bullpen"]["LG"]["relievers"][0],
+        )
+        self.assertIn(
+            "bullpen appearance date unavailable",
+            {row["reason"] for row in packet["data_limitations"]},
+        )
+
+    def test_parity_failure_retains_staging_and_prevents_final_eligibility(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+
+        with patch.object(
+            orchestrator_module,
+            "compare_incremental_full",
+            side_effect=ValueError("forced parity mismatch"),
+        ):
+            result = finalize_day(
+                self._options(
+                    expected_path=expected_path, final_path=final_path
+                )
+            )
+
+        self.assertEqual(result.status, "parity_failure")
+        self.assertEqual(result.parity["status"], "failed")
+        self.assertTrue(result.staging_root.is_dir())
+        self.assertTrue((result.staging_root / "pipeline-run.json").is_file())
+        state = json.loads(
+            (
+                self.root
+                / "cache"
+                / "pregame"
+                / "shared"
+                / "parity-state.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(state["passed_final_dates"], [])
+
+    def test_corrupted_duplicate_parity_dates_are_rejected(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        self._write_json(
+            self.root
+            / "cache"
+            / "pregame"
+            / "shared"
+            / "parity-state.json",
+            {
+                "schema_version": "pregame-parity-state.v1",
+                "passed_final_dates": ["2026-07-20", "2026-07-20"],
+            },
+        )
+
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            finalize_day(
+                self._options(
+                    expected_path=expected_path, final_path=final_path
+                )
+            )
+
+    def _options(
+        self,
+        *,
+        expected_path,
+        final_path,
+        targeted_refresher=None,
+        v1_root=None,
+    ):
         return PipelineOptions(
             repository_root=self.root,
             game_date=GAME_DATE,
             lineup_path=final_path,
             expected_lineup_path=expected_path,
-            v1_root=None,
+            v1_root=v1_root,
             fitted_path=self.fitted_path,
             config_path=self.config_path,
             verify_full_recompute=False,
+            targeted_refresher=targeted_refresher,
         )
 
     def _write_source_documents(self, games):
@@ -472,6 +1001,57 @@ class OrchestratorTest(unittest.TestCase):
         }
         for name, payload in payloads.items():
             cache.write(GAME_DATE, name, payload)
+
+    def _source_record(self, filename, source_kind, payload):
+        path = self.root / "refresh" / filename
+        observed_at = "2026-07-23T16:00:00+09:00"
+        self._write_json(
+            path,
+            {
+                "schema_version": f"fixture-{source_kind}.v1",
+                "source_kind": source_kind,
+                "observed_at": observed_at,
+                "statistics_through": "2026-07-22",
+                **payload,
+            },
+        )
+        content_hash = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+        return SourceRecord(
+            source_kind=source_kind,
+            path=path,
+            observed_at=datetime.fromisoformat(observed_at),
+            statistics_through=date(2026, 7, 22),
+            content_hash=content_hash,
+            freshness_status="fresh",
+        )
+
+    def _write_parity_dates(self, count):
+        self._write_json(
+            self.root
+            / "cache"
+            / "pregame"
+            / "shared"
+            / "parity-state.json",
+            {
+                "schema_version": "pregame-parity-state.v1",
+                "passed_final_dates": [
+                    f"2026-07-{day:02d}" for day in range(1, count + 1)
+                ],
+            },
+        )
+
+    def _write_v1(self, root, *, game_id, frozen_input_hash, home_team):
+        path = root / f"{game_id}.json"
+        write_valid_v1_fixture(
+            root,
+            game_id=game_id,
+            frozen_input_hash=frozen_input_hash,
+        )
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(
+            json.dumps(payload, ensure_ascii=False).replace('"DOO"', f'"{home_team}"')
+        )
+        self._write_json(path, payload)
 
     def _components(self, games, *, total=8.5):
         player_profiles = {}
@@ -653,6 +1233,104 @@ class OrchestratorContractTest(unittest.TestCase):
         self.assertEqual(
             {issue.retry for issue in result.issues},
             {"operator_source_session"},
+        )
+
+    def test_default_naver_refresher_uses_adapter_and_source_timestamp(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            snapshot_path = root / "naver.json"
+            snapshot_path.write_text(
+                json.dumps(
+                    {
+                        "fetched_at": "2026-07-23T16:00:00+09:00",
+                        "payload": {"result": {}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            class Adapter:
+                def __init__(self):
+                    self.dates = []
+
+                def cache_date_result(self, game_date):
+                    self.dates.append(game_date)
+                    return SimpleNamespace(
+                        snapshots=(SimpleNamespace(path=snapshot_path),)
+                    )
+
+            adapter = Adapter()
+            result = DefaultTargetedRefresher(
+                root, GAME_DATE, naver_adapter=adapter
+            ).refresh(
+                source_kind="naver",
+                game_ids=("G1",),
+                player_ids=(),
+            )
+
+            self.assertEqual(adapter.dates, [GAME_DATE])
+            self.assertEqual(len(result.records), 1)
+            self.assertEqual(
+                result.records[0].observed_at.isoformat(),
+                "2026-07-23T16:00:00+09:00",
+            )
+
+    def test_default_market_refresher_returns_loader_record(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            snapshot_path = root / "market.json"
+            snapshot_path.write_text('{"games": {}}\n', encoding="utf-8")
+            with patch.object(
+                orchestrator_module,
+                "fetch_or_load_market_lines",
+                return_value=(
+                    {
+                        "metadata": {
+                            "fetched_at": "2026-07-23T16:00:00+09:00"
+                        },
+                        "games": {},
+                    },
+                    snapshot_path,
+                    False,
+                ),
+            ) as loader:
+                result = DefaultTargetedRefresher(root, GAME_DATE).refresh(
+                    source_kind="market",
+                    game_ids=("G1",),
+                    player_ids=(),
+                )
+
+            loader.assert_called_once_with(
+                game_date=GAME_DATE.isoformat(),
+                cache_root=root / "cache" / "market-lines",
+                refresh=True,
+            )
+            self.assertEqual(len(result.records), 1)
+            self.assertEqual(
+                result.records[0].observed_at.isoformat(),
+                "2026-07-23T16:00:00+09:00",
+            )
+
+    def test_first_five_unique_final_dates_force_parity_and_sixth_is_optional(self):
+        for count in range(5):
+            with self.subTest(count=count):
+                self.assertTrue(
+                    orchestrator_module._effective_parity_verify(
+                        False,
+                        [f"2026-07-{day:02d}" for day in range(1, count + 1)],
+                    )
+                )
+        self.assertFalse(
+            orchestrator_module._effective_parity_verify(
+                False,
+                [f"2026-07-{day:02d}" for day in range(1, 6)],
+            )
+        )
+        self.assertTrue(
+            orchestrator_module._effective_parity_verify(
+                True,
+                [f"2026-07-{day:02d}" for day in range(1, 6)],
+            )
         )
 
     def test_incremental_full_comparison_enforces_one_e_minus_nine(self):
