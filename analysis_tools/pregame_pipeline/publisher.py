@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import tempfile
 from typing import Any
 
 from analysis_tools.model_v2.live_pipeline import project_live_slate
@@ -23,6 +24,8 @@ from .v1_adapter import load_v1_root
 
 _SAFE_RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PUBLICATION_MARKERS = frozenset({"FINALIZED", "SHA256SUMS"})
+_BUILD_MARKER = "PUBLICATION-BUILD.json"
+_BUILD_SCHEMA_VERSION = "pregame-publication-build.v1"
 
 
 @dataclass(frozen=True)
@@ -52,13 +55,9 @@ class V1InputRequiredError(ValueError):
 
 
 def _checksums_for(root):
-    root = Path(root)
-    _reject_symlinks(root)
-    return {
-        path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in sorted(root.rglob("*"))
-        if path.is_file() and path.name not in _PUBLICATION_MARKERS
-    }
+    return _tree_checksums(
+        root, excluded_root_names={"SHA256SUMS", "FINALIZED"}
+    )
 
 
 def _checksum_bytes(checksums):
@@ -116,26 +115,36 @@ def publish_day(options: PublishOptions) -> PublishedRun:
     if v1_inputs.missing_game_ids:
         raise V1InputRequiredError(analysis_packet_path, v1_inputs.missing_game_ids)
 
-    build_root = source.parent / (
-        f"publish-{options.run_id}-{_v1_capture_key(options.v1_root, game_ids)}"
+    input_contract = _build_input_contract(
+        options=options,
+        source=source,
+        frozen_input_hash=frozen_hash,
+        game_ids=game_ids,
     )
+    build_key = hashlib.sha256(
+        canonical_json_bytes(input_contract)
+    ).hexdigest()
+    build_root = source.parent / f"publish-{options.run_id}-{build_key[:20]}"
     if build_root.exists():
-        _reject_symlinks(build_root)
-        run = _published_pipeline_run(build_root, options, run_payload)
-        return publish_run(run, repository_root=root)
-    try:
-        _build_publication_staging(
+        _validate_completed_build(
+            build_root,
+            build_key=build_key,
+            input_contract=input_contract,
+            game_ids=game_ids,
+        )
+    else:
+        build_root = _materialize_publication_build(
             source=source,
             build_root=build_root,
             options=options,
             packet=packet,
             game_ids=game_ids,
+            frozen_input_hash=frozen_hash,
+            build_key=build_key,
+            input_contract=input_contract,
         )
-        run = _published_pipeline_run(build_root, options, run_payload)
-        return publish_run(run, repository_root=root)
-    except Exception:
-        # The incomplete build is forensic input; publication never cleans it up.
-        raise
+    run = _published_pipeline_run(build_root, options, run_payload)
+    return publish_run(run, repository_root=root)
 
 
 def publish_run(run: PipelineRun, *, repository_root) -> PublishedRun:
@@ -181,8 +190,69 @@ def publish_run(run: PipelineRun, *, repository_root) -> PublishedRun:
     return PublishedRun(destination, run.run_id, checksums)
 
 
+def _materialize_publication_build(
+    *,
+    source,
+    build_root,
+    options,
+    packet,
+    game_ids,
+    frozen_input_hash,
+    build_key,
+    input_contract,
+):
+    temporary = Path(
+        tempfile.mkdtemp(
+            prefix=f".{build_root.name}.",
+            suffix=".tmp",
+            dir=build_root.parent,
+        )
+    )
+    _build_publication_staging(
+        source=source,
+        build_root=temporary,
+        options=options,
+        packet=packet,
+        game_ids=game_ids,
+    )
+    current_contract = _build_input_contract(
+        options=options,
+        source=source,
+        frozen_input_hash=frozen_input_hash,
+        game_ids=game_ids,
+    )
+    if current_contract != input_contract:
+        raise ValueError("publication inputs changed during V2 build")
+    artifact_checksums = _tree_checksums(
+        temporary, excluded_root_names={_BUILD_MARKER}
+    )
+    atomic_replace(
+        temporary / _BUILD_MARKER,
+        canonical_json_bytes(
+            {
+                "schema_version": _BUILD_SCHEMA_VERSION,
+                "build_key": build_key,
+                "inputs": input_contract,
+                "artifact_checksums": artifact_checksums,
+            }
+        ),
+    )
+    _fsync_tree(temporary)
+    if build_root.exists():
+        _validate_completed_build(
+            build_root,
+            build_key=build_key,
+            input_contract=input_contract,
+            game_ids=game_ids,
+        )
+        shutil.rmtree(temporary)
+        return build_root
+    os.rename(temporary, build_root)
+    _fsync_directory(build_root.parent)
+    return build_root
+
+
 def _build_publication_staging(*, source, build_root, options, packet, game_ids):
-    build_root.mkdir(parents=True)
     _copy_v2_input(source / "v2-input", build_root / "v2-input")
     _copy_tree(source / "analysis-packet.json", build_root / "derived" / "analysis-packet.json")
     _copy_tree(source / "analysis-packet.md", build_root / "derived" / "analysis-packet.md")
@@ -193,10 +263,15 @@ def _build_publication_staging(*, source, build_root, options, packet, game_ids)
     )
     v1_root = build_root / "sources" / "v1"
     _copy_validated_v1(options.v1_root, v1_root, game_ids)
+    runtime_root = build_root / "sources" / "runtime"
+    fitted_path = runtime_root / "fitted-artifact.json"
+    config_path = runtime_root / "config-snapshot.yaml"
+    _copy_tree(options.fitted_path, fitted_path)
+    _copy_tree(options.config_path, config_path)
     v2_result = project_live_slate(
         manifest_path=build_root / "v2-input" / "manifest.json",
-        fitted_path=options.fitted_path,
-        config_path=options.config_path,
+        fitted_path=fitted_path,
+        config_path=config_path,
         repository_root=options.repository_root,
         mode="prospective",
         output_root=build_root / "derived" / "v2-output",
@@ -276,28 +351,9 @@ def _response_summary(value):
 
 
 def _copy_validated_v1(source_root, destination, game_ids):
-    source = Path(source_root).absolute()
-    _reject_symlinks(source)
     destination.mkdir(parents=True)
-    for game_id in game_ids:
-        candidates = [source / f"{game_id}.json", *source.glob(f"*/{game_id}.json")]
-        existing = [path for path in candidates if path.is_file()]
-        if len(existing) != 1:
-            raise ValueError(f"{game_id}: V1 capture is no longer uniquely available")
-        shutil.copy2(existing[0], destination / f"{game_id}.json")
-
-
-def _v1_capture_key(source_root, game_ids):
-    source = Path(source_root).absolute()
-    _reject_symlinks(source)
-    digests = {}
-    for game_id in game_ids:
-        candidates = [source / f"{game_id}.json", *source.glob(f"*/{game_id}.json")]
-        existing = [path for path in candidates if path.is_file()]
-        if len(existing) != 1:
-            raise ValueError(f"{game_id}: V1 capture is no longer uniquely available")
-        digests[game_id] = hashlib.sha256(existing[0].read_bytes()).hexdigest()
-    return hashlib.sha256(canonical_json_bytes(digests)).hexdigest()[:20]
+    for game_id, path in _v1_capture_paths(source_root, game_ids).items():
+        shutil.copy2(path, destination / f"{game_id}.json")
 
 
 def _copy_tree(source, destination):
@@ -328,6 +384,124 @@ def _copy_v2_input(source, destination):
         if path.is_file()
     }
     atomic_replace(destination / "SHA256SUMS", _checksum_bytes(payloads))
+
+
+def _build_input_contract(*, options, source, frozen_input_hash, game_ids):
+    v1_hashes = {
+        game_id: _hash_file(path)
+        for game_id, path in _v1_capture_paths(
+            options.v1_root, game_ids
+        ).items()
+    }
+    return {
+        "schema_version": "pregame-publication-inputs.v1",
+        "game_date": options.game_date.isoformat(),
+        "run_id": options.run_id,
+        "source_tree_hash": _hash_json(_tree_checksums(source)),
+        "v1_capture_hashes": v1_hashes,
+        "frozen_input_hash": frozen_input_hash,
+        "fitted_artifact_hash": _hash_file(options.fitted_path),
+        "config_hash": _hash_file(options.config_path),
+    }
+
+
+def _validate_completed_build(
+    root, *, build_key, input_contract, game_ids
+):
+    root = Path(root)
+    _reject_symlinks(root)
+    try:
+        marker = read_strict_json(
+            root / _BUILD_MARKER, label="publication build marker"
+        )
+    except (OSError, UnicodeError, ValueError) as error:
+        raise FileExistsError(
+            "existing publication build is incomplete or invalid"
+        ) from error
+    if (
+        set(marker)
+        != {
+            "schema_version",
+            "build_key",
+            "inputs",
+            "artifact_checksums",
+        }
+        or marker.get("schema_version") != _BUILD_SCHEMA_VERSION
+        or marker.get("build_key") != build_key
+        or marker.get("inputs") != input_contract
+    ):
+        raise FileExistsError(
+            "existing publication build is incomplete or invalid"
+        )
+    declared = marker.get("artifact_checksums")
+    if not isinstance(declared, dict) or declared != _tree_checksums(
+        root, excluded_root_names={_BUILD_MARKER}
+    ):
+        raise FileExistsError(
+            "existing publication build is incomplete or invalid"
+        )
+    required = (
+        root / "final-snapshot.json",
+        root / "final-review.md",
+        root / "v2-prospective-supplement.md",
+        root / "pipeline-run.json",
+        root / "derived" / "analysis-packet.json",
+        root / "derived" / "analysis-packet.md",
+        root / "v2-input" / "manifest.json",
+        root / "sources" / "runtime" / "fitted-artifact.json",
+        root / "sources" / "runtime" / "config-snapshot.yaml",
+        *(root / "sources" / "v1" / f"{game_id}.json" for game_id in game_ids),
+    )
+    if any(not path.is_file() for path in required):
+        raise FileExistsError(
+            "existing publication build is incomplete or invalid"
+        )
+
+
+def _v1_capture_paths(source_root, game_ids):
+    source = Path(source_root).absolute()
+    _reject_symlinks(source)
+    result = {}
+    for game_id in game_ids:
+        candidates = [
+            source / f"{game_id}.json",
+            *source.glob(f"*/{game_id}.json"),
+        ]
+        existing = [path for path in candidates if path.is_file()]
+        if len(existing) != 1:
+            raise ValueError(
+                f"{game_id}: V1 capture is no longer uniquely available"
+            )
+        result[game_id] = existing[0]
+    return result
+
+
+def _tree_checksums(root, *, excluded_root_names=frozenset()):
+    root = Path(root)
+    _reject_symlinks(root)
+    checksums = {}
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root)
+        if len(relative.parts) == 1 and relative.name in excluded_root_names:
+            continue
+        checksums[relative.as_posix()] = hashlib.sha256(
+            path.read_bytes()
+        ).hexdigest()
+    return checksums
+
+
+def _hash_file(path):
+    path = Path(path)
+    _reject_symlinks(path)
+    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _hash_json(value):
+    return "sha256:" + hashlib.sha256(
+        canonical_json_bytes(value)
+    ).hexdigest()
 
 
 def _validate_staging_markers(root):

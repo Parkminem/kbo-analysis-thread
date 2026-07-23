@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from datetime import date
+import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from analysis_tools.pregame_pipeline.orchestrator import PipelineRun
+from analysis_tools.pregame_pipeline import publisher as publisher_module
 from analysis_tools.pregame_pipeline.publisher import (
     PublishOptions,
     V1InputRequiredError,
@@ -14,6 +17,7 @@ from analysis_tools.pregame_pipeline.publisher import (
     publish_run,
     verify_checksums,
 )
+from tests.pregame_pipeline.test_v1_adapter import write_valid_v1_fixture
 
 
 class PublisherTest(unittest.TestCase):
@@ -98,6 +102,27 @@ class PublisherTest(unittest.TestCase):
         (published.root / "derived" / "evidence.json").write_text("tampered", encoding="utf-8")
         self.assertFalse(verify_checksums(published.root))
         (published.root / "FINALIZED").unlink()
+        self.assertFalse(verify_checksums(published.root))
+
+    def test_nested_checksum_files_are_covered_by_top_level_checksums(self):
+        run = self.fixture_run()
+        nested = run.staging_root / "v2-input" / "SHA256SUMS"
+        nested.write_text("", encoding="ascii")
+
+        published = publish_run(run, repository_root=self.root)
+
+        self.assertIn("v2-input/SHA256SUMS", published.checksums)
+        nested = published.root / "v2-input" / "SHA256SUMS"
+        nested.write_text("\n", encoding="ascii")
+        self.assertFalse(verify_checksums(published.root))
+
+    def test_nested_checksum_file_addition_invalidates_publication(self):
+        published = publish_run(self.fixture_run(), repository_root=self.root)
+
+        (published.root / "derived" / "SHA256SUMS").write_text(
+            "added", encoding="ascii"
+        )
+
         self.assertFalse(verify_checksums(published.root))
 
     def test_publish_day_requires_all_v1_inputs_before_creating_output(self):
@@ -190,6 +215,184 @@ class PublisherTest(unittest.TestCase):
         )
         self.assertEqual(repeated.root, published.root)
         self.assertEqual(repeated.checksums, published.checksums)
+
+    def test_failed_v2_build_is_retained_but_retry_materializes_a_fresh_build(self):
+        options, source = self._publish_options_fixture(self.root)
+        with (
+            patch(
+                "analysis_tools.pregame_pipeline.publisher.project_live_slate",
+                side_effect=[RuntimeError("forced V2 failure"), {"blocked": 0}],
+            ) as project,
+            patch(
+                "analysis_tools.pregame_pipeline.publisher.render_live_slate_report",
+                return_value="# V2 supplement\n",
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "forced V2 failure"):
+                publish_day(options)
+
+            published = publish_day(options)
+
+        self.assertEqual(project.call_count, 2)
+        self.assertTrue((published.root / "final-review.md").is_file())
+        self.assertTrue(
+            (published.root / "v2-prospective-supplement.md").is_file()
+        )
+        failed = [
+            path
+            for path in source.parent.iterdir()
+            if path.name.startswith(".publish-") and path.name.endswith(".tmp")
+        ]
+        self.assertEqual(len(failed), 1)
+        self.assertFalse((failed[0] / "final-review.md").exists())
+
+    def test_arbitrary_preexisting_build_root_is_never_reused(self):
+        options, source = self._publish_options_fixture(self.root)
+        game_ids = ("20260723-NC-LG",)
+        frozen_hash = "sha256:" + "a" * 64
+        contract = publisher_module._build_input_contract(
+            options=options,
+            source=source,
+            frozen_input_hash=frozen_hash,
+            game_ids=game_ids,
+        )
+        build_key = hashlib.sha256(
+            publisher_module.canonical_json_bytes(contract)
+        ).hexdigest()
+        build_root = (
+            source.parent / f"publish-{options.run_id}-{build_key[:20]}"
+        )
+        build_root.mkdir()
+        (build_root / "partial-output.json").write_text(
+            "{}", encoding="utf-8"
+        )
+
+        with (
+            patch(
+                "analysis_tools.pregame_pipeline.publisher.project_live_slate"
+            ) as project,
+            self.assertRaisesRegex(
+                FileExistsError,
+                "existing publication build is incomplete or invalid",
+            ),
+        ):
+            publish_day(options)
+
+        project.assert_not_called()
+        self.assertFalse(
+            (self.root / "data" / "pregame" / "2026-07-23").exists()
+        )
+
+    def test_changed_build_inputs_force_fresh_v2_materialization(self):
+        for changed_input in ("config", "fitted", "source"):
+            with self.subTest(changed_input=changed_input), TemporaryDirectory() as raw:
+                root = Path(raw)
+                options, source = self._publish_options_fixture(root)
+                with (
+                    patch(
+                        "analysis_tools.pregame_pipeline.publisher.project_live_slate",
+                        return_value={"blocked": 0},
+                    ) as project,
+                    patch(
+                        "analysis_tools.pregame_pipeline.publisher.render_live_slate_report",
+                        return_value="# V2 supplement\n",
+                    ),
+                ):
+                    publish_day(options)
+                    if changed_input == "config":
+                        options.config_path.write_text(
+                            "changed config", encoding="utf-8"
+                        )
+                    elif changed_input == "fitted":
+                        options.fitted_path.write_text(
+                            "changed fitted", encoding="utf-8"
+                        )
+                    else:
+                        (source / "analysis-packet.md").write_text(
+                            "# Changed packet\n", encoding="utf-8"
+                        )
+
+                    with self.assertRaisesRegex(
+                        FileExistsError, "immutable FINAL output differs"
+                    ):
+                        publish_day(options)
+
+                self.assertEqual(project.call_count, 2)
+
+    def _publish_options_fixture(self, root):
+        game_id = "20260723-NC-LG"
+        frozen_hash = "sha256:" + "a" * 64
+        run_id = "fixture-run"
+        staging = (
+            root / "cache" / "pregame" / "2026-07-23" / "staging" / run_id
+        )
+        (staging / "v2-input").mkdir(parents=True)
+        for name, payload in (
+            ("manifest.json", {"schema_version": "live-source-manifest.v1"}),
+            ("final-snapshot.json", {"games": []}),
+        ):
+            (staging / "v2-input" / name).write_text(
+                json.dumps(payload), encoding="utf-8"
+            )
+        (staging / "analysis-packet.json").write_text(
+            json.dumps(
+                {
+                    "confirmed_lineups": {game_id: {}},
+                    "frozen_input_hash": frozen_hash,
+                    "market_thresholds": {},
+                    "response_aggregates": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (staging / "analysis-packet.md").write_text(
+            "# Analysis packet\n", encoding="utf-8"
+        )
+        (staging / "pipeline-run.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "pregame-pipeline-run.v1",
+                    "status": "v1_input_required",
+                    "run_id": run_id,
+                    "game_date": "2026-07-23",
+                    "games": {game_id: {"status": "completed", "issues": []}},
+                    "counts": {"completed": 1, "blocked": 0, "partial": 0},
+                    "metrics": {},
+                    "parity": {"status": "passed"},
+                    "baseball_hashes": {},
+                    "threshold_hashes": {},
+                    "v2_counts": {
+                        "projected": 1,
+                        "blocked": 0,
+                        "market_partial": 0,
+                    },
+                    "hitter_count": 18,
+                }
+            ),
+            encoding="utf-8",
+        )
+        v1_root = root / "v1"
+        v1_root.mkdir()
+        write_valid_v1_fixture(
+            v1_root,
+            game_id=game_id,
+            frozen_input_hash=frozen_hash,
+        )
+        fitted = root / "fitted.json"
+        config = root / "config.yaml"
+        fitted.write_text("fitted", encoding="utf-8")
+        config.write_text("config", encoding="utf-8")
+        return (
+            PublishOptions(
+                repository_root=root,
+                game_date=date(2026, 7, 23),
+                run_id=run_id,
+                v1_root=v1_root,
+                fitted_path=fitted,
+                config_path=config,
+            ),
+            staging,
+        )
 
 
 if __name__ == "__main__":
