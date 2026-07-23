@@ -57,14 +57,21 @@ class SourceIndexTest(unittest.TestCase):
             (source_root / "malformed.json").write_text("{invalid", encoding="utf-8")
             (source_root / "oversized.json").write_bytes(b"0" * (16 * 1024 * 1024 + 1))
 
-            result = discover_sources_with_issues(root, date(2026, 7, 23))
+            detailed = discover_sources_with_issues(root, date(2026, 7, 23))
+            result = discover_sources(root, date(2026, 7, 23))
 
+            self.assertIsInstance(result, tuple)
+            self.assertEqual(tuple(result), result.records)
             self.assertEqual(tuple(record.path.name for record in result.records), ("valid.json",))
             self.assertEqual(len(result.issues), 2)
             issue_text = " ".join(issue.reason for issue in result.issues)
             self.assertIn("malformed.json", issue_text)
             self.assertIn("oversized.json", issue_text)
-            self.assertEqual(discover_sources(root, date(2026, 7, 23)), result.records)
+            self.assertEqual(result.issues, detailed.issues)
+            with self.assertRaises(AttributeError):
+                result.records = ()
+            with self.assertRaises(AttributeError):
+                result.issues = ()
 
     def test_market_requires_same_day_and_cycles_require_previous_official_day(self):
         cutoff = datetime.fromisoformat("2026-07-23T18:30:00+09:00")

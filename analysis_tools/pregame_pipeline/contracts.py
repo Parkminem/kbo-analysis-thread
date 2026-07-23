@@ -94,7 +94,19 @@ class PipelineIssue:
         }
 
 
-@dataclass(frozen=True)
-class SourceDiscoveryResult:
-    records: tuple[SourceRecord, ...]
-    issues: tuple[PipelineIssue, ...]
+class SourceDiscoveryResult(tuple):
+    def __new__(cls, records, issues):
+        result = super().__new__(cls, tuple(records))
+        object.__setattr__(result, "_issues", tuple(issues))
+        return result
+
+    def __setattr__(self, name, value):
+        raise AttributeError(f"{type(self).__name__} is immutable")
+
+    @property
+    def records(self):
+        return tuple(self)
+
+    @property
+    def issues(self):
+        return self._issues

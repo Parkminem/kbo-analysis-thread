@@ -156,13 +156,13 @@ def discover_sources_with_issues(repo_root, game_date):
         except ValueError as exc:
             issues.append(_discovery_issue(path, str(exc)))
     return SourceDiscoveryResult(
-        records=tuple(sorted(
+        tuple(sorted(
             records,
             key=lambda row: (row.source_kind, row.observed_at, row.content_hash),
         )),
-        issues=tuple(issues),
+        tuple(issues),
     )
 
 
 def discover_sources(repo_root, game_date):
-    return discover_sources_with_issues(repo_root, game_date).records
+    return discover_sources_with_issues(repo_root, game_date)
