@@ -1,0 +1,240 @@
+from __future__ import annotations
+
+import copy
+from datetime import date, datetime, timedelta
+from pathlib import Path
+import re
+
+from .prepared_cache import atomic_replace, canonical_json_bytes, read_strict_json
+
+
+def optional_nonnegative_int(value):
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    parsed = int(value)
+    if parsed < 0:
+        raise ValueError("bullpen numeric field must be nonnegative")
+    return parsed
+
+
+def role_tier(source_tier):
+    if source_tier in {"S", "A"}:
+        return "core"
+    if source_tier == "B":
+        return "bridge"
+    return "middle"
+
+
+def build_bullpen_ledger(record_paths, *, season, cutoff):
+    pitchers = {}
+    teams = {}
+    seen_games = set()
+    for path in sorted(record_paths, key=lambda item: str(item)):
+        game_id = path.parent.name
+        match = re.match(
+            r"^(?P<day>\d{8})-(?P<away>[A-Z0-9]+)-(?P<home>[A-Z0-9]+)",
+            game_id,
+        )
+        if match is None or game_id in seen_games:
+            continue
+        game_day = datetime.strptime(match.group("day"), "%Y%m%d").date()
+        if game_day.year != season or game_day >= cutoff:
+            continue
+        seen_games.add(game_id)
+        payload = read_strict_json(path)
+        record = payload.get("payload", payload).get("result", {}).get(
+            "recordData", {}
+        )
+        boxes = record.get("pitchersBoxscore", {})
+        for side, team_id in (
+            ("away", match.group("away")),
+            ("home", match.group("home")),
+        ):
+            roster = []
+            for row in boxes.get(side, ()):
+                player_id = str(row.get("pcode", "")).strip()
+                if not player_id:
+                    continue
+                roster.append(player_id)
+                item = pitchers.setdefault(player_id, {
+                    "name": str(row.get("name", player_id)),
+                    "team_id": team_id,
+                    "appearances": 0,
+                    "saves": 0,
+                    "holds": 0,
+                    "season_era": None,
+                    "source_tier": "non_core",
+                    "source_date": None,
+                    "recent_appearances": [],
+                })
+                if item["source_date"] is None or game_day.isoformat() >= item["source_date"]:
+                    appearances = optional_nonnegative_int(row.get("gameCount"))
+                    saves = optional_nonnegative_int(row.get("s"))
+                    holds = optional_nonnegative_int(row.get("hld"))
+                    era = row.get("era")
+                    item.update({
+                        "name": str(row.get("name", item["name"])),
+                        "team_id": team_id,
+                        "appearances": appearances if appearances is not None else item["appearances"],
+                        "saves": saves if saves is not None else item["saves"],
+                        "holds": holds if holds is not None else item["holds"],
+                        "season_era": (
+                            float(era) if era not in (None, "") else item["season_era"]
+                        ),
+                        "source_date": game_day.isoformat(),
+                    })
+                pitches = optional_nonnegative_int(row.get("bf"))
+                if pitches is not None and (cutoff - game_day).days <= 7:
+                    item["recent_appearances"].append({
+                        "game_date": game_day.isoformat(),
+                        "pitches": pitches,
+                        "runs": optional_nonnegative_int(row.get("r")) or 0,
+                    })
+            teams[team_id] = {
+                "latest_roster_player_ids": roster,
+                "roster_game_date": game_day.isoformat(),
+            }
+    for item in pitchers.values():
+        item["recent_appearances"].sort(key=lambda row: row["game_date"])
+        dates = [date.fromisoformat(row["game_date"]) for row in item["recent_appearances"]]
+        item["consecutive_days"] = _trailing_consecutive_days(dates)
+    return {
+        "schema_version": "bullpen-ledger.v1",
+        "season": season,
+        "through_date": (cutoff - timedelta(days=1)).isoformat(),
+        "processed_game_ids": sorted(seen_games),
+        "source_notes": {
+            "pitch_count_field": "Naver pitchersBoxscore.bf",
+            "blank_numeric_policy": "null_at_collection_boundary",
+        },
+        "teams": teams,
+        "pitchers": pitchers,
+    }
+
+
+def _trailing_consecutive_days(days):
+    unique = sorted(set(days))
+    if not unique:
+        return 0
+    count = 1
+    for newer, older in zip(reversed(unique), reversed(unique[:-1])):
+        if newer - older != timedelta(days=1):
+            break
+        count += 1
+    return count
+
+
+def update_bullpen_ledger(existing, record_paths, *, cutoff):
+    processed = set(existing.get("processed_game_ids", ()))
+    new_paths = tuple(
+        path for path in record_paths if path.parent.name not in processed
+    )
+    if not new_paths:
+        return copy.deepcopy(existing)
+    delta = build_bullpen_ledger(
+        new_paths, season=int(existing["season"]), cutoff=cutoff
+    )
+    return _merge_ledgers(existing, delta)
+
+
+def _merge_ledgers(existing, delta):
+    merged = copy.deepcopy(existing)
+    merged["through_date"] = max(
+        existing["through_date"], delta["through_date"]
+    )
+    merged["processed_game_ids"] = sorted(
+        set(existing.get("processed_game_ids", ()))
+        | set(delta.get("processed_game_ids", ()))
+    )
+    for team_id, row in delta["teams"].items():
+        previous = merged["teams"].get(team_id)
+        if previous is None or row["roster_game_date"] >= previous["roster_game_date"]:
+            merged["teams"][team_id] = copy.deepcopy(row)
+    for player_id, row in delta["pitchers"].items():
+        previous = merged["pitchers"].get(player_id)
+        if previous is None:
+            merged["pitchers"][player_id] = copy.deepcopy(row)
+            continue
+        recent = {
+            appearance["game_date"]: appearance
+            for appearance in (
+                *previous.get("recent_appearances", ()),
+                *row.get("recent_appearances", ()),
+            )
+        }
+        if (row.get("source_date") or "") >= (previous.get("source_date") or ""):
+            replacement = copy.deepcopy(row)
+        else:
+            replacement = copy.deepcopy(previous)
+        replacement["recent_appearances"] = [
+            recent[key] for key in sorted(recent)
+        ]
+        replacement["consecutive_days"] = _trailing_consecutive_days(
+            [date.fromisoformat(key) for key in recent]
+        )
+        merged["pitchers"][player_id] = replacement
+    return merged
+
+
+def write_bullpen_ledger(repo_root, ledger):
+    path = (
+        Path(repo_root) / "cache" / "pregame" / "shared"
+        / f"bullpen-ledger-{int(ledger['season'])}.json"
+    )
+    atomic_replace(path, canonical_json_bytes(ledger))
+    return path
+
+
+def build_team_bullpen_profile(
+    *, team_id, current_roster, ledger, effective_date
+):
+    if current_roster:
+        player_ids = tuple(str(row["player_id"]) for row in current_roster)
+        roster_source = "current_preview"
+    else:
+        player_ids = tuple(
+            ledger["teams"].get(team_id, {}).get(
+                "latest_roster_player_ids", ()
+            )
+        )
+        roster_source = "latest_official"
+    relievers = []
+    for player_id in player_ids:
+        sample = ledger["pitchers"].get(player_id)
+        if sample is None:
+            continue
+        source_tier = sample.get("source_tier", "non_core")
+        relievers.append({
+            "player_id": player_id,
+            "name": sample["name"],
+            "role_tier": role_tier(source_tier),
+            "source_tier": source_tier,
+            "appearances": sample["appearances"],
+            "save_opportunities": sample["saves"],
+            "holds": sample["holds"],
+            "season_era": sample.get("season_era"),
+            "recent_appearances": list(sample["recent_appearances"]),
+            "consecutive_days": int(sample.get("consecutive_days", 0)),
+        })
+    if not relievers:
+        raise ValueError(f"bullpen evidence unavailable: {team_id}")
+    return {
+        "team_id": team_id,
+        "effective_date": effective_date.isoformat(),
+        "roster_source": roster_source,
+        "roster_size": len(relievers),
+        "relievers": relievers,
+    }
+
+
+def merge_role_evidence(ledger, roles_by_player_id):
+    merged = copy.deepcopy(ledger)
+    for player_id, role in roles_by_player_id.items():
+        pitcher = merged["pitchers"].get(str(player_id))
+        if pitcher is None:
+            continue
+        pitcher["source_tier"] = str(role.get("tier", "non_core"))
+        holds = optional_nonnegative_int(role.get("holds", role.get("hld")))
+        if holds is not None:
+            pitcher["holds"] = holds
+    return merged
