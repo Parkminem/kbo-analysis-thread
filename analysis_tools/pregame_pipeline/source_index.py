@@ -6,7 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from .contracts import SourceRecord
+from .contracts import PipelineIssue, SourceDiscoveryResult, SourceRecord
 
 
 SOURCE_PATTERNS = {
@@ -103,34 +103,66 @@ def _observed_at(payload):
     raise ValueError("source observed_at metadata is required")
 
 
-def discover_sources(repo_root, game_date):
+def _discovery_issue(path, reason):
+    return PipelineIssue(
+        stage="source_discovery",
+        reason=f"{path.as_posix()}: {reason}",
+        retry="use alternate source",
+        quality_impact="partial source availability",
+    )
+
+
+def discover_sources_with_issues(repo_root, game_date):
     records = []
+    issues = []
     paths = set()
     for patterns in SOURCE_PATTERNS.values():
         for pattern in patterns:
             paths.update(repo_root.glob(pattern.format(date=game_date.isoformat())))
     for path in sorted(paths):
-        if not path.is_file() or path.stat().st_size > MAX_SOURCE_BYTES:
+        if not path.is_file():
             continue
-        raw = path.read_bytes()
-        payload = json.loads(
-            raw.decode("utf-8"), object_pairs_hook=_unique_object
-        )
-        if not isinstance(payload, dict):
-            continue
-        kind = _source_kind(payload, path)
-        through = _date_value(
-            payload.get("statistics_through", payload.get("through_date"))
-        )
-        records.append(SourceRecord(
-            source_kind=kind,
-            path=path,
-            observed_at=_observed_at(payload),
-            statistics_through=through,
-            content_hash="sha256:" + hashlib.sha256(raw).hexdigest(),
-            freshness_status="unverified",
-        ))
-    return tuple(sorted(
-        records,
-        key=lambda row: (row.source_kind, row.observed_at, row.content_hash),
-    ))
+        try:
+            source_size = path.stat().st_size
+            if source_size > MAX_SOURCE_BYTES:
+                issues.append(_discovery_issue(
+                    path, f"source exceeds {MAX_SOURCE_BYTES} byte limit"
+                ))
+                continue
+            raw = path.read_bytes()
+            payload = json.loads(
+                raw.decode("utf-8"), object_pairs_hook=_unique_object
+            )
+            if not isinstance(payload, dict):
+                raise ValueError("source document must be a JSON object")
+            kind = _source_kind(payload, path)
+            through = _date_value(
+                payload.get("statistics_through", payload.get("through_date"))
+            )
+            records.append(SourceRecord(
+                source_kind=kind,
+                path=path,
+                observed_at=_observed_at(payload),
+                statistics_through=through,
+                content_hash="sha256:" + hashlib.sha256(raw).hexdigest(),
+                freshness_status="unverified",
+            ))
+        except json.JSONDecodeError:
+            issues.append(_discovery_issue(path, "invalid JSON"))
+        except UnicodeDecodeError:
+            issues.append(_discovery_issue(path, "invalid UTF-8"))
+        except OSError:
+            issues.append(_discovery_issue(path, "source could not be read"))
+        except ValueError as exc:
+            issues.append(_discovery_issue(path, str(exc)))
+    return SourceDiscoveryResult(
+        records=tuple(sorted(
+            records,
+            key=lambda row: (row.source_kind, row.observed_at, row.content_hash),
+        )),
+        issues=tuple(issues),
+    )
+
+
+def discover_sources(repo_root, game_date):
+    return discover_sources_with_issues(repo_root, game_date).records

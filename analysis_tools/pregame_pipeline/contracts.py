@@ -92,3 +92,9 @@ class PipelineIssue:
             "retry": self.retry,
             "quality_impact": self.quality_impact,
         }
+
+
+@dataclass(frozen=True)
+class SourceDiscoveryResult:
+    records: tuple[SourceRecord, ...]
+    issues: tuple[PipelineIssue, ...]
