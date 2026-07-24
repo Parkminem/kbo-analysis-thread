@@ -6,7 +6,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import hashlib
+import inspect
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1255,15 +1257,75 @@ def _report_renderer_contract(renderer):
     if not isinstance(config, Mapping):
         raise ValueError("report renderer publication config must be a mapping")
     try:
-        canonical_json_bytes(config)
+        normalized_config = _strict_publication_config(config)
+        json.dumps(
+            normalized_config,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
     except (TypeError, ValueError, OverflowError) as error:
         raise ValueError(
             "report renderer publication config must be canonical JSON"
         ) from error
     return {
         "identity": identity.strip(),
-        "config": _jsonable(config),
+        "config": normalized_config,
+        "implementation": _renderer_implementation_contract(renderer),
     }
+
+
+def _strict_publication_config(value):
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("publication config number must be finite")
+        return value
+    if isinstance(value, list):
+        return [_strict_publication_config(item) for item in value]
+    if isinstance(value, Mapping):
+        normalized = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError("publication config keys must be strings")
+            normalized[key] = _strict_publication_config(item)
+        return normalized
+    raise TypeError("publication config contains a non-JSON value")
+
+
+def _renderer_implementation_contract(renderer):
+    source_target = (
+        renderer
+        if inspect.isfunction(renderer) or inspect.ismethod(renderer)
+        else type(renderer)
+    )
+    try:
+        source_file = inspect.getsourcefile(source_target)
+    except TypeError:
+        source_file = None
+    if isinstance(source_file, str):
+        path = Path(source_file)
+        try:
+            if path.is_file():
+                return {
+                    "source_sha256": _hash_bytes(path.read_bytes()),
+                }
+        except OSError:
+            pass
+    revision = getattr(renderer, "publication_revision", None)
+    if (
+        not isinstance(revision, str)
+        or not revision.strip()
+        or len(revision.strip()) > 512
+        or any(ord(character) < 32 for character in revision.strip())
+    ):
+        raise ValueError(
+            "report renderer without stable source requires a stable "
+            "publication revision"
+        )
+    return {"publication_revision": revision.strip()}
 
 
 def _validate_completed_build(

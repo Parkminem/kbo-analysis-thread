@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import date, datetime
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import shutil
@@ -1102,13 +1103,149 @@ class PublisherTest(unittest.TestCase):
 
         self.assertNotIn("report_renderer", default_contract)
         self.assertEqual(
-            custom_contract["report_renderer"],
-            {
-                "identity": "tests.contract-report.v1",
-                "config": {"edition": 1},
-            },
+            custom_contract["report_renderer"]["identity"],
+            "tests.contract-report.v1",
+        )
+        self.assertEqual(
+            custom_contract["report_renderer"]["config"],
+            {"edition": 1},
+        )
+        self.assertRegex(
+            custom_contract["report_renderer"]["implementation"][
+                "source_sha256"
+            ],
+            r"^sha256:[0-9a-f]{64}$",
         )
         self.assertNotEqual(custom_contract, changed_contract)
+
+    def test_renderer_source_file_change_invalidates_build_contract(self):
+        options, source = self._publish_options_fixture(self.root)
+        module_path = self.root / "contract_renderer.py"
+
+        def load_renderer(source_text, module_name):
+            module_path.write_text(source_text, encoding="utf-8")
+            spec = importlib.util.spec_from_file_location(
+                module_name, module_path
+            )
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            renderer = module.render
+            renderer.publication_identity = "tests.source-report.v1"
+            renderer.publication_config = {"language": "ko"}
+            return renderer
+
+        first = load_renderer(
+            "def render(*_args):\n    return '# first\\n'\n",
+            "contract_renderer_first",
+        )
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+        first_contract = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=first),
+            **arguments,
+        )
+        second = load_renderer(
+            "def render(*_args):\n    return '# second\\n'\n",
+            "contract_renderer_second",
+        )
+        second_contract = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=second),
+            **arguments,
+        )
+
+        self.assertNotEqual(
+            first_contract["report_renderer"]["implementation"],
+            second_contract["report_renderer"]["implementation"],
+        )
+
+    def test_renderer_without_source_requires_explicit_revision(self):
+        options, source = self._publish_options_fixture(self.root)
+
+        renderer_type = type(
+            "SourceLessRenderer",
+            (),
+            {
+                "__module__": "missing_renderer_module",
+                "__call__": lambda self, *_args: "# report\n",
+            },
+        )
+        renderer = renderer_type()
+        renderer.publication_identity = "tests.partial-report.v1"
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+
+        with self.assertRaisesRegex(ValueError, "publication revision"):
+            publisher_module._build_input_contract(
+                options=replace(options, report_renderer=renderer),
+                **arguments,
+            )
+
+        renderer.publication_revision = "sha256:" + "b" * 64
+        contract = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        self.assertEqual(
+            contract["report_renderer"]["implementation"],
+            {
+                "publication_revision": "sha256:" + "b" * 64,
+            },
+        )
+
+    def test_python_callable_object_uses_its_source_module_fingerprint(self):
+        options, source = self._publish_options_fixture(self.root)
+
+        class Renderer:
+            publication_identity = "tests.callable-object.v1"
+            publication_config = {}
+
+            def __call__(self, *_args):
+                return "# report\n"
+
+        contract = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=Renderer()),
+            source=source,
+            frozen_input_hash="sha256:" + "a" * 64,
+            game_ids=("20260723-NC-LG",),
+            v1_root=options.v1_root,
+        )
+
+        self.assertRegex(
+            contract["report_renderer"]["implementation"][
+                "source_sha256"
+            ],
+            r"^sha256:[0-9a-f]{64}$",
+        )
+
+    def test_renderer_config_rejects_nonstandard_json_recursively(self):
+        options, _source = self._publish_options_fixture(self.root)
+
+        def renderer(*_args):
+            return "# report\n"
+
+        renderer.publication_identity = "tests.strict-config.v1"
+        for bad in (
+            {"nested": [float("nan")]},
+            {"nested": {"value": float("inf")}},
+            {"nested": {"value": float("-inf")}},
+            {"nested": {"value": b"bytes"}},
+            {"nested": {"value": {1, 2}}},
+            {1: "non-string-key"},
+        ):
+            with self.subTest(config=repr(bad)):
+                renderer.publication_config = bad
+                with self.assertRaisesRegex(ValueError, "canonical JSON"):
+                    publisher_module._validate_options(
+                        replace(options, report_renderer=renderer)
+                    )
 
     def test_arbitrary_preexisting_build_root_is_never_reused(self):
         options, source = self._publish_options_fixture(self.root)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import math
 from pathlib import Path
 import re
@@ -220,7 +220,12 @@ def _cycle_section(games, packet):
                                     current,
                                 )
                             ),
-                            _cell(cycle.get("as_of", "미확보")),
+                            _cell(
+                                cycle.get(
+                                    "source_as_of",
+                                    cycle.get("as_of", "미확보"),
+                                )
+                            ),
                         )
                     )
                     + " |"
@@ -237,6 +242,10 @@ def _bullpen_section(games, packet):
         "| --- | --- | --- | --- |",
     ]
     bullpen = _mapping_or_empty(packet.get("bullpen"))
+    try:
+        operation_date = date.fromisoformat(str(packet.get("game_date")))
+    except ValueError:
+        operation_date = None
     seen = set()
     for _game_id, game in games:
         for side in ("away", "home"):
@@ -257,10 +266,17 @@ def _bullpen_section(games, packet):
                 )
             )
             tier_text = ", ".join(_reliever_text(row) for row in relievers)
+            cutoff = _bullpen_cutoff(
+                team.get("effective_date", team.get("as_of")),
+                operation_date,
+            )
             consecutive = ", ".join(
                 str(row.get("name") or row.get("player_id"))
                 for row in relievers
-                if _is_consecutive(row.get("recent_appearances"))
+                if _is_consecutive(
+                    row.get("recent_appearances"),
+                    cutoff=cutoff,
+                )
             )
             lines.append(
                 "| "
@@ -269,7 +285,12 @@ def _bullpen_section(games, packet):
                         _cell(team_id),
                         _cell(tier_text or "미확보"),
                         _cell(consecutive or "없음"),
-                        _cell(team.get("as_of", "미확보")),
+                        _cell(
+                            team.get(
+                                "effective_date",
+                                team.get("as_of", "미확보"),
+                            )
+                        ),
                     )
                 )
                 + " |"
@@ -373,7 +394,7 @@ def _limitations_section(games, captures, v2_games, packet, filtered):
                     f"{game_id} {_PRODUCT_LABELS[product]}: V1·V2 방향 불일치"
                 )
     limitations.extend(
-        f"{game_id} {product}: V1 구조화 방향과 충돌한 우선순위 제외"
+        f"{game_id} {product}: 경기 단일 승리 방향과 충돌한 우선순위 제외"
         for game_id, product in filtered
     )
     lines = ["", "## 제한 사항", ""]
@@ -539,6 +560,7 @@ def _capture_priorities(capture):
         return [], []
     valid = []
     filtered = []
+    winning_team = _categorical_winning_team(categorical)
     for raw in priorities:
         if not isinstance(raw, Mapping):
             continue
@@ -554,6 +576,17 @@ def _capture_priorities(capture):
         ):
             continue
         if not _priority_matches(product, selection, categorical):
+            filtered.append(product)
+            continue
+        if (
+            product in {
+                "full_game_side",
+                "first_five_side",
+                "full_game_handicap",
+            }
+            and winning_team is not None
+            and _winning_selection_team(product, selection) != winning_team
+        ):
             filtered.append(product)
             continue
         valid.append(
@@ -592,6 +625,26 @@ def _priority_matches(product, selection, categorical):
     return _total_direction(selection) == expected
 
 
+def _categorical_winning_team(categorical):
+    for value in (
+        categorical.get("side"),
+        categorical.get("first_five"),
+        _mapping_or_empty(categorical.get("run_line")).get("team_id"),
+    ):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _winning_selection_team(product, selection):
+    if product in _SIDE_PRODUCTS:
+        return _team_selection(selection)
+    if product == "full_game_handicap":
+        match = re.fullmatch(r"(.+?)\s+[+-]1\.5", selection.strip())
+        return match.group(1).strip() if match else None
+    return None
+
+
 def _team_selection(selection):
     value = selection.strip()
     for suffix in (" 5이닝 승", " 승", " win"):
@@ -614,27 +667,54 @@ def _starter_text(starter, mixes):
     name = str(starter.get("name") or starter_id or "미확보")
     hand = {"R": "우", "L": "좌"}.get(starter.get("hand"), "손 미확보")
     profile = _mapping_or_empty(mixes.get(starter_id))
-    pitches = profile.get("full_pitch_mix")
-    if not isinstance(pitches, Sequence) or isinstance(
-        pitches, (str, bytes, bytearray)
+    full_mix = profile.get("full_pitch_mix")
+    if not isinstance(full_mix, Sequence) or isinstance(
+        full_mix, (str, bytes, bytearray)
     ):
         return f"{name}({hand}) · 구종 미확보"
-    rows = [row for row in pitches if isinstance(row, Mapping)]
-    rows.sort(
+    pitch_rows = [row for row in full_mix if isinstance(row, Mapping)]
+    pitch_rows.sort(
         key=lambda row: (
             -_finite_or(row.get("usage"), 0.0),
             str(row.get("pitch_type", "")),
         )
     )
-    labels = []
-    for row in rows[:3]:
-        pitch = str(row.get("pitch_type", "미확보"))
+    pitch_labels = []
+    for row in pitch_rows[:3]:
+        pitch = str(row.get("pitch_type") or "미확보")
+        usage = _optional_rate(row.get("usage"))
+        pitch_labels.append(
+            f"{pitch} {usage * 100:.1f}%" if usage is not None else pitch
+        )
+
+    velocity_mix = profile.get("top3_velocity_mix")
+    if not isinstance(velocity_mix, Sequence) or isinstance(
+        velocity_mix, (str, bytes, bytearray)
+    ):
+        velocity_rows = pitch_rows
+    else:
+        velocity_rows = [
+            row for row in velocity_mix if isinstance(row, Mapping)
+        ]
+        velocity_rows.sort(
+            key=lambda row: (
+                -_finite_or(row.get("usage"), 0.0),
+                str(row.get("pitch_type", "")),
+            )
+        )
+    velocity_labels = []
+    for row in velocity_rows[:3]:
         velocity = row.get("velocity_kph")
         if type(velocity) in (int, float) and math.isfinite(float(velocity)):
-            labels.append(f"{pitch} {float(velocity):.1f}km/h")
-        else:
-            labels.append(pitch)
-    return f"{name}({hand}) · {', '.join(labels) if labels else '구종 미확보'}"
+            velocity_labels.append(
+                f"{str(row.get('pitch_type') or '미확보')} "
+                f"{float(velocity):.1f}km/h"
+            )
+    pitch_text = ", ".join(pitch_labels) if pitch_labels else "구종 미확보"
+    velocity_text = (
+        ", ".join(velocity_labels) if velocity_labels else "미확보"
+    )
+    return f"{name}({hand}) · {pitch_text} · 구속 {velocity_text}"
 
 
 def _good_hitters(*, game_id, side, lineup, responses):
@@ -685,7 +765,26 @@ def _reliever_text(row):
     return f"{name}({tier}, 가용 {availability_text})"
 
 
-def _is_consecutive(value):
+def _bullpen_cutoff(effective_value, operation_date):
+    if operation_date is None or not effective_value:
+        return None
+    try:
+        effective = datetime.fromisoformat(str(effective_value))
+        effective_date = effective.date()
+    except ValueError:
+        try:
+            effective_date = date.fromisoformat(str(effective_value))
+        except ValueError:
+            return None
+    previous_day = operation_date - timedelta(days=1)
+    if effective_date not in {previous_day, operation_date}:
+        return None
+    return previous_day
+
+
+def _is_consecutive(value, *, cutoff):
+    if cutoff is None:
+        return False
     rows = _mapping_rows(value)
     parsed = []
     for row in rows:
@@ -701,6 +800,7 @@ def _is_consecutive(value):
         len(parsed) >= 2
         and parsed[0][1] > 0
         and parsed[1][1] > 0
+        and parsed[0][0] == cutoff
         and (parsed[0][0] - parsed[1][0]).days == 1
     )
 
@@ -751,6 +851,20 @@ def _cycle_scopes(cycle):
 
 
 def _cycle_windows(scope):
+    windows = _mapping_or_empty(scope.get("windows"))
+    if isinstance(scope.get("season"), Mapping) or windows:
+        season = _mapping_or_empty(scope.get("season"))
+        month = _mapping_or_empty(windows.get("30day"))
+        week = _mapping_or_empty(windows.get("7day"))
+        three_day = _mapping_or_empty(windows.get("3day"))
+        current = (
+            _mapping_or_empty(scope.get("current"))
+            or three_day
+            or week
+            or month
+            or season
+        )
+        return season, month, week, three_day, current
     nested = any(
         isinstance(scope.get(key), Mapping)
         for key in (
@@ -800,8 +914,16 @@ def _first_mapping(scope, *keys):
 
 
 def _cycle_rates(value):
-    traffic = _optional_rate(value.get("traffic_rate"))
-    damage = _optional_rate(value.get("damage_rate"))
+    traffic = _optional_rate(
+        _mapping_or_empty(value.get("traffic")).get(
+            "rate", value.get("traffic_rate")
+        )
+    )
+    damage = _optional_rate(
+        _mapping_or_empty(value.get("damage")).get(
+            "rate", value.get("damage_rate")
+        )
+    )
     if traffic is None or damage is None:
         return {}
     return {"traffic_rate": traffic, "damage_rate": damage}

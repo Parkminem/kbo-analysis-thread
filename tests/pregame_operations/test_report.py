@@ -74,32 +74,43 @@ class ConfirmedReportTest(unittest.TestCase):
             "starter_pitch_mixes": {
                 "SSG-SP": {
                     "full_pitch_mix": [
-                        {"pitch_type": "포심", "usage": 0.55, "velocity_kph": 149.2},
-                        {"pitch_type": "포크", "usage": 0.30, "velocity_kph": 137.4},
-                    ]
+                        {"pitch_type": "포심", "usage": 0.55},
+                        {"pitch_type": "포크", "usage": 0.30},
+                    ],
+                    "top3_velocity_mix": [
+                        {
+                            "pitch_type": "포심",
+                            "usage": 0.55,
+                            "velocity_kph": 149.2,
+                        },
+                        {
+                            "pitch_type": "포크",
+                            "usage": 0.30,
+                            "velocity_kph": 137.4,
+                        },
+                    ],
                 },
                 "NC-SP": {
                     "full_pitch_mix": [
-                        {"pitch_type": "슬라이더", "usage": 0.47, "velocity_kph": 139.1}
-                    ]
+                        {"pitch_type": "슬라이더", "usage": 0.47}
+                    ],
+                    "top3_velocity_mix": [
+                        {
+                            "pitch_type": "슬라이더",
+                            "usage": 0.47,
+                            "velocity_kph": 139.1,
+                        }
+                    ],
                 },
             },
             "batting_cycles": {
-                team: {
-                    "team_id": team,
-                    "traffic_rate": 0.331,
-                    "traffic_change": 0.012,
-                    "damage_rate": 0.421,
-                    "damage_change": -0.008,
-                    "plate_appearances": 74,
-                    "as_of": "2026-07-23T23:00:00+09:00",
-                }
+                team: self._operational_cycle(team)
                 for team in ("NC", "SSG", "KT", "LG")
             },
             "bullpen": {
                 "NC": {
                     "team_id": "NC",
-                    "as_of": "2026-07-23T23:00:00+09:00",
+                    "effective_date": "2026-07-24T00:00:00+09:00",
                     "relievers": [
                         {
                             "name": "NC Core",
@@ -213,6 +224,11 @@ class ConfirmedReportTest(unittest.TestCase):
         self.assertIn("0.301/0.299", text)
         self.assertIn("61.2% (무승부 제외)", product_table)
         self.assertIn("NC Hitter 1 0.355/0.344", text)
+        self.assertIn(
+            "SSG Starter(좌) · 포심 55.0%, 포크 30.0% · "
+            "구속 포심 149.2km/h, 포크 137.4km/h",
+            text,
+        )
 
     def test_report_never_infers_priority_from_narrative(self):
         v1 = deepcopy(self.v1)
@@ -232,16 +248,20 @@ class ConfirmedReportTest(unittest.TestCase):
             "team_id": "NC",
             "overall": {
                 "season": self._cycle_window(0.330, 0.390, 320),
-                "month": self._cycle_window(0.390, 0.470, 120),
-                "week": self._cycle_window(0.420, 0.520, 45),
-                "3_day": self._cycle_window(0.460, 0.580, 12),
+                "windows": {
+                    "30day": self._cycle_window(0.390, 0.470, 120),
+                    "7day": self._cycle_window(0.420, 0.520, 45),
+                    "3day": self._cycle_window(0.460, 0.580, 12),
+                },
             },
             "opposing_hand": {
                 "season": self._cycle_window(0.350, 0.410, 90),
-                "30_day": self._cycle_window(0.430, 0.540, 38),
-                "7_day": self._cycle_window(0.470, 0.610, 22),
+                "windows": {
+                    "30day": self._cycle_window(0.430, 0.540, 38),
+                    "7day": self._cycle_window(0.470, 0.610, 22),
+                },
             },
-            "as_of": "2026-07-23T23:00:00+09:00",
+            "source_as_of": "2026-07-22 final",
         }
 
         text = render_confirmed_report(packet, self.v1, self.v2)
@@ -258,10 +278,54 @@ class ConfirmedReportTest(unittest.TestCase):
             cycle,
         )
         self.assertIn(
-            "| SSG · 통합 | 0.319/0.429 | 미확보 | 미확보 | "
-            "미확보 | 0.331/0.421 |",
+            "| SSG · 통합 | 0.358/0.411 | 0.346/0.421 | "
+            "0.317/0.402 | 0.395/0.450 | 0.395/0.450 |",
             cycle,
         )
+        self.assertIn("2026-07-22 final", cycle)
+
+    def test_legacy_v1_opposite_winning_directions_are_filtered(self):
+        v1 = deepcopy(self.v1)
+        categorical = v1[self.early_game]["categorical"]
+        categorical["first_five"] = "SSG"
+
+        text = render_confirmed_report(self.packet, v1, self.v2)
+        priority = text.split("## 통합 우선순위", 1)[1].split(
+            "## 제한 사항", 1
+        )[0]
+        limitations = text.split("## 제한 사항", 1)[1]
+
+        self.assertIn("NC 승", priority)
+        self.assertIn("NC -1.5", priority)
+        self.assertNotIn("SSG 5이닝 승", priority)
+        self.assertIn(
+            "경기 단일 승리 방향과 충돌한 우선순위 제외",
+            limitations,
+        )
+
+    def test_bullpen_only_labels_consecutive_use_through_previous_day(self):
+        packet = deepcopy(self.packet)
+        packet["bullpen"]["NC"]["relievers"].append(
+            {
+                "name": "NC Stale",
+                "player_id": "NC-RP3",
+                "role_tier": "core",
+                "recent_appearances": [
+                    {"game_date": "2026-07-20", "pitches": 12, "runs": 0},
+                    {"game_date": "2026-07-19", "pitches": 10, "runs": 0},
+                ],
+            }
+        )
+
+        text = render_confirmed_report(packet, self.v1, self.v2)
+        bullpen = text.split("## 불펜", 1)[1].split("## 경기 리뷰", 1)[0]
+        nc_row = next(
+            row for row in bullpen.splitlines() if row.startswith("| NC |")
+        )
+
+        self.assertIn("NC Core", nc_row)
+        self.assertNotIn("NC Stale", nc_row.split("|")[3])
+        self.assertIn("2026-07-24T00:00:00+09:00", nc_row)
 
     @staticmethod
     def _lineup(game_id, *, away, home, first_pitch):
@@ -364,9 +428,36 @@ class ConfirmedReportTest(unittest.TestCase):
     @staticmethod
     def _cycle_window(traffic, damage, plate_appearances):
         return {
-            "traffic_rate": traffic,
-            "damage_rate": damage,
-            "plate_appearances": plate_appearances,
+            "traffic": {
+                "rate": traffic,
+                "opportunities": plate_appearances,
+            },
+            "damage": {
+                "rate": damage,
+                "opportunities": plate_appearances,
+            },
+        }
+
+    @classmethod
+    def _operational_cycle(cls, team):
+        return {
+            "team_id": team,
+            "overall": {
+                "season": cls._cycle_window(0.358, 0.411, 3431),
+                "windows": {
+                    "30day": cls._cycle_window(0.346, 0.421, 718),
+                    "7day": cls._cycle_window(0.317, 0.402, 200),
+                    "3day": cls._cycle_window(0.395, 0.450, 43),
+                },
+            },
+            "opposing_hand": {
+                "season": cls._cycle_window(0.349, 0.396, 2666),
+                "windows": {
+                    "30day": cls._cycle_window(0.339, 0.397, 603),
+                    "7day": cls._cycle_window(0.323, 0.380, 131),
+                },
+            },
+            "source_as_of": "2026-07-22 final",
         }
 
 
