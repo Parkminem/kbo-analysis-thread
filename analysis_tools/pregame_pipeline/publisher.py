@@ -1550,11 +1550,11 @@ def _python_function_graph(function, *, allow_unsupported):
                 candidate.__kwdefaults__,
                 allow_unsupported=allow_unsupported,
             ),
-            "attributes": _runtime_state_snapshot(
+            "attributes": _runtime_metadata_snapshot(
                 candidate.__dict__,
                 allow_unsupported=allow_unsupported,
             ),
-            "annotations": _runtime_state_snapshot(
+            "annotations": _runtime_metadata_snapshot(
                 candidate.__annotations__,
                 allow_unsupported=allow_unsupported,
             ),
@@ -1610,10 +1610,23 @@ def _runtime_json_snapshot(value):
 
 
 def _runtime_default_snapshot(value, *, allow_unsupported):
-    return _runtime_state_snapshot(
-        value,
-        allow_unsupported=allow_unsupported,
+    return _runtime_metadata_snapshot(
+        value, allow_unsupported=allow_unsupported
     )
+
+
+def _runtime_metadata_snapshot(value, *, allow_unsupported):
+    try:
+        return _runtime_state_snapshot(
+            value,
+            allow_unsupported=allow_unsupported,
+        )
+    except _UnsupportedRuntimeState:
+        if not allow_unsupported:
+            raise
+        return {
+            "authorized_reference": _stable_runtime_reference(value),
+        }
 
 
 def _runtime_state_snapshot(
@@ -1632,6 +1645,46 @@ def _runtime_state_snapshot(
         return value
     if type(value) is bytes:
         return {"bytes": value.hex()}
+    if isinstance(value, type):
+        return {"runtime_type": _runtime_object_identity(value)}
+    if isinstance(value, types.GenericAlias):
+        return {
+            "generic_alias": {
+                "origin": _runtime_state_snapshot(
+                    value.__origin__,
+                    allow_unsupported=allow_unsupported,
+                    _active=_active,
+                ),
+                "arguments": _runtime_state_snapshot(
+                    value.__args__,
+                    allow_unsupported=allow_unsupported,
+                    _active=_active,
+                ),
+            }
+        }
+    if isinstance(value, types.UnionType):
+        return {
+            "union_type": _runtime_state_snapshot(
+                value.__args__,
+                allow_unsupported=allow_unsupported,
+                _active=_active,
+            )
+        }
+    if (
+        getattr(value, "__module__", None) == "typing"
+        and isinstance(getattr(value, "__qualname__", None), str)
+    ):
+        arguments = getattr(value, "__args__", ())
+        snapshot = {
+            "identity": _runtime_object_identity(value),
+        }
+        if arguments:
+            snapshot["arguments"] = _runtime_state_snapshot(
+                arguments,
+                allow_unsupported=allow_unsupported,
+                _active=_active,
+            )
+        return {"typing_object": snapshot}
     value_type = type(value)
     if value_type in {tuple, list, dict, set, frozenset}:
         identity = id(value)

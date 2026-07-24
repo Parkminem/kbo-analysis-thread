@@ -1397,7 +1397,7 @@ class PublisherTest(unittest.TestCase):
         def renderer(*_args):
             return "# report\n"
 
-        renderer.__annotations__["return"] = object
+        renderer.__annotations__["return"] = object()
         renderer.publication_identity = "tests.runtime-annotation-state.v1"
         arguments = {
             "source": source,
@@ -1414,6 +1414,95 @@ class PublisherTest(unittest.TestCase):
 
         renderer.publication_revision = "runtime-annotation-v1"
         renderer.publication_config = {"return_type": "object"}
+        contract = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        self.assertRegex(
+            contract["report_renderer"]["implementation"]["runtime_sha256"],
+            r"^sha256:[0-9a-f]{64}$",
+        )
+
+    def test_typed_renderer_and_helper_do_not_require_explicit_authority(self):
+        options, source = self._publish_options_fixture(self.root)
+        module = types.ModuleType("runtime_typed_renderer")
+        module.__dict__["Path"] = Path
+        exec(
+            compile(
+                "def helper(value: Path) -> dict[str, Path | None]:\n"
+                "    return {'value': value}\n"
+                "def render(*_args) -> Path | None:\n"
+                "    return helper(Path('.'))['value']\n",
+                "<runtime-typed-renderer>",
+                "exec",
+            ),
+            module.__dict__,
+        )
+        renderer = module.render
+        renderer.publication_identity = "tests.runtime-typed-report.v1"
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+
+        baseline = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        module.helper.__annotations__["return"] = dict[str, str]
+        changed = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+
+        self.assertNotEqual(baseline, changed)
+
+    def test_explicit_authority_preserves_unsupported_nested_defaults(self):
+        options, source = self._publish_options_fixture(self.root)
+
+        def renderer(value=([{1: "opaque"}],), *_args):
+            return str(value)
+
+        renderer.publication_identity = "tests.runtime-default-authority.v1"
+        renderer.publication_revision = "runtime-default-authority-v1"
+        renderer.publication_config = {"default": "opaque"}
+        contract = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            source=source,
+            frozen_input_hash="sha256:" + "a" * 64,
+            game_ids=("20260723-NC-LG",),
+            v1_root=options.v1_root,
+        )
+
+        self.assertRegex(
+            contract["report_renderer"]["implementation"]["runtime_sha256"],
+            r"^sha256:[0-9a-f]{64}$",
+        )
+
+    def test_explicit_authority_preserves_unsupported_function_attributes(self):
+        options, source = self._publish_options_fixture(self.root)
+
+        def renderer(*_args):
+            return str(renderer.state)
+
+        renderer.state = [{1: "opaque"}]
+        renderer.publication_identity = "tests.runtime-attribute-authority.v1"
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+        with self.assertRaisesRegex(ValueError, "publication revision"):
+            publisher_module._build_input_contract(
+                options=replace(options, report_renderer=renderer),
+                **arguments,
+            )
+
+        renderer.publication_revision = "runtime-attribute-authority-v1"
+        renderer.publication_config = {"state": "opaque"}
         contract = publisher_module._build_input_contract(
             options=replace(options, report_renderer=renderer),
             **arguments,
