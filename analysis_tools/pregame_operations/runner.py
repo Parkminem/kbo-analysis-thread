@@ -308,7 +308,7 @@ def operation_status(options: OperationOptions) -> OperationResult:
             budget,
             stage="analysis" if confirmed_path is not None else "prepare",
         )
-    else:
+    if confirmed_path is None:
         prepare = _read_optional_result(
             store.path.parent / "prepare-result.json"
         )

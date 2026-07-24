@@ -212,6 +212,8 @@ def verify_publication_binding(
                 != _BUILD_SCHEMA_VERSION
                 or expected.get("build_key") != build["build_key"]
                 or expected.get("inputs") != inputs
+                or expected.get("artifact_checksums")
+                != declared_artifacts
             ):
                 return False
         return True
@@ -389,18 +391,6 @@ def publish_run(
     preserve_conflict = False
     try:
         shutil.copytree(staging, temporary, symlinks=False)
-        if destination.exists() and prepare_commit is not None:
-            if (
-                verify_checksums(destination)
-                and _same_publication_build(
-                    temporary, destination, run=run
-                )
-            ):
-                checksums = _checksums_for(destination)
-                shutil.rmtree(temporary)
-                return PublishedRun(destination, run.run_id, checksums)
-            preserve_conflict = True
-            raise FileExistsError("immutable FINAL output differs")
         if prepare_commit is not None:
             prepare_commit(temporary, destination)
         checksums = _checksums_for(temporary)
@@ -970,7 +960,22 @@ def _restamp_publication_for_commit(
     input_contract,
     first_pitches,
 ):
-    published_at = options.clock()
+    published_at = None
+    if destination.exists() and _same_publication_identity(
+        root,
+        destination,
+        run_id=options.run_id,
+        game_date=options.game_date,
+    ):
+        existing_marker = read_strict_json(
+            Path(destination) / "FINALIZED",
+            label="final publication marker",
+        )
+        published_at = datetime.fromisoformat(
+            existing_marker["published_at"]
+        )
+    if published_at is None:
+        published_at = options.clock()
     _validate_publication_time(published_at, first_pitches)
     _write_completed_pipeline_run(
         root,
@@ -991,6 +996,37 @@ def _restamp_publication_for_commit(
     atomic_replace(marker_path, canonical_json_bytes(marker))
 
 
+def _same_publication_identity(
+    left,
+    right,
+    *,
+    run_id,
+    game_date,
+):
+    try:
+        left_marker = read_strict_json(
+            Path(left) / _BUILD_MARKER,
+            label="publication build marker",
+        )
+        right_marker = read_strict_json(
+            Path(right) / _BUILD_MARKER,
+            label="publication build marker",
+        )
+    except (OSError, UnicodeError, ValueError):
+        return False
+    return (
+        left_marker.get("schema_version") == _BUILD_SCHEMA_VERSION
+        and left_marker.get("build_key")
+        == right_marker.get("build_key")
+        and left_marker.get("inputs") == right_marker.get("inputs")
+        and verify_publication_binding(
+            right,
+            run_id=run_id,
+            game_date=game_date,
+        )
+    )
+
+
 def _same_publication_build(left, right, *, run):
     try:
         left_marker = read_strict_json(
@@ -1001,6 +1037,7 @@ def _same_publication_build(left, right, *, run):
         return False
     return (
         left_marker.get("schema_version") == _BUILD_SCHEMA_VERSION
+        and verify_checksums(left)
         and verify_publication_binding(
             right,
             run_id=run.run_id,

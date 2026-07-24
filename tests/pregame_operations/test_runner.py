@@ -840,6 +840,34 @@ class OperationRunnerTest(unittest.TestCase):
         self.assertEqual(finalized.status, "awaiting_v1")
         self.assertEqual(prepare.call_count, 1)
 
+    def test_status_preserves_awaiting_v1_after_finalize(self):
+        provider = CountingProvider()
+        inputs = self.compile_inputs(missing=())
+        options = self.options(
+            provider=provider,
+            compile_inputs=inputs,
+        )
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+        ):
+            finalized = finalize_operation(options)
+            status = operation_status(options)
+
+        self.assertEqual(finalized.status, "awaiting_v1")
+        self.assertEqual(status.status, "awaiting_v1")
+
     def test_finalize_rejects_tampered_persisted_prepare_result(self):
         provider = CountingProvider()
         prepare_inputs = self.compile_inputs(missing=(), phase="EXPECTED")

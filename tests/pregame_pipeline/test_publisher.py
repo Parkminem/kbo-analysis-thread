@@ -1171,6 +1171,75 @@ class PublisherTest(unittest.TestCase):
                     ).is_dir()
                 )
 
+    def test_publish_day_rejects_self_consistent_modified_destination_artifact(self):
+        options, _source = self._publish_options_fixture(self.root)
+        with (
+            patch.object(
+                publisher_module,
+                "project_live_slate",
+                return_value={"blocked": 0},
+            ) as project,
+            patch.object(
+                publisher_module,
+                "render_live_slate_report",
+                return_value="# V2 supplement\n",
+            ),
+        ):
+            published = publish_day(options)
+            review_path = published.root / "final-review.md"
+            review_path.write_text(
+                review_path.read_text(encoding="utf-8")
+                + "\nmodified after publication\n",
+                encoding="utf-8",
+            )
+            marker_path = published.root / "PUBLICATION-BUILD.json"
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+            marker["artifact_checksums"] = publisher_module._tree_checksums(
+                published.root,
+                excluded_root_names={
+                    publisher_module._BUILD_MARKER,
+                    *publisher_module._PUBLICATION_MARKERS,
+                },
+            )
+            marker_path.write_bytes(
+                publisher_module.canonical_json_bytes(marker)
+            )
+            checksums = publisher_module._checksums_for(published.root)
+            (published.root / "SHA256SUMS").write_bytes(
+                publisher_module._checksum_bytes(checksums)
+            )
+
+            self.assertTrue(verify_checksums(published.root))
+            self.assertTrue(
+                publisher_module.verify_publication_binding(
+                    published.root,
+                    run_id=options.run_id,
+                    game_date=options.game_date,
+                )
+            )
+            with self.assertRaisesRegex(
+                FileExistsError,
+                "immutable FINAL output differs",
+            ):
+                publish_day(options)
+
+        self.assertEqual(project.call_count, 1)
+        self.assertIn(
+            "modified after publication",
+            (published.root / "final-review.md").read_text(
+                encoding="utf-8"
+            ),
+        )
+        self.assertTrue(
+            (
+                self.root
+                / "data"
+                / "pregame"
+                / options.game_date.isoformat()
+                / f".final.{options.run_id}.tmp"
+            ).is_dir()
+        )
+
     def test_v1_source_replacement_after_validation_cannot_change_publication(self):
         options, _source = self._publish_options_fixture(self.root)
         game_id = "20260723-NC-LG"
