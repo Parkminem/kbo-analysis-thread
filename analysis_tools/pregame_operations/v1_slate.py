@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import ctypes
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 import errno
 import math
@@ -11,7 +12,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import shutil
 import stat
 import sys
 
@@ -71,6 +71,34 @@ _PRIORITY_PRODUCTS = (
 )
 _RENAME_EXCL = 0x00000004
 _RENAME_NOREPLACE = 0x00000001
+
+
+@dataclass(frozen=True)
+class RecoveryReference:
+    """Descriptor-anchored identity for content intentionally left in place."""
+
+    parent_identity: tuple[int, int]
+    entry_name: str
+    entry_identity: tuple[int, int]
+    path: Path | None = None
+
+    def __str__(self):
+        if self.path is not None:
+            return os.fspath(self.path)
+        parent_device, parent_inode = self.parent_identity
+        entry_device, entry_inode = self.entry_identity
+        return (
+            "<descriptor-anchored recovery reference "
+            f"parent={parent_device}:{parent_inode} "
+            f"entry={self.entry_name!r} "
+            f"inode={entry_device}:{entry_inode}>"
+        )
+
+
+@dataclass(frozen=True)
+class _RecoveryReport:
+    message: str
+    references: tuple[RecoveryReference, ...]
 
 
 def validate_v1_slate(payload, binding):
@@ -385,19 +413,31 @@ def _publish_capture_root(root, artifacts):
                     staging_identity,
                 )
             except OSError as cleanup_error:
-                cleanup_report = (
+                reference = _recovery_reference(
+                    parent_fd,
+                    root.parent,
+                    staging_name,
+                    staging_identity,
+                )
+                cleanup_report = _RecoveryReport(
                     "V1 staging cleanup failed unexpectedly; "
-                    f"recovery path: "
-                    f"{_entry_path(parent_fd, root.parent, staging_name)}; "
-                    f"error: {cleanup_error}"
+                    f"recovery reference: {reference}; "
+                    f"error: {cleanup_error}",
+                    (reference,),
                 )
         if staging_fd >= 0:
             os.close(staging_fd)
         os.close(parent_fd)
         if cleanup_report is not None:
             if active_error is None:
-                raise OSError(cleanup_report)
-            active_error.add_note(cleanup_report)
+                raise _publication_error(
+                    cleanup_report.message,
+                    cleanup_report.references,
+                )
+            active_error.add_note(cleanup_report.message)
+            _attach_recovery_references(
+                active_error, cleanup_report.references
+            )
 
 
 def _entry_exists(directory_fd, name):
@@ -503,12 +543,81 @@ def _atomic_noreplace_directory(
         "published V1 capture root changed",
     )
     os.fsync(parent_fd)
-    _verify_promoted_directory(
+    _before_final_destination_check(
+        parent_fd,
+        destination_name,
+        staging_identity,
+    )
+    _verify_final_destination(
+        parent_fd,
+        parent,
+        parent_identity,
+        destination_name,
+        staging_identity,
+    )
+
+
+def _before_final_destination_check(
+    parent_fd, destination_name, expected_identity
+):
+    """Test seam immediately before the publication linearization point."""
+
+
+def _verify_final_destination(
+    parent_fd,
+    parent,
+    parent_identity,
+    destination_name,
+    expected_identity,
+):
+    """Linearize success at the final descriptor-relative identity read."""
+
+    try:
+        _verify_parent_path(parent_fd, parent)
+        if _descriptor_identity(parent_fd) != parent_identity:
+            raise OSError("V1 publication parent directory changed")
+    except OSError as error:
+        recovery = _quarantine_entry(
+            parent_fd,
+            parent,
+            destination_name,
+            expected_identity,
+        )
+        raise _publication_error(
+            f"{error}; published content recovery reference: {recovery}",
+            (recovery,),
+        ) from error
+    try:
+        destination_identity = _named_directory_identity(
+            parent_fd,
+            destination_name,
+            "published V1 capture root changed at final check",
+        )
+    except OSError as error:
+        owned = _find_identity_reference(
+            parent_fd, parent, expected_identity
+        )
+        raise _publication_error(
+            "published V1 capture root changed at final check; "
+            f"owned staging recovery reference: {owned}",
+            (owned,),
+        ) from error
+    if destination_identity == expected_identity:
+        return
+    substituted = _quarantine_entry(
         parent_fd,
         parent,
         destination_name,
-        staging_identity,
-        "published V1 capture root changed after parent fsync",
+        destination_identity,
+    )
+    owned = _find_identity_reference(
+        parent_fd, parent, expected_identity
+    )
+    raise _publication_error(
+        "published V1 capture root changed at final check; "
+        f"substituted content recovery reference: {substituted}; "
+        f"owned staging recovery reference: {owned}",
+        (substituted, owned),
     )
 
 
@@ -590,69 +699,79 @@ def _verify_promoted_directory(
     changed_message,
 ):
     try:
-        destination_identity = _named_directory_identity(
-            parent_fd, destination_name, changed_message
-        )
-    except OSError as error:
-        owned_path = _find_identity_path(
-            parent_fd, parent, staging_identity
-        )
-        raise OSError(
-            f"{changed_message}; owned staging recovery path: {owned_path}"
-        ) from error
-    if destination_identity != staging_identity:
-        recovery_path = _quarantine_entry(
-            parent_fd,
-            parent,
-            destination_name,
-            destination_identity,
-        )
-        owned_path = _find_identity_path(
-            parent_fd, parent, staging_identity
-        )
-        raise OSError(
-            f"{changed_message}; substituted content recovery path: "
-            f"{recovery_path}; owned staging recovery path: {owned_path}"
-        )
-    try:
         _verify_parent_path(parent_fd, parent)
     except OSError as error:
-        recovery_path = _quarantine_entry(
+        recovery = _quarantine_entry(
             parent_fd,
             parent,
             destination_name,
             staging_identity,
         )
-        raise OSError(
-            f"{error}; published content recovery path: {recovery_path}"
+        raise _publication_error(
+            f"{error}; published content recovery path: {recovery}",
+            (recovery,),
         ) from error
+    try:
+        destination_identity = _named_directory_identity(
+            parent_fd, destination_name, changed_message
+        )
+    except OSError as error:
+        owned = _find_identity_reference(
+            parent_fd, parent, staging_identity
+        )
+        raise _publication_error(
+            f"{changed_message}; owned staging recovery path: {owned}",
+            (owned,),
+        ) from error
+    if destination_identity != staging_identity:
+        recovery = _quarantine_entry(
+            parent_fd,
+            parent,
+            destination_name,
+            destination_identity,
+        )
+        owned = _find_identity_reference(
+            parent_fd, parent, staging_identity
+        )
+        raise _publication_error(
+            f"{changed_message}; substituted content recovery path: "
+            f"{recovery}; owned staging recovery path: {owned}",
+            (recovery, owned),
+        )
 
 
 def _remove_owned_staging(
     parent_fd, staging_fd, parent, staging_name, staging_identity
 ):
     if _descriptor_identity(staging_fd) != staging_identity:
-        return "V1 staging cleanup stopped: pinned descriptor changed"
+        return _RecoveryReport(
+            "V1 staging cleanup stopped: pinned descriptor changed",
+            (),
+        )
     try:
         named_identity = _named_directory_identity(
             parent_fd, staging_name, "V1 staging directory changed"
         )
     except OSError:
-        owned_path = _find_identity_path(
+        owned = _find_identity_reference(
             parent_fd, parent, staging_identity
         )
-        return (
+        return _RecoveryReport(
             "V1 staging cleanup preserved missing named entry; "
-            f"owned staging recovery path: {owned_path}"
+            f"owned staging recovery path: {owned}",
+            (owned,),
         )
     if named_identity != staging_identity:
-        named_path = _entry_path(parent_fd, parent, staging_name)
-        owned_path = _find_identity_path(
+        named = _recovery_reference(
+            parent_fd, parent, staging_name, named_identity
+        )
+        owned = _find_identity_reference(
             parent_fd, parent, staging_identity
         )
-        return (
-            f"V1 staging cleanup preserved unowned entry: {named_path}; "
-            f"owned staging recovery path: {owned_path}"
+        return _RecoveryReport(
+            f"V1 staging cleanup preserved unowned entry: {named}; "
+            f"owned staging recovery path: {owned}",
+            (named, owned),
         )
 
     recovery_name = _recovery_name(staging_name)
@@ -661,12 +780,14 @@ def _remove_owned_staging(
             parent_fd, staging_name, recovery_name
         )
     except OSError as error:
-        staging_path = _entry_path(parent_fd, parent, staging_name)
-        return (
-            f"V1 staging cleanup failed; recovery path: {staging_path}; "
-            f"error: {error}"
+        staging = _recovery_reference(
+            parent_fd, parent, staging_name, staging_identity
         )
-    recovery_path = _entry_path(parent_fd, parent, recovery_name)
+        return _RecoveryReport(
+            f"V1 staging cleanup failed; recovery path: {staging}; "
+            f"error: {error}",
+            (staging,),
+        )
     try:
         recovered_identity = _named_directory_identity(
             parent_fd,
@@ -674,43 +795,67 @@ def _remove_owned_staging(
             "V1 staging cleanup quarantine changed",
         )
     except OSError as error:
-        owned_path = _find_identity_path(
+        owned = _find_identity_reference(
             parent_fd, parent, staging_identity
         )
-        return (
-            f"V1 staging cleanup quarantine changed at {recovery_path}; "
-            f"owned staging recovery path: {owned_path}; error: {error}"
+        return _RecoveryReport(
+            "V1 staging cleanup quarantine changed; "
+            f"owned staging recovery path: {owned}; error: {error}",
+            (owned,),
         )
     if recovered_identity != staging_identity:
-        owned_path = _find_identity_path(
+        substituted = _recovery_reference(
+            parent_fd, parent, recovery_name, recovered_identity
+        )
+        owned = _find_identity_reference(
             parent_fd, parent, staging_identity
         )
-        return (
+        return _RecoveryReport(
             "V1 staging cleanup preserved substituted cleanup entry: "
-            f"{recovery_path}; owned staging recovery path: {owned_path}"
+            f"{substituted}; owned staging recovery path: {owned}",
+            (substituted, owned),
         )
-    try:
-        shutil.rmtree(recovery_name, dir_fd=parent_fd)
-    except OSError as error:
-        return (
-            f"V1 staging cleanup failed; recovery path: {recovery_path}; "
-            f"error: {error}"
+    recovery = _recovery_reference(
+        parent_fd, parent, recovery_name, staging_identity
+    )
+    if recovery.path is None:
+        owned = _find_identity_reference(
+            parent_fd, parent, staging_identity
         )
-    return None
+        substituted = _current_entry_reference(
+            parent_fd, parent, recovery_name
+        )
+        references = tuple(
+            reference
+            for reference in (substituted, owned)
+            if reference is not None
+        )
+        return _RecoveryReport(
+            "V1 staging cleanup preserved substituted cleanup entry; "
+            f"cleanup recovery reference: {owned}",
+            references,
+        )
+    return _RecoveryReport(
+        "V1 staging cleanup quarantined and preserved owned content; "
+        f"cleanup recovery reference: {recovery}",
+        (recovery,),
+    )
 
 
 def _quarantine_entry(parent_fd, parent, entry_name, entry_identity):
     recovery_name = _recovery_name(entry_name)
-    entry_path = _entry_path(parent_fd, parent, entry_name)
     try:
         _native_noreplace_directory(
             parent_fd, entry_name, recovery_name
         )
     except OSError as error:
-        raise OSError(
-            f"V1 publication recovery path: {entry_path}"
+        entry = _recovery_reference(
+            parent_fd, parent, entry_name, entry_identity
+        )
+        raise _publication_error(
+            f"V1 publication recovery reference: {entry}",
+            (entry,),
         ) from error
-    recovery_path = _entry_path(parent_fd, parent, recovery_name)
     try:
         recovered_identity = _named_directory_identity(
             parent_fd,
@@ -718,15 +863,35 @@ def _quarantine_entry(parent_fd, parent, entry_name, entry_identity):
             "V1 publication recovery entry changed",
         )
     except OSError as error:
-        raise OSError(
-            f"V1 publication recovery path: {recovery_path}"
+        owned = _find_identity_reference(
+            parent_fd, parent, entry_identity
+        )
+        raise _publication_error(
+            f"V1 publication recovery reference: {owned}",
+            (owned,),
         ) from error
     if recovered_identity != entry_identity:
-        raise OSError(
-            "V1 publication recovery identity changed; "
-            f"recovery path: {recovery_path}"
+        substituted = _recovery_reference(
+            parent_fd, parent, recovery_name, recovered_identity
         )
-    return recovery_path
+        owned = _find_identity_reference(
+            parent_fd, parent, entry_identity
+        )
+        raise _publication_error(
+            "V1 publication recovery identity changed; "
+            f"substituted recovery reference: {substituted}; "
+            f"owned recovery reference: {owned}",
+            (substituted, owned),
+        )
+    recovery = _recovery_reference(
+        parent_fd, parent, recovery_name, entry_identity
+    )
+    if recovery.path is not None:
+        return recovery
+    owned = _find_identity_reference(parent_fd, parent, entry_identity)
+    if owned.entry_name != recovery_name:
+        return owned
+    return recovery
 
 
 def _recovery_name(entry_name):
@@ -740,7 +905,7 @@ def _descriptor_identity(descriptor):
     return opened.st_dev, opened.st_ino
 
 
-def _find_identity_path(parent_fd, parent, expected_identity):
+def _find_identity_reference(parent_fd, parent, expected_identity):
     for name in os.listdir(parent_fd):
         try:
             named = os.stat(
@@ -752,35 +917,65 @@ def _find_identity_path(parent_fd, parent, expected_identity):
             stat.S_ISDIR(named.st_mode)
             and (named.st_dev, named.st_ino) == expected_identity
         ):
-            return _entry_path(parent_fd, parent, name)
-    return f"<unlinked inode {expected_identity[0]}:{expected_identity[1]}>"
+            return _recovery_reference(
+                parent_fd, parent, name, expected_identity
+            )
+    return RecoveryReference(
+        parent_identity=_descriptor_identity(parent_fd),
+        entry_name="<unlinked>",
+        entry_identity=expected_identity,
+    )
 
 
-def _entry_path(parent_fd, parent, name):
+def _current_entry_reference(parent_fd, parent, name):
+    try:
+        identity = _named_directory_identity(
+            parent_fd, name, "V1 recovery entry changed"
+        )
+    except OSError:
+        return None
+    return _recovery_reference(parent_fd, parent, name, identity)
+
+
+def _recovery_reference(parent_fd, parent, name, entry_identity):
+    path = None
     try:
         _verify_parent_path(parent_fd, parent)
-    except OSError:
-        parent = _descriptor_path(parent_fd)
-    return Path(parent) / name
-
-
-def _descriptor_path(descriptor):
-    if sys.platform == "darwin":
-        import fcntl
-
-        raw_path = fcntl.fcntl(
-            descriptor, fcntl.F_GETPATH, bytes(1024)
+        current = _named_directory_identity(
+            parent_fd, name, "V1 recovery entry changed"
         )
-        return Path(os.fsdecode(raw_path.split(b"\0", 1)[0]))
-    if sys.platform.startswith("linux"):
-        for root in ("/proc/self/fd", "/dev/fd"):
-            try:
-                return Path(os.readlink(f"{root}/{descriptor}"))
-            except OSError:
-                continue
-    raise OSError(
-        errno.ENOTSUP, "publication descriptor paths are unsupported"
+        if current == entry_identity:
+            path = Path(parent) / name
+    except OSError:
+        pass
+    return RecoveryReference(
+        parent_identity=_descriptor_identity(parent_fd),
+        entry_name=name,
+        entry_identity=entry_identity,
+        path=path,
     )
+
+
+def _publication_error(message, references):
+    error = OSError(message)
+    _attach_recovery_references(error, references)
+    return error
+
+
+def _attach_recovery_references(error, references):
+    existing = tuple(getattr(error, "recovery_references", ()))
+    unique = []
+    seen = set()
+    for reference in existing + tuple(references):
+        key = (
+            reference.parent_identity,
+            reference.entry_name,
+            reference.entry_identity,
+        )
+        if key not in seen:
+            seen.add(key)
+            unique.append(reference)
+    error.recovery_references = tuple(unique)
 
 
 def _validate_finite_json(value):

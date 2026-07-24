@@ -642,8 +642,13 @@ class V1SlateTest(unittest.TestCase):
         recoveries = list(displaced_parent.glob(".*.recovery"))
         self.assertEqual(len(recoveries), 1)
         self.assertEqual(len(list(recoveries[0].glob("*.json"))), 5)
+        references = getattr(
+            raised.exception, "recovery_references", ()
+        )
+        self.assertEqual(len(references), 1)
+        self.assertEqual(references[0].entry_name, recoveries[0].name)
         self.assertIn(
-            f"published content recovery path: {recoveries[0].resolve()}",
+            "descriptor-anchored recovery reference",
             str(raised.exception),
         )
 
@@ -705,6 +710,178 @@ class V1SlateTest(unittest.TestCase):
                 for note in notes
             ),
             notes,
+        )
+
+    def test_late_destination_substitution_cannot_return_success(self):
+        displaced = Path(self.temp.name) / "owned-published-root"
+        substitute = self.output / "sentinel"
+        swapped = False
+
+        def swap_before_final_check(
+            parent_fd,
+            destination_name,
+            expected_identity,
+        ):
+            nonlocal swapped
+            swapped = True
+            os.rename(
+                destination_name,
+                displaced.name,
+                src_dir_fd=parent_fd,
+                dst_dir_fd=parent_fd,
+            )
+            os.mkdir(destination_name, dir_fd=parent_fd)
+            descriptor = os.open(
+                f"{destination_name}/sentinel",
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+                dir_fd=parent_fd,
+            )
+            os.write(descriptor, b"late substitute")
+            os.close(descriptor)
+
+        with patch.object(
+            v1_slate_module,
+            "_before_final_destination_check",
+            create=True,
+            side_effect=swap_before_final_check,
+        ):
+            with self.assertRaisesRegex(
+                OSError,
+                "published V1 capture root changed at final check",
+            ) as raised:
+                self.materialize()
+
+        self.assertTrue(swapped)
+        self.assertEqual(len(list(displaced.glob("*.json"))), 5)
+        references = getattr(
+            raised.exception, "recovery_references", ()
+        )
+        self.assertTrue(references)
+        substitute_recovery = next(
+            reference.path
+            for reference in references
+            if reference.path is not None
+            and (reference.path / "sentinel").is_file()
+        )
+        self.assertEqual(
+            (substitute_recovery / "sentinel").read_bytes(),
+            b"late substitute",
+        )
+
+    def test_cleanup_never_deletes_substitution_after_verification(self):
+        real_identity = v1_slate_module._named_directory_identity
+        displaced = Path(self.temp.name) / "owned-cleanup-recovery"
+        replacement = None
+        swapped = False
+
+        def swap_after_verify(parent_fd, name, changed_message):
+            nonlocal replacement, swapped
+            identity = real_identity(parent_fd, name, changed_message)
+            if (
+                "cleanup quarantine changed" in changed_message
+                and not swapped
+            ):
+                swapped = True
+                os.rename(
+                    name,
+                    displaced.name,
+                    src_dir_fd=parent_fd,
+                    dst_dir_fd=parent_fd,
+                )
+                os.mkdir(name, dir_fd=parent_fd)
+                replacement = Path(self.temp.name) / name
+                (replacement / "sentinel").write_bytes(
+                    b"post-verification substitute"
+                )
+            return identity
+
+        real_native = v1_slate_module._native_noreplace_directory
+
+        def fail_promotion(parent_fd, source_name, destination_name):
+            if destination_name == self.output.name:
+                raise OSError(errno.EIO, "injected promotion failure")
+            return real_native(parent_fd, source_name, destination_name)
+
+        with (
+            patch.object(
+                v1_slate_module,
+                "_native_noreplace_directory",
+                side_effect=fail_promotion,
+            ),
+            patch.object(
+                v1_slate_module,
+                "_named_directory_identity",
+                side_effect=swap_after_verify,
+            ),
+        ):
+            with self.assertRaisesRegex(
+                OSError, "injected promotion failure"
+            ) as raised:
+                self.materialize()
+
+        self.assertTrue(swapped)
+        self.assertEqual(len(list(displaced.glob("*.json"))), 5)
+        self.assertIsNotNone(replacement)
+        self.assertEqual(
+            (replacement / "sentinel").read_bytes(),
+            b"post-verification substitute",
+        )
+        notes = getattr(raised.exception, "__notes__", ())
+        self.assertTrue(
+            any("cleanup recovery reference" in note for note in notes),
+            notes,
+        )
+
+    def test_recovery_reference_survives_without_descriptor_namespaces(self):
+        real_native = v1_slate_module._native_noreplace_directory
+        container = Path(self.temp.name) / "container"
+        parent = container / "parent"
+        output = parent / "captures"
+        displaced_parent = container / "displaced-parent"
+        swapped = False
+
+        def swap_parent(parent_fd, source_name, destination_name):
+            nonlocal swapped
+            if destination_name == output.name and not swapped:
+                swapped = True
+                os.rename(parent, displaced_parent)
+                parent.mkdir()
+            return real_native(parent_fd, source_name, destination_name)
+
+        with (
+            patch.object(
+                v1_slate_module,
+                "_native_noreplace_directory",
+                side_effect=swap_parent,
+            ),
+            patch.object(
+                os,
+                "readlink",
+                side_effect=OSError(
+                    errno.ENOTSUP,
+                    "descriptor namespaces unavailable",
+                ),
+            ),
+        ):
+            with self.assertRaisesRegex(
+                OSError, "publication parent directory changed"
+            ) as raised:
+                self.materialize(output=output)
+
+        self.assertTrue(swapped)
+        references = getattr(
+            raised.exception, "recovery_references", ()
+        )
+        self.assertEqual(len(references), 1)
+        reference = references[0]
+        self.assertGreaterEqual(reference.parent_identity[0], 0)
+        self.assertGreaterEqual(reference.entry_identity[0], 0)
+        recovery = displaced_parent / reference.entry_name
+        self.assertEqual(len(list(recovery.glob("*.json"))), 5)
+        self.assertIn(
+            "descriptor-anchored recovery reference",
+            str(raised.exception),
         )
 
     def test_darwin_uses_descriptor_relative_renameatx_np(self):
@@ -810,24 +987,44 @@ class V1SlateTest(unittest.TestCase):
 
         self.assertEqual(raised.exception.errno, errno.ENOTSUP)
 
-    def test_linux_recovery_path_falls_back_when_procfs_is_absent(self):
-        attempts = []
+    def test_recovery_reference_does_not_require_descriptor_path(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            entry = parent / "recovery"
+            entry.mkdir()
+            parent_fd = os.open(
+                parent,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+            )
+            self.addCleanup(os.close, parent_fd)
+            identity = v1_slate_module._named_directory_identity(
+                parent_fd,
+                entry.name,
+                "recovery changed",
+            )
 
-        def readlink(path):
-            attempts.append(path)
-            if path == "/dev/fd/31":
-                return "/recovery/parent"
-            raise FileNotFoundError(path)
+            with patch.object(
+                os,
+                "readlink",
+                side_effect=OSError(
+                    errno.ENOTSUP,
+                    "descriptor namespaces unavailable",
+                ),
+            ):
+                reference = v1_slate_module._recovery_reference(
+                    parent_fd,
+                    parent / "replaced-parent",
+                    entry.name,
+                    identity,
+                )
 
-        with (
-            patch.object(sys, "platform", "linux"),
-            patch.object(os, "readlink", side_effect=readlink),
-        ):
-            path = v1_slate_module._descriptor_path(31)
-
-        self.assertEqual(path, Path("/recovery/parent"))
-        self.assertIn("/proc/self/fd/31", attempts)
-        self.assertIn("/dev/fd/31", attempts)
+        self.assertEqual(reference.entry_name, "recovery")
+        self.assertEqual(reference.entry_identity, identity)
+        self.assertIsNone(reference.path)
+        self.assertIn(
+            "descriptor-anchored recovery reference",
+            str(reference),
+        )
 
 
 if __name__ == "__main__":
