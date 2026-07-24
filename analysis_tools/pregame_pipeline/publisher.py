@@ -97,6 +97,128 @@ def verify_checksums(root) -> bool:
         return False
 
 
+def verify_publication_binding(
+    root,
+    *,
+    run_id,
+    game_date,
+    expected_build_root=None,
+) -> bool:
+    """Verify FINALIZED and pipeline identity against one publication build."""
+
+    root = Path(root)
+    try:
+        _reject_symlinks(root)
+        marker = read_strict_json(
+            root / "FINALIZED", label="final publication marker"
+        )
+        pipeline = read_strict_json(
+            root / "pipeline-run.json", label="published pipeline run"
+        )
+        build = read_strict_json(
+            root / _BUILD_MARKER, label="publication build marker"
+        )
+        inputs = build.get("inputs")
+        publication = pipeline.get("publication")
+        if (
+            set(marker)
+            != {
+                "schema_version",
+                "run_id",
+                "game_date",
+                "published_at",
+            }
+            or marker.get("schema_version")
+            != "pregame-final-marker.v1"
+            or marker.get("run_id") != run_id
+            or marker.get("game_date") != game_date.isoformat()
+            or not isinstance(marker.get("published_at"), str)
+            or set(build)
+            != {
+                "schema_version",
+                "build_key",
+                "inputs",
+                "artifact_checksums",
+            }
+            or build.get("schema_version") != _BUILD_SCHEMA_VERSION
+            or not isinstance(inputs, dict)
+            or inputs.get("run_id") != run_id
+            or inputs.get("game_date") != game_date.isoformat()
+            or build.get("build_key")
+            != hashlib.sha256(
+                canonical_json_bytes(inputs)
+            ).hexdigest()
+            or pipeline.get("schema_version")
+            != "pregame-pipeline-run.v1"
+            or pipeline.get("status") != "complete"
+            or pipeline.get("run_id") != run_id
+            or pipeline.get("game_date") != game_date.isoformat()
+            or not isinstance(publication, dict)
+            or set(publication)
+            != {
+                "published_at",
+                "immutable_root",
+                "frozen_input_hash",
+                "build_key",
+                "build_input_hash",
+                "source_tree_hash",
+                "v1_capture_hashes",
+                "fitted_artifact_hash",
+                "config_hash",
+            }
+            or publication.get("published_at")
+            != marker["published_at"]
+            or publication.get("immutable_root")
+            != f"data/pregame/{game_date.isoformat()}/final"
+            or publication.get("frozen_input_hash")
+            != inputs.get("frozen_input_hash")
+            or publication.get("build_key") != build["build_key"]
+            or publication.get("build_input_hash") != _hash_json(inputs)
+            or publication.get("source_tree_hash")
+            != inputs.get("source_tree_hash")
+            or publication.get("v1_capture_hashes")
+            != inputs.get("v1_capture_hashes")
+            or publication.get("fitted_artifact_hash")
+            != inputs.get("fitted_artifact_hash")
+            or publication.get("config_hash")
+            != inputs.get("config_hash")
+            or Path(str(pipeline.get("staging_root"))).resolve()
+            != root.resolve(strict=True)
+        ):
+            return False
+        published_at = datetime.fromisoformat(marker["published_at"])
+        if published_at.utcoffset() is None:
+            return False
+        declared_artifacts = build.get("artifact_checksums")
+        actual_artifacts = _tree_checksums(
+            root,
+            excluded_root_names={
+                _BUILD_MARKER,
+                *_PUBLICATION_MARKERS,
+            },
+        )
+        if (
+            not isinstance(declared_artifacts, dict)
+            or declared_artifacts != actual_artifacts
+        ):
+            return False
+        if expected_build_root is not None:
+            expected = read_strict_json(
+                Path(expected_build_root) / _BUILD_MARKER,
+                label="expected publication build marker",
+            )
+            if (
+                expected.get("schema_version")
+                != _BUILD_SCHEMA_VERSION
+                or expected.get("build_key") != build["build_key"]
+                or expected.get("inputs") != inputs
+            ):
+                return False
+        return True
+    except (OSError, UnicodeError, ValueError):
+        return False
+
+
 def publish_day(options: PublishOptions) -> PublishedRun:
     """Publish one already-finalized frozen run after binding all V1 inputs."""
 
@@ -270,7 +392,9 @@ def publish_run(
         if destination.exists() and prepare_commit is not None:
             if (
                 verify_checksums(destination)
-                and _same_publication_build(temporary, destination)
+                and _same_publication_build(
+                    temporary, destination, run=run
+                )
             ):
                 checksums = _checksums_for(destination)
                 shutil.rmtree(temporary)
@@ -303,10 +427,21 @@ def publish_run(
         )
         _fsync_tree(temporary)
         if destination.exists():
-            if (
-                verify_checksums(destination)
-                and _checksums_for(destination) == checksums
-            ):
+            destination_valid = verify_checksums(destination)
+            if prepare_commit is not None:
+                destination_valid = (
+                    destination_valid
+                    and _same_publication_build(
+                        temporary, destination, run=run
+                    )
+                )
+            else:
+                destination_valid = (
+                    destination_valid
+                    and _checksums_for(destination) == checksums
+                )
+            if destination_valid:
+                checksums = _checksums_for(destination)
                 shutil.rmtree(temporary)
                 return PublishedRun(destination, run.run_id, checksums)
             preserve_conflict = True
@@ -856,24 +991,22 @@ def _restamp_publication_for_commit(
     atomic_replace(marker_path, canonical_json_bytes(marker))
 
 
-def _same_publication_build(left, right):
+def _same_publication_build(left, right, *, run):
     try:
         left_marker = read_strict_json(
             Path(left) / _BUILD_MARKER,
-            label="publication build marker",
-        )
-        right_marker = read_strict_json(
-            Path(right) / _BUILD_MARKER,
             label="publication build marker",
         )
     except (OSError, UnicodeError, ValueError):
         return False
     return (
         left_marker.get("schema_version") == _BUILD_SCHEMA_VERSION
-        and right_marker.get("schema_version") == _BUILD_SCHEMA_VERSION
-        and left_marker.get("build_key")
-        == right_marker.get("build_key")
-        and left_marker.get("inputs") == right_marker.get("inputs")
+        and verify_publication_binding(
+            right,
+            run_id=run.run_id,
+            game_date=run.game_date,
+            expected_build_root=left,
+        )
     )
 
 

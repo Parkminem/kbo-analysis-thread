@@ -1,3 +1,4 @@
+import hashlib
 import json
 import tempfile
 import unittest
@@ -274,6 +275,26 @@ class OperationRunnerTest(unittest.TestCase):
         staging = self.root / "publication-source"
         staging.mkdir(exist_ok=True)
         (staging / "evidence.json").write_text("complete", encoding="utf-8")
+        final_root = (
+            self.root
+            / "data"
+            / "pregame"
+            / GAME_DATE.isoformat()
+            / "final"
+        )
+        input_contract = {
+            "schema_version": "pregame-publication-inputs.v1",
+            "game_date": GAME_DATE.isoformat(),
+            "run_id": "run-1",
+            "source_tree_hash": "sha256:" + "1" * 64,
+            "v1_capture_hashes": {"G1": "sha256:" + "2" * 64},
+            "frozen_input_hash": "sha256:" + "3" * 64,
+            "fitted_artifact_hash": "sha256:" + "4" * 64,
+            "config_hash": "sha256:" + "5" * 64,
+        }
+        build_key = hashlib.sha256(
+            publisher_module.canonical_json_bytes(input_contract)
+        ).hexdigest()
         (staging / "pipeline-run.json").write_bytes(
             publisher_module.canonical_json_bytes(
                 {
@@ -281,6 +302,7 @@ class OperationRunnerTest(unittest.TestCase):
                     "status": "complete",
                     "run_id": "run-1",
                     "game_date": GAME_DATE.isoformat(),
+                    "staging_root": str(final_root),
                     "publication": {
                         "immutable_root": (
                             f"data/pregame/{GAME_DATE.isoformat()}/final"
@@ -288,7 +310,37 @@ class OperationRunnerTest(unittest.TestCase):
                         "published_at": (
                             "2026-07-24T17:01:00+09:00"
                         ),
+                        "frozen_input_hash": input_contract[
+                            "frozen_input_hash"
+                        ],
+                        "build_key": build_key,
+                        "build_input_hash": publisher_module._hash_json(
+                            input_contract
+                        ),
+                        "source_tree_hash": input_contract[
+                            "source_tree_hash"
+                        ],
+                        "v1_capture_hashes": input_contract[
+                            "v1_capture_hashes"
+                        ],
+                        "fitted_artifact_hash": input_contract[
+                            "fitted_artifact_hash"
+                        ],
+                        "config_hash": input_contract["config_hash"],
                     },
+                }
+            )
+        )
+        (staging / "PUBLICATION-BUILD.json").write_bytes(
+            publisher_module.canonical_json_bytes(
+                {
+                    "schema_version": "pregame-publication-build.v1",
+                    "build_key": build_key,
+                    "inputs": input_contract,
+                    "artifact_checksums": publisher_module._tree_checksums(
+                        staging,
+                        excluded_root_names={"PUBLICATION-BUILD.json"},
+                    ),
                 }
             )
         )
@@ -866,6 +918,47 @@ class OperationRunnerTest(unittest.TestCase):
         self.assertEqual(cached.status, "partial")
         self.assertEqual(prepare.call_count, 1)
 
+    def test_prepare_only_status_expiring_after_result_verification_is_partial(self):
+        provider = CountingProvider()
+        inputs = self.compile_inputs(missing=(), phase="EXPECTED")
+        options = replace(
+            self.options(provider=provider, compile_inputs=inputs),
+            confirmed_lineups=None,
+        )
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+        ):
+            prepared = prepare_operation(options)
+
+        self.assertEqual(prepared.status, "prepared")
+        real_verify = runner_module._has_verified_checkpoint
+
+        def verify_and_expire(*args, **kwargs):
+            verified = real_verify(*args, **kwargs)
+            if args[1] == "prepare":
+                self.monotonic.advance(600.0)
+            return verified
+
+        with patch.object(
+            runner_module,
+            "_has_verified_checkpoint",
+            side_effect=verify_and_expire,
+        ):
+            status = operation_status(options)
+
+        self.assertEqual(status.status, "partial")
+        self.assertEqual(
+            status.metrics["budget"]["exceeded_stage"], "prepare"
+        )
+
     def test_cached_publish_verification_crossing_budget_is_not_complete(self):
         provider = CountingProvider({"H9": raw_profile("H9")})
         inputs = self.compile_inputs()
@@ -922,6 +1015,68 @@ class OperationRunnerTest(unittest.TestCase):
 
         self.assertEqual(cached.status, "partial")
         self.assertEqual(publish.call_count, 1)
+
+    def test_publish_day_result_is_revalidated_before_checkpoint_completion(self):
+        provider = CountingProvider({"H9": raw_profile("H9")})
+        inputs = self.compile_inputs()
+        published = self.valid_published_run()
+        marker_path = published.root / "FINALIZED"
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        marker["run_id"] = "other-run"
+        marker_path.write_bytes(
+            publisher_module.canonical_json_bytes(marker)
+        )
+        self.assertTrue(publisher_module.verify_checksums(published.root))
+
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.publish_day",
+                return_value=published,
+            ),
+        ):
+            finalize_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+            with self.assertRaisesRegex(
+                FileExistsError,
+                "published output failed immutable validation",
+            ):
+                resume_operation(
+                    self.options(
+                        provider=provider,
+                        compile_inputs=inputs,
+                        v1_capture_root=self.v1_root,
+                    )
+                )
+
+        state = runner_module._operation_store(
+            self.options(
+                provider=provider,
+                compile_inputs=inputs,
+                v1_capture_root=self.v1_root,
+            )
+        ).load()
+        self.assertFalse(
+            any(
+                row.stage == "publish" and row.status == "complete"
+                for row in state.checkpoints
+            )
+        )
+        self.assertEqual(state.checkpoints[-1].stage, "publish")
+        self.assertEqual(state.checkpoints[-1].status, "failed")
 
     def test_status_rejects_missing_or_misbound_final_publication(self):
         provider = CountingProvider({"H9": raw_profile("H9")})
@@ -1080,11 +1235,7 @@ class OperationRunnerTest(unittest.TestCase):
     def test_status_binds_current_snapshot_and_verified_publish_result(self):
         provider = CountingProvider({"H9": raw_profile("H9")})
         inputs = self.compile_inputs()
-        published = PublishedRun(
-            root=self.root / "data/pregame/2026-07-24/final",
-            run_id="run-1",
-            checksums={"pipeline-run.json": "f" * 64},
-        )
+        published = self.valid_published_run()
         with (
             patch(
                 "analysis_tools.pregame_operations.runner."
@@ -1153,11 +1304,7 @@ class OperationRunnerTest(unittest.TestCase):
     def test_publish_result_hash_mismatch_forces_idempotent_republish(self):
         provider = CountingProvider({"H9": raw_profile("H9")})
         inputs = self.compile_inputs()
-        published = PublishedRun(
-            root=self.root / "data/pregame/2026-07-24/final",
-            run_id="run-1",
-            checksums={"pipeline-run.json": "f" * 64},
-        )
+        published = self.valid_published_run()
         with (
             patch(
                 "analysis_tools.pregame_operations.runner."

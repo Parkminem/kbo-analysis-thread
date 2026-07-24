@@ -48,6 +48,7 @@ from analysis_tools.pregame_pipeline.publisher import (
     V1InputRequiredError,
     publish_day,
     verify_checksums,
+    verify_publication_binding,
 )
 
 
@@ -325,6 +326,10 @@ def operation_status(options: OperationOptions) -> OperationResult:
             analysis = prepare
         else:
             status = "partial"
+        if budget.remaining() <= 0:
+            return _budget_result(
+                options, store, budget, stage="prepare"
+            )
     payload = analysis or {
         "status": status,
         "run_id": None,
@@ -611,6 +616,9 @@ def _publish(
             resumed=resumed,
             reused_stages=reused_stages,
         )
+    except FileExistsError:
+        store.fail("publish", input_hash=publish_hash)
+        raise
     if budget.remaining() <= 0:
         return _budget_result(options, store, budget, stage="publish")
     payload = {
@@ -624,6 +632,18 @@ def _publish(
             "publication_v2_recomputes": 0,
         },
     }
+    if not _publication_is_complete(options, payload, budget=budget):
+        if budget.remaining() <= 0:
+            return _budget_result(
+                options, store, budget, stage="publish"
+            )
+        store.fail("publish", input_hash=publish_hash)
+        raise FileExistsError(
+            "published output failed immutable validation; "
+            "preserve FINAL and retry after explicit recovery"
+        )
+    if budget.remaining() <= 0:
+        return _budget_result(options, store, budget, stage="publish")
     output_hash = _write_result(publish_path, payload)
     if budget.remaining() <= 0:
         return _budget_result(options, store, budget, stage="publish")
@@ -786,6 +806,14 @@ def _publication_is_complete(options, payload, *, budget=None):
             or publication.get("published_at")
             != marker["published_at"]
         ):
+            return False
+        if not verify_publication_binding(
+            root,
+            run_id=run_id,
+            game_date=options.game_date,
+        ):
+            return False
+        if budget is not None and budget.remaining() <= 0:
             return False
         declared = _published_checksum_rows(root / "SHA256SUMS")
         if budget is not None and budget.remaining() <= 0:

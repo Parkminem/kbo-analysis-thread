@@ -1106,6 +1106,71 @@ class PublisherTest(unittest.TestCase):
         )
         self.assertTrue(verify_checksums(published.root))
 
+    def test_publish_day_rejects_checksum_valid_misbound_final(self):
+        mutations = ("marker_schema", "marker_run_id", "pipeline_build")
+        for mutation in mutations:
+            with self.subTest(mutation=mutation), TemporaryDirectory() as raw:
+                root = Path(raw)
+                options, _source = self._publish_options_fixture(root)
+                with (
+                    patch.object(
+                        publisher_module,
+                        "project_live_slate",
+                        return_value={"blocked": 0},
+                    ),
+                    patch.object(
+                        publisher_module,
+                        "render_live_slate_report",
+                        return_value="# V2 supplement\n",
+                    ),
+                ):
+                    published = publish_day(options)
+
+                    if mutation.startswith("marker_"):
+                        marker_path = published.root / "FINALIZED"
+                        marker = json.loads(
+                            marker_path.read_text(encoding="utf-8")
+                        )
+                        if mutation == "marker_schema":
+                            marker["schema_version"] = "misbound.v1"
+                        else:
+                            marker["run_id"] = "other-run"
+                        marker_path.write_bytes(
+                            publisher_module.canonical_json_bytes(marker)
+                        )
+                    else:
+                        pipeline_path = published.root / "pipeline-run.json"
+                        pipeline = json.loads(
+                            pipeline_path.read_text(encoding="utf-8")
+                        )
+                        pipeline["publication"]["build_key"] = "0" * 64
+                        pipeline_path.write_bytes(
+                            publisher_module.canonical_json_bytes(pipeline)
+                        )
+                        checksums = publisher_module._checksums_for(
+                            published.root
+                        )
+                        (published.root / "SHA256SUMS").write_bytes(
+                            publisher_module._checksum_bytes(checksums)
+                        )
+
+                    self.assertTrue(verify_checksums(published.root))
+                    with self.assertRaisesRegex(
+                        FileExistsError,
+                        "immutable FINAL output differs",
+                    ):
+                        publish_day(options)
+
+                self.assertTrue(
+                    (
+                        root
+                        / "data"
+                        / "pregame"
+                        / options.game_date.isoformat()
+                        / f".final.{options.run_id}.tmp"
+                    ).is_dir()
+                )
+
     def test_v1_source_replacement_after_validation_cannot_change_publication(self):
         options, _source = self._publish_options_fixture(self.root)
         game_id = "20260723-NC-LG"
