@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from analysis_tools.pregame_operations import runner as runner_module
 from analysis_tools.pregame_operations.compiler import CompileInputs
 from analysis_tools.pregame_operations.contracts import TimeBudget
 from analysis_tools.pregame_operations.runner import (
@@ -22,7 +23,8 @@ from analysis_tools.pregame_operations.visual import (
 )
 from analysis_tools.pregame_pipeline.lineups import normalize_lineup_document
 from analysis_tools.pregame_pipeline.orchestrator import PipelineRun
-from analysis_tools.pregame_pipeline.publisher import PublishedRun
+from analysis_tools.pregame_pipeline import publisher as publisher_module
+from analysis_tools.pregame_pipeline.publisher import PublishedRun, publish_run
 
 
 GAME_DATE = date(2026, 7, 24)
@@ -268,6 +270,39 @@ class OperationRunnerTest(unittest.TestCase):
             package_hash=package_hash or "sha256:" + "d" * 64,
         )
 
+    def valid_published_run(self):
+        staging = self.root / "publication-source"
+        staging.mkdir(exist_ok=True)
+        (staging / "evidence.json").write_text("complete", encoding="utf-8")
+        (staging / "pipeline-run.json").write_bytes(
+            publisher_module.canonical_json_bytes(
+                {
+                    "schema_version": "pregame-pipeline-run.v1",
+                    "status": "complete",
+                    "run_id": "run-1",
+                    "game_date": GAME_DATE.isoformat(),
+                    "publication": {
+                        "immutable_root": (
+                            f"data/pregame/{GAME_DATE.isoformat()}/final"
+                        ),
+                        "published_at": (
+                            "2026-07-24T17:01:00+09:00"
+                        ),
+                    },
+                }
+            )
+        )
+        return publish_run(
+            replace(
+                self.pipeline_run("complete"),
+                staging_root=staging,
+                publication={
+                    "published_at": "2026-07-24T17:01:00+09:00"
+                },
+            ),
+            repository_root=self.root,
+        )
+
     def test_prepare_merges_provider_results_in_one_batch_before_pipeline(self):
         provider = CountingProvider(
             {"H8": raw_profile("H8"), "H9": raw_profile("H9")}
@@ -388,11 +423,7 @@ class OperationRunnerTest(unittest.TestCase):
         provider = CountingProvider({"H9": raw_profile("H9")})
         inputs = self.compile_inputs()
         finalize = self.pipeline_run("v1_input_required")
-        published = PublishedRun(
-            root=self.root / "data/pregame/2026-07-24/final",
-            run_id="run-1",
-            checksums={"pipeline-run.json": "f" * 64},
-        )
+        published = self.valid_published_run()
 
         with (
             patch(
@@ -604,6 +635,410 @@ class OperationRunnerTest(unittest.TestCase):
         self.assertEqual(result.status, "awaiting_v1")
         self.assertEqual(provider.batches, [("H8", "H9"), ("H9",)])
         self.assertEqual(result.state.source_retry_count, 1)
+
+    def test_unexpected_provider_keys_do_not_discard_requested_successes(self):
+        class UnexpectedKeyProvider:
+            def __init__(inner_self):
+                inner_self.batches = []
+
+            def fetch_many(inner_self, player_ids, *, timeout_seconds):
+                inner_self.batches.append(player_ids)
+                if len(inner_self.batches) == 1:
+                    return {
+                        "H8": raw_profile("H8"),
+                        "H9": {"player_id": "H9"},
+                        "EXTRA": raw_profile("EXTRA"),
+                        7: raw_profile("SEVEN"),
+                    }
+                return {"H9": raw_profile("H9")}
+
+        provider = UnexpectedKeyProvider()
+        inputs = self.compile_inputs(missing=("H8", "H9"))
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+        ):
+            result = finalize_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+
+        progress = json.loads(
+            (
+                self.root
+                / "cache/pregame/2026-07-24/operations/visual-progress.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(result.status, "awaiting_v1")
+        self.assertEqual(provider.batches, [("H8", "H9"), ("H9",)])
+        self.assertEqual(
+            progress["unexpected_provider_keys"], ["EXTRA", "int:7"]
+        )
+
+    def test_partial_public_prepare_is_retried_until_prepared(self):
+        provider = CountingProvider({"H9": raw_profile("H9")})
+        inputs = self.compile_inputs(phase="EXPECTED")
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                side_effect=(
+                    self.pipeline_run("partial", v2_recomputes=0),
+                    self.pipeline_run("prepared", v2_recomputes=0),
+                ),
+            ) as prepare,
+        ):
+            first = prepare_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+            second = prepare_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+
+        self.assertEqual(first.status, "partial")
+        self.assertEqual(second.status, "prepared")
+        self.assertEqual(prepare.call_count, 2)
+        self.assertFalse(
+            any(
+                row.stage == "prepare" and row.status == "complete"
+                for row in first.state.checkpoints
+            )
+        )
+
+    def test_partial_finalize_prepare_stops_and_retries_prepare_day(self):
+        provider = CountingProvider({"H9": raw_profile("H9")})
+        inputs = self.compile_inputs()
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                side_effect=(
+                    self.pipeline_run("partial", v2_recomputes=0),
+                    self.pipeline_run("prepared", v2_recomputes=0),
+                ),
+            ) as prepare,
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ) as finalize,
+        ):
+            first = finalize_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+            second = resume_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+
+        self.assertEqual(first.status, "partial")
+        self.assertEqual(second.status, "awaiting_v1")
+        self.assertEqual(prepare.call_count, 2)
+        self.assertEqual(finalize.call_count, 1)
+
+    def test_public_prepare_is_reused_by_finalize_with_identical_lineage(self):
+        provider = CountingProvider()
+        prepare_inputs = self.compile_inputs(missing=(), phase="EXPECTED")
+        final_inputs = self.compile_inputs(missing=())
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ) as prepare,
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+        ):
+            prepared = prepare_operation(
+                self.options(
+                    provider=provider,
+                    compile_inputs=prepare_inputs,
+                )
+            )
+            finalized = finalize_operation(
+                self.options(
+                    provider=provider,
+                    compile_inputs=final_inputs,
+                )
+            )
+
+        self.assertEqual(prepared.status, "prepared")
+        self.assertEqual(finalized.status, "awaiting_v1")
+        self.assertEqual(prepare.call_count, 1)
+
+    def test_finalize_rejects_tampered_persisted_prepare_result(self):
+        provider = CountingProvider()
+        prepare_inputs = self.compile_inputs(missing=(), phase="EXPECTED")
+        final_inputs = self.compile_inputs(missing=())
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ) as prepare,
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+        ):
+            prepare_operation(
+                self.options(
+                    provider=provider,
+                    compile_inputs=prepare_inputs,
+                )
+            )
+            result_path = (
+                self.root
+                / "cache/pregame/2026-07-24/operations/prepare-result.json"
+            )
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+            result["run_id"] = "tampered"
+            result_path.write_text(json.dumps(result), encoding="utf-8")
+            finalized = finalize_operation(
+                self.options(
+                    provider=provider,
+                    compile_inputs=final_inputs,
+                )
+            )
+
+        self.assertEqual(finalized.status, "awaiting_v1")
+        self.assertEqual(prepare.call_count, 2)
+
+    def test_cached_prepare_verification_crossing_budget_is_not_complete(self):
+        provider = CountingProvider()
+        inputs = self.compile_inputs(missing=(), phase="EXPECTED")
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ) as prepare,
+        ):
+            prepare_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+            real_read = runner_module._read_verified_result
+
+            def read_and_expire(*args, **kwargs):
+                payload = real_read(*args, **kwargs)
+                self.monotonic.advance(600.0)
+                return payload
+
+            with patch.object(
+                runner_module,
+                "_read_verified_result",
+                side_effect=read_and_expire,
+            ):
+                cached = prepare_operation(
+                    self.options(provider=provider, compile_inputs=inputs)
+                )
+
+        self.assertEqual(cached.status, "partial")
+        self.assertEqual(prepare.call_count, 1)
+
+    def test_cached_publish_verification_crossing_budget_is_not_complete(self):
+        provider = CountingProvider({"H9": raw_profile("H9")})
+        inputs = self.compile_inputs()
+        published = self.valid_published_run()
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.publish_day",
+                return_value=published,
+            ) as publish,
+        ):
+            finalize_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+            resume_operation(
+                self.options(
+                    provider=provider,
+                    compile_inputs=inputs,
+                    v1_capture_root=self.v1_root,
+                )
+            )
+            real_read = runner_module._read_verified_result
+
+            def read_and_expire(*args, **kwargs):
+                payload = real_read(*args, **kwargs)
+                if kwargs.get("stage") == "publish":
+                    self.monotonic.advance(600.0)
+                return payload
+
+            with patch.object(
+                runner_module,
+                "_read_verified_result",
+                side_effect=read_and_expire,
+            ):
+                cached = resume_operation(
+                    self.options(
+                        provider=provider,
+                        compile_inputs=inputs,
+                        v1_capture_root=self.v1_root,
+                    )
+                )
+
+        self.assertEqual(cached.status, "partial")
+        self.assertEqual(publish.call_count, 1)
+
+    def test_status_rejects_missing_or_misbound_final_publication(self):
+        provider = CountingProvider({"H9": raw_profile("H9")})
+        inputs = self.compile_inputs()
+        published = self.valid_published_run()
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.publish_day",
+                return_value=published,
+            ),
+        ):
+            finalize_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+            resume_operation(
+                self.options(
+                    provider=provider,
+                    compile_inputs=inputs,
+                    v1_capture_root=self.v1_root,
+                )
+            )
+
+        marker_path = published.root / "FINALIZED"
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        marker["run_id"] = "other-run"
+        marker_path.write_bytes(publisher_module.canonical_json_bytes(marker))
+        checksums = publisher_module._checksums_for(published.root)
+        (published.root / "SHA256SUMS").write_bytes(
+            publisher_module._checksum_bytes(checksums)
+        )
+        self.assertTrue(publisher_module.verify_checksums(published.root))
+
+        misbound = operation_status(
+            self.options(
+                provider=provider,
+                compile_inputs=inputs,
+                v1_capture_root=self.v1_root,
+            )
+        )
+        self.assertNotEqual(misbound.status, "complete")
+        self.assertIsNone(misbound.published_root)
+
+        publisher_module.shutil.rmtree(published.root)
+        missing = operation_status(
+            self.options(
+                provider=provider,
+                compile_inputs=inputs,
+                v1_capture_root=self.v1_root,
+            )
+        )
+        self.assertNotEqual(missing.status, "complete")
+        self.assertIsNone(missing.published_root)
+
+    def test_missing_final_publication_is_republished_not_reused(self):
+        provider = CountingProvider({"H9": raw_profile("H9")})
+        inputs = self.compile_inputs()
+        published = self.valid_published_run()
+
+        def publish_current(_options):
+            if not published.root.exists():
+                return self.valid_published_run()
+            return published
+
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.publish_day",
+                side_effect=publish_current,
+            ) as publish,
+        ):
+            finalize_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+            resume_operation(
+                self.options(
+                    provider=provider,
+                    compile_inputs=inputs,
+                    v1_capture_root=self.v1_root,
+                )
+            )
+            publisher_module.shutil.rmtree(published.root)
+            republished = resume_operation(
+                self.options(
+                    provider=provider,
+                    compile_inputs=inputs,
+                    v1_capture_root=self.v1_root,
+                )
+            )
+
+        self.assertEqual(republished.status, "complete")
+        self.assertEqual(publish.call_count, 2)
+        self.assertNotIn("publish", republished.reused_stages)
 
     def test_visual_attempts_and_successes_are_durable_across_resume(self):
         class ResumeProvider:

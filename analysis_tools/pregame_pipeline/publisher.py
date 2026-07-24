@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import hashlib
@@ -14,8 +15,12 @@ import stat
 import tempfile
 from typing import Any
 
+from analysis_tools.model_v2.config import load_config_bytes
+from analysis_tools.model_v2.live_input import compile_live_game
 from analysis_tools.model_v2.live_pipeline import project_live_slate
+from analysis_tools.model_v2.live_priors import load_live_prior_snapshot
 from analysis_tools.model_v2.live_report import render_live_slate_report
+from analysis_tools.model_v2.live_sources import load_live_source_manifest_bytes
 
 from .orchestrator import PipelineRun
 from .prepared_cache import atomic_replace, canonical_json_bytes, read_strict_json
@@ -26,6 +31,7 @@ _SAFE_RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PUBLICATION_MARKERS = frozenset({"FINALIZED", "SHA256SUMS"})
 _BUILD_MARKER = "PUBLICATION-BUILD.json"
 _BUILD_SCHEMA_VERSION = "pregame-publication-build.v1"
+_MAX_PINNED_BYTES = 16 * 1024 * 1024
 KST = timezone(timedelta(hours=9))
 
 
@@ -100,6 +106,10 @@ def publish_day(options: PublishOptions) -> PublishedRun:
         / "staging" / options.run_id
     )
     _reject_symlinks(source)
+    runtime_snapshots = {
+        "fitted": _read_pinned_file(options.fitted_path),
+        "config": _read_pinned_file(options.config_path),
+    }
     run_payload = read_strict_json(source / "pipeline-run.json", label="pipeline run")
     _validate_run_payload(run_payload, options)
     analysis_packet_path = source / "analysis-packet.json"
@@ -155,6 +165,7 @@ def publish_day(options: PublishOptions) -> PublishedRun:
             frozen_input_hash=frozen_hash,
             game_ids=game_ids,
             v1_root=snapshot_v1_root,
+            runtime_snapshots=runtime_snapshots,
         )
         build_key = hashlib.sha256(
             canonical_json_bytes(input_contract)
@@ -184,6 +195,16 @@ def publish_day(options: PublishOptions) -> PublishedRun:
                 build_key=build_key,
                 input_contract=input_contract,
                 first_pitches=first_pitches,
+                runtime_snapshots=runtime_snapshots,
+                publication_v2_root=(
+                    root
+                    / "data"
+                    / "pregame"
+                    / options.game_date.isoformat()
+                    / "final"
+                    / "derived"
+                    / "v2-output"
+                ),
             )
     finally:
         if temporary.exists() and not preserve_failed_build:
@@ -313,14 +334,17 @@ def _materialize_publication_build(
     build_key,
     input_contract,
     first_pitches,
+    runtime_snapshots,
+    publication_v2_root,
 ):
     _build_publication_staging(
         source=source,
         build_root=temporary,
-        publication_root=build_root,
         options=options,
         packet=packet,
         game_ids=game_ids,
+        runtime_snapshots=runtime_snapshots,
+        publication_v2_root=publication_v2_root,
     )
     current_contract = _build_input_contract(
         options=options,
@@ -328,6 +352,7 @@ def _materialize_publication_build(
         frozen_input_hash=frozen_input_hash,
         game_ids=game_ids,
         v1_root=temporary / "sources" / "v1",
+        runtime_snapshots=runtime_snapshots,
     )
     if current_contract != input_contract:
         raise ValueError("publication inputs changed during V2 build")
@@ -375,10 +400,11 @@ def _build_publication_staging(
     *,
     source,
     build_root,
-    publication_root,
     options,
     packet,
     game_ids,
+    runtime_snapshots,
+    publication_v2_root,
 ):
     _copy_v2_input(source / "v2-input", build_root / "v2-input")
     _copy_tree(source / "analysis-packet.json", build_root / "derived" / "analysis-packet.json")
@@ -392,8 +418,8 @@ def _build_publication_staging(
     runtime_root = build_root / "sources" / "runtime"
     fitted_path = runtime_root / "fitted-artifact.json"
     config_path = runtime_root / "config-snapshot.yaml"
-    _copy_tree(options.fitted_path, fitted_path)
-    _copy_tree(options.config_path, config_path)
+    atomic_replace(fitted_path, runtime_snapshots["fitted"])
+    atomic_replace(config_path, runtime_snapshots["config"])
     if options.precomputed_v2_result_path is None:
         v2_result = project_live_slate(
             manifest_path=build_root / "v2-input" / "manifest.json",
@@ -411,9 +437,10 @@ def _build_publication_staging(
             options.precomputed_v2_result_path,
             source=source,
             destination_root=build_root / "derived" / "v2-output",
-            publication_root=(
-                publication_root / "derived" / "v2-output"
-            ),
+            publication_root=publication_v2_root,
+            bundle_root=build_root / "v2-input",
+            fitted_path=fitted_path,
+            config_path=config_path,
             game_date=options.game_date,
             game_ids=game_ids,
         )
@@ -433,6 +460,9 @@ def _copy_precomputed_v2_result(
     source,
     destination_root,
     publication_root,
+    bundle_root,
+    fitted_path,
+    config_path,
     game_date,
     game_ids,
 ):
@@ -448,9 +478,11 @@ def _copy_precomputed_v2_result(
         raise ValueError(
             "precomputed V2 result must be the current run slate"
         )
-    payload = read_strict_json(
+    result_bytes, payload = _read_pinned_json(
         result_path, label="precomputed V2 result"
     )
+    if canonical_json_bytes(payload) != result_bytes:
+        raise ValueError("precomputed V2 result must be canonical JSON")
     declared_hash = payload.get("slate_hash")
     hash_input = dict(payload)
     hash_input.pop("slate_hash", None)
@@ -475,12 +507,18 @@ def _copy_precomputed_v2_result(
     destination_date_root = (
         Path(destination_root) / game_date.isoformat()
     )
+    publication_root = Path(publication_root)
     publication_date_root = (
-        Path(publication_root) / game_date.isoformat()
+        publication_root / game_date.isoformat()
+    )
+    expected_provenance = _expected_precomputed_provenance(
+        bundle_root=bundle_root,
+        fitted_path=fitted_path,
+        config_path=config_path,
+        game_ids=game_ids,
     )
     rewritten_games = {}
     render_games = {}
-    manifest_hash = _hash_file(source / "v2-input" / "manifest.json")
     for game_id in game_ids:
         row = games[game_id]
         if (
@@ -497,9 +535,13 @@ def _copy_precomputed_v2_result(
             raise ValueError(
                 "precomputed V2 result artifact path is invalid"
             )
-        artifact = read_strict_json(
+        artifact_bytes, artifact = _read_pinned_json(
             artifact_path, label="precomputed V2 artifact"
         )
+        if canonical_json_bytes(artifact) != artifact_bytes:
+            raise ValueError(
+                "precomputed V2 result artifact must be canonical JSON"
+            )
         declared_artifact_hash = artifact.get("artifact_hash")
         actual_artifact_hash = _hash_json(
             {
@@ -518,14 +560,16 @@ def _copy_precomputed_v2_result(
             or declared_artifact_hash != actual_artifact_hash
             or row.get("artifact_hash") != declared_artifact_hash
             or not isinstance(provenance, dict)
-            or provenance.get("manifest_hash") != manifest_hash
+            or provenance != expected_provenance[game_id]
         ):
             raise ValueError(
                 "precomputed V2 result artifact contract is invalid"
             )
         destination = destination_date_root / artifact_path.name
-        _copy_tree(artifact_path, destination)
-        binding_hash = _hash_file(artifact_path)
+        atomic_replace(destination, artifact_bytes)
+        binding_hash = "sha256:" + hashlib.sha256(
+            artifact_bytes
+        ).hexdigest()
         rewritten_games[game_id] = {
             **row,
             "artifact_path": str(
@@ -572,6 +616,160 @@ def _copy_precomputed_v2_result(
         }
     )
     return render_payload
+
+
+def _expected_precomputed_provenance(
+    *, bundle_root, fitted_path, config_path, game_ids
+):
+    bundle_root = Path(bundle_root)
+    manifest_bytes = _read_pinned_file(bundle_root / "manifest.json")
+    fitted_bytes = _read_pinned_file(fitted_path)
+    config_bytes = _read_pinned_file(config_path)
+    config = load_config_bytes(config_bytes, source=str(config_path))
+    priors, _fitted_payload = load_live_prior_snapshot(
+        fitted_bytes, config
+    )
+    bundle = load_live_source_manifest_bytes(
+        manifest_bytes, bundle_root
+    )
+    final_payload = bundle.payload(
+        bundle.manifest.final_snapshot_source_id
+    )
+    raw_games = final_payload.get("games")
+    if not isinstance(raw_games, Sequence) or isinstance(
+        raw_games, (str, bytes, bytearray)
+    ):
+        raise ValueError("precomputed V2 final snapshot games are invalid")
+    games = {}
+    for raw_game in raw_games:
+        if not isinstance(raw_game, Mapping):
+            raise ValueError(
+                "precomputed V2 final snapshot games are invalid"
+            )
+        game_id = raw_game.get("game_id")
+        if type(game_id) is not str or game_id in games:
+            raise ValueError(
+                "precomputed V2 final snapshot games are invalid"
+            )
+        games[game_id] = raw_game
+    if set(games) != set(game_ids):
+        raise ValueError("precomputed V2 final snapshot game set is invalid")
+
+    global_provenance = {
+        "manifest_hash": _hash_bytes(manifest_bytes),
+        "config_hash": _hash_bytes(config_bytes),
+        "feature_schema_hash": priors.feature_schema_hash,
+        "parameter_hash": priors.parameter_hash,
+        "fitted_artifact_hash": priors.fitted_artifact_hash,
+        "fitted_artifact_revision": _hash_bytes(fitted_bytes),
+    }
+    result = {}
+    for game_id in game_ids:
+        compiled = compile_live_game(
+            games[game_id], bundle, priors, config, "prospective"
+        )
+        result[game_id] = {
+            **global_provenance,
+            "source_hashes": list(compiled.source_hashes),
+            "source_timestamps": _jsonable(
+                compiled.source_timestamps
+            ),
+            "fitted": _jsonable(compiled.fitted_provenance),
+        }
+    return result
+
+
+def _read_pinned_file(path):
+    path = Path(path)
+    _reject_symlinks(path)
+    before = os.stat(path, follow_symlinks=False)
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError(f"required artifact is not a regular file: {path.name}")
+    if before.st_size > _MAX_PINNED_BYTES:
+        raise ValueError(f"required artifact is too large: {path.name}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        opened = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or (opened.st_dev, opened.st_ino)
+            != (before.st_dev, before.st_ino)
+        ):
+            raise ValueError(
+                f"required artifact changed while being pinned: {path.name}"
+            )
+        chunks = []
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        after = os.fstat(descriptor)
+        named = os.stat(path, follow_symlinks=False)
+        if (
+            (after.st_dev, after.st_ino)
+            != (before.st_dev, before.st_ino)
+            or (named.st_dev, named.st_ino)
+            != (before.st_dev, before.st_ino)
+            or after.st_size != before.st_size
+            or after.st_mtime_ns != before.st_mtime_ns
+            or after.st_ctime_ns != before.st_ctime_ns
+            or named.st_size != before.st_size
+            or named.st_mtime_ns != before.st_mtime_ns
+            or named.st_ctime_ns != before.st_ctime_ns
+        ):
+            raise ValueError(
+                f"required artifact changed while being pinned: {path.name}"
+            )
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def _read_pinned_json(path, *, label):
+    data = _read_pinned_file(path)
+    try:
+        payload = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+        raise ValueError(f"{label} is invalid JSON") from error
+    if not isinstance(payload, dict):
+        raise ValueError(f"{label} root must be an object")
+    return data, payload
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value):
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _jsonable(value):
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, Mapping):
+        return {
+            str(key): _jsonable(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (tuple, list)):
+        return [_jsonable(item) for item in value]
+    return value
+
+
+def _hash_bytes(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
 def _published_pipeline_run(build_root, options, source_payload):
@@ -775,22 +973,70 @@ def _copy_v2_input(source, destination):
     _reject_symlinks(source)
     if not source.is_dir():
         raise ValueError("required staging artifact is missing: v2-input")
-    shutil.copytree(
-        source,
-        destination,
-        ignore=shutil.ignore_patterns("SHA256SUMS"),
+    marker_bytes = _read_pinned_file(source / "SHA256SUMS")
+    declared = _parse_checksum_bytes(
+        marker_bytes, label="frozen bundle checksum marker"
     )
-    payloads = {
-        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in destination.iterdir()
-        if path.is_file()
+    children = tuple(source.iterdir())
+    if (
+        {path.name for path in children}
+        != {*declared, "SHA256SUMS"}
+        or any(path.is_symlink() or not path.is_file() for path in children)
+    ):
+        raise ValueError("frozen bundle checksum marker does not match bundle")
+    snapshots = {
+        name: _read_pinned_file(source / name)
+        for name in sorted(declared)
     }
-    atomic_replace(destination / "SHA256SUMS", _checksum_bytes(payloads))
+    actual = {
+        name: hashlib.sha256(data).hexdigest()
+        for name, data in snapshots.items()
+    }
+    if actual != declared:
+        raise ValueError("frozen bundle checksum marker does not match bundle")
+    destination.mkdir(parents=True)
+    for name, data in snapshots.items():
+        atomic_replace(destination / name, data)
+    atomic_replace(destination / "SHA256SUMS", _checksum_bytes(actual))
+
+
+def _parse_checksum_bytes(data, *, label):
+    try:
+        lines = data.decode("ascii").splitlines()
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{label} is invalid") from error
+    declared = {}
+    for line in lines:
+        try:
+            digest, name = line.split("  ", 1)
+        except ValueError as error:
+            raise ValueError(f"{label} is invalid") from error
+        if (
+            not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json", name
+            )
+            or name in declared
+        ):
+            raise ValueError(f"{label} is invalid")
+        declared[name] = digest
+    return declared
 
 
 def _build_input_contract(
-    *, options, source, frozen_input_hash, game_ids, v1_root
+    *,
+    options,
+    source,
+    frozen_input_hash,
+    game_ids,
+    v1_root,
+    runtime_snapshots=None,
 ):
+    if runtime_snapshots is None:
+        runtime_snapshots = {
+            "fitted": _read_pinned_file(options.fitted_path),
+            "config": _read_pinned_file(options.config_path),
+        }
     v1_hashes = {
         game_id: _hash_file(path)
         for game_id, path in _v1_capture_paths(
@@ -804,8 +1050,10 @@ def _build_input_contract(
         "source_tree_hash": _hash_json(_tree_checksums(source)),
         "v1_capture_hashes": v1_hashes,
         "frozen_input_hash": frozen_input_hash,
-        "fitted_artifact_hash": _hash_file(options.fitted_path),
-        "config_hash": _hash_file(options.config_path),
+        "fitted_artifact_hash": _hash_bytes(
+            runtime_snapshots["fitted"]
+        ),
+        "config_hash": _hash_bytes(runtime_snapshots["config"]),
     }
 
 

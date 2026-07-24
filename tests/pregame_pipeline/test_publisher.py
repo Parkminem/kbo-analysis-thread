@@ -58,6 +58,52 @@ class PublisherTest(unittest.TestCase):
             hitter_count=0,
         )
 
+    def precomputed_fixture(self):
+        from analysis_tools.pregame_pipeline.orchestrator import finalize_day
+        from tests.pregame_pipeline.test_orchestrator import OrchestratorTest
+
+        fixture = OrchestratorTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        game = fixture._game("20260723-NC-LG", "NC", "LG")
+        expected, final = fixture._write_lineups([game])
+        fixture._write_prepared([game])
+        finalized = finalize_day(
+            fixture._options(expected_path=expected, final_path=final)
+        )
+        packet = json.loads(
+            (finalized.staging_root / "analysis-packet.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        v1_root = fixture.root / "v1"
+        v1_root.mkdir()
+        fixture._write_v1(
+            v1_root,
+            game_id=game["game_id"],
+            frozen_input_hash=packet["frozen_input_hash"],
+            home_team="LG",
+        )
+        result_path = (
+            finalized.staging_root
+            / "v2-output"
+            / finalized.game_date.isoformat()
+            / "slate.json"
+        )
+        options = PublishOptions(
+            repository_root=fixture.root,
+            game_date=finalized.game_date,
+            run_id=finalized.run_id,
+            v1_root=v1_root,
+            fitted_path=fixture.fitted_path,
+            config_path=fixture.config_path,
+            clock=lambda: datetime.fromisoformat(
+                "2026-07-23T17:30:00+09:00"
+            ),
+            precomputed_v2_result_path=result_path,
+        )
+        return fixture, game["game_id"], options, result_path
+
     def test_final_marker_is_written_last_and_conflicts_are_not_overwritten(self):
         published = publish_run(self.fixture_run(), repository_root=self.root)
 
@@ -389,6 +435,191 @@ class PublisherTest(unittest.TestCase):
                 / "slate.json"
             ).is_file()
         )
+        final_slate_path = (
+            published.root
+            / "derived"
+            / "v2-output"
+            / finalized.game_date.isoformat()
+            / "slate.json"
+        )
+        final_slate = json.loads(final_slate_path.read_text(encoding="utf-8"))
+        final_row = final_slate["games"][game["game_id"]]
+        self.assertEqual(
+            Path(final_slate["artifact_root"]),
+            published.root / "derived" / "v2-output",
+        )
+        self.assertEqual(
+            Path(final_row["artifact_path"]),
+            published.root
+            / "derived"
+            / "v2-output"
+            / finalized.game_date.isoformat()
+            / f"{game['game_id']}.json",
+        )
+
+        shutil.rmtree(fixture.root / "cache")
+        final_artifact_path = published.root / final_row["artifact_path"]
+        final_artifact = json.loads(
+            final_artifact_path.read_text(encoding="utf-8")
+        )
+        self.assertTrue(final_artifact_path.is_file())
+        self.assertEqual(
+            final_row["artifact_hash"],
+            "sha256:"
+            + hashlib.sha256(final_artifact_path.read_bytes()).hexdigest(),
+        )
+        self.assertEqual(
+            final_artifact["artifact_hash"],
+            publisher_module._hash_json(
+                {
+                    key: value
+                    for key, value in final_artifact.items()
+                    if key != "artifact_hash"
+                }
+            ),
+        )
+        self.assertTrue(verify_checksums(published.root))
+        self.assertIn(
+            game["game_id"],
+            publisher_module.render_live_slate_report(final_slate),
+        )
+
+    def test_precomputed_v2_pins_validated_artifact_bytes_once(self):
+        fixture, game_id, options, result_path = self.precomputed_fixture()
+        artifact_path = result_path.parent / f"{game_id}.json"
+        validated_bytes = artifact_path.read_bytes()
+        replacement = json.loads(validated_bytes)
+        replacement["quality"]["race_marker"] = "replacement-after-validation"
+        replacement["artifact_hash"] = publisher_module._hash_json(
+            {
+                key: value
+                for key, value in replacement.items()
+                if key != "artifact_hash"
+            }
+        )
+        replacement_bytes = publisher_module.canonical_json_bytes(replacement)
+        original_read = publisher_module._read_pinned_file
+        raced = False
+
+        def read_then_replace(path):
+            nonlocal raced
+            pinned = original_read(path)
+            if Path(path) == artifact_path and not raced:
+                raced = True
+                artifact_path.write_bytes(replacement_bytes)
+                artifact_path.write_bytes(validated_bytes)
+            return pinned
+
+        with patch.object(
+            publisher_module,
+            "_read_pinned_file",
+            side_effect=read_then_replace,
+        ):
+            published = publish_day(options)
+
+        final_artifact = (
+            published.root
+            / "derived"
+            / "v2-output"
+            / options.game_date.isoformat()
+            / f"{game_id}.json"
+        )
+        self.assertTrue(raced)
+        self.assertEqual(final_artifact.read_bytes(), validated_bytes)
+
+    def test_precomputed_v2_pins_runtime_bytes_for_hash_and_copy(self):
+        _fixture, _game_id, options, _result_path = (
+            self.precomputed_fixture()
+        )
+        validated_config = options.config_path.read_bytes()
+        replacement_config = validated_config + b"\n# replaced after pin\n"
+        original_read = publisher_module._read_pinned_file
+        raced = False
+
+        def read_then_replace(path):
+            nonlocal raced
+            pinned = original_read(path)
+            if Path(path) == options.config_path and not raced:
+                raced = True
+                options.config_path.write_bytes(replacement_config)
+                options.config_path.write_bytes(validated_config)
+            return pinned
+
+        with patch.object(
+            publisher_module,
+            "_read_pinned_file",
+            side_effect=read_then_replace,
+        ):
+            published = publish_day(options)
+
+        final_config = (
+            published.root
+            / "sources"
+            / "runtime"
+            / "config-snapshot.yaml"
+        )
+        marker = json.loads(
+            (published.root / "PUBLICATION-BUILD.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertTrue(raced)
+        self.assertEqual(final_config.read_bytes(), validated_config)
+        self.assertEqual(
+            marker["inputs"]["config_hash"],
+            "sha256:" + hashlib.sha256(validated_config).hexdigest(),
+        )
+
+    def test_precomputed_v2_rejects_rehashed_misbound_provenance(self):
+        mutations = {
+            "config_hash": "sha256:" + "1" * 64,
+            "feature_schema_hash": "sha256:" + "2" * 64,
+            "parameter_hash": "sha256:" + "3" * 64,
+            "fitted_artifact_hash": "sha256:" + "4" * 64,
+            "fitted_artifact_revision": "sha256:" + "5" * 64,
+            "source_hashes": ["sha256:" + "6" * 64],
+            "source_timestamps": {},
+            "fitted": {},
+        }
+        for field, value in mutations.items():
+            with self.subTest(field=field):
+                _fixture, game_id, options, result_path = (
+                    self.precomputed_fixture()
+                )
+                artifact_path = result_path.parent / f"{game_id}.json"
+                artifact = json.loads(
+                    artifact_path.read_text(encoding="utf-8")
+                )
+                artifact["provenance"][field] = value
+                artifact["artifact_hash"] = publisher_module._hash_json(
+                    {
+                        key: item
+                        for key, item in artifact.items()
+                        if key != "artifact_hash"
+                    }
+                )
+                artifact_path.write_bytes(
+                    publisher_module.canonical_json_bytes(artifact)
+                )
+                slate = json.loads(result_path.read_text(encoding="utf-8"))
+                slate["games"][game_id]["artifact_hash"] = artifact[
+                    "artifact_hash"
+                ]
+                slate["slate_hash"] = publisher_module._hash_json(
+                    {
+                        key: item
+                        for key, item in slate.items()
+                        if key not in {"slate_hash", "slate_path"}
+                    }
+                )
+                result_path.write_bytes(
+                    publisher_module.canonical_json_bytes(slate)
+                )
+
+                with self.assertRaisesRegex(
+                    ValueError, "precomputed V2 result artifact contract"
+                ):
+                    publish_day(options)
 
     def test_publish_day_rejects_precomputed_v2_result_outside_run(self):
         options, _staging = self._publish_options_fixture(self.root)
