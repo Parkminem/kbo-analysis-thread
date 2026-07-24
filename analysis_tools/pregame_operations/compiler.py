@@ -124,6 +124,10 @@ class CompiledSources:
     content_hash: str
 
 
+class SourcePackagePublicationError(RuntimeError):
+    pass
+
+
 def compile_operation_sources(inputs: CompileInputs) -> CompiledSources:
     _validate_game_date(inputs)
     assess_visual_readiness(inputs.visual_manifest, ())
@@ -860,6 +864,7 @@ def _publish_source_package(
     backup = parent / f"{staging.name}.backup"
     prior_moved = False
     promoted = False
+    durable_success = False
     try:
         for filename, data in payloads:
             atomic_replace(staging / filename, data)
@@ -870,31 +875,104 @@ def _publish_source_package(
                 raise ValueError("existing source package must be a directory")
             _replace_directory(root, backup)
             prior_moved = True
-        try:
-            _replace_directory(staging, root)
-            promoted = True
-            _fsync_directory(parent)
-        except BaseException:
-            if promoted and root.exists():
+        _replace_directory(staging, root)
+        promoted = True
+        _fsync_directory(parent)
+        durable_success = True
+    except BaseException as publication_error:
+        rollback_errors: list[BaseException] = []
+        if promoted:
+            try:
                 _replace_directory(root, staging)
+            except BaseException as error:
+                rollback_errors.append(error)
+            else:
                 promoted = False
-            if prior_moved and backup.exists():
-                _replace_directory(backup, root)
-                prior_moved = False
-                _fsync_directory(parent)
-            raise
-    finally:
-        if staging.exists():
-            shutil.rmtree(staging, ignore_errors=True)
-        if prior_moved and backup.exists() and not root.exists():
+        if prior_moved and not promoted:
             try:
                 _replace_directory(backup, root)
+            except BaseException as error:
+                rollback_errors.append(error)
+            else:
                 prior_moved = False
-                _fsync_directory(parent)
-            except OSError:
-                pass
-        if promoted and backup.exists():
-            shutil.rmtree(backup, ignore_errors=True)
+                try:
+                    _fsync_directory(parent)
+                except BaseException as error:
+                    rollback_errors.append(error)
+
+        cleanup_error = None
+        if _path_exists(staging):
+            try:
+                _remove_directory_verified(staging, "staging")
+            except BaseException as error:
+                cleanup_error = error
+
+        failures = [publication_error, *rollback_errors]
+        if cleanup_error is not None:
+            failures.append(cleanup_error)
+        if rollback_errors:
+            if prior_moved and _path_exists(backup):
+                message = (
+                    "prior source package restoration failed; "
+                    f"recovery backup preserved at {backup}"
+                )
+            else:
+                message = (
+                    "source package rollback durability failed; "
+                    f"prior package remains at {root}"
+                )
+            if cleanup_error is not None:
+                message += f"; staging cleanup failed at {staging}"
+            raise SourcePackagePublicationError(message) from _failure_group(
+                "source package publication and rollback failures",
+                failures,
+            )
+        if cleanup_error is not None:
+            raise SourcePackagePublicationError(
+                "source package publication failed and staging cleanup failed; "
+                f"retained staging path: {staging}"
+            ) from _failure_group(
+                "source package publication and cleanup failures",
+                failures,
+            )
+        raise
+
+    if not durable_success:
+        raise AssertionError("source package publication did not become durable")
+    if _path_exists(backup):
+        try:
+            _remove_directory_verified(backup, "recovery backup")
+        except BaseException as error:
+            raise SourcePackagePublicationError(
+                f"source package is durable at {root}, but recovery backup "
+                f"cleanup failed; recovery evidence remains at {backup}"
+            ) from error
+
+
+def _path_exists(path: Path) -> bool:
+    return os.path.lexists(path)
+
+
+def _remove_directory_verified(path: Path, label: str) -> None:
+    try:
+        shutil.rmtree(path)
+    except BaseException as error:
+        raise SourcePackagePublicationError(
+            f"{label} cleanup failed at {path}"
+        ) from error
+    if _path_exists(path):
+        raise SourcePackagePublicationError(
+            f"{label} cleanup failed; retained path: {path}"
+        )
+
+
+def _failure_group(
+    label: str,
+    failures: list[BaseException],
+) -> BaseException:
+    if len(failures) == 1:
+        return failures[0]
+    return BaseExceptionGroup(label, failures)
 
 
 def _replace_directory(source: Path, destination: Path) -> None:

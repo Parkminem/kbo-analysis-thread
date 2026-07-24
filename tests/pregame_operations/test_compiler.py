@@ -837,6 +837,145 @@ class SourceCompilerTest(unittest.TestCase):
         self.assertEqual(self.source_bytes(root), prior)
         self.assertEqual(list(root.parent.glob(".sources.*")), [])
 
+    def test_parent_fsync_failure_restores_prior_package_and_cleans_hidden_paths(
+        self,
+    ):
+        compile_operation_sources(self.inputs())
+        root = self.source_root()
+        prior = self.source_bytes(root)
+        original_fsync = compiler_module._fsync_directory
+        failed_parent_fsync = False
+
+        def fail_first_parent_fsync(path):
+            nonlocal failed_parent_fsync
+            if Path(path) == root.parent and not failed_parent_fsync:
+                failed_parent_fsync = True
+                raise OSError("injected promotion fsync failure")
+            original_fsync(path)
+
+        with (
+            patch.object(
+                compiler_module,
+                "_fsync_directory",
+                side_effect=fail_first_parent_fsync,
+            ),
+            self.assertRaisesRegex(
+                OSError,
+                "injected promotion fsync failure",
+            ),
+        ):
+            compile_operation_sources(self.changed_inputs())
+
+        self.assertEqual(self.source_bytes(root), prior)
+        self.assertEqual(list(root.parent.glob(".sources.*")), [])
+
+    def test_failed_promotion_fsync_and_rollback_preserve_recovery_backup(
+        self,
+    ):
+        compile_operation_sources(self.inputs())
+        root = self.source_root()
+        prior = self.source_bytes(root)
+        original_replace = compiler_module._replace_directory
+        original_fsync = compiler_module._fsync_directory
+        replacements = 0
+        failed_parent_fsync = False
+
+        def fail_rollback_rename(source, destination):
+            nonlocal replacements
+            replacements += 1
+            if replacements == 3:
+                raise OSError("injected rollback rename failure")
+            original_replace(source, destination)
+
+        def fail_first_parent_fsync(path):
+            nonlocal failed_parent_fsync
+            if Path(path) == root.parent and not failed_parent_fsync:
+                failed_parent_fsync = True
+                raise OSError("injected promotion fsync failure")
+            original_fsync(path)
+
+        with (
+            patch.object(
+                compiler_module,
+                "_replace_directory",
+                side_effect=fail_rollback_rename,
+            ),
+            patch.object(
+                compiler_module,
+                "_fsync_directory",
+                side_effect=fail_first_parent_fsync,
+            ),
+            self.assertRaises(Exception) as caught,
+        ):
+            compile_operation_sources(self.changed_inputs())
+
+        backups = list(root.parent.glob(".sources.*.backup"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(self.source_bytes(backups[0]), prior)
+        self.assertIn(
+            "prior source package restoration failed",
+            str(caught.exception),
+        )
+        self.assertIn(str(backups[0]), str(caught.exception))
+
+    def test_staging_cleanup_failure_is_reported_with_retained_path(self):
+        inputs = self.inputs()
+        original_replace = compiler_module.atomic_replace
+        calls = 0
+
+        def fail_third_write(path, data):
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise OSError("injected source write failure")
+            return original_replace(path, data)
+
+        with (
+            patch.object(
+                compiler_module,
+                "atomic_replace",
+                side_effect=fail_third_write,
+            ),
+            patch.object(compiler_module.shutil, "rmtree", return_value=None),
+            self.assertRaises(Exception) as caught,
+        ):
+            compile_operation_sources(inputs)
+
+        staging = list(self.source_root().parent.glob(".sources.*.tmp"))
+        self.assertEqual(len(staging), 1)
+        self.assertIn("staging cleanup failed", str(caught.exception))
+        self.assertIn(str(staging[0]), str(caught.exception))
+        self.assertFalse(self.source_root().exists())
+
+    def test_backup_cleanup_failure_preserves_promoted_package_and_backup(self):
+        compile_operation_sources(self.inputs())
+        root = self.source_root()
+        prior = self.source_bytes(root)
+
+        with (
+            patch.object(compiler_module.shutil, "rmtree", return_value=None),
+            self.assertRaises(RuntimeError) as caught,
+        ):
+            compile_operation_sources(self.changed_inputs())
+
+        backups = list(root.parent.glob(".sources.*.backup"))
+        self.assertEqual(len(backups), 1)
+        self.assertNotEqual(self.source_bytes(root), prior)
+        self.assertEqual(self.source_bytes(backups[0]), prior)
+        self.assertIn("recovery backup cleanup failed", str(caught.exception))
+        self.assertIn(str(root), str(caught.exception))
+        self.assertIn(str(backups[0]), str(caught.exception))
+
+    def test_successful_replacement_removes_all_hidden_publication_paths(self):
+        compile_operation_sources(self.inputs())
+        root = self.source_root()
+        prior = self.source_bytes(root)
+
+        compile_operation_sources(self.changed_inputs())
+
+        self.assertNotEqual(self.source_bytes(root), prior)
+        self.assertEqual(list(root.parent.glob(".sources.*")), [])
+
     def test_rejects_market_thresholds_outside_existing_source_policy(self):
         cases = (
             (
