@@ -560,7 +560,13 @@ def _atomic_noreplace_directory(
 def _before_final_destination_check(
     parent_fd, destination_name, expected_identity
 ):
-    """Test seam immediately before the publication linearization point."""
+    """Test seam before final returned-path ownership verification."""
+
+
+def _before_returned_destination_open(
+    parent_fd, returned_path, expected_identity
+):
+    """Test seam at the legacy parent-check/destination-read race window."""
 
 
 def _verify_final_destination(
@@ -570,7 +576,7 @@ def _verify_final_destination(
     destination_name,
     expected_identity,
 ):
-    """Linearize success at the final descriptor-relative identity read."""
+    """Linearize success when the complete returned pathname is opened."""
 
     try:
         _verify_parent_path(parent_fd, parent)
@@ -587,38 +593,109 @@ def _verify_final_destination(
             f"{error}; published content recovery reference: {recovery}",
             (recovery,),
         ) from error
+
+    returned_path = Path(parent) / destination_name
+    _before_returned_destination_open(
+        parent_fd,
+        returned_path,
+        expected_identity,
+    )
+    destination_fd = -1
     try:
-        destination_identity = _named_directory_identity(
+        destination_fd = os.open(
+            returned_path,
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+        )
+        opened = os.fstat(destination_fd)
+    except OSError as error:
+        references = _final_check_recovery_references(
+            parent_fd,
+            parent,
+            destination_name,
+            expected_identity,
+        )
+        raise _publication_error(
+            "published V1 capture root changed at final check; "
+            f"owned staging recovery reference: {references[-1]}",
+            references,
+        ) from error
+    finally:
+        if destination_fd >= 0:
+            os.close(destination_fd)
+
+    destination_identity = (opened.st_dev, opened.st_ino)
+    if (
+        stat.S_ISDIR(opened.st_mode)
+        and destination_identity == expected_identity
+    ):
+        return
+
+    references = _final_check_recovery_references(
+        parent_fd,
+        parent,
+        destination_name,
+        expected_identity,
+    )
+    raise _publication_error(
+        "published V1 capture root changed at final check; "
+        f"owned staging recovery reference: {references[-1]}",
+        references,
+    )
+
+
+def _final_check_recovery_references(
+    parent_fd,
+    parent,
+    destination_name,
+    expected_identity,
+):
+    try:
+        current_identity = _named_directory_identity(
             parent_fd,
             destination_name,
             "published V1 capture root changed at final check",
         )
-    except OSError as error:
-        owned = _find_identity_reference(
-            parent_fd, parent, expected_identity
+    except OSError:
+        return (
+            _find_identity_reference(
+                parent_fd, parent, expected_identity
+            ),
         )
-        raise _publication_error(
-            "published V1 capture root changed at final check; "
-            f"owned staging recovery reference: {owned}",
-            (owned,),
-        ) from error
-    if destination_identity == expected_identity:
-        return
-    substituted = _quarantine_entry(
-        parent_fd,
-        parent,
-        destination_name,
-        destination_identity,
+
+    if current_identity == expected_identity:
+        return (
+            _recovery_reference(
+                parent_fd,
+                parent,
+                destination_name,
+                expected_identity,
+            ),
+        )
+
+    references = []
+    try:
+        references.append(
+            _quarantine_entry(
+                parent_fd,
+                parent,
+                destination_name,
+                current_identity,
+            )
+        )
+    except OSError as error:
+        references.extend(
+            getattr(error, "recovery_references", ())
+        )
+    references.append(
+        _find_identity_reference(
+            parent_fd,
+            parent,
+            expected_identity,
+        )
     )
-    owned = _find_identity_reference(
-        parent_fd, parent, expected_identity
-    )
-    raise _publication_error(
-        "published V1 capture root changed at final check; "
-        f"substituted content recovery reference: {substituted}; "
-        f"owned staging recovery reference: {owned}",
-        (substituted, owned),
-    )
+    return tuple(references)
 
 
 def _native_noreplace_directory(parent_fd, source_name, destination_name):

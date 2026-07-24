@@ -769,6 +769,54 @@ class V1SlateTest(unittest.TestCase):
             b"late substitute",
         )
 
+    def test_parent_swap_in_old_final_check_gap_cannot_return_success(self):
+        container = Path(self.temp.name) / "container"
+        parent = container / "parent"
+        output = parent / "captures"
+        displaced_parent = container / "displaced-parent"
+        swapped = False
+
+        def swap_before_returned_path_open(
+            parent_fd,
+            returned_path,
+            expected_identity,
+        ):
+            nonlocal swapped
+            swapped = True
+            os.rename(parent, displaced_parent)
+            parent.mkdir()
+
+        with patch.object(
+            v1_slate_module,
+            "_before_returned_destination_open",
+            create=True,
+            side_effect=swap_before_returned_path_open,
+        ):
+            with self.assertRaisesRegex(
+                OSError,
+                "published V1 capture root changed at final check",
+            ) as raised:
+                self.materialize(output=output)
+
+        self.assertTrue(swapped)
+        self.assertFalse(output.exists())
+        owned = displaced_parent / output.name
+        self.assertEqual(len(list(owned.glob("*.json"))), 5)
+        references = getattr(
+            raised.exception, "recovery_references", ()
+        )
+        self.assertTrue(
+            any(
+                reference.entry_identity
+                == (
+                    owned.stat(follow_symlinks=False).st_dev,
+                    owned.stat(follow_symlinks=False).st_ino,
+                )
+                for reference in references
+            ),
+            references,
+        )
+
     def test_cleanup_never_deletes_substitution_after_verification(self):
         real_identity = v1_slate_module._named_directory_identity
         displaced = Path(self.temp.name) / "owned-cleanup-recovery"
