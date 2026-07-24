@@ -5,7 +5,9 @@ from copy import deepcopy
 from dataclasses import FrozenInstanceError, replace
 from datetime import date, datetime
 from pathlib import Path
+from unittest.mock import patch
 
+from analysis_tools.pregame_operations import compiler as compiler_module
 from analysis_tools.model_v2.sources import canonical_json_hash
 from analysis_tools.pregame_operations.compiler import (
     CompileInputs,
@@ -394,6 +396,36 @@ class SourceCompilerTest(unittest.TestCase):
             ).exists()
         )
 
+    def source_root(self, repository_root=None):
+        return (
+            (repository_root or self.repository_root)
+            / "data"
+            / "pregame"
+            / GAME_DATE.isoformat()
+            / "sources"
+        )
+
+    def source_bytes(self, root):
+        return {
+            path.name: path.read_bytes()
+            for path in sorted(root.iterdir())
+            if path.is_file()
+        }
+
+    def changed_inputs(self):
+        inputs = self.inputs()
+        inputs.starter_profiles["SP1"]["full_pitch_mix"][0]["usage"] = 0.99
+        inputs.baseball_evidence["games"][0]["away"]["hitters"][
+            "revision"
+        ] = "replacement"
+        inputs.market_thresholds["games"][0]["thresholds"][
+            "full_game_total"
+        ] = 9.5
+        inputs.game_context["games"][0]["context"]["weather"][
+            "temperature_c"
+        ] = 28.0
+        return inputs
+
     def test_compiles_canonical_sources_under_input_date(self):
         inputs = self.inputs()
 
@@ -658,6 +690,152 @@ class SourceCompilerTest(unittest.TestCase):
                     message,
                     case,
                 )
+
+    def test_rejects_naive_equal_or_post_pitch_effective_at_recursively(self):
+        cases = (
+            (
+                "naive",
+                "2026-07-24T18:00:00",
+                "game_context nested effective_at must be timezone-aware",
+            ),
+            (
+                "equal",
+                "2026-07-24T18:30:00+09:00",
+                "game_context nested effective_at must be strictly before",
+            ),
+            (
+                "post-pitch",
+                "2026-07-24T18:30:01+09:00",
+                "game_context nested effective_at must be strictly before",
+            ),
+        )
+        for case, effective_at, message in cases:
+            with self.subTest(case=case):
+                inputs = self.inputs()
+                inputs.game_context["games"][0]["context"]["park_factor"][
+                    "effective_at"
+                ] = effective_at
+                self.assert_rejected_before_writes(
+                    inputs,
+                    message,
+                    f"park-factor-effective-at-{case}",
+                )
+
+    def test_serialization_failure_leaves_no_source_package(self):
+        invalid_json = self.inputs()
+        invalid_json.game_context["games"][0]["context"]["unsupported"] = (
+            object()
+        )
+        invalid_root = self.repository_root / "invalid-json"
+        with self.assertRaises((TypeError, ValueError)):
+            compile_operation_sources(
+                replace(invalid_json, repository_root=invalid_root)
+            )
+        self.assertFalse(self.source_root(invalid_root).exists())
+
+    def test_nonfinite_json_failure_leaves_no_source_package(self):
+        nonfinite = self.inputs()
+        nonfinite.game_context["games"][0]["context"]["weather"][
+            "humidity_pct"
+        ] = float("nan")
+        nonfinite_root = self.repository_root / "nonfinite-json"
+        with self.assertRaisesRegex(ValueError, "numbers must be finite"):
+            compile_operation_sources(
+                replace(nonfinite, repository_root=nonfinite_root)
+            )
+        self.assertFalse(self.source_root(nonfinite_root).exists())
+
+    def test_oversized_json_failure_leaves_no_source_package(self):
+        oversized = self.inputs()
+        oversized.game_context["games"][0]["context"]["oversized"] = (
+            "x" * (16 * 1024 * 1024)
+        )
+        oversized_root = self.repository_root / "oversized-json"
+        with self.assertRaisesRegex(ValueError, "exceeds size limit"):
+            compile_operation_sources(
+                replace(oversized, repository_root=oversized_root)
+            )
+        self.assertFalse(self.source_root(oversized_root).exists())
+
+    def test_write_failure_leaves_no_new_or_partial_source_package(self):
+        inputs = self.inputs()
+        original_replace = compiler_module.atomic_replace
+        calls = 0
+
+        def fail_third_write(path, data):
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise OSError("injected source write failure")
+            return original_replace(path, data)
+
+        with (
+            patch.object(
+                compiler_module,
+                "atomic_replace",
+                side_effect=fail_third_write,
+            ),
+            self.assertRaisesRegex(OSError, "injected source write failure"),
+        ):
+            compile_operation_sources(inputs)
+
+        self.assertFalse(self.source_root().exists())
+
+    def test_failed_replacement_preserves_prior_complete_source_package(self):
+        compile_operation_sources(self.inputs())
+        root = self.source_root()
+        prior = self.source_bytes(root)
+        original_replace = compiler_module.atomic_replace
+        calls = 0
+
+        def fail_third_write(path, data):
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise OSError("injected replacement write failure")
+            return original_replace(path, data)
+
+        with (
+            patch.object(
+                compiler_module,
+                "atomic_replace",
+                side_effect=fail_third_write,
+            ),
+            self.assertRaisesRegex(OSError, "injected replacement write failure"),
+        ):
+            compile_operation_sources(self.changed_inputs())
+
+        self.assertEqual(self.source_bytes(root), prior)
+
+    def test_failed_directory_promotion_rolls_back_prior_complete_package(self):
+        compile_operation_sources(self.inputs())
+        root = self.source_root()
+        prior = self.source_bytes(root)
+        replacements = 0
+
+        def fail_new_package_promotion(source, destination):
+            nonlocal replacements
+            replacements += 1
+            if replacements == 2:
+                raise OSError("injected directory promotion failure")
+            Path(source).replace(destination)
+
+        with (
+            patch.object(
+                compiler_module,
+                "_replace_directory",
+                side_effect=fail_new_package_promotion,
+                create=True,
+            ),
+            self.assertRaisesRegex(
+                OSError,
+                "injected directory promotion failure",
+            ),
+        ):
+            compile_operation_sources(self.changed_inputs())
+
+        self.assertEqual(self.source_bytes(root), prior)
+        self.assertEqual(list(root.parent.glob(".sources.*")), [])
 
     def test_rejects_market_thresholds_outside_existing_source_policy(self):
         cases = (

@@ -5,8 +5,12 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime
+import json
 import math
+import os
 from pathlib import Path
+import shutil
+import tempfile
 from typing import Any
 
 from analysis_tools.model_v2.sources import canonical_json_hash
@@ -85,12 +89,14 @@ _FRESHNESS_FIELDS = frozenset(
         "as_of",
         "captured_at",
         "effective_date",
+        "effective_at",
         "fetched_at",
         "generated_at",
         "observed_at",
         "updated_at",
     }
 )
+_MAX_SOURCE_JSON_BYTES = 16 * 1024 * 1024
 _SUPPORTED_HANDICAPS = frozenset({-1.5, 1.5})
 
 
@@ -135,6 +141,7 @@ def compile_operation_sources(inputs: CompileInputs) -> CompiledSources:
         / inputs.game_date.isoformat()
         / "sources"
     )
+    content_hash = canonical_json_hash(raw)
     paths = _write_documents(root, raw, documents)
     return CompiledSources(
         source_root=root,
@@ -142,7 +149,7 @@ def compile_operation_sources(inputs: CompileInputs) -> CompiledSources:
         baseball_evidence_path=paths[1],
         market_path=paths[2],
         context_path=paths[3],
-        content_hash=canonical_json_hash(raw),
+        content_hash=content_hash,
     )
 
 
@@ -802,9 +809,101 @@ def _write_documents(
     documents: tuple[tuple[str, dict[str, Any]], ...],
 ) -> tuple[Path, ...]:
     payloads = (("visual-raw-response.json", raw), *documents)
-    paths = []
-    for filename, payload in payloads:
-        path = root / filename
-        atomic_replace(path, canonical_json_bytes(payload))
-        paths.append(path)
-    return tuple(paths)
+    materialized = tuple(
+        (filename, _bounded_canonical_json_bytes(payload, filename))
+        for filename, payload in payloads
+    )
+    _publish_source_package(root, materialized)
+    return tuple(root / filename for filename, _ in materialized)
+
+
+def _bounded_canonical_json_bytes(
+    payload: dict[str, Any],
+    filename: str,
+) -> bytes:
+    _validate_finite_contract(payload, f"{filename} JSON")
+    try:
+        data = canonical_json_bytes(payload)
+    except (OverflowError, RecursionError, TypeError, ValueError) as error:
+        raise ValueError(f"{filename} is not valid JSON") from error
+    if len(data) > _MAX_SOURCE_JSON_BYTES:
+        raise ValueError(f"{filename} exceeds size limit")
+    try:
+        decoded = json.loads(
+            data.decode("utf-8"),
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+        raise ValueError(f"{filename} is not strict JSON") from error
+    if not isinstance(decoded, dict):
+        raise ValueError(f"{filename} root must be a JSON object")
+    return data
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"non-finite JSON number: {value}")
+
+
+def _publish_source_package(
+    root: Path,
+    payloads: tuple[tuple[str, bytes], ...],
+) -> None:
+    parent = root.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(
+        tempfile.mkdtemp(
+            dir=parent,
+            prefix=".sources.",
+            suffix=".tmp",
+        )
+    )
+    backup = parent / f"{staging.name}.backup"
+    prior_moved = False
+    promoted = False
+    try:
+        for filename, data in payloads:
+            atomic_replace(staging / filename, data)
+        _fsync_directory(staging)
+
+        if root.exists():
+            if root.is_symlink() or not root.is_dir():
+                raise ValueError("existing source package must be a directory")
+            _replace_directory(root, backup)
+            prior_moved = True
+        try:
+            _replace_directory(staging, root)
+            promoted = True
+            _fsync_directory(parent)
+        except BaseException:
+            if promoted and root.exists():
+                _replace_directory(root, staging)
+                promoted = False
+            if prior_moved and backup.exists():
+                _replace_directory(backup, root)
+                prior_moved = False
+                _fsync_directory(parent)
+            raise
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        if prior_moved and backup.exists() and not root.exists():
+            try:
+                _replace_directory(backup, root)
+                prior_moved = False
+                _fsync_directory(parent)
+            except OSError:
+                pass
+        if promoted and backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+
+
+def _replace_directory(source: Path, destination: Path) -> None:
+    os.replace(source, destination)
+
+
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
