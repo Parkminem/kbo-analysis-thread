@@ -949,6 +949,167 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(len(failed), 1)
         self.assertFalse((failed[0] / "final-review.md").exists())
 
+    def test_custom_report_runs_before_checksums_and_is_covered_by_them(self):
+        options, _source = self._publish_options_fixture(self.root)
+        calls = []
+
+        def renderer(packet, v1_root, game_ids, v2_result):
+            build_root = Path(v1_root).parents[1]
+            self.assertFalse((build_root / "SHA256SUMS").exists())
+            calls.append(
+                (
+                    packet["frozen_input_hash"],
+                    tuple(game_ids),
+                    v2_result["blocked"],
+                )
+            )
+            return "# 확정 라인업 보고서\n"
+
+        renderer.publication_identity = "tests.confirmed-report.v1"
+        renderer.publication_config = {"language": "ko"}
+        options = replace(options, report_renderer=renderer)
+        with (
+            patch.object(
+                publisher_module,
+                "project_live_slate",
+                return_value={"blocked": 0},
+            ),
+            patch.object(
+                publisher_module,
+                "render_live_slate_report",
+                return_value="# V2 supplement\n",
+            ),
+        ):
+            published = publish_day(options)
+
+        self.assertEqual(
+            calls,
+            [
+                (
+                    "sha256:" + "a" * 64,
+                    ("20260723-NC-LG",),
+                    0,
+                )
+            ],
+        )
+        self.assertEqual(
+            (published.root / "final-review.md").read_text(encoding="utf-8"),
+            "# 확정 라인업 보고서\n",
+        )
+        self.assertIn("final-review.md", published.checksums)
+        self.assertTrue(verify_checksums(published.root))
+
+    def test_report_renderer_failure_leaves_no_final_publication(self):
+        options, source = self._publish_options_fixture(self.root)
+
+        def renderer(_packet, _v1_root, _game_ids, _v2_result):
+            raise RuntimeError("forced report failure")
+
+        renderer.publication_identity = "tests.failing-report.v1"
+        options = replace(options, report_renderer=renderer)
+        with (
+            patch.object(
+                publisher_module,
+                "project_live_slate",
+                return_value={"blocked": 0},
+            ),
+            patch.object(
+                publisher_module,
+                "render_live_slate_report",
+                return_value="# V2 supplement\n",
+            ),
+            self.assertRaisesRegex(RuntimeError, "forced report failure"),
+        ):
+            publish_day(options)
+
+        self.assertFalse(
+            (
+                self.root
+                / "data"
+                / "pregame"
+                / options.game_date.isoformat()
+                / "final"
+            ).exists()
+        )
+        failed = [
+            path
+            for path in source.parent.iterdir()
+            if path.name.startswith(".publish-") and path.name.endswith(".tmp")
+        ]
+        self.assertEqual(len(failed), 1)
+        self.assertFalse((failed[0] / "final-review.md").exists())
+
+    def test_custom_and_default_renderers_cannot_reuse_each_others_builds(self):
+        for first_custom in (False, True):
+            with self.subTest(first_custom=first_custom), TemporaryDirectory() as raw:
+                root = Path(raw)
+                options, _source = self._publish_options_fixture(root)
+
+                def renderer(_packet, _v1_root, _game_ids, _v2_result):
+                    return "# Custom report\n"
+
+                renderer.publication_identity = "tests.custom-report.v1"
+                renderer.publication_config = {"edition": 1}
+                custom = replace(options, report_renderer=renderer)
+                first = custom if first_custom else options
+                second = options if first_custom else custom
+                with (
+                    patch.object(
+                        publisher_module,
+                        "project_live_slate",
+                        return_value={"blocked": 0},
+                    ) as project,
+                    patch.object(
+                        publisher_module,
+                        "render_live_slate_report",
+                        return_value="# V2 supplement\n",
+                    ),
+                ):
+                    publish_day(first)
+                    with self.assertRaisesRegex(
+                        FileExistsError, "immutable FINAL output differs"
+                    ):
+                        publish_day(second)
+
+                self.assertEqual(project.call_count, 2)
+
+    def test_renderer_identity_and_config_participate_in_build_contract(self):
+        options, source = self._publish_options_fixture(self.root)
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+        default_contract = publisher_module._build_input_contract(
+            options=options, **arguments
+        )
+
+        def renderer(_packet, _v1_root, _game_ids, _v2_result):
+            return "# report\n"
+
+        renderer.publication_identity = "tests.contract-report.v1"
+        renderer.publication_config = {"edition": 1}
+        custom_contract = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        renderer.publication_config = {"edition": 2}
+        changed_contract = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+
+        self.assertNotIn("report_renderer", default_contract)
+        self.assertEqual(
+            custom_contract["report_renderer"],
+            {
+                "identity": "tests.contract-report.v1",
+                "config": {"edition": 1},
+            },
+        )
+        self.assertNotEqual(custom_contract, changed_contract)
+
     def test_arbitrary_preexisting_build_root_is_never_reused(self):
         options, source = self._publish_options_fixture(self.root)
         game_ids = ("20260723-NC-LG",)

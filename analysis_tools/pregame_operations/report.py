@@ -1,0 +1,883 @@
+"""Deterministic Korean report rendering for confirmed-lineup publications."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from datetime import date, datetime
+import math
+from pathlib import Path
+import re
+from typing import Any
+
+from analysis_tools.pregame_pipeline.prepared_cache import read_strict_json
+
+
+_PRODUCT_ORDER = (
+    "full_game_side",
+    "full_game_total",
+    "full_game_handicap",
+    "first_five_side",
+    "first_five_total",
+)
+_PRODUCT_LABELS = {
+    "full_game_side": "풀게임 승패",
+    "full_game_total": "풀게임 언더오버",
+    "full_game_handicap": "풀게임 1.5 핸디캡",
+    "first_five_side": "5이닝 승패",
+    "first_five_total": "5이닝 언더오버",
+}
+_PRODUCT_ALIASES = {
+    "full_game_side": "full_game_side",
+    "moneyline": "full_game_side",
+    "side": "full_game_side",
+    "full_game_total": "full_game_total",
+    "full_game_handicap": "full_game_handicap",
+    "run_line": "full_game_handicap",
+    "first_five": "first_five_side",
+    "first_five_side": "first_five_side",
+    "first_five_total": "first_five_total",
+}
+_SIDE_PRODUCTS = frozenset({"full_game_side", "first_five_side"})
+_TIER_LABELS = {"core": "핵심", "bridge": "연결"}
+
+
+def render_confirmed_report(
+    packet,
+    v1_captures,
+    game_ids_or_v2_result,
+    v2_result=None,
+) -> str:
+    """Render one confirmed slate using structured packet, V1, and V2 data only.
+
+    Direct callers may pass ``(packet, captures, v2_result)``. Publisher hooks
+    pass ``(packet, capture_root, game_ids, v2_result)``.
+    """
+
+    if v2_result is None:
+        requested_game_ids = None
+        v2_result = game_ids_or_v2_result
+    else:
+        requested_game_ids = tuple(game_ids_or_v2_result)
+    packet = _mapping(packet, "analysis packet")
+    games = _ordered_games(packet, requested_game_ids)
+    game_ids = tuple(game_id for game_id, _game in games)
+    captures = _load_v1_captures(v1_captures, game_ids)
+    v2_games = _load_v2_games(v2_result, game_ids)
+    priority_rows, filtered = _priority_rows(games, captures)
+
+    lines = [
+        "# KBO 확정 라인업 정밀분석",
+        "",
+        f"- 경기일: {_cell(packet.get('game_date', '미확보'))}",
+        "- 운영 판단은 V1, V2는 진단 확률입니다.",
+    ]
+    lines.extend(_product_section(games, captures, v2_games, packet))
+    lines.extend(_response_section(games, packet))
+    lines.extend(_cycle_section(games, packet))
+    lines.extend(_bullpen_section(games, packet))
+    lines.extend(_review_section(games, captures, v2_games))
+    lines.extend(_priority_section(priority_rows))
+    lines.extend(
+        _limitations_section(
+            games, captures, v2_games, packet, filtered
+        )
+    )
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _product_section(games, captures, v2_games, packet):
+    lines = [
+        "",
+        "## 상품별 통합표",
+        "",
+        "| 경기 | 상품 | V1 선택 | V1 점수 | V2 표시 선택지 | "
+        "V2 확률 | V1·V2 |",
+        "| --- | --- | --- | ---: | --- | ---: | --- |",
+    ]
+    for game_id, game in games:
+        capture = captures[game_id]
+        v1_products = _v1_products(capture, packet, game_id)
+        valid_priorities, _filtered = _capture_priorities(capture)
+        scores = {}
+        for priority in valid_priorities:
+            product = priority["product"]
+            scores[product] = max(
+                float(priority["score"]), scores.get(product, -1.0)
+            )
+        comparison = _mapping_or_empty(
+            v2_games[game_id].get("comparison")
+        )
+        v2_products = _mapping_or_empty(comparison.get("products"))
+        agreements = _mapping_or_empty(comparison.get("agreements"))
+        for product in _PRODUCT_ORDER:
+            v2_product = _mapping_or_empty(v2_products.get(product))
+            probability = _display_probability(
+                v2_product.get("selection_probability"),
+                tie_excluded=product in _SIDE_PRODUCTS,
+            )
+            agreement = {
+                "agree": "일치",
+                "disagree": "불일치",
+                "unavailable": "비교 불가",
+            }.get(str(agreements.get(product)), "비교 불가")
+            lines.append(
+                "| "
+                + " | ".join(
+                    (
+                        _cell(game_id),
+                        _cell(_PRODUCT_LABELS[product]),
+                        _cell(v1_products.get(product, "미제시")),
+                        _score(scores.get(product)),
+                        _cell(v2_product.get("selection", "이용 불가")),
+                        probability,
+                        agreement,
+                    )
+                )
+                + " |"
+            )
+    return lines
+
+
+def _response_section(games, packet):
+    lines = [
+        "",
+        "## 구종·구속 대응",
+        "",
+        "| 경기·팀 | 상대 선발(손·주 구종·구속) | 전체 구종/구속 AVG | "
+        "1-6번 구종/구속 AVG | 대응 좋은 타자 |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    aggregates = _mapping_or_empty(packet.get("response_aggregates"))
+    responses = _mapping_or_empty(packet.get("hitter_responses"))
+    mixes = _mapping_or_empty(packet.get("starter_pitch_mixes"))
+    for game_id, game in games:
+        game_aggregates = _mapping_or_empty(aggregates.get(game_id))
+        for side, opponent_side in (("away", "home"), ("home", "away")):
+            team_id = str(game.get(f"{side}_team_id", "미확보"))
+            starter = _mapping_or_empty(game.get(f"{opponent_side}_starter"))
+            starter_text = _starter_text(starter, mixes)
+            team_response = _mapping_or_empty(game_aggregates.get(side))
+            full = _mapping_or_empty(team_response.get("all"))
+            top = _mapping_or_empty(team_response.get("top_six"))
+            hitters = _good_hitters(
+                game_id=game_id,
+                side=side,
+                lineup=game.get(f"{side}_lineup"),
+                responses=responses,
+            )
+            lines.append(
+                "| "
+                + " | ".join(
+                    (
+                        _cell(f"{game_id} · {team_id}"),
+                        _cell(starter_text),
+                        _avg_pair(full),
+                        _avg_pair(top),
+                        _cell(hitters),
+                    )
+                )
+                + " |"
+            )
+    return lines
+
+
+def _cycle_section(games, packet):
+    lines = [
+        "",
+        "## 타격 사이클",
+        "",
+        "| 팀·범위 | 시즌 전체(출루/장타) | 30일 | 7일 | 3일 | "
+        "현재 요약 | 흐름 | 기준 시각 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+    ]
+    cycles = _mapping_or_empty(packet.get("batting_cycles"))
+    seen = set()
+    for _game_id, game in games:
+        for side in ("away", "home"):
+            team_id = str(game.get(f"{side}_team_id", "미확보"))
+            if team_id in seen:
+                continue
+            seen.add(team_id)
+            cycle = _mapping_or_empty(cycles.get(team_id))
+            scopes = _cycle_scopes(cycle)
+            for scope_label, scope in scopes:
+                season, month, week, three_day, current = _cycle_windows(
+                    scope
+                )
+                lines.append(
+                    "| "
+                    + " | ".join(
+                        (
+                            _cell(f"{team_id} · {scope_label}"),
+                            _cycle_pair(season),
+                            _cycle_pair(month),
+                            _cycle_pair(week),
+                            _cycle_pair(three_day),
+                            _cycle_pair(current),
+                            _cell(
+                                _cycle_trend(
+                                    season,
+                                    current,
+                                )
+                            ),
+                            _cell(cycle.get("as_of", "미확보")),
+                        )
+                    )
+                    + " |"
+                )
+    return lines
+
+
+def _bullpen_section(games, packet):
+    lines = [
+        "",
+        "## 불펜",
+        "",
+        "| 팀 | 핵심·연결 티어 | 직전 경기 기준 2연투 | 기준 시각 |",
+        "| --- | --- | --- | --- |",
+    ]
+    bullpen = _mapping_or_empty(packet.get("bullpen"))
+    seen = set()
+    for _game_id, game in games:
+        for side in ("away", "home"):
+            team_id = str(game.get(f"{side}_team_id", "미확보"))
+            if team_id in seen:
+                continue
+            seen.add(team_id)
+            team = _mapping_or_empty(bullpen.get(team_id))
+            relievers = [
+                row
+                for row in _mapping_rows(team.get("relievers"))
+                if row.get("role_tier") in _TIER_LABELS
+            ]
+            relievers.sort(
+                key=lambda row: (
+                    tuple(_TIER_LABELS).index(row["role_tier"]),
+                    str(row.get("player_id", "")),
+                )
+            )
+            tier_text = ", ".join(_reliever_text(row) for row in relievers)
+            consecutive = ", ".join(
+                str(row.get("name") or row.get("player_id"))
+                for row in relievers
+                if _is_consecutive(row.get("recent_appearances"))
+            )
+            lines.append(
+                "| "
+                + " | ".join(
+                    (
+                        _cell(team_id),
+                        _cell(tier_text or "미확보"),
+                        _cell(consecutive or "없음"),
+                        _cell(team.get("as_of", "미확보")),
+                    )
+                )
+                + " |"
+            )
+    return lines
+
+
+def _review_section(games, captures, v2_games):
+    lines = ["", "## 경기 리뷰", ""]
+    for game_id, game in games:
+        capture = captures[game_id]
+        categorical = _mapping_or_empty(capture.get("categorical"))
+        away = str(game.get("away_team_id", "원정"))
+        home = str(game.get("home_team_id", "홈"))
+        score = categorical.get("explicit_score")
+        if (
+            isinstance(score, Sequence)
+            and not isinstance(score, (str, bytes, bytearray))
+            and len(score) == 2
+            and all(type(value) is int and value >= 0 for value in score)
+        ):
+            v1_score = f"{away} {score[0]}:{score[1]} {home}"
+        else:
+            v1_score = "미제시"
+        full = _mapping_or_empty(
+            _mapping_or_empty(
+                v2_games[game_id].get("baseball_projection")
+            ).get("full_game")
+        )
+        away_mean = _mapping_or_empty(full.get("away")).get("mean")
+        home_mean = _mapping_or_empty(full.get("home")).get("mean")
+        v2_score = (
+            f"{away} {_decimal(away_mean, 1)}점, "
+            f"{home} {_decimal(home_mean, 1)}점"
+        )
+        products = _v1_products(capture, {}, game_id)
+        summary = ", ".join(
+            products[product]
+            for product in _PRODUCT_ORDER
+            if product in products
+        )
+        lines.append(
+            f"- **{_inline(game_id)}**: V1 예상점수 {_inline(v1_score)}. "
+            f"구조화 선택은 {_inline(summary or '미제시')}. "
+            f"V2 예상 득점은 {_inline(v2_score)}."
+        )
+    return lines
+
+
+def _priority_section(rows):
+    lines = [
+        "",
+        "## 통합 우선순위",
+        "",
+        "| 순위 | 경기 | 상품 | 선택 | V1 점수 |",
+        "| ---: | --- | --- | --- | ---: |",
+    ]
+    if not rows:
+        return [*lines, "| - | - | - | V1 구조화 우선순위 미제시 | - |"]
+    for rank, row in enumerate(rows, 1):
+        lines.append(
+            f"| {rank} | {_cell(row['game_id'])} | "
+            f"{_cell(_PRODUCT_LABELS[row['product']])} | "
+            f"{_cell(row['selection'])} | {_score(row['score'])} |"
+        )
+    return lines
+
+
+def _limitations_section(games, captures, v2_games, packet, filtered):
+    limitations = []
+    raw = packet.get("data_limitations")
+    if isinstance(raw, Sequence) and not isinstance(
+        raw, (str, bytes, bytearray)
+    ):
+        limitations.extend(
+            str(value).strip() for value in raw if str(value).strip()
+        )
+    for game_id, _game in games:
+        v2_game = v2_games[game_id]
+        quality = _mapping_or_empty(v2_game.get("quality"))
+        data_quality = _mapping_or_empty(v2_game.get("data_quality"))
+        for value in (
+            *_text_rows(quality.get("flags")),
+            *_text_rows(data_quality.get("limitations")),
+        ):
+            limitations.append(f"{game_id}: {value}")
+        v1_products = _v1_products(captures[game_id], packet, game_id)
+        comparison = _mapping_or_empty(v2_game.get("comparison"))
+        v2_products = _mapping_or_empty(comparison.get("products"))
+        for product in _PRODUCT_ORDER:
+            v1_selection = v1_products.get(product)
+            v2_selection = _mapping_or_empty(
+                v2_products.get(product)
+            ).get("selection")
+            if (
+                isinstance(v1_selection, str)
+                and isinstance(v2_selection, str)
+                and v1_selection != v2_selection
+            ):
+                limitations.append(
+                    f"{game_id} {_PRODUCT_LABELS[product]}: V1·V2 방향 불일치"
+                )
+    limitations.extend(
+        f"{game_id} {product}: V1 구조화 방향과 충돌한 우선순위 제외"
+        for game_id, product in filtered
+    )
+    lines = ["", "## 제한 사항", ""]
+    if not limitations:
+        return [*lines, "- 없음"]
+    return [
+        *lines,
+        *(f"- {_inline(value)}" for value in dict.fromkeys(limitations)),
+    ]
+
+
+def _ordered_games(packet, requested_game_ids):
+    confirmed = _mapping(
+        packet.get("confirmed_lineups"), "confirmed lineups"
+    )
+    if requested_game_ids is not None and (
+        len(requested_game_ids) != len(set(requested_game_ids))
+        or set(requested_game_ids) != set(confirmed)
+    ):
+        raise ValueError("report game IDs do not match confirmed lineups")
+    rows = []
+    for game_id, value in confirmed.items():
+        if not isinstance(game_id, str):
+            raise ValueError("confirmed game IDs must be strings")
+        game = _mapping(value, f"confirmed lineup {game_id}")
+        if game.get("game_id", game_id) != game_id:
+            raise ValueError("confirmed lineup game ID mismatch")
+        try:
+            first_pitch = datetime.fromisoformat(
+                str(game["scheduled_first_pitch"])
+            )
+        except (KeyError, ValueError) as error:
+            raise ValueError("scheduled first pitch is invalid") from error
+        if first_pitch.utcoffset() is None:
+            raise ValueError("scheduled first pitch must be timezone-aware")
+        rows.append((first_pitch, game_id, game))
+    rows.sort(key=lambda value: (value[0], value[1]))
+    return tuple((game_id, game) for _pitch, game_id, game in rows)
+
+
+def _load_v1_captures(value, game_ids):
+    if isinstance(value, (str, Path)):
+        root = Path(value)
+        captures = {
+            game_id: read_strict_json(
+                root / f"{game_id}.json",
+                label="validated V1 capture",
+            )
+            for game_id in game_ids
+        }
+    else:
+        captures = _mapping(value, "validated V1 captures")
+    result = {}
+    for game_id in game_ids:
+        capture = _mapping(
+            captures.get(game_id), f"validated V1 capture {game_id}"
+        )
+        if capture.get("game_id") != game_id:
+            raise ValueError("V1 capture game ID mismatch")
+        result[game_id] = capture
+    return result
+
+
+def _load_v2_games(value, game_ids):
+    slate = _mapping(value, "V2 result")
+    rows = _mapping(slate.get("games"), "V2 games")
+    if set(rows) != set(game_ids):
+        raise ValueError("V2 result game IDs do not match confirmed lineups")
+    result = {}
+    for game_id in game_ids:
+        row = _mapping(rows[game_id], f"V2 game {game_id}")
+        if row.get("schema_version") == "v2-live-game.v1":
+            game = row
+        elif isinstance(row.get("artifact"), Mapping):
+            game = _mapping(row["artifact"], f"V2 artifact {game_id}")
+        elif row.get("artifact_path"):
+            game = read_strict_json(
+                Path(str(row["artifact_path"])),
+                label=f"V2 artifact {game_id}",
+            )
+        else:
+            game = row
+        if game.get("game_id", game_id) != game_id:
+            raise ValueError("V2 game ID mismatch")
+        result[game_id] = game
+    return result
+
+
+def _v1_products(capture, packet, game_id):
+    categorical = _mapping_or_empty(capture.get("categorical"))
+    products = {}
+    side = categorical.get("side")
+    if isinstance(side, str) and side:
+        products["full_game_side"] = f"{side} 승"
+    first_five = categorical.get("first_five")
+    if isinstance(first_five, str) and first_five:
+        products["first_five_side"] = f"{first_five} 5이닝 승"
+    run_line = _mapping_or_empty(categorical.get("run_line"))
+    if (
+        isinstance(run_line.get("team_id"), str)
+        and type(run_line.get("line")) in (int, float)
+    ):
+        products["full_game_handicap"] = (
+            f"{run_line['team_id']} {float(run_line['line']):+g}"
+        )
+    totals = _mapping_or_empty(categorical.get("totals"))
+    thresholds = _mapping_or_empty(
+        _mapping_or_empty(packet.get("market_thresholds")).get(game_id)
+    )
+    for product, key in (
+        ("full_game_total", "full_game"),
+        ("first_five_total", "first_five"),
+    ):
+        direction = totals.get(key)
+        if direction not in {"over", "under"}:
+            continue
+        threshold_key = (
+            "full_game_total"
+            if product == "full_game_total"
+            else "first_five_total"
+        )
+        line = thresholds.get(threshold_key)
+        prefix = (
+            f"{float(line):g} "
+            if type(line) in (int, float) and math.isfinite(float(line))
+            else ""
+        )
+        products[product] = prefix + (
+            "오버" if direction == "over" else "언더"
+        )
+    return products
+
+
+def _priority_rows(games, captures):
+    game_order = {game_id: index for index, (game_id, _game) in enumerate(games)}
+    rows = []
+    filtered = []
+    for game_id, _game in games:
+        valid, rejected = _capture_priorities(captures[game_id])
+        for row in valid:
+            rows.append({**row, "game_id": game_id})
+        filtered.extend((game_id, product) for product in rejected)
+    product_order = {
+        product: index for index, product in enumerate(_PRODUCT_ORDER)
+    }
+    rows.sort(
+        key=lambda row: (
+            -float(row["score"]),
+            product_order[row["product"]],
+            game_order[row["game_id"]],
+            row["selection"],
+        )
+    )
+    return rows, tuple(filtered)
+
+
+def _capture_priorities(capture):
+    categorical = _mapping_or_empty(capture.get("categorical"))
+    priorities = categorical.get("priority_scores")
+    if not isinstance(priorities, Sequence) or isinstance(
+        priorities, (str, bytes, bytearray)
+    ):
+        return [], []
+    valid = []
+    filtered = []
+    for raw in priorities:
+        if not isinstance(raw, Mapping):
+            continue
+        product = _PRODUCT_ALIASES.get(raw.get("product"))
+        selection = raw.get("selection")
+        score = raw.get("score")
+        if (
+            product is None
+            or not isinstance(selection, str)
+            or type(score) not in (int, float)
+            or not math.isfinite(float(score))
+            or not 0 <= float(score) <= 100
+        ):
+            continue
+        if not _priority_matches(product, selection, categorical):
+            filtered.append(product)
+            continue
+        valid.append(
+            {
+                "product": product,
+                "selection": selection,
+                "score": float(score),
+            }
+        )
+    return valid, filtered
+
+
+def _priority_matches(product, selection, categorical):
+    if product == "full_game_side":
+        return _team_selection(selection) == categorical.get("side")
+    if product == "first_five_side":
+        return _team_selection(selection) == categorical.get("first_five")
+    if product == "full_game_handicap":
+        run_line = _mapping_or_empty(categorical.get("run_line"))
+        team = run_line.get("team_id")
+        line = run_line.get("line")
+        match = re.fullmatch(
+            rf"{re.escape(str(team))}\s+([+-]1\.5)", selection.strip()
+        )
+        return bool(
+            match
+            and type(line) in (int, float)
+            and float(match.group(1)) == float(line)
+        )
+    totals = _mapping_or_empty(categorical.get("totals"))
+    expected = totals.get(
+        "full_game"
+        if product == "full_game_total"
+        else "first_five"
+    )
+    return _total_direction(selection) == expected
+
+
+def _team_selection(selection):
+    value = selection.strip()
+    for suffix in (" 5이닝 승", " 승", " win"):
+        if value.casefold().endswith(suffix.casefold()):
+            return value[: -len(suffix)].strip()
+    return None
+
+
+def _total_direction(selection):
+    value = selection.strip().casefold()
+    if value.endswith((" 오버", " over")) or value in {"오버", "over"}:
+        return "over"
+    if value.endswith((" 언더", " under")) or value in {"언더", "under"}:
+        return "under"
+    return None
+
+
+def _starter_text(starter, mixes):
+    starter_id = starter.get("player_id")
+    name = str(starter.get("name") or starter_id or "미확보")
+    hand = {"R": "우", "L": "좌"}.get(starter.get("hand"), "손 미확보")
+    profile = _mapping_or_empty(mixes.get(starter_id))
+    pitches = profile.get("full_pitch_mix")
+    if not isinstance(pitches, Sequence) or isinstance(
+        pitches, (str, bytes, bytearray)
+    ):
+        return f"{name}({hand}) · 구종 미확보"
+    rows = [row for row in pitches if isinstance(row, Mapping)]
+    rows.sort(
+        key=lambda row: (
+            -_finite_or(row.get("usage"), 0.0),
+            str(row.get("pitch_type", "")),
+        )
+    )
+    labels = []
+    for row in rows[:3]:
+        pitch = str(row.get("pitch_type", "미확보"))
+        velocity = row.get("velocity_kph")
+        if type(velocity) in (int, float) and math.isfinite(float(velocity)):
+            labels.append(f"{pitch} {float(velocity):.1f}km/h")
+        else:
+            labels.append(pitch)
+    return f"{name}({hand}) · {', '.join(labels) if labels else '구종 미확보'}"
+
+
+def _good_hitters(*, game_id, side, lineup, responses):
+    names = {}
+    slots = {}
+    for row in _mapping_rows(lineup):
+        player_id = row.get("player_id")
+        if isinstance(player_id, str):
+            names[player_id] = str(row.get("name") or player_id)
+            slots[player_id] = row.get("slot", 99)
+    rows = []
+    prefix = f"{game_id}:{side}:"
+    for key, response in responses.items():
+        if not isinstance(key, str) or not key.startswith(prefix):
+            continue
+        response = _mapping_or_empty(response)
+        player_id = response.get("player_id")
+        pitch = _optional_rate(response.get("pitch_avg"))
+        velocity = _optional_rate(response.get("velocity_avg"))
+        if not isinstance(player_id, str) or pitch is None or velocity is None:
+            continue
+        rows.append(
+            (
+                -((pitch + velocity) / 2.0),
+                slots.get(player_id, 99),
+                player_id,
+                names.get(player_id, player_id),
+                pitch,
+                velocity,
+            )
+        )
+    rows.sort()
+    return ", ".join(
+        f"{name} {pitch:.3f}/{velocity:.3f}"
+        for _mean, _slot, _player_id, name, pitch, velocity in rows[:3]
+    ) or "미확보"
+
+
+def _reliever_text(row):
+    name = str(row.get("name") or row.get("player_id") or "미확보")
+    tier = _TIER_LABELS.get(row.get("role_tier"), "미분류")
+    availability = _optional_rate(row.get("availability"))
+    availability_text = (
+        f"{availability * 100:.1f}%"
+        if availability is not None
+        else "미확보"
+    )
+    return f"{name}({tier}, 가용 {availability_text})"
+
+
+def _is_consecutive(value):
+    rows = _mapping_rows(value)
+    parsed = []
+    for row in rows:
+        try:
+            game_date = date.fromisoformat(str(row.get("game_date")))
+        except (TypeError, ValueError):
+            continue
+        pitches = row.get("pitches")
+        if type(pitches) is int and pitches >= 0:
+            parsed.append((game_date, pitches))
+    parsed.sort(reverse=True)
+    return bool(
+        len(parsed) >= 2
+        and parsed[0][1] > 0
+        and parsed[1][1] > 0
+        and (parsed[0][0] - parsed[1][0]).days == 1
+    )
+
+
+def _mapping(value, label):
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be a mapping")
+    return value
+
+
+def _mapping_or_empty(value):
+    return value if isinstance(value, Mapping) else {}
+
+
+def _mapping_rows(value):
+    if not isinstance(value, Sequence) or isinstance(
+        value, (str, bytes, bytearray)
+    ):
+        return []
+    return [row for row in value if isinstance(row, Mapping)]
+
+
+def _text_rows(value):
+    if not isinstance(value, Sequence) or isinstance(
+        value, (str, bytes, bytearray)
+    ):
+        return []
+    return [str(row).strip() for row in value if str(row).strip()]
+
+
+def _avg_pair(value):
+    pitch = _optional_rate(value.get("pitch_avg"))
+    velocity = _optional_rate(value.get("velocity_avg"))
+    if pitch is None or velocity is None:
+        return "미확보"
+    return f"{pitch:.3f}/{velocity:.3f}"
+
+
+def _cycle_scopes(cycle):
+    overall = cycle.get("overall")
+    opposing = cycle.get("opposing_hand")
+    if isinstance(overall, Mapping):
+        rows = [("통합", overall)]
+        if isinstance(opposing, Mapping):
+            rows.append(("상대손", opposing))
+        return rows
+    return [("통합", cycle)]
+
+
+def _cycle_windows(scope):
+    nested = any(
+        isinstance(scope.get(key), Mapping)
+        for key in (
+            "season",
+            "month",
+            "30_day",
+            "week",
+            "7_day",
+            "3_day",
+            "three_day",
+        )
+    )
+    if nested:
+        season = _mapping_or_empty(scope.get("season"))
+        month = _first_mapping(scope, "month", "30_day", "30d")
+        week = _first_mapping(scope, "week", "7_day", "7d")
+        three_day = _first_mapping(scope, "3_day", "three_day", "3d")
+        return (
+            season,
+            month,
+            week,
+            three_day,
+            three_day or week or month or season,
+        )
+    current = _cycle_rates(scope)
+    traffic_change = _finite(scope.get("traffic_change"))
+    damage_change = _finite(scope.get("damage_change"))
+    if (
+        current
+        and traffic_change is not None
+        and damage_change is not None
+    ):
+        season = {
+            "traffic_rate": current["traffic_rate"] - traffic_change,
+            "damage_rate": current["damage_rate"] - damage_change,
+        }
+        return season, {}, {}, {}, current
+    return current, {}, {}, {}, current
+
+
+def _first_mapping(scope, *keys):
+    for key in keys:
+        value = scope.get(key)
+        if isinstance(value, Mapping):
+            return value
+    return {}
+
+
+def _cycle_rates(value):
+    traffic = _optional_rate(value.get("traffic_rate"))
+    damage = _optional_rate(value.get("damage_rate"))
+    if traffic is None or damage is None:
+        return {}
+    return {"traffic_rate": traffic, "damage_rate": damage}
+
+
+def _cycle_pair(value):
+    rates = _cycle_rates(value)
+    if not rates:
+        return "미확보"
+    return f"{rates['traffic_rate']:.3f}/{rates['damage_rate']:.3f}"
+
+
+def _cycle_trend(season, recent):
+    baseline = _cycle_rates(season)
+    current = _cycle_rates(recent)
+    if not baseline or not current:
+        return "판단 보류"
+    changes = (
+        current["traffic_rate"] - baseline["traffic_rate"],
+        current["damage_rate"] - baseline["damage_rate"],
+    )
+    if all(change > 0.005 for change in changes):
+        return "상승"
+    if all(change < -0.005 for change in changes):
+        return "하락"
+    if all(abs(change) <= 0.005 for change in changes):
+        return "보합"
+    return "혼조"
+
+
+def _display_probability(value, *, tie_excluded):
+    probability = _optional_rate(value)
+    if probability is None:
+        return "-"
+    suffix = " (무승부 제외)" if tie_excluded else ""
+    return f"{probability * 100:.1f}%{suffix}"
+
+
+def _optional_rate(value):
+    parsed = _finite(value)
+    if parsed is None or not 0 <= parsed <= 1:
+        return None
+    return parsed
+
+
+def _finite(value):
+    if type(value) not in (int, float):
+        return None
+    parsed = float(value)
+    return parsed if math.isfinite(parsed) else None
+
+
+def _finite_or(value, default):
+    parsed = _finite(value)
+    return default if parsed is None else parsed
+
+
+def _decimal(value, places):
+    parsed = _finite(value)
+    return "미확보" if parsed is None else f"{parsed:.{places}f}"
+
+
+def _score(value):
+    parsed = _finite(value)
+    if parsed is None:
+        return "-"
+    return f"{parsed:g}"
+
+
+def _integer(value):
+    return str(value) if type(value) is int and value >= 0 else "미확보"
+
+
+def _cell(value):
+    return _inline(str(value)).replace("|", "&#124;").replace("\n", " ")
+
+
+def _inline(value):
+    return str(value).replace("~", "&#126;")

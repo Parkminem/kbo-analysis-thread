@@ -52,6 +52,7 @@ class PublishOptions:
     config_path: Path
     clock: Any = lambda: datetime.now(KST)
     precomputed_v2_result_path: Path | None = None
+    report_renderer: Any | None = None
 
 
 class V1InputRequiredError(ValueError):
@@ -575,7 +576,14 @@ def _build_publication_staging(
     atomic_replace(
         build_root / "v2-prospective-supplement.md", supplement.encode("utf-8")
     )
-    review = _final_review(packet, v1_root, game_ids, supplement)
+    if options.report_renderer is None:
+        review = _final_review(packet, v1_root, game_ids, supplement)
+    else:
+        review = options.report_renderer(
+            packet, v1_root, game_ids, v2_result
+        )
+        if not isinstance(review, str):
+            raise TypeError("report renderer must return str")
     atomic_replace(build_root / "final-review.md", review.encode("utf-8"))
 
 
@@ -1213,7 +1221,7 @@ def _build_input_contract(
             v1_root, game_ids
         ).items()
     }
-    return {
+    contract = {
         "schema_version": "pregame-publication-inputs.v1",
         "game_date": options.game_date.isoformat(),
         "run_id": options.run_id,
@@ -1224,6 +1232,37 @@ def _build_input_contract(
             runtime_snapshots["fitted"]
         ),
         "config_hash": _hash_bytes(runtime_snapshots["config"]),
+    }
+    if options.report_renderer is not None:
+        contract["report_renderer"] = _report_renderer_contract(
+            options.report_renderer
+        )
+    return contract
+
+
+def _report_renderer_contract(renderer):
+    identity = getattr(renderer, "publication_identity", None)
+    if identity is None:
+        module = getattr(renderer, "__module__", None)
+        qualname = getattr(renderer, "__qualname__", None)
+        if isinstance(module, str) and isinstance(qualname, str):
+            identity = f"{module}.{qualname}"
+    if not isinstance(identity, str) or not identity.strip():
+        raise ValueError(
+            "custom report renderer requires a stable publication identity"
+        )
+    config = getattr(renderer, "publication_config", {})
+    if not isinstance(config, Mapping):
+        raise ValueError("report renderer publication config must be a mapping")
+    try:
+        canonical_json_bytes(config)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(
+            "report renderer publication config must be canonical JSON"
+        ) from error
+    return {
+        "identity": identity.strip(),
+        "config": _jsonable(config),
     }
 
 
@@ -1462,6 +1501,10 @@ def _validate_options(options):
     _validate_run_id(options.run_id)
     if not callable(options.clock):
         raise ValueError("publication clock must be callable")
+    if options.report_renderer is not None:
+        if not callable(options.report_renderer):
+            raise ValueError("report renderer must be callable")
+        _report_renderer_contract(options.report_renderer)
     for label, path in (
         ("V1 root", options.v1_root),
         ("fitted artifact", options.fitted_path),
