@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, replace
 from datetime import datetime
+import math
 from pathlib import Path
 import time
 
@@ -49,12 +50,34 @@ def _aware_datetime(value: datetime | str, *, label: str) -> datetime:
 
 def _nonnegative_seconds(value: float, *, label: str) -> float:
     seconds = float(value)
+    if not math.isfinite(seconds):
+        raise ValueError(f"{label} must be finite")
     if seconds < 0:
         raise ValueError(f"{label} must be non-negative")
     return seconds
 
 
-def _validate_state_timestamps(state: OperationState) -> None:
+def _validate_checkpoint_timing(checkpoint: StageCheckpoint) -> None:
+    elapsed = _nonnegative_seconds(
+        checkpoint.elapsed_seconds,
+        label=f"{checkpoint.stage}.elapsed_seconds",
+    )
+    external = _nonnegative_seconds(
+        checkpoint.external_wait_seconds,
+        label=f"{checkpoint.stage}.external_wait_seconds",
+    )
+    operator = _nonnegative_seconds(
+        checkpoint.operator_wait_seconds,
+        label=f"{checkpoint.stage}.operator_wait_seconds",
+    )
+    if external + operator > elapsed:
+        raise ValueError(
+            f"{checkpoint.stage} external_wait_seconds + "
+            "operator_wait_seconds must not exceed elapsed_seconds"
+        )
+
+
+def _validate_state(state: OperationState) -> None:
     for field in _STATE_TIMESTAMP_FIELDS:
         value = getattr(state, field)
         if value is not None:
@@ -63,24 +86,37 @@ def _validate_state_timestamps(state: OperationState) -> None:
         _aware_datetime(checkpoint.started_at, label=f"{checkpoint.stage}.started_at")
         if checkpoint.ended_at is not None:
             _aware_datetime(checkpoint.ended_at, label=f"{checkpoint.stage}.ended_at")
+        _validate_checkpoint_timing(checkpoint)
 
 
 def _with_checkpoint(
     state: OperationState,
     checkpoint: StageCheckpoint,
-    *,
-    preserve_completed: bool = False,
 ) -> OperationState:
     rows = list(state.checkpoints)
-    for index, current in enumerate(rows):
+    for index in range(len(rows) - 1, -1, -1):
+        current = rows[index]
         if current.stage != checkpoint.stage:
             continue
-        if preserve_completed and current.status == "complete":
-            return state
-        rows[index] = checkpoint
-        return replace(state, checkpoints=tuple(rows))
+        if current.status == "running":
+            rows[index] = checkpoint
+            return replace(state, checkpoints=tuple(rows))
+        break
     rows.append(checkpoint)
     return replace(state, checkpoints=tuple(rows))
+
+
+def _latest_checkpoint(
+    state: OperationState, stage: str
+) -> StageCheckpoint | None:
+    return next(
+        (
+            checkpoint
+            for checkpoint in reversed(state.checkpoints)
+            if checkpoint.stage == stage
+        ),
+        None,
+    )
 
 
 class OperationStore:
@@ -132,7 +168,7 @@ class OperationStore:
         reusable = next(
             (
                 row
-                for row in state.checkpoints
+                for row in reversed(state.checkpoints)
                 if row.stage == stage
                 and row.status == "complete"
                 and row.input_hash == input_hash
@@ -168,9 +204,7 @@ class OperationStore:
     ) -> OperationState:
         ended = self._now()
         state = self.load()
-        existing = next(
-            (row for row in state.checkpoints if row.stage == stage), None
-        )
+        existing = _latest_checkpoint(state, stage)
         if (
             existing is not None
             and existing.status == "complete"
@@ -196,6 +230,7 @@ class OperationStore:
                 operator_wait_seconds, label="operator_wait_seconds"
             ),
         )
+        _validate_checkpoint_timing(checkpoint)
         state = _with_checkpoint(state, checkpoint)
         milestone = _MILESTONE_FIELDS.get(stage)
         if milestone is not None:
@@ -215,9 +250,7 @@ class OperationStore:
     ) -> OperationState:
         ended = self._now()
         state = self.load()
-        existing = next(
-            (row for row in state.checkpoints if row.stage == stage), None
-        )
+        existing = _latest_checkpoint(state, stage)
         if existing is not None and existing.status == "complete":
             checkpoint_state = state
         else:
@@ -239,9 +272,8 @@ class OperationStore:
                     operator_wait_seconds, label="operator_wait_seconds"
                 ),
             )
-            checkpoint_state = _with_checkpoint(
-                state, checkpoint, preserve_completed=True
-            )
+            _validate_checkpoint_timing(checkpoint)
+            checkpoint_state = _with_checkpoint(state, checkpoint)
         self._active.pop(stage, None)
         updated = replace(
             checkpoint_state,
@@ -263,7 +295,7 @@ class OperationStore:
     def _stage_timing(self, stage, *, input_hash, ended, existing):
         active = self._active.get(stage)
         if active is not None and active[0] == input_hash:
-            elapsed = max(0.0, float(self.monotonic_clock() - active[2]))
+            elapsed = float(self.monotonic_clock() - active[2])
             return active[1], elapsed
         if (
             existing is not None
@@ -273,22 +305,22 @@ class OperationStore:
             started = _aware_datetime(
                 existing.started_at, label=f"{stage}.started_at"
             )
-            return existing.started_at, max(
-                0.0, (ended - started).total_seconds()
-            )
+            return existing.started_at, (ended - started).total_seconds()
         return ended.isoformat(), 0.0
 
     def can_reuse(self, stage, input_hash):
         row = next(
-            (item for item in self.load().checkpoints if item.stage == stage),
+            (
+                item
+                for item in reversed(self.load().checkpoints)
+                if item.stage == stage
+                and item.status == "complete"
+                and item.input_hash == input_hash
+                and item.output_hash
+            ),
             None,
         )
-        return bool(
-            row
-            and row.status == "complete"
-            and row.input_hash == input_hash
-            and row.output_hash
-        )
+        return row is not None
 
     def load(self) -> OperationState:
         payload = read_strict_json(self.path, label="pregame operation state")
@@ -299,16 +331,16 @@ class OperationStore:
             for checkpoint in payload.pop("checkpoints")
         )
         state = OperationState(checkpoints=checkpoints, **payload)
-        _validate_state_timestamps(state)
+        _validate_state(state)
         return state
 
     def write(self, state):
-        _validate_state_timestamps(state)
+        _validate_state(state)
         atomic_replace(self.path, canonical_json_bytes(asdict(state)))
 
 
 def timing_summary(state: OperationState, now=None):
-    _validate_state_timestamps(state)
+    _validate_state(state)
     started = _aware_datetime(
         state.request_received_at, label="request_received_at"
     )
@@ -323,12 +355,9 @@ def timing_summary(state: OperationState, now=None):
     external = sum(row.external_wait_seconds for row in state.checkpoints)
     operator = sum(row.operator_wait_seconds for row in state.checkpoints)
     compute = sum(
-        max(
-            0.0,
-            row.elapsed_seconds
-            - row.external_wait_seconds
-            - row.operator_wait_seconds,
-        )
+        row.elapsed_seconds
+        - row.external_wait_seconds
+        - row.operator_wait_seconds
         for row in state.checkpoints
     )
     return {
