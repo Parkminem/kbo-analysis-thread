@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -53,6 +53,45 @@ _SOURCE_DOCUMENTS = (
         "park_weather",
     ),
 )
+_GAME_SCHEMAS = {
+    "baseball_evidence": "baseball-evidence.v1",
+    "market_thresholds": "market-thresholds.v1",
+    "game_context": "game-context.v1",
+}
+_PROVENANCE_SOURCE_KINDS = {
+    "baseball_evidence": frozenset(
+        {
+            "baseball_evidence",
+            "bullpen",
+            "batting_cycle",
+            "frozen_baseball_evidence",
+            "naver",
+            "statiz",
+            "statiz_batters",
+        }
+    ),
+    "market_thresholds": frozenset({"market", "market_thresholds"}),
+    "game_context": frozenset(
+        {
+            "defense",
+            "defense_catcher",
+            "game_context",
+            "park_weather",
+        }
+    ),
+}
+_FRESHNESS_FIELDS = frozenset(
+    {
+        "as_of",
+        "captured_at",
+        "effective_date",
+        "fetched_at",
+        "generated_at",
+        "observed_at",
+        "updated_at",
+    }
+)
+_SUPPORTED_HANDICAPS = frozenset({-1.5, 1.5})
 
 
 @dataclass(frozen=True)
@@ -260,8 +299,17 @@ def _raw_response_document(
     }
     starters = _raw_starters(inputs)
     observed_values = [
-        datetime.fromisoformat(str(row["observed_at"]))
-        for row in batters.values()
+        _aware_datetime(
+            row.get("observed_at"),
+            f"batter observed_at is invalid: {player_id}",
+        )
+        for player_id, row in batters.items()
+    ] + [
+        _aware_datetime(
+            row.get("observed_at"),
+            f"starter observed_at is invalid: {player_id}",
+        )
+        for player_id, row in starters.items()
     ]
     if not observed_values:
         raise ValueError("at least one raw Visual profile is required")
@@ -315,6 +363,7 @@ def _raw_starters(inputs: CompileInputs) -> dict[str, dict[str, Any]]:
                 raise ValueError(
                     f"starter profile unavailable: {starter.player_id}"
                 ) from error
+            _validate_starter_source(raw, game, team.team_id, starter)
             normalized = normalize_starter_profile(
                 raw,
                 {
@@ -340,6 +389,38 @@ def _raw_starters(inputs: CompileInputs) -> dict[str, dict[str, Any]]:
             normalized["top_three_velocity_mix"] = velocity_mix
             result[starter.player_id] = normalized
     return result
+
+
+def _validate_starter_source(raw, game, team_id, starter) -> None:
+    if not isinstance(raw, Mapping):
+        raise TypeError(f"starter profile must be a mapping: {starter.player_id}")
+    expected = {
+        "player_id": starter.player_id,
+        "team_id": team_id,
+        "name": starter.name,
+        "handedness": starter.hand,
+    }
+    for field, value in expected.items():
+        if raw.get(field) != value:
+            raise ValueError(
+                f"starter {field} mismatch: {starter.player_id}"
+            )
+    if raw.get("game_id") != game.game_id:
+        raise ValueError(f"starter game_id mismatch: {starter.player_id}")
+    if "observed_at" not in raw:
+        raise ValueError("starter observed_at is required")
+    observed_at = _aware_datetime(
+        raw["observed_at"],
+        "starter observed_at must be timezone-aware",
+    )
+    first_pitch = game.scheduled_first_pitch
+    if first_pitch is None:
+        raise ValueError(f"scheduled first pitch unavailable: {game.game_id}")
+    if observed_at >= first_pitch:
+        raise ValueError(
+            "starter observed_at must be strictly before first pitch: "
+            f"{starter.player_id}"
+        )
 
 
 def _translated_pitch_mix(
@@ -387,7 +468,15 @@ def _translated_pitch_mix(
 def _source_documents(
     inputs: CompileInputs,
 ) -> tuple[tuple[str, dict[str, Any]], ...]:
-    game_ids = {game.game_id for game in inputs.slate.games}
+    games = {game.game_id: game for game in inputs.slate.games}
+    first_pitches = []
+    for game in games.values():
+        if game.scheduled_first_pitch is None:
+            raise ValueError(
+                f"scheduled first pitch unavailable: {game.game_id}"
+            )
+        first_pitches.append(game.scheduled_first_pitch)
+    source_cutoff = min(first_pitches)
     documents = []
     for filename, attribute, schema, source_kind in _SOURCE_DOCUMENTS:
         raw = getattr(inputs, attribute)
@@ -398,6 +487,19 @@ def _source_documents(
             raise ValueError(f"{attribute} schema mismatch")
         if document.get("game_date") != inputs.game_date.isoformat():
             raise ValueError(f"{attribute} game date mismatch")
+        observed_at = _aware_datetime(
+            document.get("observed_at"),
+            f"{attribute} observed_at must be timezone-aware",
+        )
+        if observed_at >= source_cutoff:
+            raise ValueError(
+                f"{attribute} observed_at must be strictly before first pitch"
+            )
+        _validate_source_provenance(
+            document,
+            attribute=attribute,
+            cutoff=source_cutoff,
+        )
         rows = document.get("games")
         if not isinstance(rows, list):
             raise ValueError(f"{attribute} games must be a list")
@@ -407,15 +509,291 @@ def _source_documents(
         if (
             len(document_game_ids) != len(rows)
             or len(document_game_ids) != len(set(document_game_ids))
-            or set(document_game_ids) != game_ids
+            or set(document_game_ids) != set(games)
         ):
             raise ValueError(f"{attribute} game scope mismatch")
         existing_kind = document.get("source_kind")
         if existing_kind not in (None, source_kind):
             raise ValueError(f"{attribute} source_kind mismatch")
+        rows_by_id = {row["game_id"]: row for row in rows}
+        for game_id in sorted(games):
+            game = games[game_id]
+            _validate_source_game(
+                rows_by_id[game_id],
+                game,
+                attribute=attribute,
+            )
+            _validate_nested_timestamps(
+                rows_by_id[game_id],
+                cutoff=game.scheduled_first_pitch,
+                attribute=attribute,
+            )
         document["source_kind"] = source_kind
         documents.append((filename, document))
     return tuple(documents)
+
+
+def _validate_source_provenance(
+    document: Mapping[str, Any],
+    *,
+    attribute: str,
+    cutoff: datetime,
+) -> None:
+    provenance = document.get("source_provenance")
+    if not isinstance(provenance, Mapping):
+        raise ValueError(f"{attribute} source_provenance must be a mapping")
+    selected = provenance.get("selected_sources")
+    if (
+        not isinstance(selected, Sequence)
+        or isinstance(selected, (str, bytes, bytearray))
+        or not selected
+    ):
+        raise ValueError(
+            f"{attribute} selected_sources must be a non-empty sequence"
+        )
+    allowed = _PROVENANCE_SOURCE_KINDS[attribute]
+    for row in selected:
+        if not isinstance(row, Mapping):
+            raise ValueError(
+                f"{attribute} selected source must be a mapping"
+            )
+        source_kind = row.get("source_kind")
+        normalized_kind = (
+            source_kind.casefold().replace("-", "_")
+            if isinstance(source_kind, str)
+            else None
+        )
+        if normalized_kind not in allowed:
+            raise ValueError(
+                f"{attribute} provenance source_kind is invalid"
+            )
+        _aware_datetime(
+            row.get("observed_at"),
+            f"{attribute} nested observed_at must be timezone-aware",
+        )
+    _validate_nested_timestamps(
+        provenance,
+        cutoff=cutoff,
+        attribute=attribute,
+    )
+
+
+def _validate_source_game(row, game, *, attribute: str) -> None:
+    if not isinstance(row, Mapping):
+        raise ValueError(f"{attribute} game must be a mapping")
+    if row.get("schema_version") != _GAME_SCHEMAS[attribute]:
+        raise ValueError(
+            f"{attribute} game schema mismatch: {game.game_id}"
+        )
+    for field, expected in (
+        ("game_id", game.game_id),
+        ("away_team_id", game.away.team_id),
+        ("home_team_id", game.home.team_id),
+    ):
+        if row.get(field) != expected:
+            raise ValueError(
+                f"{attribute} {field} mismatch: {game.game_id}"
+            )
+
+    if attribute == "baseball_evidence":
+        _validate_baseball_game(row, game)
+    elif attribute == "market_thresholds":
+        thresholds = row.get("thresholds")
+        if not isinstance(thresholds, Mapping):
+            raise ValueError(
+                "market_thresholds thresholds must be a mapping: "
+                f"{game.game_id}"
+            )
+        _validate_finite_contract(thresholds, "market thresholds")
+        _validate_market_policy(thresholds, game)
+    else:
+        if not isinstance(row.get("context"), Mapping):
+            raise ValueError(
+                f"game_context context must be a mapping: {game.game_id}"
+            )
+
+
+def _validate_baseball_game(row: Mapping[str, Any], game) -> None:
+    for side_name, team, starter in (
+        ("away", game.away, game.away_starter),
+        ("home", game.home, game.home_starter),
+    ):
+        side = row.get(side_name)
+        if not isinstance(side, Mapping):
+            raise ValueError(
+                f"baseball_evidence {side_name} must be a mapping: "
+                f"{game.game_id}"
+            )
+        for component in ("hitters", "starter", "bullpen"):
+            if not isinstance(side.get(component), Mapping):
+                raise ValueError(
+                    f"baseball_evidence {side_name} {component} "
+                    f"must be a mapping: {game.game_id}"
+                )
+        for component in (
+            "lineup",
+            "hitters",
+            "visual",
+            "batting_cycle",
+            "bullpen",
+        ):
+            payload = side.get(component)
+            if (
+                isinstance(payload, Mapping)
+                and payload.get("team_id") != team.team_id
+            ):
+                raise ValueError(
+                    f"baseball_evidence {side_name} {component} "
+                    f"team_id mismatch: {game.game_id}"
+                )
+        starter_payload = side["starter"]
+        for component in ("identity", "profile"):
+            payload = starter_payload.get(component)
+            if not isinstance(payload, Mapping):
+                raise ValueError(
+                    f"baseball_evidence {side_name} starter {component} "
+                    f"must be a mapping: {game.game_id}"
+                )
+            expected = {
+                "player_id": starter.player_id,
+                "team_id": team.team_id,
+                "name": starter.name,
+                "handedness": starter.hand,
+            }
+            for field, value in expected.items():
+                if payload.get(field) != value:
+                    raise ValueError(
+                        f"baseball_evidence {side_name} starter "
+                        f"{component} {field} mismatch: {game.game_id}"
+                    )
+
+
+def _validate_market_policy(
+    thresholds: Mapping[str, Any],
+    game,
+) -> None:
+    canonical_teams = {game.away.team_id, game.home.team_id}
+    selections = {}
+    for field in ("full_game_handicap", "first_five_handicap", "side"):
+        value = thresholds.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, Mapping):
+            raise ValueError(f"market threshold {field} must be a mapping")
+        team_id = value.get("team_id")
+        if team_id not in canonical_teams:
+            raise ValueError(
+                f"market threshold team_id mismatch: {game.game_id}"
+            )
+        selections[field] = team_id
+        if field.endswith("handicap"):
+            line = value.get("line")
+            if (
+                type(line) not in (int, float)
+                or type(line) is bool
+                or float(line) not in _SUPPORTED_HANDICAPS
+            ):
+                raise ValueError(
+                    "only exact -1.5 or +1.5 handicaps are supported"
+                )
+    if (
+        "side" in selections
+        and "full_game_handicap" in selections
+        and selections["side"] != selections["full_game_handicap"]
+    ):
+        raise ValueError(
+            "side and handicap priorities cannot select opposite teams"
+        )
+
+
+def _validate_finite_contract(value: Any, label: str) -> None:
+    if isinstance(value, Mapping):
+        for item in value.values():
+            _validate_finite_contract(item, label)
+        return
+    if isinstance(value, Sequence) and not isinstance(
+        value,
+        (str, bytes, bytearray),
+    ):
+        for item in value:
+            _validate_finite_contract(item, label)
+        return
+    if type(value) in (int, float) and not math.isfinite(float(value)):
+        raise ValueError(f"{label} numbers must be finite")
+
+
+def _validate_nested_timestamps(
+    value: Any,
+    *,
+    cutoff: datetime,
+    attribute: str,
+) -> None:
+    if isinstance(value, Mapping):
+        for field, item in value.items():
+            if field == "source_timestamps":
+                if not isinstance(item, Mapping):
+                    raise ValueError(
+                        f"{attribute} source_timestamps must be a mapping"
+                    )
+                for timestamp in item.values():
+                    _validate_nested_timestamp(
+                        timestamp,
+                        field="source timestamp",
+                        cutoff=cutoff,
+                        attribute=attribute,
+                    )
+            elif field in _FRESHNESS_FIELDS:
+                _validate_nested_timestamp(
+                    item,
+                    field=field,
+                    cutoff=cutoff,
+                    attribute=attribute,
+                )
+            else:
+                _validate_nested_timestamps(
+                    item,
+                    cutoff=cutoff,
+                    attribute=attribute,
+                )
+    elif isinstance(value, Sequence) and not isinstance(
+        value,
+        (str, bytes, bytearray),
+    ):
+        for item in value:
+            _validate_nested_timestamps(
+                item,
+                cutoff=cutoff,
+                attribute=attribute,
+            )
+
+
+def _validate_nested_timestamp(
+    value: Any,
+    *,
+    field: str,
+    cutoff: datetime,
+    attribute: str,
+) -> None:
+    observed_at = _aware_datetime(
+        value,
+        f"{attribute} nested {field} must be timezone-aware",
+    )
+    if observed_at >= cutoff:
+        raise ValueError(
+            f"{attribute} nested {field} must be strictly before first pitch"
+        )
+
+
+def _aware_datetime(value: Any, label: str) -> datetime:
+    if type(value) is not str:
+        raise ValueError(label)
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise ValueError(label) from error
+    if parsed.utcoffset() is None:
+        raise ValueError(label)
+    return parsed
 
 
 def _write_documents(

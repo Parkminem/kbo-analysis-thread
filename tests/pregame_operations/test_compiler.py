@@ -24,6 +24,7 @@ from analysis_tools.pregame_pipeline.prepared_cache import canonical_json_bytes
 
 GAME_DATE = date(2026, 7, 24)
 OBSERVED_AT = "2026-07-24T16:00:00+09:00"
+SOURCE_HASH = "sha256:" + "a" * 64
 PITCH_TRANSLATIONS = {
     "포심": "fastball",
     "투심": "two_seam",
@@ -69,7 +70,7 @@ def weighted_profile(player_id):
     }
 
 
-def starter_profile(player_id):
+def starter_profile(starter, team_id, game_id):
     full_mix = [
         {
             "pitch_type": pitch_name,
@@ -79,10 +80,145 @@ def starter_profile(player_id):
         for index, pitch_name in enumerate(PITCH_TRANSLATIONS)
     ]
     return {
-        "player_id": player_id,
+        "player_id": starter.player_id,
+        "team_id": team_id,
+        "name": starter.name,
+        "handedness": starter.hand,
+        "game_id": game_id,
         "observed_at": OBSERVED_AT,
         "full_pitch_mix": full_mix,
         "top_three_velocity_mix": deepcopy(full_mix[:3]),
+    }
+
+
+def source_provenance(source_kind):
+    return {
+        "selected_sources": [
+            {
+                "source_kind": source_kind,
+                "path": f"upstream/{source_kind}/capture.json",
+                "observed_at": OBSERVED_AT,
+                "statistics_through": "2026-07-23",
+                "content_hash": SOURCE_HASH,
+                "freshness_status": "fresh",
+            }
+        ]
+    }
+
+
+def baseball_team(team, starter, game_id):
+    profile = starter_profile(starter, team.team_id, game_id)
+    return {
+        "hitters": {
+            "team_id": team.team_id,
+            "generated_at": OBSERVED_AT,
+            "players": [
+                {
+                    "player_id": player.player_id,
+                    "team_id": team.team_id,
+                    "name": player.name,
+                    "slot": player.slot,
+                    "updated_at": OBSERVED_AT,
+                }
+                for player in team.players
+            ],
+        },
+        "starter": {
+            "identity": {
+                "player_id": starter.player_id,
+                "team_id": team.team_id,
+                "name": starter.name,
+                "handedness": starter.hand,
+            },
+            "profile": profile,
+        },
+        "bullpen": {
+            "team_id": team.team_id,
+            "effective_date": OBSERVED_AT,
+            "relievers": [],
+        },
+        "batting_cycle": {
+            "team_id": team.team_id,
+            "as_of": OBSERVED_AT,
+            "overall": {
+                "season": {"traffic": 0.320, "damage": 0.390},
+                "windows": {},
+            },
+        },
+    }
+
+
+def baseball_game(game):
+    return {
+        "schema_version": "baseball-evidence.v1",
+        "game_id": game.game_id,
+        "away_team_id": game.away.team_id,
+        "home_team_id": game.home.team_id,
+        "away": baseball_team(
+            game.away,
+            game.away_starter,
+            game.game_id,
+        ),
+        "home": baseball_team(
+            game.home,
+            game.home_starter,
+            game.game_id,
+        ),
+    }
+
+
+def market_game(game):
+    return {
+        "schema_version": "market-thresholds.v1",
+        "game_id": game.game_id,
+        "away_team_id": game.away.team_id,
+        "home_team_id": game.home.team_id,
+        "thresholds": {
+            "full_game_total": 8.5,
+            "first_five_total": 4.5,
+            "full_game_handicap": {
+                "team_id": game.home.team_id,
+                "line": -1.5,
+            },
+            "side": {"team_id": game.home.team_id},
+        },
+        "provenance": {
+            "fetched_at": OBSERVED_AT,
+            "sources": {
+                "betman": {"fetched_at": OBSERVED_AT},
+                "oddsportal": {"fetched_at": OBSERVED_AT},
+            },
+        },
+    }
+
+
+def context_game(game):
+    return {
+        "schema_version": "game-context.v1",
+        "game_id": game.game_id,
+        "away_team_id": game.away.team_id,
+        "home_team_id": game.home.team_id,
+        "context": {
+            "venue_id": game.venue,
+            "roof_state": "open",
+            "first_pitch": game.scheduled_first_pitch.isoformat(),
+            "park_factor": {
+                "version": "park-factor.v1",
+                "effective_at": OBSERVED_AT,
+                "traffic_multiplier": 1.0,
+                "xbh_multiplier": 1.0,
+                "hr_multiplier": 1.0,
+            },
+            "weather": {
+                "captured_at": OBSERVED_AT,
+                "temperature_c": 27.0,
+            },
+            "source_timestamps": {
+                "park_factor": OBSERVED_AT,
+                "weather": OBSERVED_AT,
+            },
+            "source_hashes": [SOURCE_HASH],
+        },
     }
 
 
@@ -201,11 +337,17 @@ class SourceCompilerTest(unittest.TestCase):
             approved_exclusions=manifest_exclusions,
         )
         starter_profiles = {
-            starter.player_id: starter_profile(starter.player_id)
+            starter.player_id: starter_profile(
+                starter,
+                team.team_id,
+                game.game_id,
+            )
             for game in slate.games
-            for starter in (game.away_starter, game.home_starter)
+            for team, starter in (
+                (game.away, game.away_starter),
+                (game.home, game.home_starter),
+            )
         }
-        game_ids = [game.game_id for game in slate.games]
         return CompileInputs(
             repository_root=self.repository_root,
             game_date=GAME_DATE,
@@ -217,27 +359,39 @@ class SourceCompilerTest(unittest.TestCase):
                 "schema_version": "baseball-evidence-bundle.v1",
                 "game_date": GAME_DATE.isoformat(),
                 "observed_at": OBSERVED_AT,
-                "games": [
-                    {"game_id": game_id} for game_id in game_ids
-                ],
+                "games": [baseball_game(game) for game in slate.games],
+                "source_provenance": source_provenance("statiz"),
             },
             market_thresholds={
                 "schema_version": "market-thresholds-bundle.v1",
                 "game_date": GAME_DATE.isoformat(),
                 "observed_at": OBSERVED_AT,
-                "games": [
-                    {"game_id": game_id} for game_id in game_ids
-                ],
+                "games": [market_game(game) for game in slate.games],
+                "source_provenance": source_provenance("market"),
             },
             game_context={
                 "schema_version": "game-context-bundle.v1",
                 "game_date": GAME_DATE.isoformat(),
                 "observed_at": OBSERVED_AT,
-                "games": [
-                    {"game_id": game_id} for game_id in game_ids
-                ],
+                "games": [context_game(game) for game in slate.games],
+                "source_provenance": source_provenance("park_weather"),
             },
             approved_exclusions=tuple(external_exclusions),
+        )
+
+    def assert_rejected_before_writes(self, inputs, message, case):
+        repository_root = self.repository_root / case
+        invalid = replace(inputs, repository_root=repository_root)
+        with self.assertRaisesRegex((TypeError, ValueError), message):
+            compile_operation_sources(invalid)
+        self.assertFalse(
+            (
+                repository_root
+                / "data"
+                / "pregame"
+                / GAME_DATE.isoformat()
+                / "sources"
+            ).exists()
         )
 
     def test_compiles_canonical_sources_under_input_date(self):
@@ -305,6 +459,242 @@ class SourceCompilerTest(unittest.TestCase):
             ],
             list(PITCH_TRANSLATIONS.values())[:3],
         )
+
+    def test_raw_observed_at_includes_later_starter_evidence(self):
+        inputs = self.inputs()
+        inputs.starter_profiles["SP1"]["observed_at"] = (
+            "2026-07-24T17:45:00+09:00"
+        )
+
+        raw = json.loads(
+            compile_operation_sources(inputs).raw_response_path.read_text()
+        )
+
+        self.assertEqual(raw["observed_at"], "2026-07-24T17:45:00+09:00")
+        self.assertEqual(
+            raw["starters"]["SP1"]["observed_at"],
+            "2026-07-24T17:45:00+09:00",
+        )
+        self.assertEqual(raw["starters"]["SP1"]["game_id"], "G0")
+
+    def test_rejects_unbound_or_noncausal_starter_observation(self):
+        cases = {
+            "missing": (None, "starter observed_at is required"),
+            "naive": (
+                "2026-07-24T17:00:00",
+                "starter observed_at must be timezone-aware",
+            ),
+            "late": (
+                "2026-07-24T18:30:00+09:00",
+                "starter observed_at must be strictly before first pitch",
+            ),
+        }
+        for case, (observed_at, message) in cases.items():
+            with self.subTest(case=case):
+                inputs = self.inputs()
+                if observed_at is None:
+                    inputs.starter_profiles["SP1"].pop("observed_at")
+                else:
+                    inputs.starter_profiles["SP1"]["observed_at"] = observed_at
+                self.assert_rejected_before_writes(
+                    inputs,
+                    message,
+                    f"starter-observed-{case}",
+                )
+
+        inputs = self.inputs()
+        inputs.starter_profiles["SP1"]["game_id"] = "G1"
+        self.assert_rejected_before_writes(
+            inputs,
+            "starter game_id mismatch: SP1",
+            "starter-game",
+        )
+
+    def test_rejects_every_canonical_starter_identity_mismatch(self):
+        mismatches = {
+            "player_id": "SP-WRONG",
+            "team_id": "TEAM-WRONG",
+            "name": "Wrong Starter",
+            "handedness": "L",
+        }
+        for field, value in mismatches.items():
+            with self.subTest(field=field):
+                inputs = self.inputs()
+                inputs.starter_profiles["SP1"][field] = value
+                self.assert_rejected_before_writes(
+                    inputs,
+                    f"starter {field} mismatch: SP1",
+                    f"starter-{field}",
+                )
+
+    def test_rejects_nested_source_scope_schema_and_required_lanes(self):
+        cases = (
+            (
+                "baseball-schema",
+                "baseball_evidence",
+                lambda document: document["games"][0].__setitem__(
+                    "schema_version",
+                    "baseball-evidence.v0",
+                ),
+                "baseball_evidence game schema mismatch: G0",
+            ),
+            (
+                "market-lane",
+                "market_thresholds",
+                lambda document: document["games"][0].pop("thresholds"),
+                "market_thresholds thresholds must be a mapping: G0",
+            ),
+            (
+                "context-lane",
+                "game_context",
+                lambda document: document["games"][0].pop("context"),
+                "game_context context must be a mapping: G0",
+            ),
+            (
+                "baseball-home",
+                "baseball_evidence",
+                lambda document: document["games"][0].pop("home"),
+                "baseball_evidence home must be a mapping: G0",
+            ),
+        )
+        for case, attribute, mutate, message in cases:
+            with self.subTest(case=case):
+                inputs = self.inputs()
+                mutate(getattr(inputs, attribute))
+                self.assert_rejected_before_writes(
+                    inputs,
+                    message,
+                    case,
+                )
+
+    def test_rejects_nested_source_identity_mismatches(self):
+        cases = (
+            (
+                "baseball-root",
+                "baseball_evidence",
+                lambda document: document["games"][0].__setitem__(
+                    "away_team_id",
+                    "WRONG",
+                ),
+                "baseball_evidence away_team_id mismatch: G0",
+            ),
+            (
+                "baseball-lane",
+                "baseball_evidence",
+                lambda document: document["games"][0]["away"][
+                    "hitters"
+                ].__setitem__("team_id", "WRONG"),
+                "baseball_evidence away hitters team_id mismatch: G0",
+            ),
+            (
+                "market-root",
+                "market_thresholds",
+                lambda document: document["games"][0].__setitem__(
+                    "home_team_id",
+                    "WRONG",
+                ),
+                "market_thresholds home_team_id mismatch: G0",
+            ),
+            (
+                "context-root",
+                "game_context",
+                lambda document: document["games"][0].__setitem__(
+                    "away_team_id",
+                    "WRONG",
+                ),
+                "game_context away_team_id mismatch: G0",
+            ),
+        )
+        for case, attribute, mutate, message in cases:
+            with self.subTest(case=case):
+                inputs = self.inputs()
+                mutate(getattr(inputs, attribute))
+                self.assert_rejected_before_writes(
+                    inputs,
+                    message,
+                    case,
+                )
+
+    def test_rejects_noncausal_source_provenance(self):
+        cases = (
+            (
+                "naive-root",
+                "baseball_evidence",
+                lambda document: document.__setitem__(
+                    "observed_at",
+                    "2026-07-24T16:00:00",
+                ),
+                "baseball_evidence observed_at must be timezone-aware",
+            ),
+            (
+                "late-provenance",
+                "market_thresholds",
+                lambda document: document["source_provenance"][
+                    "selected_sources"
+                ][0].__setitem__(
+                    "observed_at",
+                    "2026-07-24T18:30:00+09:00",
+                ),
+                "market_thresholds nested observed_at must be strictly before",
+            ),
+            (
+                "late-context",
+                "game_context",
+                lambda document: document["games"][0]["context"][
+                    "weather"
+                ].__setitem__(
+                    "captured_at",
+                    "2026-07-24T18:30:00+09:00",
+                ),
+                "game_context nested captured_at must be strictly before",
+            ),
+        )
+        for case, attribute, mutate, message in cases:
+            with self.subTest(case=case):
+                inputs = self.inputs()
+                mutate(getattr(inputs, attribute))
+                self.assert_rejected_before_writes(
+                    inputs,
+                    message,
+                    case,
+                )
+
+    def test_rejects_market_thresholds_outside_existing_source_policy(self):
+        cases = (
+            (
+                "unsupported-handicap",
+                lambda thresholds: thresholds["full_game_handicap"].__setitem__(
+                    "line",
+                    -2.5,
+                ),
+                r"only exact -1\.5 or \+1\.5 handicaps are supported",
+            ),
+            (
+                "opposite-side",
+                lambda thresholds: thresholds["side"].__setitem__(
+                    "team_id",
+                    "A0",
+                ),
+                "side and handicap priorities cannot select opposite teams",
+            ),
+            (
+                "unknown-team",
+                lambda thresholds: thresholds["full_game_handicap"].__setitem__(
+                    "team_id",
+                    "WRONG",
+                ),
+                "market threshold team_id mismatch: G0",
+            ),
+        )
+        for case, mutate, message in cases:
+            with self.subTest(case=case):
+                inputs = self.inputs()
+                mutate(inputs.market_thresholds["games"][0]["thresholds"])
+                self.assert_rejected_before_writes(
+                    inputs,
+                    message,
+                    f"market-{case}",
+                )
 
     def test_rejects_weighted_only_player_before_pipeline_prepare(self):
         inputs = self.inputs()
