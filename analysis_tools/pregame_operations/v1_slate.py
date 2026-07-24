@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import ctypes
 from datetime import date, datetime, timedelta
-import fcntl
+import errno
 import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
-import tempfile
+import stat
+import sys
 
 from analysis_tools.model_v2.v1_shadow import (
     V1_CAPTURE_SCHEMA_VERSION,
@@ -40,14 +43,34 @@ _GAME_FIELDS = {
 }
 _HASH = re.compile(r"sha256:[0-9a-f]{64}")
 _SAFE_GAME_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
-_WINNING_PRODUCTS = {
-    "first_five",
-    "first_five_side",
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_RFC3339 = re.compile(
+    r"\d{4}-\d{2}-\d{2}T"
+    r"\d{2}:\d{2}:\d{2}(?:\.\d{6})?"
+    r"[+-]\d{2}:\d{2}"
+)
+_SIDE_PRIORITY_PRODUCTS = {
     "full_game_side",
     "moneyline",
-    "run_line",
     "side",
 }
+_FIRST_FIVE_PRIORITY_PRODUCTS = {
+    "first_five",
+    "first_five_side",
+}
+_RUN_LINE_PRIORITY_PRODUCTS = {
+    "full_game_handicap",
+    "run_line",
+}
+_TOTAL_PRIORITY_PRODUCTS = {"first_five_total", "full_game_total"}
+_PRIORITY_PRODUCTS = (
+    _SIDE_PRIORITY_PRODUCTS
+    | _FIRST_FIVE_PRIORITY_PRODUCTS
+    | _RUN_LINE_PRIORITY_PRODUCTS
+    | _TOTAL_PRIORITY_PRODUCTS
+)
+_RENAME_EXCL = 0x00000004
+_RENAME_NOREPLACE = 0x00000001
 
 
 def validate_v1_slate(payload, binding):
@@ -98,14 +121,30 @@ def validate_v1_slate(payload, binding):
     return payload
 
 
-def materialize_v1_captures(payload, binding, output):
+def materialize_v1_captures(payload, binding, output, *, stored_at):
     slate = validate_v1_slate(payload, binding)
+    generated = _kst_timestamp(
+        slate["generated_at"], "V1 slate generated_at"
+    )
+    stored = _kst_timestamp(stored_at, "V1 capture stored_at")
+    if stored < generated:
+        raise ValueError("V1 capture stored_at cannot be before generated_at")
+    for game_id, value in binding.items():
+        identity = _binding_identity(value, game_id)
+        first_pitch = _kst_timestamp(
+            identity["scheduled_first_pitch"],
+            f"{game_id}: scheduled first pitch",
+        )
+        if stored >= first_pitch:
+            raise ValueError(
+                "V1 capture stored_at must be before every first pitch"
+            )
     root = Path(output)
     artifacts = []
     for row in sorted(slate["games"], key=lambda item: item["game_id"]):
         game_id = row["game_id"]
         identity = _binding_identity(binding[game_id], game_id)
-        artifact = _capture(row, slate, identity)
+        artifact = _capture(row, slate, identity, stored_at)
         validate_v1_binding(
             artifact,
             game_identity=identity,
@@ -163,8 +202,9 @@ def _validate_game(row, identity):
         )
         product = _nonempty_text(
             priority.get("product"), "V1 priority product"
-        ).casefold()
-        product = product.strip()
+        )
+        if product not in _PRIORITY_PRODUCTS:
+            raise ValueError("unsupported V1 priority product")
         if product in products:
             raise ValueError("duplicate priority product")
         products.add(product)
@@ -178,19 +218,28 @@ def _validate_game(row, identity):
             or not 0 <= priority_score <= 100
         ):
             raise ValueError("priority score must be from 0 through 100")
-        selected_team = _priority_team(selection, teams)
-        if product in _WINNING_PRODUCTS:
-            if selected_team is None:
-                raise ValueError("V1 team identity mismatch")
+        selected_team = None
+        if product in (
+            _SIDE_PRIORITY_PRODUCTS | _FIRST_FIVE_PRIORITY_PRODUCTS
+        ):
+            selected_team = _winner_priority_team(selection, teams)
             expected_team = (
-                run_line_team
-                if product == "run_line"
-                else first_five
+                first_five
                 if product in {"first_five", "first_five_side"}
                 else side
             )
             if selected_team != expected_team:
                 raise ValueError("opposite winning sides in priority")
+        elif product in _RUN_LINE_PRIORITY_PRODUCTS:
+            selected_team, selected_line = _run_line_priority(
+                selection, teams
+            )
+            if selected_team != run_line_team:
+                raise ValueError("opposite winning sides in priority")
+            if selected_line != float(line):
+                raise ValueError("V1 priority run line mismatch")
+        else:
+            _total_priority(selection)
         if selected_team is not None:
             winning_teams.add(selected_team)
     if len(winning_teams) > 1:
@@ -226,7 +275,7 @@ def _binding_identity(value, game_id):
     return identity
 
 
-def _capture(row, slate, identity):
+def _capture(row, slate, identity, stored_at):
     categorical = {
         key: value
         for key, value in row.items()
@@ -241,7 +290,7 @@ def _capture(row, slate, identity):
         "generated_at": slate["generated_at"],
         "artifact_store": {
             "revision": identity["artifact_store_revision"],
-            "stored_at": slate["generated_at"],
+            "stored_at": stored_at,
         },
         "v1_freeze_hash": identity["v1_freeze_hash"],
         "threshold_snapshot_hash": identity["threshold_snapshot_hash"],
@@ -265,36 +314,222 @@ def _capture(row, slate, identity):
 
 
 def _publish_capture_root(root, artifacts):
-    if os.path.lexists(root):
-        raise FileExistsError(f"V1 capture root already exists: {root}")
+    root = Path(os.path.abspath(os.fspath(root)))
+    if root.name in {"", ".", ".."}:
+        raise ValueError("V1 capture root must name a directory")
     root.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(
-        tempfile.mkdtemp(prefix=f".{root.name}.", dir=root.parent)
+    parent_fd = os.open(
+        root.parent,
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0),
     )
+    staging_fd = -1
+    staging_name = None
+    staging_identity = None
     published = False
     try:
+        _verify_parent_path(parent_fd, root.parent)
+        if _entry_exists(parent_fd, root.name):
+            raise FileExistsError(
+                f"V1 capture root already exists: {root}"
+            )
+        staging_name = _create_staging_directory(parent_fd, root.name)
+        staging_fd = os.open(
+            staging_name,
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=parent_fd,
+        )
+        opened = os.fstat(staging_fd)
+        if not stat.S_ISDIR(opened.st_mode):
+            raise OSError("V1 staging path is not a directory")
+        staging_identity = (opened.st_dev, opened.st_ino)
         for artifact in artifacts:
             write_v1_capture(
-                staging / f"{artifact['game_id']}.json", artifact
+                Path(f"{artifact['game_id']}.json"),
+                artifact,
+                root_fd=staging_fd,
             )
-        parent_fd = os.open(
-            root.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        os.fsync(staging_fd)
+        _verify_publish_paths(
+            parent_fd, root.parent, staging_name, staging_identity
+        )
+        _atomic_noreplace_directory(
+            parent_fd, root.parent, staging_name, root.name
+        )
+        published = True
+        _verify_published_directory(
+            parent_fd, root.parent, root.name, staging_identity
+        )
+        os.fsync(parent_fd)
+        _verify_published_directory(
+            parent_fd, root.parent, root.name, staging_identity
+        )
+    finally:
+        if (
+            not published
+            and staging_name is not None
+            and staging_identity is not None
+        ):
+            _remove_owned_staging(
+                parent_fd, staging_name, staging_identity
+            )
+        if staging_fd >= 0:
+            os.close(staging_fd)
+        os.close(parent_fd)
+
+
+def _entry_exists(directory_fd, name):
+    try:
+        os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _create_staging_directory(parent_fd, destination_name):
+    for _attempt in range(32):
+        name = (
+            f".{destination_name}.{secrets.token_hex(16)}.staging"
         )
         try:
-            fcntl.flock(parent_fd, fcntl.LOCK_EX)
-            if os.path.lexists(root):
-                raise FileExistsError(
-                    f"V1 capture root already exists: {root}"
-                )
-            os.rename(staging, root)
-            published = True
-            os.fsync(parent_fd)
-        finally:
-            fcntl.flock(parent_fd, fcntl.LOCK_UN)
-            os.close(parent_fd)
-    finally:
-        if not published:
-            shutil.rmtree(staging, ignore_errors=True)
+            os.mkdir(name, 0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            continue
+        return name
+    raise FileExistsError("cannot allocate private V1 staging directory")
+
+
+def _verify_parent_path(parent_fd, parent):
+    opened = os.fstat(parent_fd)
+    try:
+        lexical = os.stat(parent, follow_symlinks=False)
+    except FileNotFoundError as error:
+        raise OSError("V1 publication parent directory changed") from error
+    if (
+        not stat.S_ISDIR(opened.st_mode)
+        or not stat.S_ISDIR(lexical.st_mode)
+        or (opened.st_dev, opened.st_ino)
+        != (lexical.st_dev, lexical.st_ino)
+    ):
+        raise OSError("V1 publication parent directory changed")
+
+
+def _verify_publish_paths(
+    parent_fd, parent, staging_name, staging_identity
+):
+    _verify_parent_path(parent_fd, parent)
+    try:
+        named = os.stat(
+            staging_name, dir_fd=parent_fd, follow_symlinks=False
+        )
+    except FileNotFoundError as error:
+        raise OSError("V1 staging directory changed") from error
+    if (
+        not stat.S_ISDIR(named.st_mode)
+        or (named.st_dev, named.st_ino) != staging_identity
+    ):
+        raise OSError("V1 staging directory changed")
+
+
+def _verify_published_directory(
+    parent_fd, parent, destination_name, staging_identity
+):
+    _verify_parent_path(parent_fd, parent)
+    try:
+        named = os.stat(
+            destination_name,
+            dir_fd=parent_fd,
+            follow_symlinks=False,
+        )
+    except FileNotFoundError as error:
+        raise OSError("published V1 capture root changed") from error
+    if (
+        not stat.S_ISDIR(named.st_mode)
+        or (named.st_dev, named.st_ino) != staging_identity
+    ):
+        raise OSError("published V1 capture root changed")
+
+
+def _atomic_noreplace_directory(
+    parent_fd, parent, staging_name, destination_name
+):
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        try:
+            rename = libc.renamex_np
+        except AttributeError as error:
+            raise OSError(
+                errno.ENOTSUP,
+                "atomic no-replace directory rename is unsupported",
+            ) from error
+        rename.argtypes = (
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        )
+        rename.restype = ctypes.c_int
+        source = os.fsencode(Path(parent) / staging_name)
+        destination = os.fsencode(Path(parent) / destination_name)
+        result = rename(source, destination, _RENAME_EXCL)
+    elif sys.platform.startswith("linux"):
+        try:
+            rename = libc.renameat2
+        except AttributeError as error:
+            raise OSError(
+                errno.ENOTSUP,
+                "atomic no-replace directory rename is unsupported",
+            ) from error
+        rename.argtypes = (
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        )
+        rename.restype = ctypes.c_int
+        result = rename(
+            parent_fd,
+            os.fsencode(staging_name),
+            parent_fd,
+            os.fsencode(destination_name),
+            _RENAME_NOREPLACE,
+        )
+    else:
+        raise OSError(
+            errno.ENOTSUP,
+            "atomic no-replace directory rename is unsupported",
+        )
+    if result == 0:
+        return
+    error_number = ctypes.get_errno()
+    if error_number in {errno.EEXIST, errno.ENOTEMPTY}:
+        raise FileExistsError(
+            error_number,
+            f"V1 capture root already exists: {Path(parent) / destination_name}",
+        )
+    raise OSError(
+        error_number,
+        os.strerror(error_number),
+        os.fspath(Path(parent) / destination_name),
+    )
+
+
+def _remove_owned_staging(parent_fd, staging_name, staging_identity):
+    try:
+        named = os.stat(
+            staging_name, dir_fd=parent_fd, follow_symlinks=False
+        )
+    except FileNotFoundError:
+        return
+    if (
+        not stat.S_ISDIR(named.st_mode)
+        or (named.st_dev, named.st_ino) != staging_identity
+    ):
+        return
+    shutil.rmtree(staging_name, dir_fd=parent_fd)
 
 
 def _validate_finite_json(value):
@@ -330,19 +565,41 @@ def _hash_value(value, label):
 
 
 def _game_date(value):
+    if not isinstance(value, str) or not _DATE.fullmatch(value):
+        raise ValueError(
+            "V1 slate game date must be canonical YYYY-MM-DD"
+        )
     try:
-        return date.fromisoformat(value)
+        parsed = date.fromisoformat(value)
     except (TypeError, ValueError) as error:
-        raise ValueError("V1 slate game date is invalid") from error
+        raise ValueError(
+            "V1 slate game date must be canonical YYYY-MM-DD"
+        ) from error
+    if parsed.isoformat() != value:
+        raise ValueError(
+            "V1 slate game date must be canonical YYYY-MM-DD"
+        )
+    return parsed
 
 
 def _kst_timestamp(value, label):
+    if not isinstance(value, str) or not _RFC3339.fullmatch(value):
+        raise ValueError(
+            f"{label} must be a canonical RFC3339 KST timestamp"
+        )
     try:
         parsed = datetime.fromisoformat(value)
     except (TypeError, ValueError) as error:
-        raise ValueError(f"{label} must be a KST timestamp") from error
-    if parsed.utcoffset() != timedelta(hours=9):
-        raise ValueError(f"{label} must be a KST timestamp")
+        raise ValueError(
+            f"{label} must be a canonical RFC3339 KST timestamp"
+        ) from error
+    if (
+        parsed.utcoffset() != timedelta(hours=9)
+        or parsed.isoformat() != value
+    ):
+        raise ValueError(
+            f"{label} must be a canonical RFC3339 KST timestamp"
+        )
     return parsed
 
 
@@ -361,16 +618,31 @@ def _team_selection(value, teams):
     return selection
 
 
-def _priority_team(selection, teams):
-    matches = []
+def _winner_priority_team(selection, teams):
     for team in teams:
-        if selection == team or selection.startswith(
-            (f"{team} ", f"{team}+", f"{team}-")
-        ):
-            matches.append(team)
-    if len(matches) > 1:
-        raise ValueError("V1 team identity mismatch")
-    return matches[0] if matches else None
+        if selection in {
+            team,
+            f"{team} 승",
+            f"{team}승",
+            f"{team} win",
+            f"{team} 5이닝 승",
+        }:
+            return team
+    raise ValueError("V1 priority selection is invalid")
+
+
+def _run_line_priority(selection, teams):
+    for team in teams:
+        for line in (-1.5, 1.5):
+            sign = "+" if line > 0 else ""
+            if selection == f"{team} {sign}{line:.1f}":
+                return team, line
+    raise ValueError("V1 priority selection is invalid")
+
+
+def _total_priority(selection):
+    if selection not in {"over", "under", "오버", "언더"}:
+        raise ValueError("V1 priority selection is invalid")
 
 
 __all__ = ["materialize_v1_captures", "validate_v1_slate"]

@@ -1,10 +1,12 @@
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from analysis_tools.pregame_operations import v1_slate as v1_slate_module
 from analysis_tools.pregame_operations.v1_slate import (
     materialize_v1_captures,
     validate_v1_slate,
@@ -14,6 +16,7 @@ from analysis_tools.pregame_pipeline.v1_adapter import validate_v1_binding
 
 GAME_DATE = "2026-07-24"
 GENERATED_AT = "2026-07-24T17:50:00+09:00"
+STORED_AT = "2026-07-24T17:55:00+09:00"
 FROZEN_HASH = "sha256:" + "1" * 64
 V1_FREEZE_HASH = "sha256:" + "2" * 64
 ARTIFACT_STORE_REVISION = "sha256:" + "3" * 64
@@ -84,10 +87,18 @@ class V1SlateTest(unittest.TestCase):
             )
         }
 
-    def test_materializes_all_games_with_canonical_binding(self):
-        root = materialize_v1_captures(
-            self.slate, self.binding, self.output
+    def materialize(
+        self, slate=None, binding=None, output=None, *, stored_at=STORED_AT
+    ):
+        return materialize_v1_captures(
+            self.slate if slate is None else slate,
+            self.binding if binding is None else binding,
+            self.output if output is None else output,
+            stored_at=stored_at,
         )
+
+    def test_materializes_all_games_with_canonical_binding(self):
+        root = self.materialize()
 
         self.assertEqual(root, self.output)
         self.assertEqual(len(list(root.glob("*.json"))), 5)
@@ -109,6 +120,7 @@ class V1SlateTest(unittest.TestCase):
             payload["artifact_store"]["revision"],
             ARTIFACT_STORE_REVISION,
         )
+        self.assertEqual(payload["artifact_store"]["stored_at"], STORED_AT)
         self.assertEqual(
             payload["narrative"]["source_hash"], FROZEN_HASH
         )
@@ -136,7 +148,7 @@ class V1SlateTest(unittest.TestCase):
         with self.assertRaisesRegex(
             ValueError, "side and run-line direction conflict"
         ):
-            materialize_v1_captures(slate, self.binding, self.output)
+            self.materialize(slate=slate)
 
     def test_requires_supported_schema_exact_game_set_and_game_date(self):
         invalid = []
@@ -199,7 +211,7 @@ class V1SlateTest(unittest.TestCase):
         slate = deepcopy(self.slate)
         slate["games"][0]["priority_scores"].append(
             {
-                "product": " FULL_GAME_SIDE ",
+                "product": "full_game_side",
                 "selection": "SSG win",
                 "score": 70,
             }
@@ -211,13 +223,18 @@ class V1SlateTest(unittest.TestCase):
             validate_v1_slate(slate, self.binding)
 
     def test_rejects_opposite_winning_sides_in_priority(self):
-        for product in ("run_line", "custom_side"):
-            with self.subTest(product=product):
+        cases = (
+            ("first_five_side", "SSG승"),
+            ("run_line", "SSG +1.5"),
+            ("full_game_handicap", "SSG -1.5"),
+        )
+        for product, selection in cases:
+            with self.subTest(product=product, selection=selection):
                 slate = deepcopy(self.slate)
                 slate["games"][0]["priority_scores"].append(
                     {
                         "product": product,
-                        "selection": "SSG +1.5",
+                        "selection": selection,
                         "score": 70,
                     }
                 )
@@ -226,6 +243,53 @@ class V1SlateTest(unittest.TestCase):
                     ValueError, "opposite winning sides in priority"
                 ):
                     validate_v1_slate(slate, self.binding)
+
+    def test_accepts_only_closed_priority_products_and_selections(self):
+        for selection in ("NC", "NC 승", "NC승", "NC win"):
+            with self.subTest(selection=selection):
+                slate = deepcopy(self.slate)
+                slate["games"][0]["priority_scores"][0][
+                    "selection"
+                ] = selection
+                validate_v1_slate(slate, self.binding)
+
+        for selection in ("NC winner", "NC wins", "NC 승리", "pick NC win"):
+            with self.subTest(selection=selection):
+                slate = deepcopy(self.slate)
+                slate["games"][0]["priority_scores"][0][
+                    "selection"
+                ] = selection
+                with self.assertRaisesRegex(
+                    ValueError, "V1 priority selection is invalid"
+                ):
+                    validate_v1_slate(slate, self.binding)
+
+        slate = deepcopy(self.slate)
+        slate["games"][0]["priority_scores"][0]["product"] = "custom_side"
+        with self.assertRaisesRegex(
+            ValueError, "unsupported V1 priority product"
+        ):
+            validate_v1_slate(slate, self.binding)
+
+    def test_allows_same_team_side_and_run_line_priorities(self):
+        slate = deepcopy(self.slate)
+        slate["games"][0]["priority_scores"].append(
+            {
+                "product": "run_line",
+                "selection": "NC -1.5",
+                "score": 79,
+            }
+        )
+
+        validate_v1_slate(slate, self.binding)
+
+    def test_priority_validation_does_not_parse_narrative(self):
+        slate = deepcopy(self.slate)
+        slate["games"][0][
+            "narrative"
+        ] = "Narrative discussion: SSG win remains an unsupported claim."
+
+        validate_v1_slate(slate, self.binding)
 
     def test_requires_canonical_team_selections(self):
         for field in ("side", "first_five"):
@@ -237,14 +301,75 @@ class V1SlateTest(unittest.TestCase):
                 ):
                     validate_v1_slate(slate, self.binding)
 
-    def test_generated_and_stored_time_must_precede_first_pitch(self):
+    def test_requires_explicit_attested_store_time(self):
+        with self.assertRaisesRegex(TypeError, "stored_at"):
+            materialize_v1_captures(
+                self.slate, self.binding, self.output
+            )
+
+    def test_generated_and_stored_time_order_is_attested(self):
         slate = deepcopy(self.slate)
         slate["generated_at"] = self.binding[
             "20260724-NC-SSG"
         ]["scheduled_first_pitch"]
 
         with self.assertRaisesRegex(ValueError, "before first pitch"):
-            materialize_v1_captures(slate, self.binding, self.output)
+            self.materialize(slate=slate)
+
+        for stored_at, message in (
+            ("2026-07-24T17:49:59+09:00", "before generated_at"),
+            (
+                self.binding["20260724-NC-SSG"][
+                    "scheduled_first_pitch"
+                ],
+                "before every first pitch",
+            ),
+        ):
+            with self.subTest(stored_at=stored_at):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.materialize(stored_at=stored_at)
+
+        self.materialize(stored_at=GENERATED_AT)
+
+    def test_requires_canonical_lexical_date_and_timestamps(self):
+        for game_date in ("20260724", "2026-7-24", "2026-07-24T00:00:00"):
+            with self.subTest(field="game_date", value=game_date):
+                slate = deepcopy(self.slate)
+                slate["game_date"] = game_date
+                with self.assertRaisesRegex(
+                    ValueError, "canonical YYYY-MM-DD"
+                ):
+                    validate_v1_slate(slate, self.binding)
+
+        timestamp_cases = (
+            "2026-07-24 17:50:00+09:00",
+            "20260724T175000+09:00",
+            "2026-07-24T17:50:00+0900",
+            "2026-07-24T17:50+09:00",
+            "2026-07-24T17:50:00",
+        )
+        for timestamp in timestamp_cases:
+            with self.subTest(field="generated_at", value=timestamp):
+                slate = deepcopy(self.slate)
+                slate["generated_at"] = timestamp
+                with self.assertRaisesRegex(
+                    ValueError, "canonical RFC3339"
+                ):
+                    validate_v1_slate(slate, self.binding)
+            with self.subTest(field="stored_at", value=timestamp):
+                with self.assertRaisesRegex(
+                    ValueError, "canonical RFC3339"
+                ):
+                    self.materialize(stored_at=timestamp)
+            with self.subTest(field="first_pitch", value=timestamp):
+                binding = deepcopy(self.binding)
+                binding["20260724-NC-SSG"][
+                    "scheduled_first_pitch"
+                ] = timestamp
+                with self.assertRaisesRegex(
+                    ValueError, "canonical RFC3339"
+                ):
+                    validate_v1_slate(self.slate, binding)
 
     def test_validates_every_capture_with_existing_binding_api(self):
         with patch(
@@ -252,17 +377,15 @@ class V1SlateTest(unittest.TestCase):
             "validate_v1_binding",
             wraps=validate_v1_binding,
         ) as validate:
-            materialize_v1_captures(
-                self.slate, self.binding, self.output
-            )
+            self.materialize()
 
         self.assertEqual(validate.call_count, len(self.binding))
 
     def test_output_is_deterministic_and_cannot_be_replaced(self):
         first = self.output
         second = Path(self.temp.name) / "second"
-        materialize_v1_captures(self.slate, self.binding, first)
-        materialize_v1_captures(self.slate, self.binding, second)
+        self.materialize(output=first)
+        self.materialize(output=second)
 
         first_bytes = {
             path.name: path.read_bytes() for path in first.glob("*.json")
@@ -272,7 +395,7 @@ class V1SlateTest(unittest.TestCase):
         }
         self.assertEqual(first_bytes, second_bytes)
         with self.assertRaises(FileExistsError):
-            materialize_v1_captures(self.slate, self.binding, first)
+            self.materialize(output=first)
         self.assertEqual(
             {
                 path.name: path.read_bytes()
@@ -288,7 +411,7 @@ class V1SlateTest(unittest.TestCase):
         with self.assertRaisesRegex(
             ValueError, "canonical V1 game identity is incomplete"
         ):
-            materialize_v1_captures(self.slate, binding, self.output)
+            self.materialize(binding=binding)
 
         self.assertFalse(self.output.exists())
 
@@ -302,9 +425,112 @@ class V1SlateTest(unittest.TestCase):
         binding[unsafe]["game_id"] = unsafe
 
         with self.assertRaisesRegex(ValueError, "unsafe V1 game ID"):
-            materialize_v1_captures(slate, binding, self.output)
+            self.materialize(slate=slate, binding=binding)
 
         self.assertFalse((Path(self.temp.name) / "escape.json").exists())
+
+    def test_atomic_publication_never_replaces_competing_destination(self):
+        real_atomic = getattr(
+            v1_slate_module, "_atomic_noreplace_directory", None
+        )
+        sentinel = self.output / "sentinel"
+
+        def compete(parent_fd, parent, staging_name, destination_name):
+            os.mkdir(destination_name, dir_fd=parent_fd)
+            descriptor = os.open(
+                f"{destination_name}/sentinel",
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+                dir_fd=parent_fd,
+            )
+            os.write(descriptor, b"competitor")
+            os.close(descriptor)
+            if real_atomic is None:
+                self.fail("atomic no-replace promotion is unavailable")
+            return real_atomic(
+                parent_fd, parent, staging_name, destination_name
+            )
+
+        with patch.object(
+            v1_slate_module,
+            "_atomic_noreplace_directory",
+            create=True,
+            side_effect=compete,
+        ):
+            with self.assertRaises(FileExistsError):
+                self.materialize()
+
+        self.assertEqual(sentinel.read_bytes(), b"competitor")
+        self.assertEqual(list(self.output.iterdir()), [sentinel])
+
+    def test_swapped_staging_path_is_not_published_or_cleaned(self):
+        real_verify = getattr(
+            v1_slate_module, "_verify_publish_paths", None
+        )
+        displaced = Path(self.temp.name) / "displaced-staging"
+        attacker_staging = None
+
+        def swap(parent_fd, parent, staging_name, staging_identity):
+            nonlocal attacker_staging
+            os.rename(
+                staging_name,
+                displaced.name,
+                src_dir_fd=parent_fd,
+                dst_dir_fd=parent_fd,
+            )
+            os.mkdir(staging_name, dir_fd=parent_fd)
+            attacker_staging = Path(parent) / staging_name
+            (attacker_staging / "sentinel").write_bytes(b"attacker")
+            if real_verify is None:
+                self.fail("publication path verification is unavailable")
+            return real_verify(
+                parent_fd, parent, staging_name, staging_identity
+            )
+
+        with patch.object(
+            v1_slate_module,
+            "_verify_publish_paths",
+            create=True,
+            side_effect=swap,
+        ):
+            with self.assertRaisesRegex(OSError, "staging directory changed"):
+                self.materialize()
+
+        self.assertFalse(self.output.exists())
+        self.assertTrue(displaced.is_dir())
+        self.assertEqual(
+            (attacker_staging / "sentinel").read_bytes(), b"attacker"
+        )
+
+    def test_swapped_parent_path_is_not_used_for_publication(self):
+        real_verify = getattr(
+            v1_slate_module, "_verify_publish_paths", None
+        )
+        container = Path(self.temp.name) / "container"
+        parent = container / "parent"
+        output = parent / "captures"
+        displaced_parent = container / "displaced-parent"
+
+        def swap(parent_fd, parent_path, staging_name, staging_identity):
+            os.rename(parent_path, displaced_parent)
+            Path(parent_path).mkdir()
+            if real_verify is None:
+                self.fail("publication path verification is unavailable")
+            return real_verify(
+                parent_fd, parent_path, staging_name, staging_identity
+            )
+
+        with patch.object(
+            v1_slate_module,
+            "_verify_publish_paths",
+            create=True,
+            side_effect=swap,
+        ):
+            with self.assertRaisesRegex(OSError, "parent directory changed"):
+                self.materialize(output=output)
+
+        self.assertFalse(output.exists())
+        self.assertTrue(displaced_parent.is_dir())
 
 
 if __name__ == "__main__":
