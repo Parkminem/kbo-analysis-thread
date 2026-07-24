@@ -1,7 +1,10 @@
 from copy import deepcopy
+import ctypes
+import errno
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -435,7 +438,15 @@ class V1SlateTest(unittest.TestCase):
         )
         sentinel = self.output / "sentinel"
 
-        def compete(parent_fd, parent, staging_name, destination_name):
+        def compete(
+            parent_fd,
+            staging_fd,
+            parent,
+            parent_identity,
+            staging_name,
+            staging_identity,
+            destination_name,
+        ):
             os.mkdir(destination_name, dir_fd=parent_fd)
             descriptor = os.open(
                 f"{destination_name}/sentinel",
@@ -448,7 +459,13 @@ class V1SlateTest(unittest.TestCase):
             if real_atomic is None:
                 self.fail("atomic no-replace promotion is unavailable")
             return real_atomic(
-                parent_fd, parent, staging_name, destination_name
+                parent_fd,
+                staging_fd,
+                parent,
+                parent_identity,
+                staging_name,
+                staging_identity,
+                destination_name,
             )
 
         with patch.object(
@@ -531,6 +548,286 @@ class V1SlateTest(unittest.TestCase):
 
         self.assertFalse(output.exists())
         self.assertTrue(displaced_parent.is_dir())
+
+    def test_swap_immediately_before_native_rename_is_quarantined(self):
+        real_native = getattr(
+            v1_slate_module, "_native_noreplace_directory", None
+        )
+        displaced = Path(self.temp.name) / "owned-staging"
+        swapped = False
+
+        def swap(parent_fd, source_name, destination_name):
+            nonlocal swapped
+            if destination_name == self.output.name and not swapped:
+                swapped = True
+                os.rename(
+                    source_name,
+                    displaced.name,
+                    src_dir_fd=parent_fd,
+                    dst_dir_fd=parent_fd,
+                )
+                os.mkdir(source_name, dir_fd=parent_fd)
+                descriptor = os.open(
+                    f"{source_name}/sentinel",
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                    dir_fd=parent_fd,
+                )
+                os.write(descriptor, b"substituted")
+                os.close(descriptor)
+            if real_native is None:
+                self.fail("native no-replace rename is unavailable")
+            return real_native(parent_fd, source_name, destination_name)
+
+        with patch.object(
+            v1_slate_module,
+            "_native_noreplace_directory",
+            create=True,
+            side_effect=swap,
+        ):
+            with self.assertRaisesRegex(
+                OSError, "published V1 capture root changed"
+            ) as raised:
+                self.materialize()
+
+        self.assertFalse(self.output.exists())
+        self.assertEqual(len(list(displaced.glob("*.json"))), 5)
+        recoveries = list(Path(self.temp.name).glob(".*.recovery"))
+        self.assertEqual(len(recoveries), 1)
+        self.assertEqual(
+            (recoveries[0] / "sentinel").read_bytes(), b"substituted"
+        )
+        self.assertIn(
+            f"substituted content recovery path: {recoveries[0]}",
+            str(raised.exception),
+        )
+        self.assertIn(
+            f"owned staging recovery path: {displaced}",
+            str(raised.exception),
+        )
+
+    def test_parent_swap_immediately_before_native_rename_is_recovered(self):
+        real_native = getattr(
+            v1_slate_module, "_native_noreplace_directory", None
+        )
+        container = Path(self.temp.name) / "container"
+        parent = container / "parent"
+        output = parent / "captures"
+        displaced_parent = container / "displaced-parent"
+        swapped = False
+
+        def swap(parent_fd, source_name, destination_name):
+            nonlocal swapped
+            if destination_name == output.name and not swapped:
+                swapped = True
+                os.rename(parent, displaced_parent)
+                parent.mkdir()
+            if real_native is None:
+                self.fail("native no-replace rename is unavailable")
+            return real_native(parent_fd, source_name, destination_name)
+
+        with patch.object(
+            v1_slate_module,
+            "_native_noreplace_directory",
+            create=True,
+            side_effect=swap,
+        ):
+            with self.assertRaisesRegex(
+                OSError, "publication parent directory changed"
+            ) as raised:
+                self.materialize(output=output)
+
+        self.assertFalse(output.exists())
+        self.assertFalse((displaced_parent / output.name).exists())
+        recoveries = list(displaced_parent.glob(".*.recovery"))
+        self.assertEqual(len(recoveries), 1)
+        self.assertEqual(len(list(recoveries[0].glob("*.json"))), 5)
+        self.assertIn(
+            f"published content recovery path: {recoveries[0].resolve()}",
+            str(raised.exception),
+        )
+
+    def test_cleanup_substitution_is_preserved_and_reported(self):
+        real_native = getattr(
+            v1_slate_module, "_native_noreplace_directory", None
+        )
+        displaced = Path(self.temp.name) / "owned-staging"
+        cleanup_recovery = None
+
+        def fail_then_swap(parent_fd, source_name, destination_name):
+            nonlocal cleanup_recovery
+            if destination_name == self.output.name:
+                raise OSError(errno.EIO, "injected promotion failure")
+            cleanup_recovery = Path(self.temp.name) / destination_name
+            os.rename(
+                source_name,
+                displaced.name,
+                src_dir_fd=parent_fd,
+                dst_dir_fd=parent_fd,
+            )
+            os.mkdir(source_name, dir_fd=parent_fd)
+            descriptor = os.open(
+                f"{source_name}/sentinel",
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+                dir_fd=parent_fd,
+            )
+            os.write(descriptor, b"cleanup substitute")
+            os.close(descriptor)
+            if real_native is None:
+                self.fail("native no-replace rename is unavailable")
+            return real_native(parent_fd, source_name, destination_name)
+
+        with patch.object(
+            v1_slate_module,
+            "_native_noreplace_directory",
+            create=True,
+            side_effect=fail_then_swap,
+        ):
+            with self.assertRaisesRegex(
+                OSError, "injected promotion failure"
+            ) as raised:
+                self.materialize()
+
+        self.assertFalse(self.output.exists())
+        self.assertEqual(len(list(displaced.glob("*.json"))), 5)
+        self.assertIsNotNone(cleanup_recovery)
+        self.assertEqual(
+            (cleanup_recovery / "sentinel").read_bytes(),
+            b"cleanup substitute",
+        )
+        notes = getattr(raised.exception, "__notes__", ())
+        self.assertTrue(
+            any(
+                f"preserved substituted cleanup entry: {cleanup_recovery}"
+                in note
+                and f"owned staging recovery path: {displaced}" in note
+                for note in notes
+            ),
+            notes,
+        )
+
+    def test_darwin_uses_descriptor_relative_renameatx_np(self):
+        calls = []
+
+        class FakeRename:
+            argtypes = None
+            restype = None
+
+            def __call__(self, *arguments):
+                calls.append(arguments)
+                ctypes.set_errno(errno.EEXIST)
+                return -1
+
+        rename = FakeRename()
+        libc = type("FakeLibc", (), {"renameatx_np": rename})()
+        with (
+            patch.object(sys, "platform", "darwin"),
+            patch.object(ctypes, "CDLL", return_value=libc),
+            self.assertRaises(FileExistsError),
+        ):
+            v1_slate_module._native_noreplace_directory(
+                17, "staging", "captures"
+            )
+
+        self.assertEqual(
+            calls,
+            [
+                (
+                    17,
+                    b"staging",
+                    17,
+                    b"captures",
+                    v1_slate_module._RENAME_EXCL,
+                )
+            ],
+        )
+        self.assertEqual(
+            rename.argtypes,
+            (
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_uint,
+            ),
+        )
+        self.assertIs(rename.restype, ctypes.c_int)
+
+    def test_linux_uses_descriptor_relative_renameat2(self):
+        calls = []
+
+        class FakeRename:
+            argtypes = None
+            restype = None
+
+            def __call__(self, *arguments):
+                calls.append(arguments)
+                return 0
+
+        rename = FakeRename()
+        libc = type("FakeLibc", (), {"renameat2": rename})()
+        with (
+            patch.object(sys, "platform", "linux"),
+            patch.object(ctypes, "CDLL", return_value=libc),
+        ):
+            v1_slate_module._native_noreplace_directory(
+                23, "staging", "captures"
+            )
+
+        self.assertEqual(
+            calls,
+            [
+                (
+                    23,
+                    b"staging",
+                    23,
+                    b"captures",
+                    v1_slate_module._RENAME_NOREPLACE,
+                )
+            ],
+        )
+        self.assertEqual(
+            rename.argtypes,
+            (
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_uint,
+            ),
+        )
+        self.assertIs(rename.restype, ctypes.c_int)
+
+    def test_unsupported_native_rename_fails_closed(self):
+        with patch.object(sys, "platform", "win32"):
+            with self.assertRaisesRegex(
+                OSError, "atomic no-replace directory rename is unsupported"
+            ) as raised:
+                v1_slate_module._native_noreplace_directory(
+                    29, "staging", "captures"
+                )
+
+        self.assertEqual(raised.exception.errno, errno.ENOTSUP)
+
+    def test_linux_recovery_path_falls_back_when_procfs_is_absent(self):
+        attempts = []
+
+        def readlink(path):
+            attempts.append(path)
+            if path == "/dev/fd/31":
+                return "/recovery/parent"
+            raise FileNotFoundError(path)
+
+        with (
+            patch.object(sys, "platform", "linux"),
+            patch.object(os, "readlink", side_effect=readlink),
+        ):
+            path = v1_slate_module._descriptor_path(31)
+
+        self.assertEqual(path, Path("/recovery/parent"))
+        self.assertIn("/proc/self/fd/31", attempts)
+        self.assertIn("/dev/fd/31", attempts)
 
 
 if __name__ == "__main__":

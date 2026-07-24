@@ -330,6 +330,8 @@ def _publish_capture_root(root, artifacts):
     published = False
     try:
         _verify_parent_path(parent_fd, root.parent)
+        parent_opened = os.fstat(parent_fd)
+        parent_identity = (parent_opened.st_dev, parent_opened.st_ino)
         if _entry_exists(parent_fd, root.name):
             raise FileExistsError(
                 f"V1 capture root already exists: {root}"
@@ -357,28 +359,45 @@ def _publish_capture_root(root, artifacts):
             parent_fd, root.parent, staging_name, staging_identity
         )
         _atomic_noreplace_directory(
-            parent_fd, root.parent, staging_name, root.name
+            parent_fd,
+            staging_fd,
+            root.parent,
+            parent_identity,
+            staging_name,
+            staging_identity,
+            root.name,
         )
         published = True
-        _verify_published_directory(
-            parent_fd, root.parent, root.name, staging_identity
-        )
-        os.fsync(parent_fd)
-        _verify_published_directory(
-            parent_fd, root.parent, root.name, staging_identity
-        )
     finally:
+        active_error = sys.exception()
+        cleanup_report = None
         if (
             not published
             and staging_name is not None
             and staging_identity is not None
         ):
-            _remove_owned_staging(
-                parent_fd, staging_name, staging_identity
-            )
+            try:
+                cleanup_report = _remove_owned_staging(
+                    parent_fd,
+                    staging_fd,
+                    root.parent,
+                    staging_name,
+                    staging_identity,
+                )
+            except OSError as cleanup_error:
+                cleanup_report = (
+                    "V1 staging cleanup failed unexpectedly; "
+                    f"recovery path: "
+                    f"{_entry_path(parent_fd, root.parent, staging_name)}; "
+                    f"error: {cleanup_error}"
+                )
         if staging_fd >= 0:
             os.close(staging_fd)
         os.close(parent_fd)
+        if cleanup_report is not None:
+            if active_error is None:
+                raise OSError(cleanup_report)
+            active_error.add_note(cleanup_report)
 
 
 def _entry_exists(directory_fd, name):
@@ -434,46 +453,91 @@ def _verify_publish_paths(
         raise OSError("V1 staging directory changed")
 
 
-def _verify_published_directory(
-    parent_fd, parent, destination_name, staging_identity
-):
-    _verify_parent_path(parent_fd, parent)
+def _named_directory_identity(parent_fd, name, changed_message):
     try:
-        named = os.stat(
-            destination_name,
-            dir_fd=parent_fd,
-            follow_symlinks=False,
-        )
+        named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError as error:
-        raise OSError("published V1 capture root changed") from error
-    if (
-        not stat.S_ISDIR(named.st_mode)
-        or (named.st_dev, named.st_ino) != staging_identity
-    ):
-        raise OSError("published V1 capture root changed")
+        raise OSError(changed_message) from error
+    if not stat.S_ISDIR(named.st_mode):
+        raise OSError(changed_message)
+    return named.st_dev, named.st_ino
 
 
 def _atomic_noreplace_directory(
-    parent_fd, parent, staging_name, destination_name
+    parent_fd,
+    staging_fd,
+    parent,
+    parent_identity,
+    staging_name,
+    staging_identity,
+    destination_name,
 ):
+    _verify_parent_path(parent_fd, parent)
+    if _descriptor_identity(parent_fd) != parent_identity:
+        raise OSError("V1 publication parent directory changed")
+    if _descriptor_identity(staging_fd) != staging_identity:
+        raise OSError("V1 staging directory descriptor changed")
+    if (
+        _named_directory_identity(
+            parent_fd, staging_name, "V1 staging directory changed"
+        )
+        != staging_identity
+    ):
+        raise OSError("V1 staging directory changed")
+
+    try:
+        _native_noreplace_directory(
+            parent_fd, staging_name, destination_name
+        )
+    except FileExistsError as error:
+        raise FileExistsError(
+            error.errno,
+            f"V1 capture root already exists: "
+            f"{Path(parent) / destination_name}",
+        ) from error
+    _verify_promoted_directory(
+        parent_fd,
+        parent,
+        destination_name,
+        staging_identity,
+        "published V1 capture root changed",
+    )
+    os.fsync(parent_fd)
+    _verify_promoted_directory(
+        parent_fd,
+        parent,
+        destination_name,
+        staging_identity,
+        "published V1 capture root changed after parent fsync",
+    )
+
+
+def _native_noreplace_directory(parent_fd, source_name, destination_name):
     libc = ctypes.CDLL(None, use_errno=True)
     if sys.platform == "darwin":
         try:
-            rename = libc.renamex_np
+            rename = libc.renameatx_np
         except AttributeError as error:
             raise OSError(
                 errno.ENOTSUP,
                 "atomic no-replace directory rename is unsupported",
             ) from error
         rename.argtypes = (
+            ctypes.c_int,
             ctypes.c_char_p,
+            ctypes.c_int,
             ctypes.c_char_p,
             ctypes.c_uint,
         )
         rename.restype = ctypes.c_int
-        source = os.fsencode(Path(parent) / staging_name)
-        destination = os.fsencode(Path(parent) / destination_name)
-        result = rename(source, destination, _RENAME_EXCL)
+        ctypes.set_errno(0)
+        result = rename(
+            parent_fd,
+            os.fsencode(source_name),
+            parent_fd,
+            os.fsencode(destination_name),
+            _RENAME_EXCL,
+        )
     elif sys.platform.startswith("linux"):
         try:
             rename = libc.renameat2
@@ -490,9 +554,10 @@ def _atomic_noreplace_directory(
             ctypes.c_uint,
         )
         rename.restype = ctypes.c_int
+        ctypes.set_errno(0)
         result = rename(
             parent_fd,
-            os.fsencode(staging_name),
+            os.fsencode(source_name),
             parent_fd,
             os.fsencode(destination_name),
             _RENAME_NOREPLACE,
@@ -508,28 +573,214 @@ def _atomic_noreplace_directory(
     if error_number in {errno.EEXIST, errno.ENOTEMPTY}:
         raise FileExistsError(
             error_number,
-            f"V1 capture root already exists: {Path(parent) / destination_name}",
+            f"V1 capture root already exists: {destination_name}",
         )
     raise OSError(
         error_number,
         os.strerror(error_number),
-        os.fspath(Path(parent) / destination_name),
+        os.fspath(destination_name),
     )
 
 
-def _remove_owned_staging(parent_fd, staging_name, staging_identity):
+def _verify_promoted_directory(
+    parent_fd,
+    parent,
+    destination_name,
+    staging_identity,
+    changed_message,
+):
     try:
-        named = os.stat(
-            staging_name, dir_fd=parent_fd, follow_symlinks=False
+        destination_identity = _named_directory_identity(
+            parent_fd, destination_name, changed_message
         )
-    except FileNotFoundError:
-        return
-    if (
-        not stat.S_ISDIR(named.st_mode)
-        or (named.st_dev, named.st_ino) != staging_identity
-    ):
-        return
-    shutil.rmtree(staging_name, dir_fd=parent_fd)
+    except OSError as error:
+        owned_path = _find_identity_path(
+            parent_fd, parent, staging_identity
+        )
+        raise OSError(
+            f"{changed_message}; owned staging recovery path: {owned_path}"
+        ) from error
+    if destination_identity != staging_identity:
+        recovery_path = _quarantine_entry(
+            parent_fd,
+            parent,
+            destination_name,
+            destination_identity,
+        )
+        owned_path = _find_identity_path(
+            parent_fd, parent, staging_identity
+        )
+        raise OSError(
+            f"{changed_message}; substituted content recovery path: "
+            f"{recovery_path}; owned staging recovery path: {owned_path}"
+        )
+    try:
+        _verify_parent_path(parent_fd, parent)
+    except OSError as error:
+        recovery_path = _quarantine_entry(
+            parent_fd,
+            parent,
+            destination_name,
+            staging_identity,
+        )
+        raise OSError(
+            f"{error}; published content recovery path: {recovery_path}"
+        ) from error
+
+
+def _remove_owned_staging(
+    parent_fd, staging_fd, parent, staging_name, staging_identity
+):
+    if _descriptor_identity(staging_fd) != staging_identity:
+        return "V1 staging cleanup stopped: pinned descriptor changed"
+    try:
+        named_identity = _named_directory_identity(
+            parent_fd, staging_name, "V1 staging directory changed"
+        )
+    except OSError:
+        owned_path = _find_identity_path(
+            parent_fd, parent, staging_identity
+        )
+        return (
+            "V1 staging cleanup preserved missing named entry; "
+            f"owned staging recovery path: {owned_path}"
+        )
+    if named_identity != staging_identity:
+        named_path = _entry_path(parent_fd, parent, staging_name)
+        owned_path = _find_identity_path(
+            parent_fd, parent, staging_identity
+        )
+        return (
+            f"V1 staging cleanup preserved unowned entry: {named_path}; "
+            f"owned staging recovery path: {owned_path}"
+        )
+
+    recovery_name = _recovery_name(staging_name)
+    try:
+        _native_noreplace_directory(
+            parent_fd, staging_name, recovery_name
+        )
+    except OSError as error:
+        staging_path = _entry_path(parent_fd, parent, staging_name)
+        return (
+            f"V1 staging cleanup failed; recovery path: {staging_path}; "
+            f"error: {error}"
+        )
+    recovery_path = _entry_path(parent_fd, parent, recovery_name)
+    try:
+        recovered_identity = _named_directory_identity(
+            parent_fd,
+            recovery_name,
+            "V1 staging cleanup quarantine changed",
+        )
+    except OSError as error:
+        owned_path = _find_identity_path(
+            parent_fd, parent, staging_identity
+        )
+        return (
+            f"V1 staging cleanup quarantine changed at {recovery_path}; "
+            f"owned staging recovery path: {owned_path}; error: {error}"
+        )
+    if recovered_identity != staging_identity:
+        owned_path = _find_identity_path(
+            parent_fd, parent, staging_identity
+        )
+        return (
+            "V1 staging cleanup preserved substituted cleanup entry: "
+            f"{recovery_path}; owned staging recovery path: {owned_path}"
+        )
+    try:
+        shutil.rmtree(recovery_name, dir_fd=parent_fd)
+    except OSError as error:
+        return (
+            f"V1 staging cleanup failed; recovery path: {recovery_path}; "
+            f"error: {error}"
+        )
+    return None
+
+
+def _quarantine_entry(parent_fd, parent, entry_name, entry_identity):
+    recovery_name = _recovery_name(entry_name)
+    entry_path = _entry_path(parent_fd, parent, entry_name)
+    try:
+        _native_noreplace_directory(
+            parent_fd, entry_name, recovery_name
+        )
+    except OSError as error:
+        raise OSError(
+            f"V1 publication recovery path: {entry_path}"
+        ) from error
+    recovery_path = _entry_path(parent_fd, parent, recovery_name)
+    try:
+        recovered_identity = _named_directory_identity(
+            parent_fd,
+            recovery_name,
+            "V1 publication recovery entry changed",
+        )
+    except OSError as error:
+        raise OSError(
+            f"V1 publication recovery path: {recovery_path}"
+        ) from error
+    if recovered_identity != entry_identity:
+        raise OSError(
+            "V1 publication recovery identity changed; "
+            f"recovery path: {recovery_path}"
+        )
+    return recovery_path
+
+
+def _recovery_name(entry_name):
+    return f".{entry_name}.{secrets.token_hex(16)}.recovery"
+
+
+def _descriptor_identity(descriptor):
+    opened = os.fstat(descriptor)
+    if not stat.S_ISDIR(opened.st_mode):
+        raise OSError("V1 pinned publication descriptor is not a directory")
+    return opened.st_dev, opened.st_ino
+
+
+def _find_identity_path(parent_fd, parent, expected_identity):
+    for name in os.listdir(parent_fd):
+        try:
+            named = os.stat(
+                name, dir_fd=parent_fd, follow_symlinks=False
+            )
+        except FileNotFoundError:
+            continue
+        if (
+            stat.S_ISDIR(named.st_mode)
+            and (named.st_dev, named.st_ino) == expected_identity
+        ):
+            return _entry_path(parent_fd, parent, name)
+    return f"<unlinked inode {expected_identity[0]}:{expected_identity[1]}>"
+
+
+def _entry_path(parent_fd, parent, name):
+    try:
+        _verify_parent_path(parent_fd, parent)
+    except OSError:
+        parent = _descriptor_path(parent_fd)
+    return Path(parent) / name
+
+
+def _descriptor_path(descriptor):
+    if sys.platform == "darwin":
+        import fcntl
+
+        raw_path = fcntl.fcntl(
+            descriptor, fcntl.F_GETPATH, bytes(1024)
+        )
+        return Path(os.fsdecode(raw_path.split(b"\0", 1)[0]))
+    if sys.platform.startswith("linux"):
+        for root in ("/proc/self/fd", "/dev/fd"):
+            try:
+                return Path(os.readlink(f"{root}/{descriptor}"))
+            except OSError:
+                continue
+    raise OSError(
+        errno.ENOTSUP, "publication descriptor paths are unsupported"
+    )
 
 
 def _validate_finite_json(value):
