@@ -1,4 +1,3 @@
-import re
 import unittest
 from copy import deepcopy
 from dataclasses import FrozenInstanceError
@@ -12,14 +11,23 @@ from analysis_tools.pregame_operations.visual import (
 
 
 OBSERVED_AT = "2026-07-24T16:00:00+09:00"
-FIRST_PITCH = "2026-07-24T18:30:00+09:00"
+FIRST_PITCHES = {
+    "G1": "2026-07-24T18:30:00+09:00",
+    "G2": "2026-07-24T19:00:00+09:00",
+}
+PLAYER_GAME_IDS = {
+    "P1": ("G1",),
+    "P2": ("G2",),
+    "P3": ("G2", "G1", "G2"),
+}
 
 
-def raw_profile(player_id="P1"):
+def raw_profile(player_id="P1", *, observed_at=OBSERVED_AT):
     return {
         "player_id": player_id,
         "name": "Fixture Player",
         "season": 2026,
+        "observed_at": observed_at,
         "stuffStats": [
             {"stuff": "fastball", "total": 12, "avg": 0.300},
             {"stuff": "slider", "total": 4, "avg": 0.250},
@@ -33,44 +41,98 @@ def raw_profile(player_id="P1"):
     }
 
 
+def weighted_profile(player_id="P1", *, observed_at=OBSERVED_AT):
+    return {
+        "player_id": player_id,
+        "observed_at": observed_at,
+        "pitch_avg": 0.300,
+        "velocity_avg": 0.280,
+    }
+
+
+def build_manifest(players=None, *, exclusions=None):
+    return build_visual_manifest(
+        players=players or {},
+        player_game_ids=PLAYER_GAME_IDS,
+        game_first_pitches=FIRST_PITCHES,
+        approved_exclusions=exclusions,
+    )
+
+
+def rehash_manifest(manifest):
+    body = {key: value for key, value in manifest.items() if key != "manifest_hash"}
+    manifest["manifest_hash"] = canonical_json_hash(body)
+
+
 class VisualReadinessTest(unittest.TestCase):
     def test_weighted_only_player_is_not_raw_ready(self):
-        manifest = build_visual_manifest(
-            players={"P1": {"pitch_avg": 0.300, "velocity_avg": 0.280}},
-            observed_at=OBSERVED_AT,
-        )
+        manifest = build_manifest({"P1": weighted_profile()})
 
         self.assertEqual(manifest["players"]["P1"]["status"], "weighted_only")
         readiness = assess_visual_readiness(manifest, ("P1",))
         self.assertFalse(readiness.ready)
         self.assertEqual(readiness.weighted_only_ids, ("P1",))
 
-    def test_valid_raw_profile_is_ready_and_hashes_the_full_source_document(self):
+    def test_valid_raw_profile_is_ready_and_hashes_full_source_document(self):
         profile = raw_profile()
-        manifest = build_visual_manifest(
-            players={"P1": profile},
-            observed_at=OBSERVED_AT,
-            first_pitch=FIRST_PITCH,
-        )
+        manifest = build_manifest({"P1": profile})
 
         row = manifest["players"]["P1"]
         self.assertEqual(row["status"], "raw_ready")
         self.assertEqual(row["content_hash"], canonical_json_hash(profile))
         self.assertRegex(row["content_hash"], r"^sha256:[0-9a-f]{64}$")
+        self.assertEqual(row["observed_at"], OBSERVED_AT)
         self.assertEqual(row["stuffStats"], profile["stuffStats"])
         self.assertEqual(row["velocityAvg"], profile["velocityAvg"])
         self.assertTrue(assess_visual_readiness(manifest, ("P1",)).ready)
 
-        changed = deepcopy(profile)
-        changed["stuffStats"][0]["avg"] = 0.301
-        changed_manifest = build_visual_manifest(
-            players={"P1": changed},
-            observed_at=OBSERVED_AT,
+    def test_source_observed_at_is_required_aware_and_never_overwritten(self):
+        missing = raw_profile()
+        del missing["observed_at"]
+        naive = raw_profile(observed_at="2026-07-24T16:00:00")
+        historical = raw_profile(observed_at="2026-07-23T16:00:00+09:00")
+
+        for profile, message in (
+            (missing, "observed_at"),
+            (naive, "timezone-aware"),
+        ):
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    build_manifest({"P1": profile})
+
+        manifest = build_manifest({"P1": historical})
+        self.assertEqual(
+            manifest["players"]["P1"]["observed_at"],
+            historical["observed_at"],
         )
-        self.assertNotEqual(
-            changed_manifest["players"]["P1"]["content_hash"],
-            row["content_hash"],
+        self.assertEqual(
+            manifest["players"]["P1"]["content_hash"],
+            canonical_json_hash(historical),
         )
+
+    def test_source_must_precede_every_associated_game_first_pitch(self):
+        with self.assertRaisesRegex(
+            ValueError,
+            "P3 observed_at must be strictly before first pitch for G1",
+        ):
+            build_visual_manifest(
+                players={
+                    "P3": raw_profile(
+                        "P3",
+                        observed_at="2026-07-24T18:45:00+09:00",
+                    )
+                },
+                player_game_ids=PLAYER_GAME_IDS,
+                game_first_pitches=FIRST_PITCHES,
+            )
+
+        naive_first_pitch = dict(FIRST_PITCHES, G1="2026-07-24T18:30:00")
+        with self.assertRaisesRegex(ValueError, "timezone-aware"):
+            build_visual_manifest(
+                players={"P1": raw_profile()},
+                player_game_ids=PLAYER_GAME_IDS,
+                game_first_pitches=naive_first_pitch,
+            )
 
     def test_raw_profile_rejects_invalid_averages_and_opportunities(self):
         invalid_profiles = []
@@ -94,10 +156,7 @@ class VisualReadinessTest(unittest.TestCase):
         for message, profile in invalid_profiles:
             with self.subTest(message=message):
                 with self.assertRaisesRegex(ValueError, message):
-                    build_visual_manifest(
-                        players={"P1": profile},
-                        observed_at=OBSERVED_AT,
-                    )
+                    build_manifest({"P1": profile})
 
     def test_raw_profile_rejects_identity_mismatch_and_duplicate_labels(self):
         mismatch = raw_profile("OTHER")
@@ -106,100 +165,164 @@ class VisualReadinessTest(unittest.TestCase):
         duplicate_velocity = raw_profile()
         duplicate_velocity["velocityAvg"][1]["label"] = "~120"
 
-        cases = (
+        for message, profile in (
             ("identity", mismatch),
             ("duplicate pitch label", duplicate_pitch),
             ("duplicate velocity band", duplicate_velocity),
-        )
-        for message, profile in cases:
+        ):
             with self.subTest(message=message):
                 with self.assertRaisesRegex(ValueError, message):
-                    build_visual_manifest(
-                        players={"P1": profile},
-                        observed_at=OBSERVED_AT,
-                    )
+                    build_manifest({"P1": profile})
 
     def test_raw_profile_requires_every_velocity_band(self):
         profile = raw_profile()
         profile["velocityAvg"].pop()
 
         with self.assertRaisesRegex(ValueError, "required velocity bands"):
-            build_visual_manifest(
-                players={"P1": profile},
-                observed_at=OBSERVED_AT,
-            )
+            build_manifest({"P1": profile})
 
-    def test_observed_time_must_be_aware_and_strictly_before_first_pitch(self):
-        for observed_at, first_pitch, message in (
-            ("2026-07-24T16:00:00", FIRST_PITCH, "timezone-aware"),
-            (OBSERVED_AT, "2026-07-24T18:30:00", "timezone-aware"),
-            (FIRST_PITCH, FIRST_PITCH, "strictly before first pitch"),
-        ):
-            with self.subTest(observed_at=observed_at, first_pitch=first_pitch):
+    def test_readiness_rejects_tampered_manifest_hash(self):
+        manifest = build_manifest({"P1": raw_profile()})
+        manifest["players"]["P1"]["stuffStats"][0]["avg"] = 0.301
+
+        with self.assertRaisesRegex(ValueError, "manifest hash mismatch"):
+            assess_visual_readiness(manifest, ("P1",))
+
+    def test_readiness_revalidates_content_hash_status_and_player_identity(self):
+        cases = []
+
+        bad_hash = build_manifest({"P1": raw_profile()})
+        bad_hash["players"]["P1"]["content_hash"] = "sha256:" + "0" * 64
+        cases.append(("content hash mismatch", bad_hash))
+
+        bad_status = build_manifest({"P1": raw_profile()})
+        bad_status["players"]["P1"]["status"] = "weighted_only"
+        cases.append(("status mismatch", bad_status))
+
+        bad_identity = build_manifest({"P1": raw_profile()})
+        bad_identity["players"]["P1"]["player_id"] = "OTHER"
+        cases.append(("identity mismatch", bad_identity))
+
+        for message, manifest in cases:
+            rehash_manifest(manifest)
+            with self.subTest(message=message):
                 with self.assertRaisesRegex(ValueError, message):
-                    build_visual_manifest(
-                        players={"P1": raw_profile()},
-                        observed_at=observed_at,
-                        first_pitch=first_pitch,
-                    )
+                    assess_visual_readiness(manifest, ("P1",))
 
-    def test_approved_exclusion_satisfies_readiness_without_raw_evidence(self):
-        manifest = build_visual_manifest(
-            players={},
-            observed_at=OBSERVED_AT,
-            approved_exclusions={
-                "P1": "approved_frozen_sample_exclusion",
-            },
+    def test_readiness_rejects_manifest_that_becomes_post_first_pitch(self):
+        manifest = build_manifest({"P1": raw_profile()})
+        manifest["game_first_pitches"]["G1"] = (
+            "2026-07-24T15:59:00+09:00"
+        )
+        rehash_manifest(manifest)
+
+        with self.assertRaisesRegex(ValueError, "strictly before first pitch"):
+            assess_visual_readiness(manifest, ("P1",))
+
+    def test_approved_exclusion_is_validated_and_is_not_raw_evidence(self):
+        manifest = build_manifest(
+            exclusions={"P1": "approved_frozen_sample_exclusion"}
         )
 
-        row = manifest["players"]["P1"]
-        self.assertEqual(row["status"], "approved_exclusion")
+        self.assertNotIn("P1", manifest["players"])
         self.assertEqual(
-            row["approved_exclusion_reason"],
+            manifest["approved_exclusions"]["P1"]["reason"],
             "approved_frozen_sample_exclusion",
         )
-        self.assertNotIn("stuffStats", row)
         readiness = assess_visual_readiness(manifest, ("P1",))
         self.assertTrue(readiness.ready)
+        self.assertEqual(readiness.raw_ready_ids, ())
         self.assertEqual(readiness.approved_exclusion_ids, ("P1",))
 
-    def test_only_added_uncached_player_enters_final_queue(self):
         queue = build_visual_work_queue(
-            final_player_ids=("P1", "P2"),
+            mode="prepare",
+            manifest=manifest,
+            player_game_ids=PLAYER_GAME_IDS,
+            expected_player_ids=("P1",),
+        )
+        self.assertEqual(queue, ())
+
+    def test_invalid_approved_exclusion_reason_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "approved exclusion reason"):
+            build_manifest(exclusions={"P1": "operator_says_skip"})
+
+    def test_final_mode_ignores_nonempty_prepare_candidates(self):
+        manifest = build_manifest({"P1": raw_profile()})
+
+        queue = build_visual_work_queue(
+            mode="final",
+            manifest=manifest,
+            player_game_ids=PLAYER_GAME_IDS,
+            final_player_ids=("P1", "P2", "P3"),
             added_player_ids=("P2",),
             starter_changed=False,
-            raw_ready_ids=("P1",),
+            expected_player_ids=("P1",),
+            candidate_player_ids=("P3",),
         )
 
         self.assertEqual([row.player_id for row in queue], ["P2"])
+        self.assertEqual(queue[0].game_ids, ("G2",))
         self.assertEqual(queue[0].source_kind, "visual_batter")
-        self.assertEqual(queue[0].game_ids, ())
         self.assertEqual(queue[0].reason, "raw_profile_missing")
         self.assertEqual(queue[0].attempt, 0)
         with self.assertRaises(FrozenInstanceError):
             queue[0].attempt = 1
 
-    def test_starter_change_queues_every_uncached_final_player(self):
+    def test_final_starter_change_queues_all_uncached_final_players(self):
+        manifest = build_manifest({"P2": raw_profile("P2")})
+
         queue = build_visual_work_queue(
+            mode="final",
+            manifest=manifest,
+            player_game_ids=PLAYER_GAME_IDS,
             final_player_ids=("P3", "P1", "P2", "P2"),
-            added_player_ids=(),
             starter_changed=True,
-            raw_ready_ids=("P2",),
         )
 
         self.assertEqual([row.player_id for row in queue], ["P1", "P3"])
 
-    def test_prepare_queue_unions_expected_and_candidates_and_deduplicates(self):
+    def test_prepare_queue_unions_candidates_and_player_game_ids(self):
+        manifest = build_manifest({"P2": raw_profile("P2")})
+
         queue = build_visual_work_queue(
+            mode="prepare",
+            manifest=manifest,
+            player_game_ids=PLAYER_GAME_IDS,
             expected_player_ids=("P2", "P1", "P1"),
             candidate_player_ids=("P3", "P2"),
-            raw_ready_ids=("P2",),
         )
 
         self.assertEqual([row.player_id for row in queue], ["P1", "P3"])
-        self.assertTrue(
-            all(re.fullmatch(r"P[13]", row.player_id) for row in queue)
-        )
+        self.assertEqual(queue[0].game_ids, ("G1",))
+        self.assertEqual(queue[1].game_ids, ("G1", "G2"))
+
+    def test_queue_rejects_ready_evidence_bound_to_different_games(self):
+        manifest = build_manifest({"P1": raw_profile()})
+
+        with self.assertRaisesRegex(ValueError, "game relationship mismatch"):
+            build_visual_work_queue(
+                mode="final",
+                manifest=manifest,
+                player_game_ids={"P1": ("G2",)},
+                added_player_ids=("P1",),
+            )
+
+    def test_queue_rejects_invalid_mode_and_unknown_game_relationship(self):
+        manifest = build_manifest()
+        with self.assertRaisesRegex(ValueError, "mode"):
+            build_visual_work_queue(
+                mode="automatic",
+                manifest=manifest,
+                player_game_ids=PLAYER_GAME_IDS,
+            )
+
+        with self.assertRaisesRegex(ValueError, "unknown game ID"):
+            build_visual_work_queue(
+                mode="prepare",
+                manifest=manifest,
+                player_game_ids={"P1": ("UNKNOWN",)},
+                expected_player_ids=("P1",),
+            )
 
 
 if __name__ == "__main__":
