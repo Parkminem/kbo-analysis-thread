@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import hashlib
+import importlib.util
 import inspect
 import json
 import math
@@ -1253,7 +1254,17 @@ def _report_renderer_contract(renderer):
         raise ValueError(
             "custom report renderer requires a stable publication identity"
         )
-    config = getattr(renderer, "publication_config", {})
+    implementation = _renderer_implementation_contract(renderer)
+    missing = object()
+    config = getattr(renderer, "publication_config", missing)
+    if config is missing:
+        if _is_plain_module_function(renderer):
+            config = {}
+        else:
+            raise ValueError(
+                "stateful report renderer requires an explicit "
+                "publication config"
+            )
     if not isinstance(config, Mapping):
         raise ValueError("report renderer publication config must be a mapping")
     try:
@@ -1269,11 +1280,15 @@ def _report_renderer_contract(renderer):
         raise ValueError(
             "report renderer publication config must be canonical JSON"
         ) from error
-    return {
+    contract = {
         "identity": identity.strip(),
         "config": normalized_config,
-        "implementation": _renderer_implementation_contract(renderer),
+        "implementation": implementation,
     }
+    dependencies = _renderer_dependency_contract(renderer)
+    if dependencies:
+        contract["dependencies"] = dependencies
+    return contract
 
 
 def _strict_publication_config(value):
@@ -1296,24 +1311,20 @@ def _strict_publication_config(value):
 
 
 def _renderer_implementation_contract(renderer):
-    source_target = (
-        renderer
-        if inspect.isfunction(renderer) or inspect.ismethod(renderer)
-        else type(renderer)
-    )
-    try:
-        source_file = inspect.getsourcefile(source_target)
-    except TypeError:
-        source_file = None
-    if isinstance(source_file, str):
-        path = Path(source_file)
+    if _is_plain_module_function(renderer):
         try:
-            if path.is_file():
-                return {
-                    "source_sha256": _hash_bytes(path.read_bytes()),
-                }
-        except OSError:
-            pass
+            source_file = inspect.getsourcefile(renderer)
+        except TypeError:
+            source_file = None
+        if isinstance(source_file, str):
+            path = Path(source_file)
+            try:
+                if path.is_file():
+                    return {
+                        "source_sha256": _hash_bytes(path.read_bytes()),
+                    }
+            except OSError:
+                pass
     revision = getattr(renderer, "publication_revision", None)
     if (
         not isinstance(revision, str)
@@ -1326,6 +1337,108 @@ def _renderer_implementation_contract(renderer):
             "publication revision"
         )
     return {"publication_revision": revision.strip()}
+
+
+def _is_plain_module_function(renderer):
+    return bool(
+        inspect.isfunction(renderer)
+        and renderer.__name__ != "<lambda>"
+        and "<locals>" not in renderer.__qualname__
+        and renderer.__closure__ is None
+    )
+
+
+def _renderer_dependency_contract(renderer):
+    dependencies = getattr(renderer, "publication_dependencies", ())
+    if dependencies is None:
+        return []
+    if not isinstance(dependencies, Sequence) or isinstance(
+        dependencies, (str, bytes, bytearray)
+    ):
+        raise ValueError(
+            "report renderer publication dependencies must be a sequence"
+        )
+    pinned = {}
+    for dependency in dependencies:
+        identity, digest = _pin_renderer_dependency(dependency)
+        if identity in pinned and pinned[identity] != digest:
+            raise ValueError(
+                "report renderer publication dependency identities "
+                "must be unique"
+            )
+        pinned[identity] = digest
+    return [
+        {"identity": identity, "sha256": pinned[identity]}
+        for identity in sorted(pinned)
+    ]
+
+
+def _pin_renderer_dependency(dependency):
+    if isinstance(dependency, Mapping):
+        if set(dependency) != {"identity", "sha256"}:
+            raise ValueError(
+                "pinned report renderer dependency must contain identity "
+                "and sha256"
+            )
+        identity = dependency.get("identity")
+        digest = dependency.get("sha256")
+        if (
+            not isinstance(identity, str)
+            or not identity.strip()
+            or not _is_sha256(digest)
+        ):
+            raise ValueError("pinned report renderer dependency is invalid")
+        return identity.strip(), digest
+    if isinstance(dependency, Path):
+        return _pin_renderer_dependency_path(dependency)
+    if not isinstance(dependency, str) or not dependency.strip():
+        raise ValueError("report renderer publication dependency is invalid")
+    value = dependency.strip()
+    if _is_sha256(value):
+        return value, value
+    path = Path(value)
+    if path.is_file():
+        return _pin_renderer_dependency_path(path)
+    try:
+        spec = importlib.util.find_spec(value)
+    except (ImportError, AttributeError, ValueError) as error:
+        raise ValueError(
+            "report renderer publication dependency cannot be resolved"
+        ) from error
+    origin = None if spec is None else spec.origin
+    if not isinstance(origin, str) or not Path(origin).is_file():
+        raise ValueError(
+            "report renderer publication dependency cannot be resolved"
+        )
+    try:
+        digest = _hash_bytes(Path(origin).read_bytes())
+    except OSError as error:
+        raise ValueError(
+            "report renderer publication dependency cannot be read"
+        ) from error
+    return value, digest
+
+
+def _pin_renderer_dependency_path(path):
+    try:
+        resolved = path.resolve(strict=True)
+        if not resolved.is_file():
+            raise ValueError(
+                "report renderer publication dependency must be a file"
+            )
+        digest = _hash_bytes(resolved.read_bytes())
+    except OSError as error:
+        raise ValueError(
+            "report renderer publication dependency cannot be read"
+        ) from error
+    return str(resolved), digest
+
+
+def _is_sha256(value):
+    return bool(
+        isinstance(value, str)
+        and re.fullmatch(r"sha256:[0-9a-f]{64}", value)
+    )
 
 
 def _validate_completed_build(

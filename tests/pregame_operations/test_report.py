@@ -230,6 +230,22 @@ class ConfirmedReportTest(unittest.TestCase):
             text,
         )
 
+    def test_v2_empty_selection_renders_unavailable_with_probability(self):
+        v2 = deepcopy(self.v2)
+        products = v2["games"][self.early_game]["comparison"]["products"]
+        products["full_game_side"]["selection"] = None
+        products["full_game_total"]["selection"] = ""
+
+        text = render_confirmed_report(self.packet, self.v1, v2)
+        product_table = text.split("## 상품별 통합표", 1)[1].split(
+            "## 구종·구속 대응", 1
+        )[0]
+
+        self.assertNotIn("| None |", product_table)
+        self.assertNotIn("|  | 57.9%", product_table)
+        self.assertIn("| 이용 불가 | 61.2% (무승부 제외) |", product_table)
+        self.assertIn("| 이용 불가 | 57.9% |", product_table)
+
     def test_report_never_infers_priority_from_narrative(self):
         v1 = deepcopy(self.v1)
         v1[self.late_game]["categorical"]["priority_scores"] = []
@@ -284,6 +300,26 @@ class ConfirmedReportTest(unittest.TestCase):
         )
         self.assertIn("2026-07-22 final", cycle)
 
+    def test_report_preserves_legacy_cycle_windows_with_season(self):
+        packet = deepcopy(self.packet)
+        packet["batting_cycles"]["NC"] = {
+            "team_id": "NC",
+            "season": self._cycle_window(0.310, 0.370, 300),
+            "month": self._cycle_window(0.330, 0.400, 100),
+            "week": self._cycle_window(0.350, 0.430, 40),
+            "3_day": self._cycle_window(0.390, 0.480, 15),
+            "source_as_of": "legacy fixture",
+        }
+
+        text = render_confirmed_report(packet, self.v1, self.v2)
+        cycle = text.split("## 타격 사이클", 1)[1].split("## 불펜", 1)[0]
+
+        self.assertIn(
+            "| NC · 통합 | 0.310/0.370 | 0.330/0.400 | "
+            "0.350/0.430 | 0.390/0.480 |",
+            cycle,
+        )
+
     def test_legacy_v1_opposite_winning_directions_are_filtered(self):
         v1 = deepcopy(self.v1)
         categorical = v1[self.early_game]["categorical"]
@@ -326,6 +362,29 @@ class ConfirmedReportTest(unittest.TestCase):
         self.assertIn("NC Core", nc_row)
         self.assertNotIn("NC Stale", nc_row.split("|")[3])
         self.assertIn("2026-07-24T00:00:00+09:00", nc_row)
+
+    def test_bullpen_deduplicates_doubleheader_appearance_dates(self):
+        packet = deepcopy(self.packet)
+        packet["bullpen"]["NC"]["relievers"].append(
+            {
+                "name": "NC Doubleheader",
+                "player_id": "NC-RP4",
+                "role_tier": "bridge",
+                "recent_appearances": [
+                    {"game_date": "2026-07-23", "pitches": 9, "runs": 0},
+                    {"game_date": "2026-07-23", "pitches": 11, "runs": 0},
+                    {"game_date": "2026-07-22", "pitches": 14, "runs": 0},
+                ],
+            }
+        )
+
+        text = render_confirmed_report(packet, self.v1, self.v2)
+        bullpen = text.split("## 불펜", 1)[1].split("## 경기 리뷰", 1)[0]
+        nc_row = next(
+            row for row in bullpen.splitlines() if row.startswith("| NC |")
+        )
+
+        self.assertIn("NC Doubleheader", nc_row.split("|")[3])
 
     @staticmethod
     def _lineup(game_id, *, away, home, first_pitch):

@@ -128,7 +128,7 @@ def _product_section(games, captures, v2_games, packet):
                         _cell(_PRODUCT_LABELS[product]),
                         _cell(v1_products.get(product, "미제시")),
                         _score(scores.get(product)),
-                        _cell(v2_product.get("selection", "이용 불가")),
+                        _cell(_available_selection(v2_product.get("selection"))),
                         probability,
                         agreement,
                     )
@@ -786,7 +786,7 @@ def _is_consecutive(value, *, cutoff):
     if cutoff is None:
         return False
     rows = _mapping_rows(value)
-    parsed = []
+    pitches_by_date = {}
     for row in rows:
         try:
             game_date = date.fromisoformat(str(row.get("game_date")))
@@ -794,8 +794,10 @@ def _is_consecutive(value, *, cutoff):
             continue
         pitches = row.get("pitches")
         if type(pitches) is int and pitches >= 0:
-            parsed.append((game_date, pitches))
-    parsed.sort(reverse=True)
+            pitches_by_date[game_date] = (
+                pitches_by_date.get(game_date, 0) + pitches
+            )
+    parsed = sorted(pitches_by_date.items(), reverse=True)
     return bool(
         len(parsed) >= 2
         and parsed[0][1] > 0
@@ -852,7 +854,7 @@ def _cycle_scopes(cycle):
 
 def _cycle_windows(scope):
     windows = _mapping_or_empty(scope.get("windows"))
-    if isinstance(scope.get("season"), Mapping) or windows:
+    if isinstance(scope.get("windows"), Mapping):
         season = _mapping_or_empty(scope.get("season"))
         month = _mapping_or_empty(windows.get("30day"))
         week = _mapping_or_empty(windows.get("7day"))
@@ -962,6 +964,12 @@ def _display_probability(value, *, tie_excluded):
     return f"{probability * 100:.1f}%{suffix}"
 
 
+def _available_selection(value):
+    if isinstance(value, str) and value.strip():
+        return value
+    return "이용 불가"
+
+
 def _optional_rate(value):
     parsed = _finite(value)
     if parsed is None or not 0 <= parsed <= 1:
@@ -1003,3 +1011,8 @@ def _cell(value):
 
 def _inline(value):
     return str(value).replace("~", "&#126;")
+
+
+render_confirmed_report.publication_dependencies = (
+    "analysis_tools.pregame_pipeline.prepared_cache",
+)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import date, datetime
+from functools import partial
 import hashlib
 import importlib.util
 import json
@@ -20,6 +21,7 @@ from analysis_tools.pregame_pipeline.publisher import (
     publish_run,
     verify_checksums,
 )
+from analysis_tools.pregame_operations.report import render_confirmed_report
 from tests.pregame_pipeline.test_v1_adapter import write_valid_v1_fixture
 
 
@@ -967,6 +969,7 @@ class PublisherTest(unittest.TestCase):
             return "# 확정 라인업 보고서\n"
 
         renderer.publication_identity = "tests.confirmed-report.v1"
+        renderer.publication_revision = "confirmed-report-test-v1"
         renderer.publication_config = {"language": "ko"}
         options = replace(options, report_renderer=renderer)
         with (
@@ -1007,6 +1010,8 @@ class PublisherTest(unittest.TestCase):
             raise RuntimeError("forced report failure")
 
         renderer.publication_identity = "tests.failing-report.v1"
+        renderer.publication_revision = "failing-report-test-v1"
+        renderer.publication_config = {}
         options = replace(options, report_renderer=renderer)
         with (
             patch.object(
@@ -1050,6 +1055,7 @@ class PublisherTest(unittest.TestCase):
                     return "# Custom report\n"
 
                 renderer.publication_identity = "tests.custom-report.v1"
+                renderer.publication_revision = "custom-report-test-v1"
                 renderer.publication_config = {"edition": 1}
                 custom = replace(options, report_renderer=renderer)
                 first = custom if first_custom else options
@@ -1090,6 +1096,7 @@ class PublisherTest(unittest.TestCase):
             return "# report\n"
 
         renderer.publication_identity = "tests.contract-report.v1"
+        renderer.publication_revision = "contract-report-test-v1"
         renderer.publication_config = {"edition": 1}
         custom_contract = publisher_module._build_input_contract(
             options=replace(options, report_renderer=renderer),
@@ -1110,11 +1117,9 @@ class PublisherTest(unittest.TestCase):
             custom_contract["report_renderer"]["config"],
             {"edition": 1},
         )
-        self.assertRegex(
-            custom_contract["report_renderer"]["implementation"][
-                "source_sha256"
-            ],
-            r"^sha256:[0-9a-f]{64}$",
+        self.assertEqual(
+            custom_contract["report_renderer"]["implementation"],
+            {"publication_revision": "contract-report-test-v1"},
         )
         self.assertNotEqual(custom_contract, changed_contract)
 
@@ -1175,6 +1180,7 @@ class PublisherTest(unittest.TestCase):
         )
         renderer = renderer_type()
         renderer.publication_identity = "tests.partial-report.v1"
+        renderer.publication_config = {}
         arguments = {
             "source": source,
             "frozen_input_hash": "sha256:" + "a" * 64,
@@ -1200,28 +1206,155 @@ class PublisherTest(unittest.TestCase):
             },
         )
 
-    def test_python_callable_object_uses_its_source_module_fingerprint(self):
+    def test_stateful_callable_requires_revision_and_explicit_config(self):
         options, source = self._publish_options_fixture(self.root)
 
         class Renderer:
             publication_identity = "tests.callable-object.v1"
-            publication_config = {}
+
+            def __init__(self, label):
+                self.label = label
 
             def __call__(self, *_args):
-                return "# report\n"
+                return f"# {self.label}\n"
 
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+        renderer = Renderer("first")
+
+        with self.assertRaisesRegex(ValueError, "publication revision"):
+            publisher_module._build_input_contract(
+                options=replace(options, report_renderer=renderer),
+                **arguments,
+            )
+
+        renderer.publication_revision = "   "
+        with self.assertRaisesRegex(ValueError, "publication revision"):
+            publisher_module._build_input_contract(
+                options=replace(options, report_renderer=renderer),
+                **arguments,
+            )
+
+        renderer.publication_revision = "renderer-v1"
+        with self.assertRaisesRegex(ValueError, "publication config"):
+            publisher_module._build_input_contract(
+                options=replace(options, report_renderer=renderer),
+                **arguments,
+            )
+
+        renderer.publication_config = {"label": "first"}
+        first_contract = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        second = Renderer("second")
+        second.publication_revision = "renderer-v1"
+        second.publication_config = {"label": "second"}
+        second_contract = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=second),
+            **arguments,
+        )
+
+        self.assertNotEqual(first_contract, second_contract)
+        self.assertEqual(
+            first_contract["report_renderer"]["implementation"],
+            {"publication_revision": "renderer-v1"},
+        )
+
+    def test_partial_renderers_fail_closed_and_state_config_prevents_reuse(self):
+        options, source = self._publish_options_fixture(self.root)
+
+        def render_label(label, *_args):
+            return f"# {label}\n"
+
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+        first = partial(render_label, "first")
+        first.publication_identity = "tests.partial-report.v1"
+
+        with self.assertRaisesRegex(ValueError, "publication revision"):
+            publisher_module._build_input_contract(
+                options=replace(options, report_renderer=first),
+                **arguments,
+            )
+
+        first.publication_revision = "partial-v1"
+        first.publication_config = {"label": "first"}
+        second = partial(render_label, "second")
+        second.publication_identity = "tests.partial-report.v1"
+        second.publication_revision = "partial-v1"
+        second.publication_config = {"label": "second"}
+
+        first_contract = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=first),
+            **arguments,
+        )
+        second_contract = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=second),
+            **arguments,
+        )
+
+        self.assertNotEqual(first_contract, second_contract)
+
+    def test_lambda_closure_and_bound_method_fail_closed(self):
+        options, source = self._publish_options_fixture(self.root)
+        suffix = "state"
+
+        closure = lambda *_args: f"# {suffix}\n"
+        closure.publication_identity = "tests.lambda-report.v1"
+
+        def nested(*_args):
+            return f"# {suffix}\n"
+
+        nested.publication_identity = "tests.closure-report.v1"
+
+        class Renderer:
+            def render(self, *_args):
+                return "# bound\n"
+
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+        for renderer in (closure, nested, Renderer().render):
+            with self.subTest(renderer=renderer):
+                with self.assertRaisesRegex(ValueError, "publication revision"):
+                    publisher_module._build_input_contract(
+                        options=replace(options, report_renderer=renderer),
+                        **arguments,
+                    )
+
+    def test_confirmed_report_pins_strict_json_dependency(self):
+        options, source = self._publish_options_fixture(self.root)
         contract = publisher_module._build_input_contract(
-            options=replace(options, report_renderer=Renderer()),
+            options=replace(
+                options,
+                report_renderer=render_confirmed_report,
+            ),
             source=source,
             frozen_input_hash="sha256:" + "a" * 64,
             game_ids=("20260723-NC-LG",),
             v1_root=options.v1_root,
         )
 
+        dependencies = contract["report_renderer"]["dependencies"]
+        self.assertEqual(len(dependencies), 1)
+        self.assertEqual(
+            dependencies[0]["identity"],
+            "analysis_tools.pregame_pipeline.prepared_cache",
+        )
         self.assertRegex(
-            contract["report_renderer"]["implementation"][
-                "source_sha256"
-            ],
+            dependencies[0]["sha256"],
             r"^sha256:[0-9a-f]{64}$",
         )
 
@@ -1232,6 +1365,7 @@ class PublisherTest(unittest.TestCase):
             return "# report\n"
 
         renderer.publication_identity = "tests.strict-config.v1"
+        renderer.publication_revision = "strict-config-test-v1"
         for bad in (
             {"nested": [float("nan")]},
             {"nested": {"value": float("inf")}},
