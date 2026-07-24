@@ -817,6 +817,100 @@ class V1SlateTest(unittest.TestCase):
             references,
         )
 
+    def test_final_open_rejects_substitute_and_preserves_both_inodes(self):
+        displaced = Path(self.temp.name) / "owned-at-final-open"
+        swapped = False
+
+        def substitute_at_final_open(
+            parent_fd,
+            returned_path,
+            expected_identity,
+        ):
+            nonlocal swapped
+            swapped = True
+            os.rename(
+                returned_path.name,
+                displaced.name,
+                src_dir_fd=parent_fd,
+                dst_dir_fd=parent_fd,
+            )
+            os.mkdir(returned_path.name, dir_fd=parent_fd)
+            descriptor = os.open(
+                f"{returned_path.name}/sentinel",
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+                dir_fd=parent_fd,
+            )
+            os.write(descriptor, b"final-open substitute")
+            os.close(descriptor)
+
+        with patch.object(
+            v1_slate_module,
+            "_before_returned_destination_open",
+            create=True,
+            side_effect=substitute_at_final_open,
+        ):
+            with self.assertRaisesRegex(
+                OSError,
+                "published V1 capture root changed at final check",
+            ) as raised:
+                self.materialize()
+
+        self.assertTrue(swapped)
+        self.assertEqual(len(list(displaced.glob("*.json"))), 5)
+        references = getattr(
+            raised.exception, "recovery_references", ()
+        )
+        self.assertTrue(references)
+        substitute_reference = next(
+            reference
+            for reference in references
+            if reference.path is not None
+            and (reference.path / "sentinel").is_file()
+        )
+        self.assertEqual(
+            (substitute_reference.path / "sentinel").read_bytes(),
+            b"final-open substitute",
+        )
+
+    def test_parent_swap_with_same_owned_leaf_at_returned_path_succeeds(self):
+        container = Path(self.temp.name) / "container"
+        parent = container / "parent"
+        output = parent / "captures"
+        displaced_parent = container / "displaced-parent"
+        expected_identity = None
+
+        def move_owned_leaf_under_replacement_parent(
+            parent_fd,
+            returned_path,
+            owned_identity,
+        ):
+            nonlocal expected_identity
+            expected_identity = owned_identity
+            os.rename(parent, displaced_parent)
+            parent.mkdir()
+            os.rename(
+                displaced_parent / returned_path.name,
+                returned_path,
+            )
+
+        with patch.object(
+            v1_slate_module,
+            "_before_returned_destination_open",
+            create=True,
+            side_effect=move_owned_leaf_under_replacement_parent,
+        ):
+            root = self.materialize(output=output)
+
+        self.assertEqual(root, output)
+        self.assertEqual(len(list(root.glob("*.json"))), 5)
+        opened = root.stat(follow_symlinks=False)
+        self.assertEqual(
+            (opened.st_dev, opened.st_ino),
+            expected_identity,
+        )
+        self.assertFalse((displaced_parent / output.name).exists())
+
     def test_cleanup_never_deletes_substitution_after_verification(self):
         real_identity = v1_slate_module._named_directory_identity
         displaced = Path(self.temp.name) / "owned-cleanup-recovery"

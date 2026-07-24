@@ -566,7 +566,7 @@ def _before_final_destination_check(
 def _before_returned_destination_open(
     parent_fd, returned_path, expected_identity
 ):
-    """Test seam at the legacy parent-check/destination-read race window."""
+    """Test seam immediately before the success-linearizing path open."""
 
 
 def _verify_final_destination(
@@ -576,7 +576,14 @@ def _verify_final_destination(
     destination_name,
     expected_identity,
 ):
-    """Linearize success when the complete returned pathname is opened."""
+    """Linearize success on one open of the complete returned pathname.
+
+    Success means that this final path resolution opens the expected owned
+    capture directory inode. The parent pathname and inode may have changed
+    before this syscall if the complete returned path still resolves to that
+    exact leaf. Cross-platform pathname APIs cannot atomically freeze both
+    ancestry and leaf identity beyond this observation.
+    """
 
     try:
         _verify_parent_path(parent_fd, parent)
