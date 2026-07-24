@@ -15,6 +15,9 @@ APPROVED_EXCLUSION_REASONS = frozenset(
     {"approved_frozen_sample_exclusion"}
 )
 _MANIFEST_ROW_FIELDS = frozenset({"status", "content_hash", "game_ids"})
+_APPROVED_EXCLUSION_FIELDS = frozenset(
+    {"player_id", "reason", "game_ids"}
+)
 _MANIFEST_FIELDS = frozenset(
     {
         "schema_version",
@@ -77,6 +80,7 @@ def build_visual_manifest(
     exclusions = _approved_exclusions(
         approved_exclusions,
         relationships=relationships,
+        known_game_ids=set(first_pitches),
     )
     overlap = set(players) & set(exclusions)
     if overlap:
@@ -120,10 +124,7 @@ def build_visual_manifest(
         manifest_players[player_id] = row
 
     manifest_exclusions = {
-        player_id: {
-            "reason": exclusions[player_id],
-            "game_ids": list(_relationship_for(player_id, relationships)),
-        }
+        player_id: deepcopy(exclusions[player_id])
         for player_id in sorted(exclusions)
     }
     body: dict[str, Any] = {
@@ -186,6 +187,8 @@ def build_visual_work_queue(
 ) -> tuple[SourceWorkItem, ...]:
     if mode not in {"prepare", "final"}:
         raise ValueError("mode must be 'prepare' or 'final'")
+    if type(starter_changed) is not bool:
+        raise ValueError("starter_changed must be exactly bool")
 
     final = _player_id_set(final_player_ids, label="final_player_ids")
     added = _player_id_set(added_player_ids, label="added_player_ids")
@@ -197,6 +200,15 @@ def build_visual_work_queue(
         candidate_player_ids,
         label="candidate_player_ids",
     )
+    if mode == "final":
+        if not added <= final:
+            raise ValueError(
+                "added_player_ids must be a subset of final_player_ids"
+            )
+        if expected or candidates:
+            raise ValueError(
+                "final mode is delta-only and rejects prepare player scope"
+            )
     if mode == "prepare":
         needed = expected | candidates
     elif starter_changed:
@@ -213,6 +225,14 @@ def build_visual_work_queue(
         player_game_ids,
         known_game_ids=set(first_pitches),
     )
+    for player_id, exclusion in manifest["approved_exclusions"].items():
+        if (
+            tuple(exclusion["game_ids"])
+            != _relationship_for(player_id, relationships)
+        ):
+            raise ValueError(
+                f"Visual game relationship mismatch for {player_id}"
+            )
     for player_id in sorted(needed):
         game_ids = _relationship_for(player_id, relationships)
         evidence = manifest["players"].get(player_id)
@@ -242,6 +262,7 @@ def _validate_visual_manifest(
 ]:
     if not isinstance(manifest, Mapping):
         raise TypeError("manifest must be a mapping")
+    _validate_json_document(manifest, label="visual manifest")
     if set(manifest) != _MANIFEST_FIELDS:
         raise ValueError("visual manifest fields are invalid")
 
@@ -330,6 +351,10 @@ def _validate_evidence_row(
         for key, value in row.items()
         if key not in _MANIFEST_ROW_FIELDS
     }
+    _validate_json_document(
+        source,
+        label=f"Visual source for {expected_player_id}",
+    )
     observed = _aware_datetime(
         source.get("observed_at"),
         label=f"{expected_player_id}.observed_at",
@@ -534,9 +559,20 @@ def _validate_exclusion_row(
     *,
     known_game_ids: set[str],
 ) -> None:
-    if not isinstance(row, Mapping) or set(row) != {"reason", "game_ids"}:
+    if (
+        not isinstance(row, Mapping)
+        or set(row) != _APPROVED_EXCLUSION_FIELDS
+    ):
         raise ValueError(
             f"approved exclusion for {player_id} has invalid fields"
+        )
+    _validate_json_document(
+        row,
+        label=f"approved exclusion for {player_id}",
+    )
+    if row.get("player_id") != player_id:
+        raise ValueError(
+            f"approved exclusion identity mismatch for {player_id}"
         )
     _validate_exclusion_reason(player_id, row.get("reason"))
     _canonical_manifest_game_ids(
@@ -565,7 +601,8 @@ def _approved_exclusions(
     value: Mapping[str, Any] | Iterable[Mapping[str, Any]] | None,
     *,
     relationships: Mapping[str, tuple[str, ...]],
-) -> dict[str, str]:
+    known_game_ids: set[str],
+) -> dict[str, dict[str, Any]]:
     if value is None:
         return {}
     if isinstance(value, Mapping):
@@ -575,24 +612,43 @@ def _approved_exclusions(
         for item in value:
             if not isinstance(item, Mapping):
                 raise TypeError("approved exclusion must be a mapping")
-            rows.append((item.get("player_id"), item.get("reason")))
+            rows.append((None, item))
 
-    result: dict[str, str] = {}
-    for player_id, raw_reason in rows:
-        _validate_player_id(player_id)
-        reason = (
-            raw_reason.get("reason")
-            if isinstance(raw_reason, Mapping)
-            else raw_reason
-        )
-        normalized_reason = _validate_exclusion_reason(player_id, reason)
-        _relationship_for(player_id, relationships)
+    result: dict[str, dict[str, Any]] = {}
+    for keyed_player_id, row in rows:
         if (
-            player_id in result
-            and result[player_id] != normalized_reason
+            not isinstance(row, Mapping)
+            or set(row) != _APPROVED_EXCLUSION_FIELDS
         ):
+            player_label = keyed_player_id or "<unknown>"
+            raise ValueError(
+                f"approved exclusion for {player_label} has invalid fields"
+            )
+        _validate_json_document(row, label="approved exclusion")
+        player_id = row.get("player_id")
+        _validate_player_id(player_id)
+        if keyed_player_id is not None and keyed_player_id != player_id:
+            raise ValueError(
+                f"approved exclusion identity mismatch for {keyed_player_id}"
+            )
+        reason = _validate_exclusion_reason(player_id, row.get("reason"))
+        game_ids = _canonical_manifest_game_ids(
+            row.get("game_ids"),
+            label=f"{player_id}.approved_exclusion.game_ids",
+            known_game_ids=known_game_ids,
+        )
+        if game_ids != _relationship_for(player_id, relationships):
+            raise ValueError(
+                f"Visual game relationship mismatch for {player_id}"
+            )
+        normalized = {
+            "player_id": player_id,
+            "reason": reason,
+            "game_ids": list(game_ids),
+        }
+        if player_id in result and result[player_id] != normalized:
             raise ValueError(f"conflicting approved exclusions for {player_id}")
-        result[player_id] = normalized_reason
+        result[player_id] = normalized
     return result
 
 
@@ -602,6 +658,26 @@ def _validate_exclusion_reason(player_id: str, reason: Any) -> str:
             f"approved exclusion reason is invalid for {player_id}"
         )
     return reason
+
+
+def _validate_json_document(value: Any, *, label: str) -> None:
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if type(key) is not str:
+                raise ValueError(f"{label} must use string mapping keys")
+            _validate_json_document(item, label=f"{label}.{key}")
+        return
+    if type(value) is list:
+        for index, item in enumerate(value):
+            _validate_json_document(item, label=f"{label}[{index}]")
+        return
+    if value is None or type(value) in (str, bool, int):
+        return
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise ValueError(f"{label} must be a finite JSON number")
+        return
+    raise ValueError(f"{label} contains an unsupported JSON value")
 
 
 def _player_id_set(values: Iterable[str], *, label: str) -> set[str]:

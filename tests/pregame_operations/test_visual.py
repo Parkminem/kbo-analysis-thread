@@ -1,6 +1,7 @@
 import unittest
 from copy import deepcopy
 from dataclasses import FrozenInstanceError
+from datetime import datetime, timezone
 
 from analysis_tools.model_v2.sources import canonical_json_hash
 from analysis_tools.pregame_operations.visual import (
@@ -50,6 +51,16 @@ def weighted_profile(player_id="P1", *, observed_at=OBSERVED_AT):
     }
 
 
+def approved_exclusion(player_id="P1", *, game_ids=None):
+    if game_ids is None:
+        game_ids = PLAYER_GAME_IDS[player_id]
+    return {
+        "player_id": player_id,
+        "reason": "approved_frozen_sample_exclusion",
+        "game_ids": sorted(set(game_ids)),
+    }
+
+
 def build_manifest(players=None, *, exclusions=None):
     return build_visual_manifest(
         players=players or {},
@@ -85,6 +96,46 @@ class VisualReadinessTest(unittest.TestCase):
         self.assertEqual(row["stuffStats"], profile["stuffStats"])
         self.assertEqual(row["velocityAvg"], profile["velocityAvg"])
         self.assertTrue(assess_visual_readiness(manifest, ("P1",)).ready)
+
+    def test_source_documents_require_strict_recursive_json_shape(self):
+        invalid_values = []
+
+        colliding_keys = raw_profile()
+        colliding_keys["metadata"] = {1: "numeric", "1": "string"}
+        invalid_values.append(("string mapping keys", colliding_keys))
+
+        tuple_value = raw_profile()
+        tuple_value["metadata"] = ("not", "a", "JSON array")
+        invalid_values.append(("JSON value", tuple_value))
+
+        datetime_value = raw_profile()
+        datetime_value["metadata"] = datetime(
+            2026,
+            7,
+            24,
+            tzinfo=timezone.utc,
+        )
+        invalid_values.append(("JSON value", datetime_value))
+
+        nonfinite_value = raw_profile()
+        nonfinite_value["metadata"] = {"score": float("inf")}
+        invalid_values.append(("finite JSON number", nonfinite_value))
+
+        for message, profile in invalid_values:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    build_manifest({"P1": profile})
+
+    def test_readiness_rejects_non_json_shape_before_manifest_hashing(self):
+        manifest = build_manifest({"P1": raw_profile()})
+        manifest["players"]["P1"]["metadata"] = {
+            1: "numeric",
+            "1": "string",
+        }
+        rehash_manifest(manifest)
+
+        with self.assertRaisesRegex(ValueError, "string mapping keys"):
+            assess_visual_readiness(manifest, ("P1",))
 
     def test_source_observed_at_is_required_aware_and_never_overwritten(self):
         missing = raw_profile()
@@ -221,13 +272,13 @@ class VisualReadinessTest(unittest.TestCase):
 
     def test_approved_exclusion_is_validated_and_is_not_raw_evidence(self):
         manifest = build_manifest(
-            exclusions={"P1": "approved_frozen_sample_exclusion"}
+            exclusions={"P1": approved_exclusion()}
         )
 
         self.assertNotIn("P1", manifest["players"])
         self.assertEqual(
-            manifest["approved_exclusions"]["P1"]["reason"],
-            "approved_frozen_sample_exclusion",
+            manifest["approved_exclusions"]["P1"],
+            approved_exclusion(),
         )
         readiness = assess_visual_readiness(manifest, ("P1",))
         self.assertTrue(readiness.ready)
@@ -243,10 +294,46 @@ class VisualReadinessTest(unittest.TestCase):
         self.assertEqual(queue, ())
 
     def test_invalid_approved_exclusion_reason_is_rejected(self):
+        exclusion = approved_exclusion()
+        exclusion["reason"] = "operator_says_skip"
         with self.assertRaisesRegex(ValueError, "approved exclusion reason"):
-            build_manifest(exclusions={"P1": "operator_says_skip"})
+            build_manifest(exclusions={"P1": exclusion})
 
-    def test_final_mode_ignores_nonempty_prepare_candidates(self):
+    def test_approved_exclusion_schema_binds_identity_and_game_scope(self):
+        unknown_field = approved_exclusion()
+        unknown_field["ticket"] = "OPS-123"
+        conflicting_identity = approved_exclusion()
+        conflicting_identity["player_id"] = "P2"
+        unsorted_scope = approved_exclusion("P3")
+        unsorted_scope["game_ids"] = ["G2", "G1"]
+        mismatched_scope = approved_exclusion()
+        mismatched_scope["game_ids"] = ["G2"]
+
+        for message, exclusions in (
+            ("invalid fields", {"P1": unknown_field}),
+            ("identity mismatch", {"P1": conflicting_identity}),
+            ("sorted and unique", {"P3": unsorted_scope}),
+            ("game relationship mismatch", {"P1": mismatched_scope}),
+        ):
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    build_manifest(exclusions=exclusions)
+
+    def test_queue_rejects_exclusion_relationship_change_outside_target_scope(self):
+        manifest = build_manifest(
+            exclusions={"P1": approved_exclusion()}
+        )
+
+        with self.assertRaisesRegex(ValueError, "game relationship mismatch"):
+            build_visual_work_queue(
+                mode="final",
+                manifest=manifest,
+                player_game_ids={"P1": ("G2",), "P2": ("G2",)},
+                final_player_ids=("P2",),
+                added_player_ids=("P2",),
+            )
+
+    def test_final_mode_targets_only_added_players_without_starter_change(self):
         manifest = build_manifest({"P1": raw_profile()})
 
         queue = build_visual_work_queue(
@@ -256,8 +343,6 @@ class VisualReadinessTest(unittest.TestCase):
             final_player_ids=("P1", "P2", "P3"),
             added_player_ids=("P2",),
             starter_changed=False,
-            expected_player_ids=("P1",),
-            candidate_player_ids=("P3",),
         )
 
         self.assertEqual([row.player_id for row in queue], ["P2"])
@@ -267,6 +352,48 @@ class VisualReadinessTest(unittest.TestCase):
         self.assertEqual(queue[0].attempt, 0)
         with self.assertRaises(FrozenInstanceError):
             queue[0].attempt = 1
+
+    def test_final_mode_rejects_inconsistent_delta_inputs(self):
+        manifest = build_manifest()
+
+        for message, kwargs in (
+            (
+                "exactly bool",
+                {
+                    "final_player_ids": ("P1",),
+                    "starter_changed": 1,
+                },
+            ),
+            (
+                "subset",
+                {
+                    "final_player_ids": ("P1",),
+                    "added_player_ids": ("P2",),
+                },
+            ),
+            (
+                "delta-only",
+                {
+                    "final_player_ids": ("P1",),
+                    "expected_player_ids": ("P1",),
+                },
+            ),
+            (
+                "delta-only",
+                {
+                    "final_player_ids": ("P1",),
+                    "candidate_player_ids": ("P1",),
+                },
+            ),
+        ):
+            with self.subTest(message=message, kwargs=kwargs):
+                with self.assertRaisesRegex(ValueError, message):
+                    build_visual_work_queue(
+                        mode="final",
+                        manifest=manifest,
+                        player_game_ids=PLAYER_GAME_IDS,
+                        **kwargs,
+                    )
 
     def test_final_starter_change_queues_all_uncached_final_players(self):
         manifest = build_manifest({"P2": raw_profile("P2")})
@@ -304,6 +431,7 @@ class VisualReadinessTest(unittest.TestCase):
                 mode="final",
                 manifest=manifest,
                 player_game_ids={"P1": ("G2",)},
+                final_player_ids=("P1",),
                 added_player_ids=("P1",),
             )
 
