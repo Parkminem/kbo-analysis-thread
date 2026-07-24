@@ -469,6 +469,18 @@ class SourceCompilerTest(unittest.TestCase):
         with self.assertRaises(FrozenInstanceError):
             result.source_root = Path("other")
 
+    def test_package_hash_covers_nonvisual_compiled_documents(self):
+        original = compile_operation_sources(self.inputs())
+        changed_inputs = self.inputs()
+        changed_inputs.market_thresholds["games"][0]["thresholds"][
+            "full_game_total"
+        ] = 9.5
+
+        changed = compile_operation_sources(changed_inputs)
+
+        self.assertEqual(changed.content_hash, original.content_hash)
+        self.assertNotEqual(changed.package_hash, original.package_hash)
+
     def test_translates_all_supported_korean_pitch_names(self):
         raw = json.loads(
             compile_operation_sources(self.inputs()).raw_response_path.read_text()

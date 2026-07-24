@@ -45,6 +45,7 @@ class PublishOptions:
     fitted_path: Path
     config_path: Path
     clock: Any = lambda: datetime.now(KST)
+    precomputed_v2_result_path: Path | None = None
 
 
 class V1InputRequiredError(ValueError):
@@ -316,6 +317,7 @@ def _materialize_publication_build(
     _build_publication_staging(
         source=source,
         build_root=temporary,
+        publication_root=build_root,
         options=options,
         packet=packet,
         game_ids=game_ids,
@@ -369,7 +371,15 @@ def _materialize_publication_build(
     return build_root
 
 
-def _build_publication_staging(*, source, build_root, options, packet, game_ids):
+def _build_publication_staging(
+    *,
+    source,
+    build_root,
+    publication_root,
+    options,
+    packet,
+    game_ids,
+):
     _copy_v2_input(source / "v2-input", build_root / "v2-input")
     _copy_tree(source / "analysis-packet.json", build_root / "derived" / "analysis-packet.json")
     _copy_tree(source / "analysis-packet.md", build_root / "derived" / "analysis-packet.md")
@@ -384,17 +394,29 @@ def _build_publication_staging(*, source, build_root, options, packet, game_ids)
     config_path = runtime_root / "config-snapshot.yaml"
     _copy_tree(options.fitted_path, fitted_path)
     _copy_tree(options.config_path, config_path)
-    v2_result = project_live_slate(
-        manifest_path=build_root / "v2-input" / "manifest.json",
-        fitted_path=fitted_path,
-        config_path=config_path,
-        repository_root=build_root / "v2-input",
-        mode="prospective",
-        output_root=build_root / "derived" / "v2-output",
-        report_root=build_root / "derived" / "v2-reports",
-        v1_root=v1_root,
-        shadow_start_path=None,
-    )
+    if options.precomputed_v2_result_path is None:
+        v2_result = project_live_slate(
+            manifest_path=build_root / "v2-input" / "manifest.json",
+            fitted_path=fitted_path,
+            config_path=config_path,
+            repository_root=build_root / "v2-input",
+            mode="prospective",
+            output_root=build_root / "derived" / "v2-output",
+            report_root=build_root / "derived" / "v2-reports",
+            v1_root=v1_root,
+            shadow_start_path=None,
+        )
+    else:
+        v2_result = _copy_precomputed_v2_result(
+            options.precomputed_v2_result_path,
+            source=source,
+            destination_root=build_root / "derived" / "v2-output",
+            publication_root=(
+                publication_root / "derived" / "v2-output"
+            ),
+            game_date=options.game_date,
+            game_ids=game_ids,
+        )
     if int(v2_result.get("blocked", 0)):
         raise ValueError("validated V1 publication V2 projection blocked")
     supplement = render_live_slate_report(v2_result)
@@ -403,6 +425,153 @@ def _build_publication_staging(*, source, build_root, options, packet, game_ids)
     )
     review = _final_review(packet, v1_root, game_ids, supplement)
     atomic_replace(build_root / "final-review.md", review.encode("utf-8"))
+
+
+def _copy_precomputed_v2_result(
+    result_path,
+    *,
+    source,
+    destination_root,
+    publication_root,
+    game_date,
+    game_ids,
+):
+    source = Path(source).resolve(strict=True)
+    expected_result = (
+        source
+        / "v2-output"
+        / game_date.isoformat()
+        / "slate.json"
+    )
+    result_path = Path(result_path).resolve(strict=True)
+    if result_path != expected_result:
+        raise ValueError(
+            "precomputed V2 result must be the current run slate"
+        )
+    payload = read_strict_json(
+        result_path, label="precomputed V2 result"
+    )
+    declared_hash = payload.get("slate_hash")
+    hash_input = dict(payload)
+    hash_input.pop("slate_hash", None)
+    hash_input.pop("slate_path", None)
+    if (
+        payload.get("schema_version") != "v2-live-slate.v1"
+        or payload.get("game_date") != game_date.isoformat()
+        or payload.get("mode") != "prospective"
+        or payload.get("blocked") != 0
+        or declared_hash != _hash_json(hash_input)
+    ):
+        raise ValueError("precomputed V2 result contract is invalid")
+    games = payload.get("games")
+    if (
+        not isinstance(games, dict)
+        or set(games) != set(game_ids)
+        or payload.get("projected") != len(game_ids)
+    ):
+        raise ValueError("precomputed V2 result game set is invalid")
+
+    source_date_root = result_path.parent
+    destination_date_root = (
+        Path(destination_root) / game_date.isoformat()
+    )
+    publication_date_root = (
+        Path(publication_root) / game_date.isoformat()
+    )
+    rewritten_games = {}
+    render_games = {}
+    manifest_hash = _hash_file(source / "v2-input" / "manifest.json")
+    for game_id in game_ids:
+        row = games[game_id]
+        if (
+            not isinstance(row, dict)
+            or row.get("game_id") != game_id
+            or row.get("status") != "projected"
+        ):
+            raise ValueError("precomputed V2 result game is invalid")
+        artifact_path = Path(str(row.get("artifact_path"))).resolve(
+            strict=True
+        )
+        expected_artifact = source_date_root / f"{game_id}.json"
+        if artifact_path != expected_artifact:
+            raise ValueError(
+                "precomputed V2 result artifact path is invalid"
+            )
+        artifact = read_strict_json(
+            artifact_path, label="precomputed V2 artifact"
+        )
+        declared_artifact_hash = artifact.get("artifact_hash")
+        actual_artifact_hash = _hash_json(
+            {
+                key: value
+                for key, value in artifact.items()
+                if key != "artifact_hash"
+            }
+        )
+        provenance = artifact.get("provenance")
+        if (
+            artifact.get("schema_version") != "v2-live-game.v1"
+            or artifact.get("game_id") != game_id
+            or artifact.get("game_date") != game_date.isoformat()
+            or artifact.get("mode") != "prospective"
+            or artifact.get("status") != "projected"
+            or declared_artifact_hash != actual_artifact_hash
+            or row.get("artifact_hash") != declared_artifact_hash
+            or not isinstance(provenance, dict)
+            or provenance.get("manifest_hash") != manifest_hash
+        ):
+            raise ValueError(
+                "precomputed V2 result artifact contract is invalid"
+            )
+        destination = destination_date_root / artifact_path.name
+        _copy_tree(artifact_path, destination)
+        binding_hash = _hash_file(artifact_path)
+        rewritten_games[game_id] = {
+            **row,
+            "artifact_path": str(
+                publication_date_root / artifact_path.name
+            ),
+            "artifact_schema_version": "v2-live-game.v1",
+            "artifact_hash": binding_hash,
+        }
+        render_games[game_id] = {
+            **row,
+            "artifact_path": str(destination),
+            "artifact_schema_version": "v2-live-game.v1",
+            "artifact_hash": binding_hash,
+        }
+
+    rewritten = {
+        **payload,
+        "artifact_root": str(publication_root),
+        "games": rewritten_games,
+    }
+    rewritten.pop("slate_path", None)
+    rewritten["slate_hash"] = _hash_json(
+        {
+            key: value
+            for key, value in rewritten.items()
+            if key != "slate_hash"
+        }
+    )
+    destination_result = destination_date_root / "slate.json"
+    atomic_replace(
+        destination_result, canonical_json_bytes(rewritten)
+    )
+    render_payload = {
+        **rewritten,
+        "artifact_root": str(destination_root),
+        "games": render_games,
+        "slate_path": str(destination_result),
+    }
+    render_payload["slate_hash"] = _hash_json(
+        {
+            key: value
+            for key, value in render_payload.items()
+            if key not in {"slate_hash", "slate_path"}
+        }
+    )
+    return render_payload
 
 
 def _published_pipeline_run(build_root, options, source_payload):

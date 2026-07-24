@@ -58,7 +58,12 @@ def weighted_profile(player_id):
     }
 
 
-def lineup_document(*, away="AWAY", phase="EXPECTED"):
+def lineup_document(
+    *,
+    away="AWAY",
+    phase="EXPECTED",
+    captured_at="2026-07-24T17:00:00+09:00",
+):
     def players(prefix):
         return [
             {
@@ -74,7 +79,7 @@ def lineup_document(*, away="AWAY", phase="EXPECTED"):
         "schema_version": "fixture.v1",
         "game_date": GAME_DATE.isoformat(),
         "phase": phase,
-        "captured_at": "2026-07-24T17:00:00+09:00",
+        "captured_at": captured_at,
         "games": [
             {
                 "game_id": "G1",
@@ -155,12 +160,23 @@ class OperationRunnerTest(unittest.TestCase):
         )
         self.monotonic = MutableMonotonic()
 
-    def compile_inputs(self, *, missing=("H9",), away="AWAY"):
-        document = lineup_document(away=away, phase="FINAL")
+    def compile_inputs(
+        self,
+        *,
+        missing=("H9",),
+        away="AWAY",
+        phase="FINAL",
+        captured_at="2026-07-24T17:00:00+09:00",
+    ):
+        document = lineup_document(
+            away=away,
+            phase=phase,
+            captured_at=captured_at,
+        )
         slate = normalize_lineup_document(
             document,
             game_date=GAME_DATE,
-            phase="FINAL",
+            phase=phase,
         )
         player_game_ids = {
             player.player_id: ("G1",)
@@ -201,7 +217,7 @@ class OperationRunnerTest(unittest.TestCase):
         *,
         provider=None,
         compile_inputs=None,
-        v1_slate=None,
+        v1_capture_root=None,
         budget=TimeBudget(),
     ):
         return OperationOptions(
@@ -209,7 +225,7 @@ class OperationRunnerTest(unittest.TestCase):
             game_date=GAME_DATE,
             expected_lineups=self.expected_path,
             confirmed_lineups=self.confirmed_path,
-            v1_slate=v1_slate,
+            v1_capture_root=v1_capture_root,
             visual_provider=provider or CountingProvider(),
             compile_inputs=compile_inputs or self.compile_inputs(),
             budget=budget,
@@ -240,7 +256,7 @@ class OperationRunnerTest(unittest.TestCase):
             generated_at="2026-07-24T17:01:00+09:00",
         )
 
-    def compiled_sources(self):
+    def compiled_sources(self, *, package_hash=None):
         source_root = self.root / "data/pregame/2026-07-24/sources"
         return SimpleNamespace(
             source_root=source_root,
@@ -249,6 +265,7 @@ class OperationRunnerTest(unittest.TestCase):
             market_path=source_root / "market-lines.json",
             context_path=source_root / "game-context.json",
             content_hash="sha256:" + "c" * 64,
+            package_hash=package_hash or "sha256:" + "d" * 64,
         )
 
     def test_prepare_merges_provider_results_in_one_batch_before_pipeline(self):
@@ -256,6 +273,14 @@ class OperationRunnerTest(unittest.TestCase):
             {"H8": raw_profile("H8"), "H9": raw_profile("H9")}
         )
         inputs = self.compile_inputs(missing=("H8", "H9"))
+        inputs = replace(
+            inputs,
+            slate=normalize_lineup_document(
+                self.expected_document,
+                game_date=GAME_DATE,
+                phase="EXPECTED",
+            ),
+        )
         events = []
 
         def compile_sources(actual):
@@ -395,7 +420,7 @@ class OperationRunnerTest(unittest.TestCase):
                 self.options(
                     provider=provider,
                     compile_inputs=inputs,
-                    v1_slate=self.v1_root,
+                    v1_capture_root=self.v1_root,
                 )
             )
 
@@ -413,12 +438,19 @@ class OperationRunnerTest(unittest.TestCase):
         publish_options = publish.call_args.args[0]
         self.assertEqual(publish_options.run_id, "run-1")
         self.assertEqual(publish_options.v1_root, self.v1_root)
+        self.assertEqual(
+            publish_options.precomputed_v2_result_path,
+            finalize.staging_root
+            / "v2-output"
+            / GAME_DATE.isoformat()
+            / "slate.json",
+        )
 
         status = operation_status(
             self.options(
                 provider=provider,
                 compile_inputs=inputs,
-                v1_slate=self.v1_root,
+                v1_capture_root=self.v1_root,
             )
         )
         self.assertEqual(status.status, "complete")
@@ -464,6 +496,496 @@ class OperationRunnerTest(unittest.TestCase):
 
         self.assertEqual(compiler.call_count, 2)
         self.assertEqual(finalize_api.call_count, 2)
+
+    def test_prepare_reuse_is_bound_to_complete_compiled_package(self):
+        provider = CountingProvider({"H9": raw_profile("H9")})
+        original = self.compile_inputs()
+        changed = replace(
+            original,
+            market_thresholds={"revision": "changed-nonvisual-source"},
+        )
+
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                side_effect=(
+                    self.compiled_sources(package_hash="sha256:" + "d" * 64),
+                    self.compiled_sources(package_hash="sha256:" + "e" * 64),
+                ),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ) as prepare,
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+        ):
+            finalize_operation(
+                self.options(provider=provider, compile_inputs=original)
+            )
+            resume_operation(
+                self.options(provider=provider, compile_inputs=changed)
+            )
+
+        self.assertEqual(prepare.call_count, 2)
+
+    def test_nonterminal_analysis_is_recomputed_on_resume(self):
+        provider = CountingProvider({"H9": raw_profile("H9")})
+        inputs = self.compile_inputs()
+
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                side_effect=(
+                    self.pipeline_run("partial"),
+                    self.pipeline_run("v1_input_required"),
+                ),
+            ) as finalize_api,
+        ):
+            first = finalize_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+            second = resume_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+
+        self.assertEqual(first.status, "partial")
+        self.assertEqual(second.status, "awaiting_v1")
+        self.assertEqual(finalize_api.call_count, 2)
+
+    def test_malformed_visual_id_does_not_refetch_successful_ids(self):
+        class PerIdProvider:
+            def __init__(inner_self):
+                inner_self.batches = []
+
+            def fetch_many(inner_self, player_ids, *, timeout_seconds):
+                inner_self.batches.append(player_ids)
+                if len(inner_self.batches) == 1:
+                    return {
+                        "H8": raw_profile("H8"),
+                        "H9": {"player_id": "H9"},
+                    }
+                return {"H9": raw_profile("H9")}
+
+        provider = PerIdProvider()
+        inputs = self.compile_inputs(missing=("H8", "H9"))
+
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+        ):
+            result = finalize_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+
+        self.assertEqual(result.status, "awaiting_v1")
+        self.assertEqual(provider.batches, [("H8", "H9"), ("H9",)])
+        self.assertEqual(result.state.source_retry_count, 1)
+
+    def test_visual_attempts_and_successes_are_durable_across_resume(self):
+        class ResumeProvider:
+            def __init__(inner_self):
+                inner_self.batches = []
+
+            def fetch_many(inner_self, player_ids, *, timeout_seconds):
+                inner_self.batches.append(player_ids)
+                if len(inner_self.batches) == 1:
+                    self.monotonic.advance(600.0)
+                    return {"H8": raw_profile("H8")}
+                return {"H9": raw_profile("H9")}
+
+        provider = ResumeProvider()
+        inputs = self.compile_inputs(missing=("H8", "H9"))
+        with patch(
+            "analysis_tools.pregame_operations.runner."
+            "compile_operation_sources",
+            return_value=self.compiled_sources(),
+        ), patch(
+            "analysis_tools.pregame_operations.runner.prepare_day",
+            return_value=self.pipeline_run("prepared", v2_recomputes=0),
+        ), patch(
+            "analysis_tools.pregame_operations.runner.finalize_day",
+            return_value=self.pipeline_run("v1_input_required"),
+        ):
+            first = finalize_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+            second = resume_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+
+        self.assertEqual(first.status, "partial")
+        self.assertEqual(second.status, "awaiting_v1")
+        self.assertEqual(provider.batches, [("H8", "H9"), ("H9",)])
+        self.assertEqual(second.state.source_retry_count, 1)
+
+    def test_status_binds_current_snapshot_and_verified_publish_result(self):
+        provider = CountingProvider({"H9": raw_profile("H9")})
+        inputs = self.compile_inputs()
+        published = PublishedRun(
+            root=self.root / "data/pregame/2026-07-24/final",
+            run_id="run-1",
+            checksums={"pipeline-run.json": "f" * 64},
+        )
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.publish_day",
+                return_value=published,
+            ),
+        ):
+            finalize_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+            resume_operation(
+                self.options(
+                    provider=provider,
+                    compile_inputs=inputs,
+                    v1_capture_root=self.v1_root,
+                )
+            )
+
+        changed_at = "2026-07-24T17:02:00+09:00"
+        self.confirmed_path.write_text(
+            json.dumps(
+                lineup_document(phase="FINAL", captured_at=changed_at)
+            )
+        )
+        changed_inputs = self.compile_inputs(captured_at=changed_at)
+        status = operation_status(
+            self.options(
+                provider=provider,
+                compile_inputs=changed_inputs,
+                v1_capture_root=self.v1_root,
+            )
+        )
+        self.assertNotEqual(status.status, "complete")
+        self.assertIsNone(status.published_root)
+
+        self.confirmed_path.write_text(json.dumps(self.confirmed_document))
+        publish_path = (
+            self.root
+            / "cache/pregame/2026-07-24/operations/publish-result.json"
+        )
+        tampered = json.loads(publish_path.read_text())
+        tampered["published_root"] = str(self.root / "tampered")
+        publish_path.write_text(json.dumps(tampered))
+        tampered_status = operation_status(
+            self.options(
+                provider=provider,
+                compile_inputs=inputs,
+                v1_capture_root=self.v1_root,
+            )
+        )
+        self.assertNotEqual(tampered_status.status, "complete")
+        self.assertIsNone(tampered_status.published_root)
+
+    def test_publish_result_hash_mismatch_forces_idempotent_republish(self):
+        provider = CountingProvider({"H9": raw_profile("H9")})
+        inputs = self.compile_inputs()
+        published = PublishedRun(
+            root=self.root / "data/pregame/2026-07-24/final",
+            run_id="run-1",
+            checksums={"pipeline-run.json": "f" * 64},
+        )
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.publish_day",
+                return_value=published,
+            ) as publish,
+        ):
+            finalize_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+            resume_operation(
+                self.options(
+                    provider=provider,
+                    compile_inputs=inputs,
+                    v1_capture_root=self.v1_root,
+                )
+            )
+            publish_path = (
+                self.root
+                / "cache/pregame/2026-07-24/operations/publish-result.json"
+            )
+            payload = json.loads(publish_path.read_text())
+            payload["checksums"] = {"tampered": "0" * 64}
+            publish_path.write_text(json.dumps(payload))
+            result = resume_operation(
+                self.options(
+                    provider=provider,
+                    compile_inputs=inputs,
+                    v1_capture_root=self.v1_root,
+                )
+            )
+
+        self.assertEqual(result.status, "complete")
+        self.assertEqual(publish.call_count, 2)
+
+    def test_exact_snapshot_phase_captured_at_and_final_flags_are_required(self):
+        provider = CountingProvider({"H9": raw_profile("H9")})
+        expected_phase = self.compile_inputs(phase="EXPECTED")
+        with self.assertRaisesRegex(
+            ValueError,
+            "compile_inputs slate does not match final lineup snapshot",
+        ):
+            finalize_operation(
+                self.options(
+                    provider=provider,
+                    compile_inputs=expected_phase,
+                )
+            )
+
+        changed_capture = self.compile_inputs(
+            captured_at="2026-07-24T16:59:00+09:00"
+        )
+        with self.assertRaisesRegex(
+            ValueError,
+            "compile_inputs slate does not match final lineup snapshot",
+        ):
+            finalize_operation(
+                self.options(
+                    provider=provider,
+                    compile_inputs=changed_capture,
+                )
+            )
+
+    def test_v1_capture_root_must_be_a_directory(self):
+        capture_file = self.root / "v1.json"
+        capture_file.write_text("{}")
+        with self.assertRaisesRegex(
+            ValueError,
+            "v1_capture_root must be a directory",
+        ):
+            operation_status(
+                self.options(v1_capture_root=capture_file)
+            )
+
+    def test_budget_contract_enforces_caps_and_allows_zero_retries(self):
+        for budget in (
+            TimeBudget(normal_seconds=300.1),
+            TimeBudget(targeted_seconds=480.1),
+            TimeBudget(absolute_seconds=600.1),
+            TimeBudget(source_retry_limit=2),
+        ):
+            with self.subTest(budget=budget):
+                with self.assertRaises(ValueError):
+                    operation_status(self.options(budget=budget))
+
+        status = operation_status(
+            self.options(budget=TimeBudget(source_retry_limit=0))
+        )
+        self.assertEqual(status.status, "not_started")
+
+    def test_deadline_crossing_during_v1_hashing_prevents_publication(self):
+        provider = CountingProvider({"H9": raw_profile("H9")})
+        inputs = self.compile_inputs()
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner._path_hash",
+                side_effect=lambda path: (
+                    self.monotonic.advance(600.0)
+                    or "sha256:" + "9" * 64
+                ),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.publish_day"
+            ) as publish,
+        ):
+            finalize_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+            result = resume_operation(
+                self.options(
+                    provider=provider,
+                    compile_inputs=inputs,
+                    v1_capture_root=self.v1_root,
+                )
+            )
+
+        self.assertEqual(result.status, "partial")
+        publish.assert_not_called()
+
+    def test_deadline_crossing_during_publication_never_returns_complete(self):
+        provider = CountingProvider({"H9": raw_profile("H9")})
+        inputs = self.compile_inputs()
+        published = PublishedRun(
+            root=self.root / "data/pregame/2026-07-24/final",
+            run_id="run-1",
+            checksums={"pipeline-run.json": "f" * 64},
+        )
+
+        def publish_and_expire(options):
+            self.monotonic.advance(600.0)
+            return published
+
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.publish_day",
+                side_effect=publish_and_expire,
+            ),
+        ):
+            finalize_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+            result = resume_operation(
+                self.options(
+                    provider=provider,
+                    compile_inputs=inputs,
+                    v1_capture_root=self.v1_root,
+                )
+            )
+
+        self.assertEqual(result.status, "partial")
+        self.assertFalse(
+            any(
+                row.stage == "publish" and row.status == "complete"
+                for row in result.state.checkpoints
+            )
+        )
+
+    def test_deadline_crossing_during_prepare_never_completes_checkpoint(self):
+        provider = CountingProvider({"H9": raw_profile("H9")})
+        inputs = self.compile_inputs(phase="EXPECTED")
+
+        def prepare_and_expire(options):
+            self.monotonic.advance(600.0)
+            return self.pipeline_run("prepared", v2_recomputes=0)
+
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                side_effect=prepare_and_expire,
+            ),
+        ):
+            result = prepare_operation(
+                self.options(
+                    provider=provider,
+                    compile_inputs=inputs,
+                )
+            )
+
+        self.assertEqual(result.status, "partial")
+        self.assertFalse(
+            any(
+                row.stage == "prepare" and row.status == "complete"
+                for row in result.state.checkpoints
+            )
+        )
+
+    def test_deadline_crossing_during_analysis_never_completes_checkpoint(self):
+        provider = CountingProvider({"H9": raw_profile("H9")})
+        inputs = self.compile_inputs()
+
+        def finalize_and_expire(options):
+            self.monotonic.advance(600.0)
+            return self.pipeline_run("v1_input_required")
+
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                side_effect=finalize_and_expire,
+            ),
+        ):
+            result = finalize_operation(
+                self.options(provider=provider, compile_inputs=inputs)
+            )
+
+        self.assertEqual(result.status, "partial")
+        self.assertFalse(
+            any(
+                row.stage == "analysis" and row.status == "complete"
+                for row in result.state.checkpoints
+            )
+        )
 
 
 if __name__ == "__main__":

@@ -327,6 +327,90 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(replay["projected"], 1)
         self.assertEqual(replay["blocked"], 0)
 
+    def test_publish_day_reuses_validated_precomputed_v2_result(self):
+        from analysis_tools.pregame_pipeline.orchestrator import finalize_day
+        from tests.pregame_pipeline.test_orchestrator import OrchestratorTest
+
+        fixture = OrchestratorTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        game = fixture._game("20260723-NC-LG", "NC", "LG")
+        expected, final = fixture._write_lineups([game])
+        fixture._write_prepared([game])
+        finalized = finalize_day(
+            fixture._options(expected_path=expected, final_path=final)
+        )
+        packet = json.loads(
+            (finalized.staging_root / "analysis-packet.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        v1_root = fixture.root / "v1"
+        v1_root.mkdir()
+        fixture._write_v1(
+            v1_root,
+            game_id=game["game_id"],
+            frozen_input_hash=packet["frozen_input_hash"],
+            home_team="LG",
+        )
+        result_path = (
+            finalized.staging_root
+            / "v2-output"
+            / finalized.game_date.isoformat()
+            / "slate.json"
+        )
+
+        with patch(
+            "analysis_tools.pregame_pipeline.publisher.project_live_slate"
+        ) as project:
+            published = publish_day(
+                PublishOptions(
+                    repository_root=fixture.root,
+                    game_date=finalized.game_date,
+                    run_id=finalized.run_id,
+                    v1_root=v1_root,
+                    fitted_path=fixture.fitted_path,
+                    config_path=fixture.config_path,
+                    clock=lambda: datetime.fromisoformat(
+                        "2026-07-23T17:30:00+09:00"
+                    ),
+                    precomputed_v2_result_path=result_path,
+                )
+            )
+
+        project.assert_not_called()
+        self.assertTrue(verify_checksums(published.root))
+        self.assertTrue(
+            (
+                published.root
+                / "derived"
+                / "v2-output"
+                / finalized.game_date.isoformat()
+                / "slate.json"
+            ).is_file()
+        )
+
+    def test_publish_day_rejects_precomputed_v2_result_outside_run(self):
+        options, _staging = self._publish_options_fixture(self.root)
+        outside = self.root / "outside-slate.json"
+        outside.write_text("{}", encoding="utf-8")
+
+        with patch(
+            "analysis_tools.pregame_pipeline.publisher.project_live_slate"
+        ) as project:
+            with self.assertRaisesRegex(
+                ValueError,
+                "precomputed V2 result",
+            ):
+                publish_day(
+                    replace(
+                        options,
+                        precomputed_v2_result_path=outside,
+                    )
+                )
+
+        project.assert_not_called()
+
     def test_publication_clock_at_first_pitch_is_rejected(self):
         options, _source = self._publish_options_fixture(self.root)
         late = replace(

@@ -5,6 +5,7 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime
+import hashlib
 import json
 import math
 import os
@@ -98,6 +99,14 @@ _FRESHNESS_FIELDS = frozenset(
 )
 _MAX_SOURCE_JSON_BYTES = 16 * 1024 * 1024
 _SUPPORTED_HANDICAPS = frozenset({-1.5, 1.5})
+_SOURCE_PACKAGE_FILENAMES = frozenset(
+    {
+        "visual-raw-response.json",
+        "baseball-evidence.json",
+        "market-lines.json",
+        "game-context.json",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -122,6 +131,7 @@ class CompiledSources:
     market_path: Path
     context_path: Path
     content_hash: str
+    package_hash: str
 
 
 class SourcePackagePublicationError(RuntimeError):
@@ -154,6 +164,31 @@ def compile_operation_sources(inputs: CompileInputs) -> CompiledSources:
         market_path=paths[2],
         context_path=paths[3],
         content_hash=content_hash,
+        package_hash=compiled_source_package_hash(root),
+    )
+
+
+def compiled_source_package_hash(root: Path) -> str:
+    """Hash the complete four-file package; raw response hash stays separate."""
+
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("compiled source package must be a directory")
+    children = tuple(sorted(root.iterdir(), key=lambda path: path.name))
+    if (
+        {path.name for path in children} != _SOURCE_PACKAGE_FILENAMES
+        or any(path.is_symlink() or not path.is_file() for path in children)
+    ):
+        raise ValueError("compiled source package is incomplete")
+    return canonical_json_hash(
+        [
+            {
+                "path": path.name,
+                "content_hash": "sha256:"
+                + hashlib.sha256(path.read_bytes()).hexdigest(),
+            }
+            for path in children
+        ]
     )
 
 

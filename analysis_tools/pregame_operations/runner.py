@@ -51,6 +51,7 @@ from analysis_tools.pregame_pipeline.publisher import (
 
 
 _MANIFEST_METADATA = frozenset({"status", "content_hash", "game_ids"})
+_VISUAL_PROGRESS_SCHEMA = "pregame-visual-progress.v1"
 
 
 class RawVisualProvider(Protocol):
@@ -69,7 +70,7 @@ class OperationOptions:
     game_date: date
     expected_lineups: Path
     confirmed_lineups: Path | None
-    v1_slate: Path | None
+    v1_capture_root: Path | None
     visual_provider: RawVisualProvider
     compile_inputs: CompileInputs
     budget: TimeBudget = TimeBudget()
@@ -111,7 +112,7 @@ class _BudgetWindow:
 def prepare_operation(options: OperationOptions) -> OperationResult:
     options = _validated_options(options, require_confirmed=False)
     budget = _BudgetWindow(options.budget, options.monotonic_clock)
-    store, state = _store_and_state(options)
+    store, _state = _store_and_state(options)
     expected = _lineup_snapshot(
         options.expected_lineups,
         game_date=options.game_date,
@@ -127,18 +128,6 @@ def prepare_operation(options: OperationOptions) -> OperationResult:
         expected_path=options.expected_lineups,
         confirmed_path=None,
     )
-    result_path = store.path.parent / "prepare-result.json"
-    if store.can_reuse("prepare", operation_hash):
-        payload = _read_matching_result(result_path, operation_hash)
-        if payload is not None:
-            return _result_from_payload(
-                payload,
-                state=store.load(),
-                budget=budget,
-                options=options,
-                reused_stages=("prepare",),
-            )
-
     manifest, source_result = _source_manifest(
         options,
         store,
@@ -160,7 +149,29 @@ def prepare_operation(options: OperationOptions) -> OperationResult:
     if budget.remaining() <= 0:
         return _budget_result(options, store, budget, stage="prepare")
 
-    store.begin("prepare", input_hash=operation_hash)
+    prepare_hash = canonical_json_hash(
+        {
+            "operation_input_hash": operation_hash,
+            "compiled_package_hash": compiled.package_hash,
+        }
+    )
+    result_path = store.path.parent / "prepare-result.json"
+    payload = _read_verified_result(
+        store,
+        result_path,
+        stage="prepare",
+        input_hash=prepare_hash,
+    )
+    if payload is not None:
+        return _result_from_payload(
+            payload,
+            state=store.load(),
+            budget=budget,
+            options=options,
+            reused_stages=("prepare",),
+        )
+
+    store.begin("prepare", input_hash=prepare_hash)
     run = prepare_day(
         _pipeline_options(
             options,
@@ -168,15 +179,19 @@ def prepare_operation(options: OperationOptions) -> OperationResult:
             budget=budget,
         )
     )
+    if budget.remaining() <= 0:
+        return _budget_result(options, store, budget, stage="prepare")
     payload = _pipeline_payload(
         run,
-        input_hash=operation_hash,
-        compiled_hash=compiled.content_hash,
+        input_hash=prepare_hash,
+        operation_input_hash=operation_hash,
+        compiled_raw_hash=compiled.content_hash,
+        compiled_package_hash=compiled.package_hash,
     )
     output_hash = _write_result(result_path, payload)
     state = store.complete(
         "prepare",
-        input_hash=operation_hash,
+        input_hash=prepare_hash,
         output_hash=output_hash,
     )
     return _result_from_payload(
@@ -203,6 +218,30 @@ def resume_operation(options: OperationOptions) -> OperationResult:
 
 def operation_status(options: OperationOptions) -> OperationResult:
     options = _validated_options(options, require_confirmed=False)
+    expected = _lineup_snapshot(
+        options.expected_lineups,
+        game_date=options.game_date,
+        phase="EXPECTED",
+    )
+    snapshot = expected
+    confirmed_path = None
+    if options.confirmed_lineups is not None:
+        snapshot = _lineup_snapshot(
+            options.confirmed_lineups,
+            game_date=options.game_date,
+            phase="FINAL",
+        )
+        confirmed_path = options.confirmed_lineups
+    _validate_compile_slate(
+        options.compile_inputs,
+        snapshot,
+        label="final" if confirmed_path is not None else "prepare",
+    )
+    operation_hash = _operation_input_hash(
+        options,
+        expected_path=options.expected_lineups,
+        confirmed_path=confirmed_path,
+    )
     store = _operation_store(options)
     if not store.path.is_file():
         return OperationResult(
@@ -216,27 +255,76 @@ def operation_status(options: OperationOptions) -> OperationResult:
             },
         )
     state = store.load()
-    publish = _read_optional_result(store.path.parent / "publish-result.json")
-    if publish is not None and _has_complete_stage(state, "publish"):
-        return _result_from_payload(
-            publish,
-            state=state,
-            budget=None,
-            options=options,
+    analysis = None
+    if confirmed_path is not None:
+        analysis = _read_matching_result(
+            store.path.parent / "analysis-result.json",
+            operation_hash,
         )
-    analysis = _read_optional_result(
-        store.path.parent / "analysis-result.json"
-    )
-    if _has_complete_stage(state, "awaiting_v1"):
-        status = "awaiting_v1"
-    elif analysis is not None and _has_complete_stage(state, "analysis"):
-        status = _operation_status(analysis["status"])
-    elif _has_complete_stage(state, "prepare"):
-        status = "prepared"
-    elif any(row.status == "failed" for row in state.checkpoints):
-        status = "blocked"
+        reusable_analysis = _read_verified_result(
+            store,
+            store.path.parent / "analysis-result.json",
+            stage="analysis",
+            input_hash=operation_hash,
+        )
+        if reusable_analysis is not None and options.v1_capture_root is not None:
+            v1_hash = _path_hash(options.v1_capture_root)
+            publish_hash = _publish_input_hash(
+                reusable_analysis,
+                analysis_hash=operation_hash,
+                v1_hash=v1_hash,
+            )
+            publish = _read_verified_result(
+                store,
+                store.path.parent / "publish-result.json",
+                stage="publish",
+                input_hash=publish_hash,
+            )
+            if publish is not None:
+                return _result_from_payload(
+                    publish,
+                    state=state,
+                    budget=None,
+                    options=options,
+                )
+        if reusable_analysis is not None:
+            awaiting_hash = _awaiting_v1_hash(
+                reusable_analysis, operation_hash
+            )
+            if _has_verified_checkpoint(
+                state,
+                "awaiting_v1",
+                awaiting_hash,
+                awaiting_hash,
+            ):
+                status = "awaiting_v1"
+            else:
+                status = _operation_status(
+                    reusable_analysis["status"]
+                )
+            analysis = reusable_analysis
+        elif analysis is not None:
+            status = _operation_status(analysis["status"])
+        else:
+            status = "partial"
     else:
-        status = "partial"
+        prepare = _read_optional_result(
+            store.path.parent / "prepare-result.json"
+        )
+        if (
+            prepare is not None
+            and prepare.get("operation_input_hash") == operation_hash
+            and _has_verified_checkpoint(
+                state,
+                "prepare",
+                prepare.get("input_hash"),
+                canonical_json_hash(_json_value(prepare)),
+            )
+        ):
+            status = "prepared"
+            analysis = prepare
+        else:
+            status = "partial"
     payload = analysis or {
         "status": status,
         "run_id": None,
@@ -276,18 +364,26 @@ def _finalize_operation(options, *, resumed):
         confirmed_path=options.confirmed_lineups,
     )
     analysis_path = store.path.parent / "analysis-result.json"
-    if store.can_reuse("analysis", analysis_hash):
-        payload = _read_matching_result(analysis_path, analysis_hash)
-        if payload is not None:
-            return _after_analysis(
-                options,
-                store,
-                budget,
-                payload,
-                analysis_hash=analysis_hash,
-                resumed=resumed,
-                reused_stages=("analysis",),
-            )
+    payload = _read_verified_result(
+        store,
+        analysis_path,
+        stage="analysis",
+        input_hash=analysis_hash,
+    )
+    if (
+        payload is not None
+        and _operation_status(payload["status"])
+        in {"awaiting_v1", "complete"}
+    ):
+        return _after_analysis(
+            options,
+            store,
+            budget,
+            payload,
+            analysis_hash=analysis_hash,
+            resumed=resumed,
+            reused_stages=("analysis",),
+        )
 
     lineup_hash = _file_hash(options.confirmed_lineups)
     lineup_output_hash = canonical_json_hash(_slate_identity(final))
@@ -322,7 +418,7 @@ def _finalize_operation(options, *, resumed):
     prepare_hash = canonical_json_hash(
         {
             "expected_lineups": _file_hash(options.expected_lineups),
-            "compiled_sources": compiled.content_hash,
+            "compiled_source_package": compiled.package_hash,
         }
     )
     if not store.can_reuse("prepare", prepare_hash):
@@ -334,6 +430,10 @@ def _finalize_operation(options, *, resumed):
                 budget=budget,
             )
         )
+        if budget.remaining() <= 0:
+            return _budget_result(
+                options, store, budget, stage="prepare"
+            )
         store.complete(
             "prepare",
             input_hash=prepare_hash,
@@ -355,17 +455,24 @@ def _finalize_operation(options, *, resumed):
             budget=budget,
         )
     )
+    if budget.remaining() <= 0:
+        return _budget_result(options, store, budget, stage="analysis")
     payload = _pipeline_payload(
         run,
         input_hash=analysis_hash,
-        compiled_hash=compiled.content_hash,
+        operation_input_hash=analysis_hash,
+        compiled_raw_hash=compiled.content_hash,
+        compiled_package_hash=compiled.package_hash,
     )
     output_hash = _write_result(analysis_path, payload)
-    store.complete(
-        "analysis",
-        input_hash=analysis_hash,
-        output_hash=output_hash,
-    )
+    if _operation_status(run.status) in {"awaiting_v1", "complete"}:
+        store.complete(
+            "analysis",
+            input_hash=analysis_hash,
+            output_hash=output_hash,
+        )
+    else:
+        store.fail("analysis", input_hash=analysis_hash)
     return _after_analysis(
         options,
         store,
@@ -396,10 +503,8 @@ def _after_analysis(
             resumed=resumed,
             reused_stages=reused_stages,
         )
-    if options.v1_slate is None:
-        awaiting_hash = canonical_json_hash(
-            {"analysis_input_hash": analysis_hash, "run_id": payload["run_id"]}
-        )
+    if options.v1_capture_root is None:
+        awaiting_hash = _awaiting_v1_hash(payload, analysis_hash)
         store.begin("awaiting_v1", input_hash=awaiting_hash)
         state = store.complete(
             "awaiting_v1",
@@ -437,28 +542,36 @@ def _publish(
     resumed,
     reused_stages,
 ):
-    v1_hash = _path_hash(options.v1_slate)
+    if budget.remaining() <= 0:
+        return _budget_result(options, store, budget, stage="publish")
+    v1_hash = _path_hash(options.v1_capture_root)
+    if budget.remaining() <= 0:
+        return _budget_result(options, store, budget, stage="publish")
     store.begin("v1", input_hash=v1_hash)
     store.complete("v1", input_hash=v1_hash, output_hash=v1_hash)
-    publish_hash = canonical_json_hash(
-        {
-            "analysis_input_hash": analysis_hash,
-            "run_id": analysis["run_id"],
-            "v1_hash": v1_hash,
-        }
+    publish_hash = _publish_input_hash(
+        analysis,
+        analysis_hash=analysis_hash,
+        v1_hash=v1_hash,
     )
     publish_path = store.path.parent / "publish-result.json"
-    if store.can_reuse("publish", publish_hash):
-        payload = _read_matching_result(publish_path, publish_hash)
-        if payload is not None:
-            return _result_from_payload(
-                payload,
-                state=store.load(),
-                budget=budget,
-                options=options,
-                resumed=resumed,
-                reused_stages=(*reused_stages, "publish"),
-            )
+    payload = _read_verified_result(
+        store,
+        publish_path,
+        stage="publish",
+        input_hash=publish_hash,
+    )
+    if payload is not None:
+        return _result_from_payload(
+            payload,
+            state=store.load(),
+            budget=budget,
+            options=options,
+            resumed=resumed,
+            reused_stages=(*reused_stages, "publish"),
+        )
+    if budget.remaining() <= 0:
+        return _budget_result(options, store, budget, stage="publish")
     store.begin("publish", input_hash=publish_hash)
     try:
         published = publish_day(
@@ -466,12 +579,18 @@ def _publish(
                 repository_root=options.repository_root,
                 game_date=options.game_date,
                 run_id=analysis["run_id"],
-                v1_root=options.v1_slate,
+                v1_root=options.v1_capture_root,
                 fitted_path=(
                     options.repository_root / "data/fitted/v2-initial.json"
                 ),
                 config_path=options.repository_root / "config/model_v2.yaml",
                 clock=options.clock,
+                precomputed_v2_result_path=(
+                    Path(analysis["staging_root"])
+                    / "v2-output"
+                    / options.game_date.isoformat()
+                    / "slate.json"
+                ),
             )
         )
     except V1InputRequiredError:
@@ -484,12 +603,18 @@ def _publish(
             resumed=resumed,
             reused_stages=reused_stages,
         )
+    if budget.remaining() <= 0:
+        return _budget_result(options, store, budget, stage="publish")
     payload = {
         **analysis,
         "status": "complete",
         "input_hash": publish_hash,
         "published_root": str(published.root),
         "checksums": published.checksums,
+        "metrics": {
+            **analysis.get("metrics", {}),
+            "publication_v2_recomputes": 0,
+        },
     }
     output_hash = _write_result(publish_path, payload)
     state = store.complete(
@@ -566,14 +691,17 @@ def _source_manifest(
             "target_ids": list(target_ids),
         }
     )
-    current = _rebuild_manifest(
-        base,
-        {},
+    current, player_progress = _load_visual_progress(
+        store,
+        stage_hash=stage_hash,
+        base=base,
+        target_ids=target_ids,
         player_game_ids=relationships,
+        retry_limit=options.budget.source_retry_limit,
     )
     if not target_ids:
         store.begin("source_delta", input_hash=stage_hash)
-        state = store.complete(
+        store.complete(
             "source_delta",
             input_hash=stage_hash,
             output_hash=current["manifest_hash"],
@@ -581,13 +709,51 @@ def _source_manifest(
         _write_manifest(store, current)
         return current, None
 
-    remaining = target_ids
-    for attempt in range(options.budget.source_retry_limit + 1):
-        if budget.remaining() <= 0:
+    max_attempts = options.budget.source_retry_limit + 1
+    while True:
+        missing = tuple(
+            player_id
+            for player_id in target_ids
+            if player_progress[player_id]["status"] != "success"
+        )
+        if not missing:
+            store.begin("source_delta", input_hash=stage_hash)
+            store.complete(
+                "source_delta",
+                input_hash=stage_hash,
+                output_hash=current["manifest_hash"],
+            )
+            _write_manifest(store, current)
+            return current, None
+        remaining = tuple(
+            player_id
+            for player_id in missing
+            if player_progress[player_id]["attempt_count"] < max_attempts
+        )
+        if not remaining or budget.remaining() <= 0:
             break
+        is_retry = any(
+            player_progress[player_id]["attempt_count"] > 0
+            for player_id in remaining
+        )
+        if is_retry:
+            store.begin("source_delta", input_hash=stage_hash)
+            store.fail(
+                "source_delta",
+                input_hash=stage_hash,
+                source_retry=True,
+            )
         store.begin("source_delta", input_hash=stage_hash)
+        for player_id in remaining:
+            player_progress[player_id]["attempt_count"] += 1
+        _write_visual_progress(
+            store,
+            stage_hash=stage_hash,
+            manifest=current,
+            players=player_progress,
+        )
         started = options.monotonic_clock()
-        fetched = {}
+        fetched = None
         fetch_error = None
         try:
             response = options.visual_provider.fetch_many(
@@ -602,55 +768,71 @@ def _source_manifest(
                     "Visual provider returned unrequested player IDs"
                 )
             fetched = dict(response)
-            merged = _rebuild_manifest(
-                current,
-                fetched,
-                player_game_ids=relationships,
-            )
-            readiness = assess_visual_readiness(merged, remaining)
-            current = merged
-            remaining = tuple(
-                sorted(
-                    {
-                        *readiness.weighted_only_ids,
-                        *readiness.missing_ids,
-                    }
-                )
-            )
         except Exception as error:
             fetch_error = error
+        for player_id in remaining:
+            profile = fetched.get(player_id) if fetched is not None else None
+            try:
+                if fetch_error is not None:
+                    raise fetch_error
+                if profile is None:
+                    raise ValueError("Visual provider omitted player ID")
+                candidate = _rebuild_manifest(
+                    current,
+                    {player_id: profile},
+                    player_game_ids=relationships,
+                )
+                readiness = assess_visual_readiness(
+                    candidate, (player_id,)
+                )
+                if not readiness.ready:
+                    raise ValueError(
+                        "Visual provider profile is not raw-ready"
+                    )
+                current = candidate
+                player_progress[player_id]["status"] = "success"
+            except Exception:
+                player_progress[player_id]["failure_count"] += 1
+                player_progress[player_id]["status"] = "failed"
+            _write_visual_progress(
+                store,
+                stage_hash=stage_hash,
+                manifest=current,
+                players=player_progress,
+            )
         elapsed = max(
             0.0,
             float(options.monotonic_clock() - started),
         )
-        if fetch_error is None and not remaining:
-            state = store.complete(
+        missing = tuple(
+            player_id
+            for player_id in target_ids
+            if player_progress[player_id]["status"] != "success"
+        )
+        if missing:
+            store.fail(
+                "source_delta",
+                input_hash=stage_hash,
+                external_wait_seconds=elapsed,
+            )
+        else:
+            store.complete(
                 "source_delta",
                 input_hash=stage_hash,
                 output_hash=current["manifest_hash"],
                 external_wait_seconds=elapsed,
             )
-            _write_manifest(store, current)
-            return current, None
-        will_retry = (
-            attempt < options.budget.source_retry_limit
-            and budget.remaining() > 0
-        )
-        store.fail(
-            "source_delta",
-            input_hash=stage_hash,
-            external_wait_seconds=elapsed,
-            source_retry=will_retry,
-        )
-        if not will_retry:
-            break
 
     return None, _blocked_source_result(
         options,
         store.load(),
         budget,
         target_ids=target_ids,
-        missing_ids=remaining,
+        missing_ids=tuple(
+            player_id
+            for player_id in target_ids
+            if player_progress[player_id]["status"] != "success"
+        ),
     )
 
 
@@ -719,6 +901,19 @@ def _validated_options(options, *, require_confirmed):
     if not callable(getattr(options.visual_provider, "fetch_many", None)):
         raise TypeError("visual_provider must define fetch_many")
     _validate_budget(options.budget)
+    v1_capture_root = None
+    if options.v1_capture_root is not None:
+        candidate = Path(options.v1_capture_root)
+        if candidate.is_symlink():
+            raise ValueError("v1_capture_root must be a directory")
+        try:
+            v1_capture_root = candidate.resolve(strict=True)
+        except OSError as error:
+            raise ValueError(
+                "v1_capture_root must be a directory"
+            ) from error
+        if not v1_capture_root.is_dir():
+            raise ValueError("v1_capture_root must be a directory")
     return replace(
         options,
         repository_root=root,
@@ -728,9 +923,9 @@ def _validated_options(options, *, require_confirmed):
             if options.confirmed_lineups is not None
             else None
         ),
-        v1_slate=(
-            Path(options.v1_slate)
-            if options.v1_slate is not None
+        v1_capture_root=(
+            Path(options.v1_capture_root)
+            if v1_capture_root is not None
             else None
         ),
     )
@@ -743,11 +938,18 @@ def _validate_budget(budget):
         value = float(getattr(budget, field))
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"budget {field} must be finite and positive")
+    for field, cap in (
+        ("normal_seconds", 300.0),
+        ("targeted_seconds", 480.0),
+        ("absolute_seconds", 600.0),
+    ):
+        if float(getattr(budget, field)) > cap:
+            raise ValueError(f"budget {field} exceeds {cap:g}-second cap")
     if (
         type(budget.source_retry_limit) is not int
-        or budget.source_retry_limit != 1
+        or not 0 <= budget.source_retry_limit <= 1
     ):
-        raise ValueError("source_retry_limit must be exactly 1")
+        raise ValueError("source_retry_limit must be 0 or 1")
 
 
 def _validate_compile_slate(inputs, snapshot, *, label):
@@ -762,6 +964,8 @@ def _validate_compile_slate(inputs, snapshot, *, label):
 def _slate_identity(slate):
     return {
         "game_date": slate.game_date.isoformat(),
+        "phase": slate.phase,
+        "captured_at": slate.captured_at.isoformat(),
         "games": [
             {
                 "game_id": game.game_id,
@@ -785,6 +989,7 @@ def _team_identity(team):
     return {
         "team_id": team.team_id,
         "name": team.team_name,
+        "final_lineup": team.final_lineup,
         "players": [
             {
                 "slot": player.slot,
@@ -880,10 +1085,8 @@ def _file_hash(path):
 
 def _path_hash(path):
     root = Path(path).resolve(strict=True)
-    if root.is_file():
-        return _file_hash(root)
     if not root.is_dir():
-        raise ValueError("V1 path must be a file or directory")
+        raise ValueError("v1_capture_root must be a directory")
     rows = []
     for candidate in sorted(root.rglob("*")):
         if candidate.is_symlink():
@@ -904,7 +1107,7 @@ def _pipeline_options(options, *, lineup_path, budget):
         game_date=options.game_date,
         lineup_path=lineup_path,
         expected_lineup_path=options.expected_lineups,
-        v1_root=options.v1_slate,
+        v1_root=options.v1_capture_root,
         fitted_path=options.repository_root / "data/fitted/v2-initial.json",
         config_path=options.repository_root / "config/model_v2.yaml",
         verify_full_recompute=True,
@@ -933,11 +1136,21 @@ def _store_and_state(options):
     return store, store.start(request_received_at=options.clock())
 
 
-def _pipeline_payload(run, *, input_hash, compiled_hash):
+def _pipeline_payload(
+    run,
+    *,
+    input_hash,
+    operation_input_hash,
+    compiled_raw_hash,
+    compiled_package_hash,
+):
     return {
         "status": run.status,
         "input_hash": input_hash,
-        "compiled_hash": compiled_hash,
+        "operation_input_hash": operation_input_hash,
+        "compiled_hash": compiled_raw_hash,
+        "compiled_raw_response_hash": compiled_raw_hash,
+        "compiled_package_hash": compiled_package_hash,
         "run_id": run.run_id,
         "staging_root": str(run.staging_root),
         "metrics": deepcopy(run.metrics),
@@ -961,11 +1174,161 @@ def _write_manifest(store, manifest):
     )
 
 
+def _visual_progress_path(store):
+    return store.path.parent / "visual-progress.json"
+
+
+def _load_visual_progress(
+    store,
+    *,
+    stage_hash,
+    base,
+    target_ids,
+    player_game_ids,
+    retry_limit,
+):
+    path = _visual_progress_path(store)
+    if path.is_file():
+        payload = read_strict_json(path, label="Visual progress")
+        if payload.get("input_hash") == stage_hash:
+            if payload.get("schema_version") != _VISUAL_PROGRESS_SCHEMA:
+                raise ValueError("Visual progress schema mismatch")
+            manifest = payload.get("manifest")
+            players = payload.get("players")
+            assess_visual_readiness(manifest, ())
+            if not isinstance(players, dict) or set(players) != set(
+                target_ids
+            ):
+                raise ValueError("Visual progress player set mismatch")
+            maximum = retry_limit + 1
+            for player_id, row in players.items():
+                if (
+                    not isinstance(row, dict)
+                    or row.get("status")
+                    not in {"pending", "failed", "success"}
+                    or type(row.get("attempt_count")) is not int
+                    or not 0 <= row["attempt_count"] <= maximum
+                    or type(row.get("failure_count")) is not int
+                    or not 0 <= row["failure_count"] <= row["attempt_count"]
+                ):
+                    raise ValueError("Visual progress retry state is invalid")
+                if (
+                    row["status"] == "success"
+                    and not assess_visual_readiness(
+                        manifest, (player_id,)
+                    ).ready
+                ):
+                    raise ValueError(
+                        "Visual progress success is not raw-ready"
+                    )
+            return manifest, deepcopy(players)
+    manifest = _rebuild_manifest(
+        base,
+        {},
+        player_game_ids=player_game_ids,
+    )
+    players = {
+        player_id: {
+            "status": (
+                "success"
+                if assess_visual_readiness(
+                    manifest, (player_id,)
+                ).ready
+                else "pending"
+            ),
+            "attempt_count": 0,
+            "failure_count": 0,
+        }
+        for player_id in target_ids
+    }
+    _write_visual_progress(
+        store,
+        stage_hash=stage_hash,
+        manifest=manifest,
+        players=players,
+    )
+    return manifest, players
+
+
+def _write_visual_progress(
+    store,
+    *,
+    stage_hash,
+    manifest,
+    players,
+):
+    atomic_replace(
+        _visual_progress_path(store),
+        canonical_json_bytes(
+            {
+                "schema_version": _VISUAL_PROGRESS_SCHEMA,
+                "input_hash": stage_hash,
+                "manifest": manifest,
+                "players": players,
+            }
+        ),
+    )
+
+
 def _read_matching_result(path, input_hash):
     payload = _read_optional_result(path)
     if payload is None or payload.get("input_hash") != input_hash:
         return None
     return payload
+
+
+def _read_verified_result(store, path, *, stage, input_hash):
+    payload = _read_matching_result(path, input_hash)
+    if payload is None:
+        return None
+    output_hash = canonical_json_hash(_json_value(payload))
+    if not _has_verified_checkpoint(
+        store.load(), stage, input_hash, output_hash
+    ):
+        return None
+    return payload
+
+
+def _has_verified_checkpoint(
+    state,
+    stage,
+    input_hash,
+    output_hash,
+):
+    if not isinstance(input_hash, str) or not isinstance(output_hash, str):
+        return False
+    return any(
+        row.stage == stage
+        and row.status == "complete"
+        and row.input_hash == input_hash
+        and row.output_hash == output_hash
+        for row in reversed(state.checkpoints)
+    )
+
+
+def _awaiting_v1_hash(analysis, analysis_hash):
+    return canonical_json_hash(
+        {
+            "analysis_input_hash": analysis_hash,
+            "analysis_output_hash": canonical_json_hash(
+                _json_value(analysis)
+            ),
+            "run_id": analysis["run_id"],
+        }
+    )
+
+
+def _publish_input_hash(analysis, *, analysis_hash, v1_hash):
+    return canonical_json_hash(
+        {
+            "analysis_input_hash": analysis_hash,
+            "analysis_output_hash": canonical_json_hash(
+                _json_value(analysis)
+            ),
+            "run_id": analysis["run_id"],
+            "v1_hash": v1_hash,
+        }
+    )
 
 
 def _read_optional_result(path):
@@ -1039,7 +1402,12 @@ def _blocked_source_result(
             "budget": budget.payload(),
         }
     )
-    return OperationResult("blocked", state, metrics)
+    status = (
+        "partial"
+        if len(missing_ids) < len(target_ids)
+        else "blocked"
+    )
+    return OperationResult(status, state, metrics)
 
 
 def _budget_result(options, store, budget, *, stage):
