@@ -1013,6 +1013,12 @@ def _inline(value):
     return str(value).replace("~", "&#126;")
 
 
+render_confirmed_report.publication_revision = "confirmed-report-runtime-v1"
+render_confirmed_report.publication_config = {}
 render_confirmed_report.publication_dependencies = (
-    "analysis_tools.pregame_pipeline.prepared_cache",
+    {
+        "identity": "analysis_tools.pregame_pipeline.prepared_cache",
+        "object": read_strict_json,
+        "revision": "read-strict-json-runtime-v1",
+    },
 )

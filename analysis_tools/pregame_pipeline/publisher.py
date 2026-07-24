@@ -5,10 +5,13 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+import dis
+import functools
 import hashlib
-import importlib.util
+import importlib
 import inspect
 import json
+import marshal
 import math
 import os
 from pathlib import Path
@@ -16,6 +19,7 @@ import re
 import shutil
 import stat
 import tempfile
+import types
 from typing import Any
 
 from analysis_tools.model_v2.config import load_config_bytes
@@ -309,6 +313,18 @@ def publish_day(options: PublishOptions) -> PublishedRun:
                 input_contract=input_contract,
                 game_ids=game_ids,
             )
+            current_contract = _build_input_contract(
+                options=options,
+                source=source,
+                frozen_input_hash=frozen_hash,
+                game_ids=game_ids,
+                v1_root=snapshot_v1_root,
+                runtime_snapshots=runtime_snapshots,
+            )
+            if current_contract != input_contract:
+                raise ValueError(
+                    "publication inputs changed before build reuse"
+                )
             shutil.rmtree(temporary)
         else:
             preserve_failed_build = True
@@ -1254,11 +1270,18 @@ def _report_renderer_contract(renderer):
         raise ValueError(
             "custom report renderer requires a stable publication identity"
         )
-    implementation = _renderer_implementation_contract(renderer)
     missing = object()
     config = getattr(renderer, "publication_config", missing)
+    config_explicit = config is not missing
+    revision = _publication_revision(renderer)
+    stateful = not _is_plain_module_function(renderer)
+    if stateful and revision is None:
+        raise ValueError(
+            "stateful report renderer requires a stable "
+            "publication revision"
+        )
     if config is missing:
-        if _is_plain_module_function(renderer):
+        if not stateful:
             config = {}
         else:
             raise ValueError(
@@ -1280,6 +1303,12 @@ def _report_renderer_contract(renderer):
         raise ValueError(
             "report renderer publication config must be canonical JSON"
         ) from error
+    explicit_authority = revision is not None and config_explicit
+    implementation = _renderer_implementation_contract(
+        renderer,
+        revision=revision,
+        explicit_authority=explicit_authority,
+    )
     contract = {
         "identity": identity.strip(),
         "config": normalized_config,
@@ -1310,22 +1339,11 @@ def _strict_publication_config(value):
     raise TypeError("publication config contains a non-JSON value")
 
 
-def _renderer_implementation_contract(renderer):
-    if _is_plain_module_function(renderer):
-        try:
-            source_file = inspect.getsourcefile(renderer)
-        except TypeError:
-            source_file = None
-        if isinstance(source_file, str):
-            path = Path(source_file)
-            try:
-                if path.is_file():
-                    return {
-                        "source_sha256": _hash_bytes(path.read_bytes()),
-                    }
-            except OSError:
-                pass
-    revision = getattr(renderer, "publication_revision", None)
+def _publication_revision(renderer):
+    missing = object()
+    revision = getattr(renderer, "publication_revision", missing)
+    if revision is missing:
+        return None
     if (
         not isinstance(revision, str)
         or not revision.strip()
@@ -1333,10 +1351,43 @@ def _renderer_implementation_contract(renderer):
         or any(ord(character) < 32 for character in revision.strip())
     ):
         raise ValueError(
-            "report renderer without stable source requires a stable "
+            "report renderer publication revision must be stable"
+        )
+    return revision.strip()
+
+
+def _renderer_implementation_contract(
+    renderer,
+    *,
+    revision,
+    explicit_authority,
+):
+    try:
+        runtime_sha256 = _loaded_callable_fingerprint(
+            renderer,
+            allow_unsupported=explicit_authority,
+        )
+    except _UnsupportedRuntimeState as error:
+        if revision is None:
+            raise ValueError(
+                "report renderer runtime state requires a stable "
+                "publication revision and explicit publication config"
+            ) from error
+        raise ValueError(
+            "report renderer runtime state requires an explicit "
+            "publication config"
+        ) from error
+    implementation = {}
+    if runtime_sha256 is not None:
+        implementation["runtime_sha256"] = runtime_sha256
+    if revision is not None:
+        implementation["publication_revision"] = revision
+    if not implementation:
+        raise ValueError(
+            "report renderer without loaded Python code requires a stable "
             "publication revision"
         )
-    return {"publication_revision": revision.strip()}
+    return implementation
 
 
 def _is_plain_module_function(renderer):
@@ -1346,6 +1397,273 @@ def _is_plain_module_function(renderer):
         and "<locals>" not in renderer.__qualname__
         and renderer.__closure__ is None
     )
+
+
+class _UnsupportedRuntimeState(ValueError):
+    pass
+
+
+def _loaded_callable_fingerprint(renderer, *, allow_unsupported):
+    function, kind = _loaded_python_callable(renderer)
+    if function is None:
+        return None
+    payload = {
+        "kind": kind,
+        "runtime": _python_function_graph(
+            function,
+            allow_unsupported=allow_unsupported,
+        ),
+    }
+    return _hash_bytes(_canonical_runtime_bytes(payload))
+
+
+def _loaded_python_callable(renderer):
+    if inspect.isfunction(renderer):
+        return renderer, "function"
+    if inspect.ismethod(renderer):
+        return renderer.__func__, "bound_method"
+    if isinstance(renderer, functools.partial):
+        function, _kind = _loaded_python_callable(renderer.func)
+        return function, "partial"
+    call = inspect.getattr_static(type(renderer), "__call__", None)
+    if inspect.isfunction(call):
+        return call, "callable_instance"
+    return None, None
+
+
+def _python_function_graph(function, *, allow_unsupported):
+    root_module = getattr(function, "__module__", None)
+    if not isinstance(root_module, str) or not root_module:
+        raise _UnsupportedRuntimeState(
+            "Python function module identity is unavailable"
+        )
+    nodes = {}
+    objects = {}
+
+    def visit(candidate):
+        identity = _runtime_object_identity(candidate)
+        existing = objects.get(identity)
+        if existing is not None:
+            if existing is not candidate:
+                raise _UnsupportedRuntimeState(
+                    "multiple loaded functions share one runtime identity"
+                )
+            return identity
+        objects[identity] = candidate
+        nodes[identity] = {"pending": True}
+        globals_snapshot = {}
+        for name in sorted(_code_global_names(candidate.__code__)):
+            if name not in candidate.__globals__:
+                continue
+            value = candidate.__globals__[name]
+            if (
+                inspect.isfunction(value)
+                and getattr(value, "__module__", None) == root_module
+            ):
+                globals_snapshot[name] = {
+                    "function": visit(value),
+                }
+                continue
+            try:
+                globals_snapshot[name] = {
+                    "json": _runtime_json_snapshot(value),
+                }
+            except _UnsupportedRuntimeState:
+                if not allow_unsupported:
+                    raise _UnsupportedRuntimeState(
+                        f"global {name!r} cannot be snapshotted"
+                    )
+                globals_snapshot[name] = {
+                    "authorized_reference": _stable_runtime_reference(
+                        value
+                    ),
+                }
+        closure = None
+        if candidate.__closure__:
+            if not allow_unsupported:
+                raise _UnsupportedRuntimeState(
+                    "function closure cannot be snapshotted"
+                )
+            closure = [
+                {
+                    "name": name,
+                    "authorized_reference": _stable_runtime_reference(
+                        cell.cell_contents
+                    ),
+                }
+                for name, cell in zip(
+                    candidate.__code__.co_freevars,
+                    candidate.__closure__,
+                    strict=True,
+                )
+            ]
+        node = {
+            "code_sha256": _hash_bytes(
+                marshal.dumps(
+                    _canonical_code_object(candidate.__code__)
+                )
+            ),
+            "defaults": _runtime_default_snapshot(
+                candidate.__defaults__,
+                allow_unsupported=allow_unsupported,
+            ),
+            "kwdefaults": _runtime_default_snapshot(
+                candidate.__kwdefaults__,
+                allow_unsupported=allow_unsupported,
+            ),
+            "globals": globals_snapshot,
+        }
+        if closure is not None:
+            node["closure"] = closure
+        nodes[identity] = node
+        return identity
+
+    entry = visit(function)
+    return {
+        "entry": entry,
+        "functions": {
+            identity: nodes[identity] for identity in sorted(nodes)
+        },
+    }
+
+
+def _canonical_code_object(code):
+    constants = tuple(
+        _canonical_code_object(value)
+        if isinstance(value, types.CodeType)
+        else value
+        for value in code.co_consts
+    )
+    replacements = {
+        "co_consts": constants,
+        "co_filename": "<loaded-runtime>",
+        "co_firstlineno": 1,
+    }
+    if hasattr(code, "co_linetable"):
+        replacements["co_linetable"] = b""
+    return code.replace(**replacements)
+
+
+def _code_global_names(code):
+    names = {
+        instruction.argval
+        for instruction in dis.get_instructions(code)
+        if instruction.opname
+        in {"LOAD_GLOBAL", "STORE_GLOBAL", "DELETE_GLOBAL"}
+        and isinstance(instruction.argval, str)
+    }
+    for constant in code.co_consts:
+        if isinstance(constant, types.CodeType):
+            names.update(_code_global_names(constant))
+    return names
+
+
+def _runtime_json_snapshot(value):
+    if value is None or type(value) in {str, bool, int}:
+        return value
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise _UnsupportedRuntimeState(
+                "runtime JSON number must be finite"
+            )
+        return value
+    if type(value) is list:
+        return [_runtime_json_snapshot(item) for item in value]
+    if type(value) is dict:
+        normalized = {}
+        for key in sorted(value):
+            if type(key) is not str:
+                raise _UnsupportedRuntimeState(
+                    "runtime JSON keys must be strings"
+                )
+            normalized[key] = _runtime_json_snapshot(value[key])
+        return normalized
+    raise _UnsupportedRuntimeState("runtime value is not canonical JSON")
+
+
+def _runtime_default_snapshot(value, *, allow_unsupported):
+    try:
+        return _runtime_literal_snapshot(value)
+    except _UnsupportedRuntimeState:
+        if not allow_unsupported:
+            raise
+        return {
+            "authorized_reference": _stable_runtime_reference(value),
+        }
+
+
+def _runtime_literal_snapshot(value):
+    if value is None or type(value) in {str, bool, int}:
+        return value
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise _UnsupportedRuntimeState(
+                "runtime default number must be finite"
+            )
+        return value
+    if type(value) is bytes:
+        return {"bytes": value.hex()}
+    if type(value) is tuple:
+        return {
+            "tuple": [_runtime_literal_snapshot(item) for item in value]
+        }
+    if type(value) is list:
+        return {
+            "list": [_runtime_literal_snapshot(item) for item in value]
+        }
+    if type(value) is dict:
+        normalized = {}
+        for key in sorted(value):
+            if type(key) is not str:
+                raise _UnsupportedRuntimeState(
+                    "runtime default keys must be strings"
+                )
+            normalized[key] = _runtime_literal_snapshot(value[key])
+        return {"dict": normalized}
+    if type(value) in {set, frozenset}:
+        items = [_runtime_literal_snapshot(item) for item in value]
+        return {
+            type(value).__name__: sorted(
+                items,
+                key=lambda item: _canonical_runtime_bytes(item),
+            )
+        }
+    raise _UnsupportedRuntimeState(
+        "runtime default cannot be snapshotted"
+    )
+
+
+def _runtime_object_identity(value):
+    module = getattr(value, "__module__", None)
+    qualname = getattr(value, "__qualname__", None)
+    if isinstance(module, str) and isinstance(qualname, str):
+        return f"{module}.{qualname}"
+    raise _UnsupportedRuntimeState(
+        "runtime object lacks a stable identity"
+    )
+
+
+def _stable_runtime_reference(value):
+    if isinstance(value, types.ModuleType):
+        return {"kind": "module", "identity": value.__name__}
+    try:
+        identity = _runtime_object_identity(value)
+    except _UnsupportedRuntimeState:
+        value_type = type(value)
+        identity = (
+            f"{value_type.__module__}.{value_type.__qualname__}"
+        )
+    return {"kind": "authorized", "identity": identity}
+
+
+def _canonical_runtime_bytes(value):
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 def _renderer_dependency_contract(renderer):
@@ -1375,64 +1693,188 @@ def _renderer_dependency_contract(renderer):
 
 def _pin_renderer_dependency(dependency):
     if isinstance(dependency, Mapping):
-        if set(dependency) != {"identity", "sha256"}:
-            raise ValueError(
-                "pinned report renderer dependency must contain identity "
-                "and sha256"
+        if set(dependency) == {"identity", "sha256"}:
+            identity = dependency.get("identity")
+            digest = dependency.get("sha256")
+            if (
+                not isinstance(identity, str)
+                or not identity.strip()
+                or not _is_sha256(digest)
+            ):
+                raise ValueError(
+                    "pinned report renderer dependency is invalid"
+                )
+            return identity.strip(), digest
+        if set(dependency) == {"identity", "revision"}:
+            return _revision_only_dependency(dependency)
+        if set(dependency) == {"identity", "object", "revision"}:
+            identity, revision = _dependency_identity_revision(
+                dependency
             )
-        identity = dependency.get("identity")
-        digest = dependency.get("sha256")
-        if (
-            not isinstance(identity, str)
-            or not identity.strip()
-            or not _is_sha256(digest)
-        ):
-            raise ValueError("pinned report renderer dependency is invalid")
-        return identity.strip(), digest
+            runtime = _dependency_runtime_fingerprint(
+                dependency["object"],
+                allow_unsupported=True,
+            )
+            return identity, _hash_bytes(
+                _canonical_runtime_bytes(
+                    {
+                        "publication_revision": revision,
+                        "runtime_sha256": runtime,
+                    }
+                )
+            )
+        raise ValueError(
+            "pinned report renderer dependency must contain "
+            "identity and sha256, identity and revision, or "
+            "identity, object, and revision"
+        )
     if isinstance(dependency, Path):
-        return _pin_renderer_dependency_path(dependency)
+        raise ValueError(
+            "report renderer publication dependency must be a loaded "
+            "Python object, not a path"
+        )
+    if inspect.isfunction(dependency) or isinstance(
+        dependency, types.ModuleType
+    ):
+        identity = _dependency_object_identity(dependency)
+        return identity, _dependency_runtime_fingerprint(
+            dependency,
+            allow_unsupported=False,
+        )
     if not isinstance(dependency, str) or not dependency.strip():
         raise ValueError("report renderer publication dependency is invalid")
     value = dependency.strip()
     if _is_sha256(value):
         return value, value
-    path = Path(value)
-    if path.is_file():
-        return _pin_renderer_dependency_path(path)
+    if Path(value).is_file():
+        raise ValueError(
+            "report renderer publication dependency must be a loaded "
+            "Python object, not a path"
+        )
     try:
-        spec = importlib.util.find_spec(value)
+        loaded = importlib.import_module(value)
     except (ImportError, AttributeError, ValueError) as error:
         raise ValueError(
             "report renderer publication dependency cannot be resolved"
         ) from error
-    origin = None if spec is None else spec.origin
-    if not isinstance(origin, str) or not Path(origin).is_file():
-        raise ValueError(
-            "report renderer publication dependency cannot be resolved"
+    return value, _dependency_runtime_fingerprint(
+        loaded,
+        allow_unsupported=False,
+    )
+
+
+def _revision_only_dependency(dependency):
+    identity, revision = _dependency_identity_revision(dependency)
+    return identity, _hash_bytes(
+        _canonical_runtime_bytes(
+            {"publication_revision": revision}
         )
-    try:
-        digest = _hash_bytes(Path(origin).read_bytes())
-    except OSError as error:
+    )
+
+
+def _dependency_identity_revision(dependency):
+    identity = dependency.get("identity")
+    revision = dependency.get("revision")
+    if (
+        not isinstance(identity, str)
+        or not identity.strip()
+        or not isinstance(revision, str)
+        or not revision.strip()
+        or len(revision.strip()) > 512
+        or any(ord(character) < 32 for character in revision.strip())
+    ):
         raise ValueError(
-            "report renderer publication dependency cannot be read"
-        ) from error
-    return value, digest
+            "report renderer dependency revision is invalid"
+        )
+    return identity.strip(), revision.strip()
 
 
-def _pin_renderer_dependency_path(path):
-    try:
-        resolved = path.resolve(strict=True)
-        if not resolved.is_file():
-            raise ValueError(
-                "report renderer publication dependency must be a file"
+def _dependency_object_identity(dependency):
+    if isinstance(dependency, types.ModuleType):
+        return dependency.__name__
+    return _runtime_object_identity(dependency)
+
+
+def _dependency_runtime_fingerprint(
+    dependency,
+    *,
+    allow_unsupported,
+):
+    if inspect.isfunction(dependency):
+        payload = {
+            "kind": "python_function",
+            "runtime": _python_function_graph(
+                dependency,
+                allow_unsupported=allow_unsupported,
+            ),
+        }
+    elif isinstance(dependency, types.ModuleType):
+        payload = _python_module_snapshot(
+            dependency,
+            allow_unsupported=allow_unsupported,
+        )
+    elif allow_unsupported:
+        payload = {
+            "kind": "authorized_object",
+            "identity": _stable_runtime_reference(dependency),
+        }
+    else:
+        raise ValueError(
+            "unsupported report renderer dependency requires an "
+            "explicit deterministic dependency revision"
+        )
+    return _hash_bytes(_canonical_runtime_bytes(payload))
+
+
+def _python_module_snapshot(module, *, allow_unsupported):
+    functions = {}
+    classes = {}
+    constants = {}
+    for name, value in sorted(vars(module).items()):
+        if (
+            inspect.isfunction(value)
+            and getattr(value, "__module__", None) == module.__name__
+        ):
+            functions[name] = _python_function_graph(
+                value,
+                allow_unsupported=allow_unsupported,
             )
-        digest = _hash_bytes(resolved.read_bytes())
-    except OSError as error:
-        raise ValueError(
-            "report renderer publication dependency cannot be read"
-        ) from error
-    return str(resolved), digest
-
+            continue
+        if (
+            inspect.isclass(value)
+            and getattr(value, "__module__", None) == module.__name__
+        ):
+            methods = {}
+            for method_name, method in sorted(vars(value).items()):
+                if inspect.isfunction(method):
+                    methods[method_name] = _python_function_graph(
+                        method,
+                        allow_unsupported=allow_unsupported,
+                    )
+            classes[name] = methods
+            continue
+        if name.isupper():
+            try:
+                constants[name] = _runtime_json_snapshot(value)
+            except _UnsupportedRuntimeState:
+                if not allow_unsupported:
+                    raise ValueError(
+                        "unsupported report renderer dependency state "
+                        "requires an explicit deterministic dependency "
+                        "revision"
+                    )
+                constants[name] = {
+                    "authorized_reference": _stable_runtime_reference(
+                        value
+                    )
+                }
+    return {
+        "kind": "python_module",
+        "identity": module.__name__,
+        "functions": functions,
+        "classes": classes,
+        "constants": constants,
+    }
 
 def _is_sha256(value):
     return bool(

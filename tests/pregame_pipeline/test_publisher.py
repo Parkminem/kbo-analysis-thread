@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
+import types
 import unittest
 from unittest.mock import patch
 
@@ -1118,19 +1119,27 @@ class PublisherTest(unittest.TestCase):
             {"edition": 1},
         )
         self.assertEqual(
-            custom_contract["report_renderer"]["implementation"],
-            {"publication_revision": "contract-report-test-v1"},
+            custom_contract["report_renderer"]["implementation"][
+                "publication_revision"
+            ],
+            "contract-report-test-v1",
+        )
+        self.assertRegex(
+            custom_contract["report_renderer"]["implementation"][
+                "runtime_sha256"
+            ],
+            r"^sha256:[0-9a-f]{64}$",
         )
         self.assertNotEqual(custom_contract, changed_contract)
 
-    def test_renderer_source_file_change_invalidates_build_contract(self):
+    def test_loaded_renderer_fingerprint_is_independent_of_later_disk_changes(self):
         options, source = self._publish_options_fixture(self.root)
         module_path = self.root / "contract_renderer.py"
 
-        def load_renderer(source_text, module_name):
+        def load_renderer(source_text):
             module_path.write_text(source_text, encoding="utf-8")
             spec = importlib.util.spec_from_file_location(
-                module_name, module_path
+                "contract_renderer", module_path
             )
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
@@ -1141,7 +1150,6 @@ class PublisherTest(unittest.TestCase):
 
         first = load_renderer(
             "def render(*_args):\n    return '# first\\n'\n",
-            "contract_renderer_first",
         )
         arguments = {
             "source": source,
@@ -1155,17 +1163,131 @@ class PublisherTest(unittest.TestCase):
         )
         second = load_renderer(
             "def render(*_args):\n    return '# second\\n'\n",
-            "contract_renderer_second",
+        )
+        first_after_disk_change = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=first),
+            **arguments,
         )
         second_contract = publisher_module._build_input_contract(
             options=replace(options, report_renderer=second),
             **arguments,
         )
 
+        self.assertEqual(first_contract, first_after_disk_change)
         self.assertNotEqual(
             first_contract["report_renderer"]["implementation"],
             second_contract["report_renderer"]["implementation"],
         )
+
+    def test_json_safe_renderer_global_value_changes_runtime_contract(self):
+        options, source = self._publish_options_fixture(self.root)
+        module = types.ModuleType("runtime_global_renderer")
+        exec(
+            compile(
+                "STATE = {'label': 'first'}\n"
+                "def render(*_args):\n"
+                "    return STATE['label']\n",
+                "<runtime-global-renderer>",
+                "exec",
+            ),
+            module.__dict__,
+        )
+        renderer = module.render
+        renderer.publication_identity = "tests.runtime-global-report.v1"
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+
+        first = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        module.STATE["label"] = "second"
+        second = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+
+        self.assertNotEqual(first, second)
+
+    def test_unsafe_renderer_global_requires_explicit_authority(self):
+        options, source = self._publish_options_fixture(self.root)
+        module = types.ModuleType("runtime_unsafe_renderer")
+        exec(
+            compile(
+                "STATE = object()\n"
+                "def render(*_args):\n"
+                "    return str(type(STATE).__name__)\n",
+                "<runtime-unsafe-renderer>",
+                "exec",
+            ),
+            module.__dict__,
+        )
+        renderer = module.render
+        renderer.publication_identity = "tests.runtime-unsafe-report.v1"
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+
+        with self.assertRaisesRegex(ValueError, "publication revision"):
+            publisher_module._build_input_contract(
+                options=replace(options, report_renderer=renderer),
+                **arguments,
+            )
+
+        renderer.publication_revision = "runtime-unsafe-v1"
+        renderer.publication_config = {"state": "opaque-object"}
+        contract = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        self.assertRegex(
+            contract["report_renderer"]["implementation"]["runtime_sha256"],
+            r"^sha256:[0-9a-f]{64}$",
+        )
+
+    def test_runtime_fingerprint_is_repeatable_and_contains_no_addresses(self):
+        options, source = self._publish_options_fixture(self.root)
+        module = types.ModuleType("runtime_deterministic_renderer")
+        exec(
+            compile(
+                "VALUES = ['one', 'two']\n"
+                "def helper(value='!'):\n"
+                "    return value\n"
+                "def render(*_args):\n"
+                "    return ','.join(VALUES) + helper()\n",
+                "<runtime-deterministic-renderer>",
+                "exec",
+            ),
+            module.__dict__,
+        )
+        renderer = module.render
+        renderer.publication_identity = "tests.runtime-deterministic-report.v1"
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+
+        first = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        second = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+
+        self.assertEqual(first, second)
+        serialized = json.dumps(first, sort_keys=True)
+        self.assertNotRegex(serialized, r"0x[0-9a-fA-F]+")
 
     def test_renderer_without_source_requires_explicit_revision(self):
         options, source = self._publish_options_fixture(self.root)
@@ -1200,10 +1322,16 @@ class PublisherTest(unittest.TestCase):
             **arguments,
         )
         self.assertEqual(
-            contract["report_renderer"]["implementation"],
-            {
-                "publication_revision": "sha256:" + "b" * 64,
-            },
+            contract["report_renderer"]["implementation"][
+                "publication_revision"
+            ],
+            "sha256:" + "b" * 64,
+        )
+        self.assertRegex(
+            contract["report_renderer"]["implementation"][
+                "runtime_sha256"
+            ],
+            r"^sha256:[0-9a-f]{64}$",
         )
 
     def test_stateful_callable_requires_revision_and_explicit_config(self):
@@ -1261,8 +1389,16 @@ class PublisherTest(unittest.TestCase):
 
         self.assertNotEqual(first_contract, second_contract)
         self.assertEqual(
-            first_contract["report_renderer"]["implementation"],
-            {"publication_revision": "renderer-v1"},
+            first_contract["report_renderer"]["implementation"][
+                "publication_revision"
+            ],
+            "renderer-v1",
+        )
+        self.assertRegex(
+            first_contract["report_renderer"]["implementation"][
+                "runtime_sha256"
+            ],
+            r"^sha256:[0-9a-f]{64}$",
         )
 
     def test_partial_renderers_fail_closed_and_state_config_prevents_reuse(self):
@@ -1357,6 +1493,120 @@ class PublisherTest(unittest.TestCase):
             dependencies[0]["sha256"],
             r"^sha256:[0-9a-f]{64}$",
         )
+        self.assertRegex(
+            contract["report_renderer"]["implementation"]["runtime_sha256"],
+            r"^sha256:[0-9a-f]{64}$",
+        )
+
+    def test_loaded_dependency_function_ignores_later_disk_replacement(self):
+        options, source = self._publish_options_fixture(self.root)
+        module_path = self.root / "runtime_dependency.py"
+
+        def load_dependency(source_text):
+            module_path.write_text(source_text, encoding="utf-8")
+            spec = importlib.util.spec_from_file_location(
+                "runtime_dependency", module_path
+            )
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module.transform
+
+        dependency = load_dependency(
+            "def transform(value):\n    return 'old:' + value\n"
+        )
+
+        def renderer(*_args):
+            return "# report\n"
+
+        renderer.publication_identity = "tests.loaded-dependency.v1"
+        renderer.publication_revision = "loaded-dependency-v1"
+        renderer.publication_config = {}
+        renderer.publication_dependencies = (dependency,)
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+        before = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        new_dependency = load_dependency(
+            "def transform(value):\n    return 'new-output:' + value\n"
+        )
+        after = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        renderer.publication_dependencies = (new_dependency,)
+        new_contract = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+
+        self.assertEqual(before, after)
+        self.assertNotEqual(before, new_contract)
+
+    def test_reuse_recomputes_contract_and_rejects_runtime_mutation(self):
+        options, _source = self._publish_options_fixture(self.root)
+        module = types.ModuleType("runtime_reuse_renderer")
+        exec(
+            compile(
+                "STATE = {'label': 'stable'}\n"
+                "def render(*_args):\n"
+                "    return '# ' + STATE['label'] + '\\n'\n",
+                "<runtime-reuse-renderer>",
+                "exec",
+            ),
+            module.__dict__,
+        )
+        renderer = module.render
+        renderer.publication_identity = "tests.runtime-reuse-report.v1"
+        options = replace(options, report_renderer=renderer)
+        with (
+            patch.object(
+                publisher_module,
+                "project_live_slate",
+                return_value={"blocked": 0},
+            ),
+            patch.object(
+                publisher_module,
+                "render_live_slate_report",
+                return_value="# V2 supplement\n",
+            ),
+        ):
+            publish_day(options)
+
+        validate_completed_build = publisher_module._validate_completed_build
+
+        def mutate_during_build_validation(*args, **kwargs):
+            result = validate_completed_build(*args, **kwargs)
+            module.STATE["label"] = "changed-during-reuse-validation"
+            return result
+
+        with (
+            patch.object(
+                publisher_module,
+                "_validate_completed_build",
+                side_effect=mutate_during_build_validation,
+            ),
+            patch.object(
+                publisher_module,
+                "project_live_slate",
+                return_value={"blocked": 0},
+            ),
+            patch.object(
+                publisher_module,
+                "render_live_slate_report",
+                return_value="# V2 supplement\n",
+            ),
+            self.assertRaisesRegex(
+                ValueError, "publication inputs changed before build reuse"
+            ),
+        ):
+            publish_day(options)
+
 
     def test_renderer_config_rejects_nonstandard_json_recursively(self):
         options, _source = self._publish_options_fixture(self.root)
