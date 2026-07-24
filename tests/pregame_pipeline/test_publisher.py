@@ -1213,6 +1213,302 @@ class PublisherTest(unittest.TestCase):
 
         self.assertNotEqual(first, second)
 
+    def test_confirmed_report_container_globals_change_runtime_contract(self):
+        options, source = self._publish_options_fixture(self.root)
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+        globals_ = render_confirmed_report.__globals__
+        original_order = globals_["_PRODUCT_ORDER"]
+        original_sides = globals_["_SIDE_PRODUCTS"]
+        try:
+            baseline = publisher_module._build_input_contract(
+                options=replace(
+                    options,
+                    report_renderer=render_confirmed_report,
+                ),
+                **arguments,
+            )
+            globals_["_PRODUCT_ORDER"] = tuple(reversed(original_order))
+            changed_order = publisher_module._build_input_contract(
+                options=replace(
+                    options,
+                    report_renderer=render_confirmed_report,
+                ),
+                **arguments,
+            )
+            globals_["_PRODUCT_ORDER"] = original_order
+            globals_["_SIDE_PRODUCTS"] = frozenset(
+                {*original_sides, "full_game_handicap"}
+            )
+            changed_sides = publisher_module._build_input_contract(
+                options=replace(
+                    options,
+                    report_renderer=render_confirmed_report,
+                ),
+                **arguments,
+            )
+        finally:
+            globals_["_PRODUCT_ORDER"] = original_order
+            globals_["_SIDE_PRODUCTS"] = original_sides
+
+        self.assertNotEqual(baseline, changed_order)
+        self.assertNotEqual(baseline, changed_sides)
+
+    def test_runtime_container_kind_and_members_change_contract(self):
+        options, source = self._publish_options_fixture(self.root)
+        module = types.ModuleType("runtime_container_renderer")
+        exec(
+            compile(
+                "STATE = (1, 2)\n"
+                "def render(*_args):\n"
+                "    return str(STATE)\n",
+                "<runtime-container-renderer>",
+                "exec",
+            ),
+            module.__dict__,
+        )
+        renderer = module.render
+        renderer.publication_identity = "tests.runtime-container-report.v1"
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+
+        tuple_contract = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        module.STATE = [1, 2]
+        list_contract = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        module.STATE = frozenset({1, 2})
+        frozenset_contract = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        module.STATE = frozenset({1, 3})
+        changed_member_contract = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+
+        self.assertNotEqual(tuple_contract, list_contract)
+        self.assertNotEqual(list_contract, frozenset_contract)
+        self.assertNotEqual(frozenset_contract, changed_member_contract)
+
+    def test_nonfinite_runtime_globals_are_never_authorized(self):
+        options, source = self._publish_options_fixture(self.root)
+        module = types.ModuleType("runtime_nonfinite_renderer")
+        exec(
+            compile(
+                "STATE = 0.0\n"
+                "def render(*_args):\n"
+                "    return str(STATE)\n",
+                "<runtime-nonfinite-renderer>",
+                "exec",
+            ),
+            module.__dict__,
+        )
+        renderer = module.render
+        renderer.publication_identity = "tests.runtime-nonfinite-report.v1"
+        renderer.publication_revision = "runtime-nonfinite-v1"
+        renderer.publication_config = {"state": "explicit"}
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value):
+                module.STATE = value
+                with self.assertRaisesRegex(ValueError, "finite"):
+                    publisher_module._build_input_contract(
+                        options=replace(
+                            options,
+                            report_renderer=renderer,
+                        ),
+                        **arguments,
+                    )
+
+    def test_function_attributes_and_annotations_change_runtime_contract(self):
+        options, source = self._publish_options_fixture(self.root)
+        module = types.ModuleType("runtime_function_state_renderer")
+        exec(
+            compile(
+                "def helper():\n"
+                "    return helper.state\n"
+                "helper.state = 'helper-first'\n"
+                "def render(*_args) -> str:\n"
+                "    return render.state + helper()\n"
+                "render.state = 'render-first'\n",
+                "<runtime-function-state-renderer>",
+                "exec",
+            ),
+            module.__dict__,
+        )
+        renderer = module.render
+        renderer.publication_identity = "tests.runtime-function-state.v1"
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+
+        baseline = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        renderer.state = "render-second"
+        render_state = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        renderer.state = "render-first"
+        module.helper.state = "helper-second"
+        helper_state = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        module.helper.state = "helper-first"
+        renderer.__annotations__["return"] = "bytes"
+        annotations = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+
+        self.assertNotEqual(baseline, render_state)
+        self.assertNotEqual(baseline, helper_state)
+        self.assertNotEqual(baseline, annotations)
+
+    def test_unsupported_function_annotation_requires_explicit_authority(self):
+        options, source = self._publish_options_fixture(self.root)
+
+        def renderer(*_args):
+            return "# report\n"
+
+        renderer.__annotations__["return"] = object
+        renderer.publication_identity = "tests.runtime-annotation-state.v1"
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+
+        with self.assertRaisesRegex(ValueError, "publication revision"):
+            publisher_module._build_input_contract(
+                options=replace(options, report_renderer=renderer),
+                **arguments,
+            )
+
+        renderer.publication_revision = "runtime-annotation-v1"
+        renderer.publication_config = {"return_type": "object"}
+        contract = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        self.assertRegex(
+            contract["report_renderer"]["implementation"]["runtime_sha256"],
+            r"^sha256:[0-9a-f]{64}$",
+        )
+
+    def test_runtime_container_cycles_fail_closed_without_recursion_error(self):
+        options, source = self._publish_options_fixture(self.root)
+        module = types.ModuleType("runtime_cycle_renderer")
+        exec(
+            compile(
+                "STATE = []\n"
+                "def render(value=None, *_args):\n"
+                "    return str(STATE) + str(value)\n",
+                "<runtime-cycle-renderer>",
+                "exec",
+            ),
+            module.__dict__,
+        )
+        renderer = module.render
+        renderer.publication_identity = "tests.runtime-cycle-report.v1"
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+
+        config_cycle = []
+        config_cycle.append(config_cycle)
+        renderer.publication_config = {"cycle": config_cycle}
+        with self.assertRaisesRegex(ValueError, "cyclic container"):
+            publisher_module._build_input_contract(
+                options=replace(options, report_renderer=renderer),
+                **arguments,
+            )
+
+        del renderer.publication_config
+        tuple_link = []
+        default_cycle = (tuple_link,)
+        tuple_link.append(default_cycle)
+        renderer.__defaults__ = (default_cycle,)
+        with self.assertRaisesRegex(ValueError, "cyclic"):
+            publisher_module._build_input_contract(
+                options=replace(options, report_renderer=renderer),
+                **arguments,
+            )
+
+        renderer.__defaults__ = (None,)
+        global_cycle = {}
+        global_cycle["self"] = global_cycle
+        module.STATE = global_cycle
+        with self.assertRaisesRegex(ValueError, "cyclic"):
+            publisher_module._build_input_contract(
+                options=replace(options, report_renderer=renderer),
+                **arguments,
+            )
+
+    def test_shared_acyclic_runtime_containers_are_deterministic(self):
+        options, source = self._publish_options_fixture(self.root)
+        module = types.ModuleType("runtime_shared_renderer")
+        exec(
+            compile(
+                "SHARED = ['stable']\n"
+                "STATE = [SHARED, SHARED]\n"
+                "def render(*_args):\n"
+                "    return str(STATE)\n",
+                "<runtime-shared-renderer>",
+                "exec",
+            ),
+            module.__dict__,
+        )
+        renderer = module.render
+        renderer.publication_identity = "tests.runtime-shared-report.v1"
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+
+        first = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        second = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+
+        self.assertEqual(first, second)
+
     def test_unsafe_renderer_global_requires_explicit_authority(self):
         options, source = self._publish_options_fixture(self.root)
         module = types.ModuleType("runtime_unsafe_renderer")
@@ -1547,6 +1843,87 @@ class PublisherTest(unittest.TestCase):
 
         self.assertEqual(before, after)
         self.assertNotEqual(before, new_contract)
+
+    def test_loaded_dependency_container_constants_are_snapshotted(self):
+        options, source = self._publish_options_fixture(self.root)
+        dependency = types.ModuleType("runtime_container_dependency")
+        dependency.ORDER = ("first", "second")
+        dependency.SIDES = frozenset({"NC", "LG"})
+
+        def renderer(*_args):
+            return "# report\n"
+
+        renderer.publication_identity = "tests.container-dependency.v1"
+        renderer.publication_revision = "container-dependency-v1"
+        renderer.publication_config = {}
+        renderer.publication_dependencies = (
+            {
+                "identity": dependency.__name__,
+                "object": dependency,
+                "revision": "container-dependency-v1",
+            },
+        )
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+
+        baseline = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        dependency.ORDER = tuple(reversed(dependency.ORDER))
+        changed_order = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        dependency.ORDER = ("first", "second")
+        dependency.SIDES = frozenset({"NC", "LG", "KT"})
+        changed_sides = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+
+        self.assertNotEqual(baseline, changed_order)
+        self.assertNotEqual(baseline, changed_sides)
+
+    def test_loaded_dependency_nonfinite_constant_is_rejected(self):
+        options, source = self._publish_options_fixture(self.root)
+        dependency = types.ModuleType("runtime_nonfinite_dependency")
+
+        def renderer(*_args):
+            return "# report\n"
+
+        renderer.publication_identity = "tests.nonfinite-dependency.v1"
+        renderer.publication_revision = "nonfinite-dependency-v1"
+        renderer.publication_config = {}
+        renderer.publication_dependencies = (
+            {
+                "identity": dependency.__name__,
+                "object": dependency,
+                "revision": "nonfinite-dependency-v1",
+            },
+        )
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value):
+                dependency.STATE = value
+                with self.assertRaisesRegex(ValueError, "finite"):
+                    publisher_module._build_input_contract(
+                        options=replace(
+                            options,
+                            report_renderer=renderer,
+                        ),
+                        **arguments,
+                    )
 
     def test_reuse_recomputes_contract_and_rejects_runtime_mutation(self):
         options, _source = self._publish_options_fixture(self.root)

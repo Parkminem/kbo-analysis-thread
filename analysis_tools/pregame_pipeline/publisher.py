@@ -1299,6 +1299,8 @@ def _report_renderer_contract(renderer):
             separators=(",", ":"),
             allow_nan=False,
         )
+    except _CyclicContainerError as error:
+        raise ValueError(str(error)) from error
     except (TypeError, ValueError, OverflowError) as error:
         raise ValueError(
             "report renderer publication config must be canonical JSON"
@@ -1320,7 +1322,9 @@ def _report_renderer_contract(renderer):
     return contract
 
 
-def _strict_publication_config(value):
+def _strict_publication_config(value, *, _active=None):
+    if _active is None:
+        _active = set()
     if value is None or isinstance(value, (str, bool, int)):
         return value
     if isinstance(value, float):
@@ -1328,14 +1332,42 @@ def _strict_publication_config(value):
             raise ValueError("publication config number must be finite")
         return value
     if isinstance(value, list):
-        return [_strict_publication_config(item) for item in value]
+        identity = id(value)
+        if identity in _active:
+            raise _CyclicContainerError(
+                "publication config contains a cyclic container"
+            )
+        _active.add(identity)
+        try:
+            return [
+                _strict_publication_config(item, _active=_active)
+                for item in value
+            ]
+        finally:
+            _active.remove(identity)
     if isinstance(value, Mapping):
-        normalized = {}
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise ValueError("publication config keys must be strings")
-            normalized[key] = _strict_publication_config(item)
-        return normalized
+        identity = id(value)
+        if identity in _active:
+            raise _CyclicContainerError(
+                "publication config contains a cyclic container"
+            )
+        _active.add(identity)
+        try:
+            keys = list(value)
+            for key in keys:
+                if not isinstance(key, str):
+                    raise ValueError(
+                        "publication config keys must be strings"
+                    )
+            normalized = {}
+            for key in sorted(keys):
+                normalized[key] = _strict_publication_config(
+                    value[key],
+                    _active=_active,
+                )
+            return normalized
+        finally:
+            _active.remove(identity)
     raise TypeError("publication config contains a non-JSON value")
 
 
@@ -1403,6 +1435,10 @@ class _UnsupportedRuntimeState(ValueError):
     pass
 
 
+class _CyclicContainerError(ValueError):
+    pass
+
+
 def _loaded_callable_fingerprint(renderer, *, allow_unsupported):
     function, kind = _loaded_python_callable(renderer)
     if function is None:
@@ -1466,7 +1502,10 @@ def _python_function_graph(function, *, allow_unsupported):
                 continue
             try:
                 globals_snapshot[name] = {
-                    "json": _runtime_json_snapshot(value),
+                    "json": _runtime_state_snapshot(
+                        value,
+                        allow_unsupported=allow_unsupported,
+                    ),
                 }
             except _UnsupportedRuntimeState:
                 if not allow_unsupported:
@@ -1509,6 +1548,14 @@ def _python_function_graph(function, *, allow_unsupported):
             ),
             "kwdefaults": _runtime_default_snapshot(
                 candidate.__kwdefaults__,
+                allow_unsupported=allow_unsupported,
+            ),
+            "attributes": _runtime_state_snapshot(
+                candidate.__dict__,
+                allow_unsupported=allow_unsupported,
+            ),
+            "annotations": _runtime_state_snapshot(
+                candidate.__annotations__,
                 allow_unsupported=allow_unsupported,
             ),
             "globals": globals_snapshot,
@@ -1559,77 +1606,101 @@ def _code_global_names(code):
 
 
 def _runtime_json_snapshot(value):
-    if value is None or type(value) in {str, bool, int}:
-        return value
-    if type(value) is float:
-        if not math.isfinite(value):
-            raise _UnsupportedRuntimeState(
-                "runtime JSON number must be finite"
-            )
-        return value
-    if type(value) is list:
-        return [_runtime_json_snapshot(item) for item in value]
-    if type(value) is dict:
-        normalized = {}
-        for key in sorted(value):
-            if type(key) is not str:
-                raise _UnsupportedRuntimeState(
-                    "runtime JSON keys must be strings"
-                )
-            normalized[key] = _runtime_json_snapshot(value[key])
-        return normalized
-    raise _UnsupportedRuntimeState("runtime value is not canonical JSON")
+    return _runtime_state_snapshot(value, allow_unsupported=False)
 
 
 def _runtime_default_snapshot(value, *, allow_unsupported):
-    try:
-        return _runtime_literal_snapshot(value)
-    except _UnsupportedRuntimeState:
-        if not allow_unsupported:
-            raise
-        return {
-            "authorized_reference": _stable_runtime_reference(value),
-        }
+    return _runtime_state_snapshot(
+        value,
+        allow_unsupported=allow_unsupported,
+    )
 
 
-def _runtime_literal_snapshot(value):
+def _runtime_state_snapshot(
+    value,
+    *,
+    allow_unsupported,
+    _active=None,
+):
+    if _active is None:
+        _active = set()
     if value is None or type(value) in {str, bool, int}:
         return value
     if type(value) is float:
         if not math.isfinite(value):
-            raise _UnsupportedRuntimeState(
-                "runtime default number must be finite"
-            )
+            raise ValueError("runtime state number must be finite")
         return value
     if type(value) is bytes:
         return {"bytes": value.hex()}
-    if type(value) is tuple:
-        return {
-            "tuple": [_runtime_literal_snapshot(item) for item in value]
-        }
-    if type(value) is list:
-        return {
-            "list": [_runtime_literal_snapshot(item) for item in value]
-        }
-    if type(value) is dict:
-        normalized = {}
-        for key in sorted(value):
-            if type(key) is not str:
-                raise _UnsupportedRuntimeState(
-                    "runtime default keys must be strings"
-                )
-            normalized[key] = _runtime_literal_snapshot(value[key])
-        return {"dict": normalized}
-    if type(value) in {set, frozenset}:
-        items = [_runtime_literal_snapshot(item) for item in value]
-        return {
-            type(value).__name__: sorted(
-                items,
-                key=lambda item: _canonical_runtime_bytes(item),
+    value_type = type(value)
+    if value_type in {tuple, list, dict, set, frozenset}:
+        identity = id(value)
+        if identity in _active:
+            raise _CyclicContainerError(
+                "runtime state contains a cyclic container"
             )
+        _active.add(identity)
+        try:
+            if value_type is tuple:
+                return {
+                    "tuple": [
+                        _runtime_state_snapshot(
+                            item,
+                            allow_unsupported=allow_unsupported,
+                            _active=_active,
+                        )
+                        for item in value
+                    ]
+                }
+            if value_type is list:
+                return {
+                    "list": [
+                        _runtime_state_snapshot(
+                            item,
+                            allow_unsupported=allow_unsupported,
+                            _active=_active,
+                        )
+                        for item in value
+                    ]
+                }
+            if value_type is dict:
+                keys = list(value)
+                if any(type(key) is not str for key in keys):
+                    raise _UnsupportedRuntimeState(
+                        "runtime state keys must be strings"
+                    )
+                return {
+                    "dict": {
+                        key: _runtime_state_snapshot(
+                            value[key],
+                            allow_unsupported=allow_unsupported,
+                            _active=_active,
+                        )
+                        for key in sorted(keys)
+                    }
+                }
+            items = [
+                _runtime_state_snapshot(
+                    item,
+                    allow_unsupported=allow_unsupported,
+                    _active=_active,
+                )
+                for item in value
+            ]
+            return {
+                value_type.__name__: sorted(
+                    items,
+                    key=_canonical_runtime_bytes,
+                )
+            }
+        finally:
+            _active.remove(identity)
+    if allow_unsupported:
+        return {
+            "authorized_reference": _stable_runtime_reference(value),
         }
     raise _UnsupportedRuntimeState(
-        "runtime default cannot be snapshotted"
+        "runtime state cannot be snapshotted"
     )
 
 
