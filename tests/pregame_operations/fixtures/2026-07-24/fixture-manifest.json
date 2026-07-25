@@ -1,0 +1,152 @@
+{
+  "schema_version": "pregame-operation-golden-fixture.v1",
+  "game_date": "2026-07-24",
+  "game_ids": [
+    "20260724-T01-T02",
+    "20260724-T03-T04",
+    "20260724-T05-T06",
+    "20260724-T07-T08",
+    "20260724-T09-T10"
+  ],
+  "team_ids": [
+    "T01",
+    "T02",
+    "T03",
+    "T04",
+    "T05",
+    "T06",
+    "T07",
+    "T08",
+    "T09",
+    "T10"
+  ],
+  "lineup": {
+    "slots_per_team": 9,
+    "player_id_template": "{team_id}-H{slot}",
+    "unique_hitter_count": 90
+  },
+  "visual": {
+    "raw_ready_count": 83,
+    "approved_exclusions": [
+      {
+        "game_id": "20260724-T01-T02",
+        "team_id": "T01",
+        "player_id": "T01-H9",
+        "opponent_starter_id": "T02-SP",
+        "reason": "approved_frozen_sample_exclusion"
+      },
+      {
+        "game_id": "20260724-T01-T02",
+        "team_id": "T02",
+        "player_id": "T02-H9",
+        "opponent_starter_id": "T01-SP",
+        "reason": "approved_frozen_sample_exclusion"
+      },
+      {
+        "game_id": "20260724-T03-T04",
+        "team_id": "T03",
+        "player_id": "T03-H9",
+        "opponent_starter_id": "T04-SP",
+        "reason": "approved_frozen_sample_exclusion"
+      },
+      {
+        "game_id": "20260724-T03-T04",
+        "team_id": "T04",
+        "player_id": "T04-H9",
+        "opponent_starter_id": "T03-SP",
+        "reason": "approved_frozen_sample_exclusion"
+      },
+      {
+        "game_id": "20260724-T05-T06",
+        "team_id": "T05",
+        "player_id": "T05-H9",
+        "opponent_starter_id": "T06-SP",
+        "reason": "approved_frozen_sample_exclusion"
+      },
+      {
+        "game_id": "20260724-T07-T08",
+        "team_id": "T07",
+        "player_id": "T07-H9",
+        "opponent_starter_id": "T08-SP",
+        "reason": "approved_frozen_sample_exclusion"
+      },
+      {
+        "game_id": "20260724-T09-T10",
+        "team_id": "T09",
+        "player_id": "T09-H9",
+        "opponent_starter_id": "T10-SP",
+        "reason": "approved_frozen_sample_exclusion"
+      }
+    ]
+  },
+  "starter_ids": [
+    "T01-SP",
+    "T02-SP",
+    "T03-SP",
+    "T04-SP",
+    "T05-SP",
+    "T06-SP",
+    "T07-SP",
+    "T08-SP",
+    "T09-SP",
+    "T10-SP"
+  ],
+  "market_game_ids": [
+    "20260724-T01-T02",
+    "20260724-T03-T04",
+    "20260724-T05-T06",
+    "20260724-T07-T08",
+    "20260724-T09-T10"
+  ],
+  "bullpen_team_ids": [
+    "T01",
+    "T02",
+    "T03",
+    "T04",
+    "T05",
+    "T06",
+    "T07",
+    "T08",
+    "T09",
+    "T10"
+  ],
+  "cycle_team_ids": [
+    "T01",
+    "T02",
+    "T03",
+    "T04",
+    "T05",
+    "T06",
+    "T07",
+    "T08",
+    "T09",
+    "T10"
+  ],
+  "delta": {
+    "changed_final_player_ids": [
+      "T01-H1",
+      "T01-H2",
+      "T02-H1",
+      "T02-H2",
+      "T03-H1",
+      "T03-H2",
+      "T04-H1",
+      "T04-H2",
+      "T05-H1",
+      "T05-H2",
+      "T06-H1",
+      "T06-H2",
+      "T07-H1",
+      "T07-H2",
+      "T08-H1",
+      "T08-H2",
+      "T09-H1"
+    ],
+    "reordered_only_player_ids": []
+  },
+  "expected_frozen_hashes": {
+    "expected_lineups": "sha256:ad763499f740ec087125198a3edd2f4492a6b4b1e269623f47b925d2afa56912",
+    "confirmed_lineups": "sha256:07d7393b845950081a08d83e6e0f76f2e9bc9464293e9e7e20a3a6becad7a42c",
+    "operation_inputs": "sha256:7d23b0f4cd1ea6df37b4382972a776284535fda5221f0f170b277a357fdf6e9f"
+  }
+}

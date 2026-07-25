@@ -1,151 +1,204 @@
 # Pregame Pipeline Operations
 
-The pregame pipeline prepares source-backed baseball work before confirmed
-lineups arrive, finalizes only from a confirmed lineup captured before first
-pitch, and publishes immutable V1/V2 review artifacts.
+The pregame operation layer prepares source-backed baseball work, applies only
+confirmed lineups captured before first pitch, pauses for one authoritative V1
+slate, and publishes one immutable V1/V2 Korean review tree.
 
-## Timing Targets
+## Timing Budgets
 
-- A warm confirmed-lineup run should finish within 90 seconds.
-- A cold run, including bounded targeted refreshes, should finish within five
-  minutes.
-- The checked-in local warm fixture is a stricter engineering gate and must
-  finish within 15 seconds using a real monotonic `perf_counter`.
+- Normal prepared confirmed-lineup run: five minutes or less.
+- Targeted external-refresh run: eight minutes or less.
+- Absolute wall-clock limit while required sources respond: ten minutes.
+- Checked-in warm local fixture: less than 15 seconds.
 
-Every run records stage elapsed times, cache hits and misses, lineup deltas,
-targeted refreshes, V1 state, V2 counts, parity, and limitations in
-`pipeline-run.json`. Record observed warm and cold times with the run ID during
-daily operation; do not infer them from the targets. Response cache metrics
-count only actual response-row reads, hits, and misses; approved exclusions
-are reported separately and never count as cache hits.
+The ten-minute limit is a stop condition, not a retry extension. Every run
+records user wait, external wait, operator wait, compute time, source retries,
+cache reuse, lineup delta work, V2 work, and the remaining budget. Use the
+observed values in the JSON response and `pipeline-run.json`; do not report a
+budget target as an observed duration.
 
-## Daily Flow
+## Daily Commands
 
-Run `prepare` as early as practical. The expected-lineup document is the
-baseline for identity checks and incremental response work.
+Run `prepare` when the expected lineups are ready:
 
 ```bash
-.venv/bin/python tools/pregame_pipeline.py prepare \
+.venv/bin/python tools/pregame_day.py prepare \
   --date 2026-07-24 \
   --expected-lineups cache/kbo_2026-07-24_expected_lineups.json
 ```
 
-After every lineup and starter is confirmed, save one canonical confirmed
-lineup document and run `finalize`. Its capture timestamp must be strictly
-before the first pitch of every game in the slate.
+By default, both `prepare` and `final` read:
+
+```text
+cache/pregame/2026-07-24/operation-inputs.json
+```
+
+Use `--inputs PATH` only when the frozen operation descriptor is elsewhere.
+
+After all lineups and starters are confirmed, run:
 
 ```bash
-.venv/bin/python tools/pregame_pipeline.py finalize \
+.venv/bin/python tools/pregame_day.py final \
   --date 2026-07-24 \
-  --lineups data/pregame/2026-07-24/sources/confirmed-lineups.json \
   --expected-lineups cache/kbo_2026-07-24_expected_lineups.json \
-  --verify-full-recompute
+  --lineups data/pregame/2026-07-24/sources/confirmed-lineups.json
 ```
 
-A successful finalization with no V1 captures returns
-`status: v1_input_required`. This is an expected handoff, not a completed
-publication. Confirm `completed`, `blocked`, and `partial` counts, V2 projected
-and blocked counts, parity status, limitations, source timestamps, and stage
-timings in the JSON response and `pipeline-run.json`.
-
-Codex then reads the finalized `analysis-packet.md`, creates the ordinary
-frozen V1 capture files under the selected V1 root, and calls `publish` with
-the finalization run ID. Waiting alone does not generate V1 captures and does
-not advance the run. Each V1 handoff file must copy the canonical ordered
-`away_team_id` and `home_team_id` from its game in
-`v2-input/final-snapshot.json`; publication rejects missing or swapped IDs.
+Inspect the current operation without fetching sources:
 
 ```bash
-.venv/bin/python tools/pregame_pipeline.py publish \
-  --date 2026-07-24 \
-  --run-id RUN_ID_FROM_FINALIZE \
-  --v1-root cache/pregame/2026-07-24/v1
+.venv/bin/python tools/pregame_day.py status --date 2026-07-24
 ```
 
-Publication validates each V1 capture against the exact frozen input hash,
-snapshots the validated files, reruns the bound V2 publication step, verifies
-checksums, and writes the final marker last. Mutable ingress remains under
-`data/pregame/YYYY-MM-DD/sources/`; immutable output is committed separately
-at `data/pregame/YYYY-MM-DD/final/`. Treat that `final/` child as create-once
-output for the date.
+A valid final analysis normally returns `awaiting_v1`. Create one V1 slate
+from the frozen analysis packet, then resume:
 
-The published `v2-input/manifest.json` keeps bundle-relative source paths.
-Replay it with the published `final/v2-input` directory as the repository root;
-it must not depend on `cache/`, the finalize staging directory, or the mutable
-source ingress. Both `final/v2-input/SHA256SUMS` and the top-level
-`final/SHA256SUMS` must verify before accepting or replaying a publication.
+```bash
+.venv/bin/python tools/pregame_day.py resume \
+  --date 2026-07-24 \
+  --v1-slate data/pregame/2026-07-24/v1-slate.json
+```
+
+After the V1 slate has been accepted, an ordinary retry needs no V1 argument:
+
+```bash
+.venv/bin/python tools/pregame_day.py resume --date 2026-07-24
+```
+
+Each command emits one JSON object on stdout. Exit codes are:
+
+| Exit | Status | Meaning |
+| ---: | --- | --- |
+| 0 | `not_started`, `prepared`, `complete` | Command succeeded |
+| 2 | `invalid_contract` | Input, authority, or context contract failed |
+| 3 | `awaiting_v1` | Analysis is frozen and needs the one-shot V1 slate |
+| 4 | `partial` | Analysis is incomplete; inspect game issues |
+| 5 | `blocked` | A required source, identity, cutoff, or budget gate blocked work |
+
+Read `games`, `v2_counts`, `parity`, `cache_readiness`,
+`targeted_player_ids`, `reused_stages`, `remaining_stage`, `elapsed`, and
+`budget` before using the output.
+
+## Source Readiness
+
+Raw Visual readiness requires the complete per-player pitch and velocity rows,
+finite averages, nonnegative opportunities, an exact player/game binding, and
+an observation strictly before first pitch. A player with only
+`pitch_avg`/`velocity_avg` is `weighted_only`. It may be displayed as a
+limitation, but it is not raw-ready and cannot satisfy raw parity.
+
+Only an explicitly approved `approved_frozen_sample_exclusion` may replace a
+missing raw profile. Exclusions remain visible and never count as cache hits.
+Reordered-only hitters do not trigger a Visual query. Added hitters and
+starter changes produce a deterministic, deduplicated target queue.
+
+Betman supplies full-game and first-five total thresholds. OddsPortal supplies
+the market favorite identity and the exact full-game `+/-1.5` handicap.
+Market prices are provenance only: they never enter model direction,
+probability, or feature values.
+
+## Authority And Cutoff
+
+The confirmed lineup capture, selected source observations, V1 generation and
+storage, and publication must all be strictly earlier than every scheduled
+first pitch. Equality with first pitch is late. Never backdate a source or use
+filesystem modification time as provenance.
+
+V1 remains the production decision authority and V2 remains diagnostic. The
+V1 slate is validated against:
+
+- The exact frozen input hash.
+- Canonical away/home team order from `v2-input/final-snapshot.json`.
+- The fitted V2 artifact and config snapshots.
+- The pinned V1 rulebook metadata and bytes under
+  `analysis-model/versions/v1-frozen.json` and `v1-frozen.md`.
+- The exact prospective V2 staging authority and threshold hashes.
+
+Changing any bound input requires a new analysis. Waiting does not create V1
+captures or advance `awaiting_v1`.
+
+## Immutable Output
+
+Publication writes `data/pregame/YYYY-MM-DD/final/` once. It validates the
+report before checksums and writes `FINALIZED` last. The tree contains:
+
+- `final-snapshot.json`.
+- Validated per-game V1 captures under `sources/v1/`.
+- Prospective V2 artifacts under `derived/v2-output/`.
+- `final-review.md`, the Korean operational report.
+- Frozen analysis packet, runtime config, fitted artifact, and V2 input bundle.
+- Bundle and root `SHA256SUMS`.
+- `PUBLICATION-BUILD.json`, `pipeline-run.json`, and `FINALIZED`.
+
+Verify both checksum manifests before accepting or replaying the publication.
+Read `final-review.md` in section order: product table, pitch/velocity response,
+batting cycle, bullpen, game review, integrated priorities, then limitations.
+V1 choices are operational; V2 probabilities are diagnostic comparisons.
 
 ## Parity Rule
 
-Run `finalize --verify-full-recompute` every day for five consecutive distinct
-FINAL slates. Full verification bypasses response caches and precomputed
-response rows and exclusions, so every non-excluded hitter must have enough
-raw evidence to recompute. Pitch averages use the opponent starter's full
-pitch usage mix; velocity averages and both opportunity counts use the
-starter's top-three velocity mix. Incremental and full pitch and velocity
-averages must agree within `1e-9`, and V2 input and projection hashes must
-match. Only after five consecutive FINAL dates pass may full recomputation
-become optional. Any parity failure resets the operational confidence
-sequence; resume the daily verification rule until five new consecutive FINAL
-slates pass.
+Full verification bypasses response caches and precomputed response rows.
+Every non-excluded hitter must have enough raw evidence to recompute. Pitch
+averages use the opponent starter's full pitch usage mix; velocity averages
+and opportunity counts use the starter's top-three velocity mix. Incremental
+and full pitch/velocity averages must agree within `1e-9`, and V2 input and
+projection hashes must match.
+
+Run full verification for five consecutive distinct FINAL slates before
+making it optional. Any parity failure resets that confidence sequence. Never
+waive the tolerance or copy a prior parity pass into a new run.
 
 ## Recovery
 
-### `operator_source_session`
+### `awaiting_v1`
 
-This limitation means a browser-backed or operator-owned source is absent or
-insufficient. Do not substitute unrelated cache rows. Before first pitch,
-complete the named operator source session, freeze only the referenced source
-records, and rerun `finalize` with the same confirmed lineup document. If the
-source cannot be recovered before cutoff, leave the affected game visible as
-partial or blocked and do not publish it as complete.
+Read the frozen `analysis-packet.json`/`.md`, produce one complete V1 slate for
+the exact game set, and run `resume --v1-slate`. If V1 was already accepted,
+run plain `resume`; analysis and V2 must be reused with zero recomputation.
 
-### Parity Failure
+### `partial`
 
-Do not publish a run whose parity status is `failed`. Preserve its staging
-directory and `pipeline-run.json`, compare the incremental and
-`parity-full` response aggregates and V2 hashes, repair the causal input or
-cache defect, and rerun `finalize --verify-full-recompute`. Never waive the
-`1e-9` response tolerance or copy a prior pass into the run.
+Inspect every game's issues and `remaining_stage`. Refresh only the named
+missing or stale source, preserving its original observed time and hash, then
+rerun `final` with the identical confirmed lineup bytes. Do not promote a
+partial game to complete manually.
+
+### `blocked`
+
+Resolve the named identity, source, parity, cutoff, or budget gate. An
+`operator_source_session` limitation requires the operator-owned session; do
+not substitute an unrelated cache. If the first-pitch cutoff has passed, keep
+the blocked audit and stop the prospective run.
+
+### Context Collision
+
+Operation context is an append-only sequence under
+`cache/pregame/YYYY-MM-DD/operation-context/`. Do not edit, rename, or delete a
+record to force progress. Compare the bound expected lineup, confirmed lineup,
+operation input hashes, and V1 capture-root identity. Reuse an identical
+generation; preserve conflicting generations and start a corrected operation
+only from canonical immutable inputs.
 
 ### Immutable-Output Conflict
 
-Never overwrite, delete, or edit an existing final publication to force a
-retry. Compare its input contract, V1 snapshot hashes, fitted/config hashes,
-root checksum manifest, and final marker with the requested run. Reuse it only
-when the complete contract matches. A differing request for the same dated
-`final/` identity is a hard conflict; retain both the immutable publication
-and the conflicting temporary tree for audit.
-
-### First-Pitch Cutoff
-
-The confirmed lineup capture, actual frozen manifest generation time, actual
-publication time, and every selected source timestamp must be strictly earlier
-than every scheduled first pitch in the slate. Historical replay tests must
-inject an explicit replay clock; production never derives those times from the
-lineup capture. Frozen sources must also match the exact declared schema, date,
-phase, hash, and contained path. Filesystem modification time is never source
-provenance. A timestamp-free legacy source is eligible only under its exact
-approved dated path/schema contract, using the deterministic conservative
-upper bound derived from first pitch. At or after the cutoff, do not backdate,
-fabricate, or silently replace a source. Stop the prospective run, record the
-exact late or missing path, and resume on the next eligible slate.
+Never overwrite or remove an existing `final/`. Compare its publication input
+contract, V1 hashes, fitted/config hashes, checksums, and final marker. Reuse it
+only when the full contract matches. Preserve a differing temporary tree for
+audit.
 
 ## Verification Commands
 
-Run the fast-path suite:
-
 ```bash
-.venv/bin/python -m unittest discover -s tests/pregame_pipeline -p 'test_*.py' -v
-```
+.venv/bin/python -m unittest discover \
+  -s tests/pregame_operations -p 'test_*.py' -v
 
-Run the complete repository suite:
+.venv/bin/python -m unittest discover \
+  -s tests/pregame_pipeline -p 'test_*.py' -v
 
-```bash
 .venv/bin/python -m unittest discover -s tests -p 'test_*.py'
 ```
 
-For the checked-in July 23 golden fixture, require four completed games, zero
-blocked games, 72 hitters, passed parity, four V2 projections, zero V2 blocks,
-and no `20260723-OB-KT` game. A market-only threshold change must retain the
-same baseball hashes with zero visual-player and V2-baseball recomputes.
+The July 24 operation fixture requires five completed games, 90 unique
+hitters, 83 raw-ready profiles, seven approved exclusions, passed parity, five
+V2 projections, valid final checksums, zero V2 work after resume, a 17-player
+delta with no reordered-only query, and the documented performance gates.
