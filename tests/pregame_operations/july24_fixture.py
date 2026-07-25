@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -23,19 +22,8 @@ from analysis_tools.pregame_operations.cli import (
     _verified_frozen_input_hash,
     main as operations_main,
 )
-from analysis_tools.pregame_operations.report import render_confirmed_report
-from analysis_tools.pregame_operations.visual import (
-    build_visual_manifest,
-    build_visual_work_queue,
-)
-from analysis_tools.pregame_pipeline.lineups import (
-    diff_lineups,
-    normalize_lineup_document,
-)
+from analysis_tools.pregame_operations.visual import build_visual_manifest
 from analysis_tools.pregame_pipeline.prepared_cache import canonical_json_bytes
-from analysis_tools.pregame_pipeline.publisher import (
-    publish_day as real_publish_day,
-)
 from tests.model_v2.live_test_support import (
     batting_cycle,
     bullpen_profile,
@@ -54,7 +42,6 @@ CAPTURED_AT = "2026-07-24T17:30:00+09:00"
 OPERATION_AT = "2026-07-24T17:40:00+09:00"
 FIRST_PITCH = "2026-07-24T18:30:00+09:00"
 STATISTICS_THROUGH = "2026-07-23"
-SOURCE_HASH = "sha256:" + "a" * 64
 FORBIDDEN_FIXTURE_KEYS = frozenset(
     {
         "authorization",
@@ -121,22 +108,67 @@ def _sha256_bytes(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def _raw_profile(player_id: str) -> dict:
+def _visual_profile_vectors(manifest: dict) -> dict[str, tuple]:
+    rows = {
+        row[0]: tuple(row[1:])
+        for team_rows in manifest["source_snapshot"][
+            "visual_profile_vectors"
+        ].values()
+        for row in team_rows
+    }
+    if len(rows) != 83:
+        raise ValueError("sanitized Visual profile vector count is invalid")
+    return rows
+
+
+def _source_artifact_hash(manifest: dict, source_id: str) -> str:
+    matches = [
+        row["sha256"]
+        for row in manifest["source_snapshot"]["artifacts"]
+        if row["source_id"] == source_id
+    ]
+    if len(matches) != 1:
+        raise ValueError(f"fixture source identity is invalid: {source_id}")
+    return matches[0]
+
+
+def _raw_profile(
+    player_id: str,
+    vectors: dict[str, tuple],
+) -> dict:
+    source_player_id = player_id.removeprefix("EXPECTED-")
+    try:
+        (
+            pitch_avg,
+            pitch_opportunities,
+            velocity_avg,
+            velocity_opportunities,
+        ) = vectors[source_player_id]
+    except KeyError as error:
+        raise ValueError(
+            f"sanitized Visual vector unavailable: {source_player_id}"
+        ) from error
     return {
         "player_id": player_id,
         "name": f"Sanitized {player_id}",
         "season": 2026,
         "observed_at": OBSERVED_AT,
         "stuffStats": [
-            {"stuff": "fastball", "total": 80, "avg": 0.280},
-            {"stuff": "slider", "total": 50, "avg": 0.295},
-            {"stuff": "forkball", "total": 30, "avg": 0.265},
+            {
+                "stuff": "fastball",
+                "total": pitch_opportunities,
+                "avg": pitch_avg,
+            },
         ],
         "velocityAvg": [
-            {"label": "~120", "abs": 8, "avg": 0.250},
-            {"label": "120~135", "abs": 24, "avg": 0.270},
-            {"label": "135~150", "abs": 72, "avg": 0.290},
-            {"label": "150+", "abs": 12, "avg": 0.305},
+            {"label": "~120", "abs": 0, "avg": velocity_avg},
+            {"label": "120~135", "abs": 0, "avg": velocity_avg},
+            {
+                "label": "135~150",
+                "abs": velocity_opportunities,
+                "avg": velocity_avg,
+            },
+            {"label": "150+", "abs": 0, "avg": velocity_avg},
         ],
     }
 
@@ -170,7 +202,11 @@ def _starter_profile(team_id: str, game_id: str, hand: str) -> dict:
     }
 
 
-def _source_provenance(source_kind: str) -> dict:
+def _source_provenance(
+    source_kind: str,
+    *,
+    content_hash: str,
+) -> dict:
     return {
         "selected_sources": [
             {
@@ -180,7 +216,7 @@ def _source_provenance(source_kind: str) -> dict:
                 ),
                 "observed_at": OBSERVED_AT,
                 "statistics_through": STATISTICS_THROUGH,
-                "content_hash": SOURCE_HASH,
+                "content_hash": content_hash,
                 "freshness_status": "fresh",
             }
         ]
@@ -204,22 +240,40 @@ def _lineup_document(
     changed_ids: frozenset[str],
 ) -> dict:
     expected = phase == "EXPECTED"
+    reordered_ids = frozenset(
+        manifest["delta"]["reordered_only_player_ids"]
+    )
     games = []
     for index, game_id in enumerate(manifest["game_ids"]):
         away = manifest["team_ids"][index * 2]
         home = manifest["team_ids"][index * 2 + 1]
 
         def lineup(team_id):
-            return [
-                _lineup_player(
+            source_slots = list(range(1, 10))
+            reordered_slots = [
+                slot
+                for slot in source_slots
+                if f"{team_id}-H{slot}" in reordered_ids
+            ]
+            if expected and reordered_slots:
+                rotated = reordered_slots[1:] + reordered_slots[:1]
+                replacements = dict(zip(reordered_slots, rotated))
+                source_slots = [
+                    replacements.get(slot, slot) for slot in source_slots
+                ]
+            rows = []
+            for slot, source_slot in enumerate(source_slots, start=1):
+                row = _lineup_player(
                     team_id,
-                    slot,
+                    source_slot,
                     expected=(
-                        expected and f"{team_id}-H{slot}" in changed_ids
+                        expected
+                        and f"{team_id}-H{source_slot}" in changed_ids
                     ),
                 )
-                for slot in range(1, 10)
-            ]
+                row["slot"] = slot
+                rows.append(row)
+            return rows
 
         games.append(
             {
@@ -346,7 +400,7 @@ def _market_game(game: dict) -> dict:
     }
 
 
-def _context_game(game: dict) -> dict:
+def _context_game(game: dict, *, source_hash: str) -> dict:
     return {
         "schema_version": "game-context.v1",
         "game_id": game["game_id"],
@@ -370,7 +424,7 @@ def _context_game(game: dict) -> dict:
                 "park_factor": OBSERVED_AT,
                 "weather": OBSERVED_AT,
             },
-            "source_hashes": [SOURCE_HASH],
+            "source_hashes": [source_hash],
         },
     }
 
@@ -403,6 +457,7 @@ def _operation_descriptor(
     exclusions = deepcopy(manifest["visual"]["approved_exclusions"])
     excluded_ids = {row["player_id"] for row in exclusions}
     changed_ids = set(manifest["delta"]["changed_final_player_ids"])
+    profile_vectors = _visual_profile_vectors(manifest)
     all_player_ids = tuple(
         player["player_id"]
         for game in final_document["games"]
@@ -410,7 +465,7 @@ def _operation_descriptor(
         for player in game[side]
     )
     raw_profiles = {
-        player_id: _raw_profile(player_id)
+        player_id: _raw_profile(player_id, profile_vectors)
         for player_id in all_player_ids
         if player_id not in excluded_ids
     }
@@ -423,7 +478,8 @@ def _operation_descriptor(
     for final_player_id in sorted(changed_ids):
         expected_player_id = f"EXPECTED-{final_player_id}"
         initially_ready[expected_player_id] = _raw_profile(
-            expected_player_id
+            expected_player_id,
+            profile_vectors,
         )
     player_game_ids = _player_game_ids(final_document)
     player_game_ids.update(expected_game_ids)
@@ -463,7 +519,12 @@ def _operation_descriptor(
                 _baseball_game(game, changed_ids)
                 for game in final_document["games"]
             ],
-            "source_provenance": _source_provenance("statiz"),
+            "source_provenance": _source_provenance(
+                "statiz",
+                content_hash=_source_artifact_hash(
+                    manifest, "baseball_evidence_frozen_source"
+                ),
+            ),
         },
         "market_thresholds": {
             "schema_version": "market-thresholds-bundle.v1",
@@ -472,16 +533,32 @@ def _operation_descriptor(
             "games": [
                 _market_game(game) for game in final_document["games"]
             ],
-            "source_provenance": _source_provenance("market"),
+            "source_provenance": _source_provenance(
+                "market",
+                content_hash=_source_artifact_hash(
+                    manifest, "market_frozen_source"
+                ),
+            ),
         },
         "game_context": {
             "schema_version": "game-context-bundle.v1",
             "game_date": GAME_DATE.isoformat(),
             "observed_at": OBSERVED_AT,
             "games": [
-                _context_game(game) for game in final_document["games"]
+                _context_game(
+                    game,
+                    source_hash=_source_artifact_hash(
+                        manifest, "game_context_frozen_source"
+                    ),
+                )
+                for game in final_document["games"]
             ],
-            "source_provenance": _source_provenance("park_weather"),
+            "source_provenance": _source_provenance(
+                "park_weather",
+                content_hash=_source_artifact_hash(
+                    manifest, "game_context_frozen_source"
+                ),
+            ),
         },
         "approved_exclusions": exclusions,
     }
@@ -507,6 +584,7 @@ class FixtureRun:
     published_root: Path | None
     staging_root: Path | None
     targeted_player_ids: tuple[str, ...]
+    reordered_player_queries: int
     external_fetch_count: int
     v2_compute_count: int
     metrics: dict
@@ -516,17 +594,32 @@ class _CountingProvider:
     def __init__(self, delegate, counter):
         self.delegate = delegate
         self.counter = counter
+        self._lock = threading.Lock()
+
+    def _record(self, player_ids):
+        player_ids = tuple(player_ids)
+        with self._lock:
+            self.counter["external"] += len(player_ids)
+            self.counter["player_ids"].extend(player_ids)
 
     def fetch_many(self, player_ids, *, timeout_seconds):
-        self.counter["external"] += len(player_ids)
+        self._record(player_ids)
         return self.delegate.fetch_many(
             player_ids, timeout_seconds=timeout_seconds
         )
 
+    def fetch_one(self, player_id, *, timeout_seconds):
+        self._record((player_id,))
+        return self.delegate.fetch_one(
+            player_id,
+            timeout_seconds=timeout_seconds,
+        )
+
 
 class _FixtureFactory:
-    def __init__(self, counter):
+    def __init__(self, counter, *, provider_wrapper=None):
         self.counter = counter
+        self.provider_wrapper = provider_wrapper
         self.delegate = _DescriptorOperationFactory(
             clock=lambda: datetime.fromisoformat(OPERATION_AT),
             monotonic_clock=time.perf_counter,
@@ -538,10 +631,13 @@ class _FixtureFactory:
             phase=phase,
             v1_capture_root=v1_capture_root,
         )
+        provider = options.visual_provider
+        if self.provider_wrapper is not None:
+            provider = self.provider_wrapper(provider)
         return replace(
             options,
             visual_provider=_CountingProvider(
-                options.visual_provider, self.counter
+                provider, self.counter
             ),
         )
 
@@ -648,50 +744,18 @@ class July24Fixture:
     def contains_postgame_outcomes(self):
         return any(key in POSTGAME_KEYS for key, _value in _walk(self.manifest))
 
-    def warm(self):
-        return self.run_confirmed_operation()
-
-    def run_delta(self):
-        expected = normalize_lineup_document(
-            self.expected_document,
-            game_date=GAME_DATE,
-            phase="EXPECTED",
-        )
-        final = normalize_lineup_document(
-            self.final_document,
-            game_date=GAME_DATE,
-            phase="FINAL",
-        )
-        delta = diff_lineups(expected, final)
-        added = tuple(
-            sorted(
-                {
-                    player_id
-                    for game in delta.games.values()
-                    for player_id in game.added_player_ids
-                }
-            )
-        )
-        queue = build_visual_work_queue(
-            mode="final",
-            manifest=self.descriptor["visual_manifest"],
-            player_game_ids=_player_game_ids(self.final_document),
-            final_player_ids=self.final_player_ids,
-            added_player_ids=added,
-            starter_changed=False,
-        )
-        reordered = {
-            player_id
-            for game in delta.games.values()
-            for player_id in game.reordered_player_ids
-        }
-        queried = {row.player_id for row in queue}
-        return SimpleNamespace(
-            targeted_player_ids=tuple(sorted(queried)),
-            reordered_player_queries=len(queried & reordered),
+    def prepare_warm_sources(self):
+        return self._run_cli(
+            "prepare",
+            "--date",
+            GAME_DATE.isoformat(),
+            "--repo",
+            str(self.root),
+            "--expected-lineups",
+            str(self.expected_path),
         )
 
-    def run_until_awaiting_v1(self):
+    def run_until_awaiting_v1(self, *, provider_wrapper=None):
         result = self._run_cli(
             "final",
             "--date",
@@ -702,6 +766,7 @@ class July24Fixture:
             str(self.expected_path),
             "--lineups",
             str(self.final_path),
+            provider_wrapper=provider_wrapper,
         )
         if result.status != "awaiting_v1":
             raise AssertionError(
@@ -795,7 +860,19 @@ class July24Fixture:
                 str(self.final_path),
             )
         prepared = self.run_until_awaiting_v1()
-        return self.resume_with_valid_v1(prepared)
+        resumed = self.resume_with_valid_v1(prepared)
+        return replace(
+            resumed,
+            targeted_player_ids=prepared.targeted_player_ids,
+            reordered_player_queries=prepared.reordered_player_queries,
+            external_fetch_count=(
+                prepared.external_fetch_count
+                + resumed.external_fetch_count
+            ),
+            v2_compute_count=(
+                prepared.v2_compute_count + resumed.v2_compute_count
+            ),
+        )
 
     def resume_completed_operation(self):
         return self._run_cli(
@@ -917,9 +994,17 @@ class July24Fixture:
             )
         )
 
-    def _run_cli(self, *arguments, allow_invalid=False):
-        counter = {"external": 0, "v2": 0}
-        factory = _FixtureFactory(counter)
+    def _run_cli(
+        self,
+        *arguments,
+        allow_invalid=False,
+        provider_wrapper=None,
+    ):
+        counter = {"external": 0, "player_ids": [], "v2": 0}
+        factory = _FixtureFactory(
+            counter,
+            provider_wrapper=provider_wrapper,
+        )
         stdout = io.StringIO()
         stderr = io.StringIO()
         from analysis_tools.pregame_pipeline import orchestrator
@@ -930,20 +1015,11 @@ class July24Fixture:
             counter["v2"] += 1
             return real_project(*args, **kwargs)
 
-        def publish_with_confirmed_report(options):
-            return real_publish_day(
-                replace(options, report_renderer=render_confirmed_report)
-            )
-
         with (
             patch.object(
                 orchestrator,
                 "project_live_slate",
                 side_effect=counted_project,
-            ),
-            patch(
-                "analysis_tools.pregame_operations.runner.publish_day",
-                side_effect=publish_with_confirmed_report,
             ),
             redirect_stdout(stdout),
             redirect_stderr(stderr),
@@ -964,6 +1040,7 @@ class July24Fixture:
                 v2_compute_count=counter["v2"],
             )
         expected_codes = {
+            "prepared": 0,
             "awaiting_v1": 3,
             "complete": 0,
         }
@@ -979,6 +1056,10 @@ class July24Fixture:
                 f"fixture CLI contract failed: {payload}; {stderr.getvalue()}"
             )
         reused = set(payload.get("reused_stages", ()))
+        targeted_player_ids = tuple(sorted(set(counter["player_ids"])))
+        reordered_ids = set(
+            self.manifest["delta"]["reordered_only_player_ids"]
+        )
         return FixtureRun(
             status=payload["status"],
             counts=payload["games"],
@@ -994,7 +1075,10 @@ class July24Fixture:
                 if payload.get("staging_root")
                 else None
             ),
-            targeted_player_ids=tuple(payload["targeted_player_ids"]),
+            targeted_player_ids=targeted_player_ids,
+            reordered_player_queries=len(
+                set(targeted_player_ids) & reordered_ids
+            ),
             external_fetch_count=counter["external"],
             v2_compute_count=counter["v2"],
             metrics={
@@ -1009,37 +1093,38 @@ class DelayedProvider:
     def __init__(self, *, delay: float, count: int):
         self.delay = float(delay)
         self.player_ids = tuple(f"P{index:02d}" for index in range(count))
-        self.max_workers = 1
         self.max_in_flight = 0
         self._in_flight = 0
         self._lock = threading.Lock()
+        self._delegate = None
 
-    def _fetch_one(self, player_id):
+    def bind(self, delegate):
+        self._delegate = delegate
+        return self
+
+    def fetch_one(self, player_id, *, timeout_seconds):
         with self._lock:
             self._in_flight += 1
             self.max_in_flight = max(
                 self.max_in_flight, self._in_flight
-            )
+        )
         try:
             time.sleep(self.delay)
-            return player_id, _raw_profile(player_id)
+            if self._delegate is None:
+                return {"player_id": player_id}
+            return self._delegate.fetch_one(
+                player_id,
+                timeout_seconds=timeout_seconds,
+            )
         finally:
             with self._lock:
                 self._in_flight -= 1
 
     def fetch_many(self, player_ids, *, timeout_seconds):
-        del timeout_seconds
-        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-            return dict(executor.map(self._fetch_one, player_ids))
-
-
-def run_targeted_refresh(provider, *, max_workers):
-    provider.max_workers = int(max_workers)
-    fetched = provider.fetch_many(
-        provider.player_ids,
-        timeout_seconds=30.0,
-    )
-    return SimpleNamespace(
-        completed=len(fetched),
-        max_in_flight=provider.max_in_flight,
-    )
+        return {
+            player_id: self.fetch_one(
+                player_id,
+                timeout_seconds=timeout_seconds,
+            )
+            for player_id in player_ids
+        }

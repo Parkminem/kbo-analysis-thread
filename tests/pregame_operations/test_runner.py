@@ -18,6 +18,7 @@ from analysis_tools.pregame_operations.runner import (
     prepare_operation,
     resume_operation,
 )
+from analysis_tools.pregame_operations.report import render_confirmed_report
 from analysis_tools.pregame_operations.visual import (
     assess_visual_readiness,
     build_visual_manifest,
@@ -527,6 +528,10 @@ class OperationRunnerTest(unittest.TestCase):
             / "v2-output"
             / GAME_DATE.isoformat()
             / "slate.json",
+        )
+        self.assertIs(
+            publish_options.report_renderer,
+            render_confirmed_report,
         )
 
         status = operation_status(

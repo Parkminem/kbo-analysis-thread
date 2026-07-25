@@ -100,6 +100,12 @@ class _LocalVisualProvider:
             if player_id in self._profiles
         }
 
+    def fetch_one(self, player_id, *, timeout_seconds):
+        return self.fetch_many(
+            (player_id,),
+            timeout_seconds=timeout_seconds,
+        ).get(player_id)
+
 
 class _DescriptorOperationFactory:
     """Build runner options exclusively from local, hash-bound inputs."""

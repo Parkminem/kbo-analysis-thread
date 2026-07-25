@@ -28,6 +28,78 @@ class July24FixtureContractTest(unittest.TestCase):
                 fixture.frozen_hashes,
                 manifest["expected_frozen_hashes"],
             )
+            artifacts = manifest["source_snapshot"]["artifacts"]
+            artifact_hashes = {
+                row["source_id"]: row["sha256"] for row in artifacts
+            }
+            self.assertEqual(
+                set(artifact_hashes),
+                {
+                    "baseball_evidence_frozen_source",
+                    "bullpen_pregame_cache",
+                    "confirmed_lineups_frozen_source",
+                    "confirmed_visual_delta_cache",
+                    "expected_lineups_cache",
+                    "expected_visual_response_cache",
+                    "final_snapshot",
+                    "final_visual_response",
+                    "game_context_frozen_source",
+                    "market_cache",
+                    "market_frozen_source",
+                    "publication_build",
+                },
+            )
+            self.assertTrue(
+                all(
+                    value.startswith("sha256:")
+                    and len(value) == len("sha256:") + 64
+                    and value != "sha256:" + "a" * 64
+                    for value in artifact_hashes.values()
+                )
+            )
+            self.assertEqual(
+                artifact_hashes["market_cache"],
+                artifact_hashes["market_frozen_source"],
+            )
+            self.assertTrue(
+                all(
+                    "/" not in row["artifact_name"]
+                    and "\\" not in row["artifact_name"]
+                    for row in artifacts
+                )
+            )
+            self.assertEqual(
+                manifest["source_snapshot"]["visual_profile_derivation"],
+                {
+                    "source_id": "final_visual_response",
+                    "mapping": (
+                        "document_order_to_sorted_sanitized_"
+                        "raw_ready_player_ids"
+                    ),
+                    "fields": [
+                        "pitch_avg",
+                        "pitch_opportunities",
+                        "velocity_avg",
+                        "velocity_opportunities",
+                    ],
+                },
+            )
+            visual_vectors = [
+                tuple(vector)
+                for vectors in manifest["source_snapshot"][
+                    "visual_profile_vectors"
+                ].values()
+                for vector in vectors
+            ]
+            self.assertEqual(len(visual_vectors), 83)
+            self.assertEqual(
+                {vector[0] for vector in visual_vectors},
+                set(fixture.raw_ready_player_ids),
+            )
+            self.assertGreater(
+                len({tuple(vector[1:]) for vector in visual_vectors}),
+                70,
+            )
             self.assertFalse(fixture.forbidden_fixture_keys)
             self.assertFalse(fixture.contains_mutable_cache_paths)
             self.assertFalse(fixture.contains_postgame_outcomes)
