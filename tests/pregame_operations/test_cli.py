@@ -10,9 +10,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from analysis_tools.model_v2.live_pipeline import threshold_snapshot_hash
 from analysis_tools.model_v2.sources import canonical_json_hash
+from analysis_tools.model_v2.v1_shadow import (
+    canonical_json_hash as v1_artifact_hash,
+)
 from analysis_tools.pregame_operations.cli import (
     _DescriptorOperationFactory,
     _load_context,
@@ -24,7 +29,12 @@ from analysis_tools.pregame_operations.cli import (
 )
 from analysis_tools.pregame_operations.contracts import OperationState
 from analysis_tools.pregame_operations.runner import OperationResult
+from analysis_tools.pregame_operations.v1_slate import (
+    V1_ARTIFACT_STORE_REVISION,
+    v1_slate_freeze_hash,
+)
 from analysis_tools.pregame_operations.visual import build_visual_manifest
+from analysis_tools.pregame_pipeline.orchestrator import PipelineRun
 from analysis_tools.pregame_pipeline.prepared_cache import canonical_json_bytes
 
 
@@ -215,6 +225,121 @@ class PregameDayCliTest(unittest.TestCase):
         lines = stdout.getvalue().splitlines()
         self.assertEqual(len(lines), 1)
         return code, json.loads(lines[0]), stderr.getvalue()
+
+    def write_actual_v2_staging(self, *, run_id="run-1"):
+        staging = (
+            self.root
+            / "cache"
+            / "pregame"
+            / GAME_DATE.isoformat()
+            / "staging"
+            / run_id
+        )
+        bundle = staging / "v2-input"
+        output = staging / "v2-output" / GAME_DATE.isoformat()
+        bundle.mkdir(parents=True)
+        output.mkdir(parents=True)
+        snapshot = {
+            "schema_version": "final-snapshot.v1",
+            "games": [
+                {
+                    "game_id": "G1",
+                    "away_team_id": "NC",
+                    "home_team_id": "LG",
+                    "scheduled_first_pitch": FIRST_PITCH,
+                }
+            ],
+        }
+        snapshot_path = bundle / "final-snapshot.json"
+        snapshot_path.write_bytes(canonical_json_bytes(snapshot))
+        digest = hashlib.sha256(snapshot_path.read_bytes()).hexdigest()
+        (bundle / "SHA256SUMS").write_text(
+            f"{digest}  final-snapshot.json\n", encoding="ascii"
+        )
+        frozen_hash = _verified_frozen_input_hash(staging)
+        packet = {
+            "schema_version": "pregame-analysis-packet.v1",
+            "game_date": GAME_DATE.isoformat(),
+            "frozen_input_hash": frozen_hash,
+            "confirmed_lineups": {"G1": {"game_id": "G1"}},
+        }
+        (staging / "analysis-packet.json").write_bytes(
+            canonical_json_bytes(packet)
+        )
+        artifact = {
+            "schema_version": "v2-live-game.v1",
+            "game_id": "G1",
+            "game_date": GAME_DATE.isoformat(),
+            "status": "projected",
+            "market_evaluation": {
+                "status": "complete",
+                "threshold_snapshot": {
+                    "full_game_total": 8.5,
+                    "first_five_total": 4.5,
+                },
+            },
+        }
+        artifact["artifact_hash"] = canonical_json_hash(artifact)
+        artifact_path = output / "G1.json"
+        artifact_path.write_bytes(canonical_json_bytes(artifact))
+        slate = {
+            "schema_version": "v2-live-slate.v1",
+            "game_date": GAME_DATE.isoformat(),
+            "games": {
+                "G1": {
+                    "game_id": "G1",
+                    "status": "projected",
+                    "artifact_path": str(artifact_path),
+                    "artifact_hash": artifact["artifact_hash"],
+                }
+            },
+        }
+        slate["slate_hash"] = canonical_json_hash(slate)
+        (output / "slate.json").write_bytes(canonical_json_bytes(slate))
+        (staging / "pipeline-run.json").write_bytes(
+            canonical_json_bytes(
+                {
+                    "schema_version": "pregame-pipeline-run.v1",
+                    "game_date": GAME_DATE.isoformat(),
+                    "run_id": run_id,
+                    "status": "v1_input_required",
+                    "staging_root": str(staging),
+                }
+            )
+        )
+        return staging, frozen_hash, artifact
+
+    def write_v1_slate(self, frozen_hash, *, side="NC"):
+        payload = {
+            "schema_version": "v1-pregame-slate.v1",
+            "game_date": GAME_DATE.isoformat(),
+            "frozen_input_hash": frozen_hash,
+            "generated_at": "2026-07-24T17:50:00+09:00",
+            "games": [
+                {
+                    "game_id": "G1",
+                    "side": side,
+                    "run_line": {"team_id": side, "line": -1.5},
+                    "first_five": side,
+                    "totals": {
+                        "full_game": "under",
+                        "first_five": "over",
+                    },
+                    "explicit_score": [5, 2],
+                    "priority_scores": [
+                        {
+                            "product": "full_game_side",
+                            "selection": f"{side} 승",
+                            "score": 80,
+                        }
+                    ],
+                    "narrative": f"{side} has the verified pregame edge.",
+                }
+            ],
+        }
+        path = self.root / "v1-slate.json"
+        path.write_bytes(canonical_json_bytes(payload))
+        return path, payload
 
     def test_status_reports_complete_operational_shape_without_fetch(self):
         _persist_context(
@@ -419,9 +544,9 @@ class PregameDayCliTest(unittest.TestCase):
             "schema_version": "v2-live-game.v1",
             "game_id": "G1",
             "status": "projected",
-            "v1_freeze_hash": HASH_2,
-            "threshold_snapshot_hash": HASH_3,
-            "artifact_store_revision": HASH_2,
+            "market_evaluation": {
+                "threshold_snapshot": {"full_game_total": 8.5}
+            },
         }
         artifact["artifact_hash"] = canonical_json_hash(artifact)
         artifact_path = v2_root / "G1.json"
@@ -511,11 +636,94 @@ class PregameDayCliTest(unittest.TestCase):
 
         self.assertTrue(root.is_dir())
         capture = json.loads((root / "G1.json").read_text(encoding="utf-8"))
-        self.assertEqual(capture["v1_freeze_hash"], HASH_2)
-        self.assertEqual(capture["threshold_snapshot_hash"], HASH_3)
-        self.assertEqual(capture["artifact_store"]["revision"], HASH_2)
+        self.assertEqual(
+            capture["v1_freeze_hash"],
+            v1_slate_freeze_hash(v1_slate),
+        )
+        self.assertEqual(
+            capture["threshold_snapshot_hash"],
+            threshold_snapshot_hash({"full_game_total": 8.5}),
+        )
+        self.assertEqual(
+            capture["artifact_store"]["revision"],
+            V1_ARTIFACT_STORE_REVISION,
+        )
 
-    def test_resume_rejects_v2_artifact_without_binding_fields(self):
+    def test_resume_derives_binding_from_actual_v2_schema(self):
+        staging, frozen_hash, artifact = self.write_actual_v2_staging()
+        v1_path, v1_payload = self.write_v1_slate(frozen_hash)
+
+        root = _materialize_resume_v1(
+            self.root,
+            GAME_DATE,
+            v1_path,
+            OperationResult(
+                status="awaiting_v1",
+                state=_state(),
+                metrics={},
+                run_id="run-1",
+                staging_root=staging,
+            ),
+            clock=lambda: NOW,
+        )
+
+        capture = json.loads((root / "G1.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            capture["v1_freeze_hash"],
+            v1_slate_freeze_hash(v1_payload),
+        )
+        self.assertEqual(
+            capture["threshold_snapshot_hash"],
+            threshold_snapshot_hash(
+                artifact["market_evaluation"]["threshold_snapshot"]
+            ),
+        )
+        self.assertEqual(
+            capture["artifact_store"]["revision"],
+            V1_ARTIFACT_STORE_REVISION,
+        )
+
+    def test_existing_capture_reuse_requires_exact_expected_artifact(self):
+        staging, frozen_hash, _artifact = self.write_actual_v2_staging()
+        v1_path, _payload = self.write_v1_slate(frozen_hash)
+        current = OperationResult(
+            status="awaiting_v1",
+            state=_state(),
+            metrics={},
+            run_id="run-1",
+            staging_root=staging,
+        )
+        root = _materialize_resume_v1(
+            self.root,
+            GAME_DATE,
+            v1_path,
+            current,
+            clock=lambda: NOW,
+        )
+        capture_path = root / "G1.json"
+        capture = json.loads(capture_path.read_text(encoding="utf-8"))
+        capture["categorical"]["side"] = "LG"
+        capture["artifact_hash"] = v1_artifact_hash(
+            {
+                key: value
+                for key, value in capture.items()
+                if key != "artifact_hash"
+            }
+        )
+        capture_path.write_bytes(canonical_json_bytes(capture))
+
+        with self.assertRaisesRegex(
+            ValueError, "existing V1 capture content mismatch"
+        ):
+            _materialize_resume_v1(
+                self.root,
+                GAME_DATE,
+                v1_path,
+                current,
+                clock=lambda: NOW,
+            )
+
+    def test_resume_rejects_v2_artifact_without_threshold_snapshot(self):
         staging = self.root / "cache/pregame/2026-07-24/staging/run-1"
         (staging / "v2-input").mkdir(parents=True)
         (staging / "v2-output/2026-07-24").mkdir(parents=True)
@@ -590,7 +798,9 @@ class PregameDayCliTest(unittest.TestCase):
         v1_path = self.root / "v1.json"
         v1_path.write_text("{}", encoding="utf-8")
 
-        with self.assertRaisesRegex(ValueError, "V2 binding fields"):
+        with self.assertRaisesRegex(
+            ValueError, "market evaluation must be an object"
+        ):
             _materialize_resume_v1(
                 self.root,
                 GAME_DATE,
@@ -646,7 +856,482 @@ class PregameDayCliTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(payload["status"], "invalid_contract")
         self.assertTrue(payload["error"])
-        self.assertEqual(stderr, "")
+        self.assertIn("pregame_day:", stderr)
+
+    def test_help_uses_argparse_and_exits_zero(self):
+        tool = Path(__file__).resolve().parents[2] / "tools/pregame_day.py"
+        completed = subprocess.run(
+            [sys.executable, str(tool), "--help"],
+            cwd=Path(__file__).resolve().parents[2],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+        self.assertEqual(completed.returncode, 0)
+        self.assertIn("usage: pregame_day", completed.stdout)
+        self.assertEqual(completed.stderr, "")
+
+    def test_context_file_symlink_is_rejected(self):
+        _persist_context(
+            self.root,
+            GAME_DATE,
+            expected_lineups=self.expected,
+            confirmed_lineups=self.final,
+            inputs_path=self.inputs,
+        )
+        context_path = (
+            self.root
+            / "cache"
+            / "pregame"
+            / GAME_DATE.isoformat()
+            / "operation-context.json"
+        )
+        real = context_path.with_name("real-context.json")
+        context_path.rename(real)
+        context_path.symlink_to(real)
+
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            _load_context(self.root, GAME_DATE)
+
+    def test_context_writer_rejects_existing_context_symlink(self):
+        context_path = (
+            self.root
+            / "cache"
+            / "pregame"
+            / GAME_DATE.isoformat()
+            / "operation-context.json"
+        )
+        context_path.parent.mkdir(parents=True)
+        target = self.root / "outside-context.json"
+        target.write_text("{}", encoding="utf-8")
+        context_path.symlink_to(target)
+
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            _persist_context(
+                self.root,
+                GAME_DATE,
+                expected_lineups=self.expected,
+                confirmed_lineups=self.final,
+                inputs_path=self.inputs,
+            )
+
+    def test_input_parent_symlink_is_rejected(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        external = outside / "lineup.json"
+        external.write_bytes(self.expected.read_bytes())
+        linked_parent = self.root / "linked"
+        linked_parent.symlink_to(outside, target_is_directory=True)
+
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            _persist_context(
+                self.root,
+                GAME_DATE,
+                expected_lineups=linked_parent / "lineup.json",
+                confirmed_lineups=self.final,
+                inputs_path=self.inputs,
+            )
+
+    def test_staging_symlink_is_rejected_before_resolve(self):
+        external = self.root / "external-staging"
+        external.mkdir()
+        expected_parent = (
+            self.root
+            / "cache"
+            / "pregame"
+            / GAME_DATE.isoformat()
+            / "staging"
+        )
+        expected_parent.mkdir(parents=True)
+        (expected_parent / "run-1").symlink_to(
+            external, target_is_directory=True
+        )
+        v1_path = self.root / "v1.json"
+        v1_path.write_text("{}", encoding="utf-8")
+
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            _materialize_resume_v1(
+                self.root,
+                GAME_DATE,
+                v1_path,
+                OperationResult(
+                    status="awaiting_v1",
+                    state=_state(),
+                    metrics={},
+                    run_id="run-1",
+                    staging_root=expected_parent / "run-1",
+                ),
+                clock=lambda: NOW,
+            )
+
+    def test_failed_final_preserves_previous_context(self):
+        capture_root = self.root / "captures"
+        capture_root.mkdir()
+        (capture_root / "G1.json").write_text("{}", encoding="utf-8")
+        previous = _persist_context(
+            self.root,
+            GAME_DATE,
+            expected_lineups=self.expected,
+            confirmed_lineups=self.final,
+            inputs_path=self.inputs,
+        )
+        from analysis_tools.pregame_operations.cli import _persist_v1_context
+
+        previous = _persist_v1_context(
+            self.root, GAME_DATE, previous, capture_root
+        )
+        changed = self.root / "changed-final.json"
+        changed.write_bytes(self.final.read_bytes() + b"\n")
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch(
+                "analysis_tools.pregame_operations.cli.finalize_operation",
+                side_effect=ValueError("operation failed"),
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            code = main(
+                [
+                    "final",
+                    "--date",
+                    GAME_DATE.isoformat(),
+                    "--repo",
+                    str(self.root),
+                    "--expected-lineups",
+                    str(self.expected),
+                    "--lineups",
+                    str(changed),
+                    "--inputs",
+                    str(self.inputs),
+                ],
+                factory=_FakeFactory(),
+                clock=lambda: NOW,
+            )
+
+        self.assertEqual(code, 2)
+        self.assertEqual(_load_context(self.root, GAME_DATE), previous)
+
+    def test_invalid_final_result_preserves_previous_context(self):
+        previous = _persist_context(
+            self.root,
+            GAME_DATE,
+            expected_lineups=self.expected,
+            confirmed_lineups=self.final,
+            inputs_path=self.inputs,
+        )
+        changed = self.root / "changed-final.json"
+        payload = _lineup_document(phase="FINAL")
+        payload["captured_at"] = "2026-07-24T17:03:00+09:00"
+        changed.write_bytes(canonical_json_bytes(payload))
+        staging = self.root / "staging" / "run-1"
+        staging.mkdir(parents=True)
+        (staging / "pipeline-run.json").write_text(
+            '{"duplicate":1,"duplicate":2}', encoding="utf-8"
+        )
+        result = OperationResult(
+            status="awaiting_v1",
+            state=_state(),
+            metrics={},
+            run_id="run-1",
+            staging_root=staging,
+        )
+
+        code, response, _stderr = self.run_cli(
+            "final",
+            "--date",
+            GAME_DATE.isoformat(),
+            "--repo",
+            str(self.root),
+            "--expected-lineups",
+            str(self.expected),
+            "--lineups",
+            str(changed),
+            "--inputs",
+            str(self.inputs),
+            result=result,
+        )
+
+        self.assertEqual(code, 2)
+        self.assertEqual(response["status"], "invalid_contract")
+        self.assertEqual(_load_context(self.root, GAME_DATE), previous)
+
+    def test_identical_final_rerun_preserves_v1_context(self):
+        capture_root = self.root / "captures"
+        capture_root.mkdir()
+        (capture_root / "G1.json").write_text("{}", encoding="utf-8")
+        context = _persist_context(
+            self.root,
+            GAME_DATE,
+            expected_lineups=self.expected,
+            confirmed_lineups=self.final,
+            inputs_path=self.inputs,
+        )
+        from analysis_tools.pregame_operations.cli import _persist_v1_context
+
+        _persist_v1_context(
+            self.root, GAME_DATE, context, capture_root
+        )
+        factory = _FakeFactory()
+
+        code, _payload, _stderr = self.run_cli(
+            "final",
+            "--date",
+            GAME_DATE.isoformat(),
+            "--repo",
+            str(self.root),
+            "--expected-lineups",
+            str(self.expected),
+            "--lineups",
+            str(self.final),
+            "--inputs",
+            str(self.inputs),
+            factory=factory,
+        )
+
+        self.assertEqual(code, 3)
+        reloaded = _load_context(self.root, GAME_DATE)
+        self.assertIsNotNone(reloaded["v1_capture_root"])
+        self.assertEqual(factory.calls[0][2], capture_root.resolve())
+
+    def test_changed_final_rerun_clears_v1_context_after_success(self):
+        capture_root = self.root / "captures"
+        capture_root.mkdir()
+        (capture_root / "G1.json").write_text("{}", encoding="utf-8")
+        context = _persist_context(
+            self.root,
+            GAME_DATE,
+            expected_lineups=self.expected,
+            confirmed_lineups=self.final,
+            inputs_path=self.inputs,
+        )
+        from analysis_tools.pregame_operations.cli import _persist_v1_context
+
+        _persist_v1_context(
+            self.root, GAME_DATE, context, capture_root
+        )
+        changed = self.root / "changed-final.json"
+        payload = _lineup_document(phase="FINAL")
+        payload["captured_at"] = "2026-07-24T17:01:00+09:00"
+        changed.write_bytes(canonical_json_bytes(payload))
+
+        code, _payload, _stderr = self.run_cli(
+            "final",
+            "--date",
+            GAME_DATE.isoformat(),
+            "--repo",
+            str(self.root),
+            "--expected-lineups",
+            str(self.expected),
+            "--lineups",
+            str(changed),
+            "--inputs",
+            str(self.inputs),
+        )
+
+        self.assertEqual(code, 3)
+        self.assertIsNone(
+            _load_context(self.root, GAME_DATE)["v1_capture_root"]
+        )
+
+    def test_same_final_path_with_changed_hash_can_replace_context(self):
+        context = _persist_context(
+            self.root,
+            GAME_DATE,
+            expected_lineups=self.expected,
+            confirmed_lineups=self.final,
+            inputs_path=self.inputs,
+        )
+        original_hash = context["confirmed_lineups"]["sha256"]
+        payload = _lineup_document(phase="FINAL")
+        payload["captured_at"] = "2026-07-24T17:02:00+09:00"
+        self.final.write_bytes(canonical_json_bytes(payload))
+
+        code, _payload, _stderr = self.run_cli(
+            "final",
+            "--date",
+            GAME_DATE.isoformat(),
+            "--repo",
+            str(self.root),
+            "--expected-lineups",
+            str(self.expected),
+            "--lineups",
+            str(self.final),
+            "--inputs",
+            str(self.inputs),
+        )
+
+        self.assertEqual(code, 3)
+        updated = _load_context(self.root, GAME_DATE)
+        self.assertNotEqual(
+            updated["confirmed_lineups"]["sha256"], original_hash
+        )
+
+    def test_identical_hashes_at_new_paths_preserve_v1_context(self):
+        capture_root = self.root / "captures"
+        capture_root.mkdir()
+        (capture_root / "G1.json").write_text("{}", encoding="utf-8")
+        context = _persist_context(
+            self.root,
+            GAME_DATE,
+            expected_lineups=self.expected,
+            confirmed_lineups=self.final,
+            inputs_path=self.inputs,
+        )
+        from analysis_tools.pregame_operations.cli import _persist_v1_context
+
+        _persist_v1_context(
+            self.root, GAME_DATE, context, capture_root
+        )
+        copied = self.root / "copied-final.json"
+        copied.write_bytes(self.final.read_bytes())
+        factory = _FakeFactory()
+
+        code, _payload, _stderr = self.run_cli(
+            "final",
+            "--date",
+            GAME_DATE.isoformat(),
+            "--repo",
+            str(self.root),
+            "--expected-lineups",
+            str(self.expected),
+            "--lineups",
+            str(copied),
+            "--inputs",
+            str(self.inputs),
+            factory=factory,
+        )
+
+        self.assertEqual(code, 3)
+        self.assertEqual(factory.calls[0][2], capture_root.resolve())
+
+    def test_actual_runner_final_awaiting_resume_complete_flow(self):
+        staging = (
+            self.root
+            / "cache"
+            / "pregame"
+            / GAME_DATE.isoformat()
+            / "staging"
+            / "run-1"
+        )
+
+        def pipeline_run(status):
+            return PipelineRun(
+                status=status,
+                run_id="run-1",
+                game_date=GAME_DATE,
+                staging_root=staging,
+                games={"G1": {"status": "completed", "issues": []}},
+                counts={"completed": 1, "partial": 0, "blocked": 0},
+                metrics={"v2_baseball_recomputes": 1},
+                parity={"status": "passed"},
+                baseball_hashes={"G1": HASH_2},
+                threshold_hashes={"G1": HASH_3},
+                v2_counts={
+                    "projected": 1,
+                    "blocked": 0,
+                    "market_partial": 0,
+                },
+                hitter_count=18,
+                generated_at="2026-07-24T17:51:00+09:00",
+            )
+
+        def finalize_boundary(_options):
+            actual_staging, _frozen_hash, _artifact = (
+                self.write_actual_v2_staging()
+            )
+            self.assertEqual(actual_staging, staging)
+            return pipeline_run("v1_input_required")
+
+        final_root = (
+            self.root
+            / "data"
+            / "pregame"
+            / GAME_DATE.isoformat()
+            / "final"
+        )
+        final_root.mkdir(parents=True)
+        compiled = SimpleNamespace(
+            package_hash=HASH_2,
+            content_hash=HASH_3,
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=compiled,
+            ) as compiler,
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=pipeline_run("prepared"),
+            ) as prepare,
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                side_effect=finalize_boundary,
+            ) as finalize,
+            patch(
+                "analysis_tools.pregame_operations.runner.publish_day",
+                return_value=SimpleNamespace(root=final_root, checksums={}),
+            ) as publish,
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "_publication_is_complete",
+                return_value=True,
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            final_code = main(
+                [
+                    "final",
+                    "--date",
+                    GAME_DATE.isoformat(),
+                    "--repo",
+                    str(self.root),
+                    "--expected-lineups",
+                    str(self.expected),
+                    "--lineups",
+                    str(self.final),
+                    "--inputs",
+                    str(self.inputs),
+                ],
+                clock=lambda: NOW,
+            )
+            final_payload = json.loads(stdout.getvalue())
+            stdout.seek(0)
+            stdout.truncate()
+            v1_path, _v1_payload = self.write_v1_slate(
+                _verified_frozen_input_hash(staging)
+            )
+            resume_code = main(
+                [
+                    "resume",
+                    "--date",
+                    GAME_DATE.isoformat(),
+                    "--repo",
+                    str(self.root),
+                    "--v1-slate",
+                    str(v1_path),
+                ],
+                clock=lambda: NOW,
+            )
+            resume_payload = json.loads(stdout.getvalue())
+
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(final_code, 3)
+        self.assertEqual(final_payload["status"], "awaiting_v1")
+        self.assertEqual(resume_code, 0)
+        self.assertEqual(resume_payload["status"], "complete")
+        self.assertEqual(compiler.call_count, 1)
+        self.assertEqual(prepare.call_count, 1)
+        self.assertEqual(finalize.call_count, 1)
+        self.assertEqual(publish.call_count, 1)
+        context = _load_context(self.root, GAME_DATE)
+        self.assertIsNotNone(context["v1_capture_root"])
 
     def test_result_payload_rejects_malformed_existing_pipeline_run(self):
         staging = self.root / "staging/run-1"

@@ -9,12 +9,15 @@ from datetime import date, datetime
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
+import stat
 import sys
 import time
 from typing import Any
 
+from analysis_tools.model_v2.live_pipeline import threshold_snapshot_hash
 from analysis_tools.model_v2.sources import canonical_json_hash
 from analysis_tools.pregame_operations.compiler import CompileInputs
 from analysis_tools.pregame_operations.runner import (
@@ -26,8 +29,11 @@ from analysis_tools.pregame_operations.runner import (
     resume_operation,
 )
 from analysis_tools.pregame_operations.v1_slate import (
+    V1_ARTIFACT_STORE_REVISION,
+    build_v1_captures,
     materialize_v1_captures,
     validate_v1_slate,
+    v1_slate_freeze_hash,
 )
 from analysis_tools.pregame_operations.visual import build_visual_manifest
 from analysis_tools.pregame_pipeline.lineups import normalize_lineup_document
@@ -94,7 +100,7 @@ class _DescriptorOperationFactory:
     def build(self, context, *, phase, v1_capture_root=None):
         if phase not in {"prepare", "final"}:
             raise ValueError("operation phase must be prepare or final")
-        root = Path(context["repository_root"]).resolve(strict=True)
+        root = Path(context["repository_root"])
         game_date = _game_date(context["game_date"])
         expected_path = Path(context["expected_lineups"]["path"])
         confirmed_row = context.get("confirmed_lineups")
@@ -110,7 +116,7 @@ class _DescriptorOperationFactory:
         )
         lineup_path = expected_path if phase == "prepare" else confirmed_path
         lineup_payload = _read_bound_json(
-            lineup_row, label=f"{phase} lineup"
+            root, lineup_row, label=f"{phase} lineup"
         )
         slate = normalize_lineup_document(
             lineup_payload,
@@ -118,7 +124,9 @@ class _DescriptorOperationFactory:
             phase="EXPECTED" if phase == "prepare" else "FINAL",
         )
         descriptor = _validate_input_descriptor(
-            _read_bound_json(context["inputs"], label="operation inputs"),
+            _read_bound_json(
+                root, context["inputs"], label="operation inputs"
+            ),
             game_date=game_date,
         )
         profiles = _descriptor_profiles(descriptor)
@@ -193,6 +201,7 @@ class _DescriptorOperationFactory:
 def main(argv=None, *, factory=None, clock=None) -> int:
     clock = clock or (lambda: datetime.now(KST))
     try:
+        pending_context = None
         args = _parser().parse_args(argv)
         root = _repository_root(args.repo)
         game_date = _game_date(args.date)
@@ -208,7 +217,10 @@ def main(argv=None, *, factory=None, clock=None) -> int:
                 / game_date.isoformat()
                 / "operation-inputs.json"
             )
-            context = _persist_context(
+            previous = _load_optional_context(
+                root, game_date, verify_records=False
+            )
+            context = _build_context(
                 root,
                 game_date,
                 expected_lineups=Path(args.expected_lineups),
@@ -216,13 +228,24 @@ def main(argv=None, *, factory=None, clock=None) -> int:
                     Path(args.lineups) if args.command == "final" else None
                 ),
                 inputs_path=inputs,
+                previous=previous,
             )
-            options = factory.build(context, phase=args.command)
+            v1_root = (
+                _context_v1_root(context)
+                if args.command == "final"
+                else None
+            )
+            options = factory.build(
+                context,
+                phase=args.command,
+                v1_capture_root=v1_root,
+            )
             result = (
                 prepare_operation(options)
                 if args.command == "prepare"
                 else finalize_operation(options)
             )
+            pending_context = context
         elif args.command == "status":
             context = _load_optional_context(root, game_date)
             if context is None:
@@ -277,20 +300,23 @@ def main(argv=None, *, factory=None, clock=None) -> int:
             result = resume_operation(options)
 
         payload = _result_payload(result)
+        if pending_context is not None:
+            _write_context(root, game_date, pending_context)
         _emit(payload)
         return _exit_code(payload["status"])
     except (OSError, TypeError, ValueError) as error:
         _emit({"status": "invalid_contract", "error": str(error)})
+        sys.stderr.write(f"pregame_day: {error}\n")
         return 2
 
 
 def _parser():
-    parser = _ArgumentParser(prog="pregame_day", add_help=False)
+    parser = _ArgumentParser(prog="pregame_day")
     commands = parser.add_subparsers(dest="command", required=True)
-    prepare = commands.add_parser("prepare", add_help=False)
-    final = commands.add_parser("final", add_help=False)
-    status = commands.add_parser("status", add_help=False)
-    resume = commands.add_parser("resume", add_help=False)
+    prepare = commands.add_parser("prepare")
+    final = commands.add_parser("final")
+    status = commands.add_parser("status")
+    resume = commands.add_parser("resume")
     for command in (prepare, final, status, resume):
         command.add_argument("--date", required=True)
         command.add_argument("--repo")
@@ -335,23 +361,73 @@ def _persist_context(
     confirmed_lineups,
     inputs_path,
 ):
+    payload = _build_context(
+        root,
+        game_date,
+        expected_lineups=expected_lineups,
+        confirmed_lineups=confirmed_lineups,
+        inputs_path=inputs_path,
+    )
+    _write_context(root, game_date, payload)
+    return payload
+
+
+def _build_context(
+    root,
+    game_date,
+    *,
+    expected_lineups,
+    confirmed_lineups,
+    inputs_path,
+    previous=None,
+):
     root = Path(root).resolve(strict=True)
     body = {
         "schema_version": _CONTEXT_SCHEMA,
         "game_date": game_date.isoformat(),
         "repository_root": str(root),
-        "expected_lineups": _file_record(expected_lineups),
+        "expected_lineups": _file_record(
+            root, expected_lineups, "expected_lineups"
+        ),
         "confirmed_lineups": (
-            _file_record(confirmed_lineups)
+            _file_record(root, confirmed_lineups, "confirmed_lineups")
             if confirmed_lineups is not None
             else None
         ),
-        "inputs": _file_record(inputs_path),
+        "inputs": _file_record(root, inputs_path, "inputs"),
         "v1_capture_root": None,
     }
+    if (
+        previous is not None
+        and confirmed_lineups is not None
+        and _bound_context_inputs(previous) == _bound_context_inputs(body)
+    ):
+        if previous.get("v1_capture_root") is not None:
+            _verify_directory_record(
+                root, previous["v1_capture_root"]
+            )
+        body["v1_capture_root"] = deepcopy(
+            previous.get("v1_capture_root")
+        )
     payload = {**body, "context_hash": canonical_json_hash(body)}
-    atomic_replace(_context_path(root, game_date), canonical_json_bytes(payload))
     return payload
+
+
+def _write_context(root, game_date, payload):
+    path = _context_path(root, game_date)
+    _validate_output_path(root, path, label="operation context")
+    atomic_replace(path, canonical_json_bytes(payload))
+
+
+def _bound_context_inputs(context):
+    return {
+        key: (
+            context[key].get("sha256")
+            if isinstance(context.get(key), Mapping)
+            else None
+        )
+        for key in ("expected_lineups", "confirmed_lineups", "inputs")
+    }
 
 
 def _persist_v1_context(root, game_date, context, v1_root):
@@ -360,25 +436,27 @@ def _persist_v1_context(root, game_date, context, v1_root):
         for key, value in context.items()
         if key != "context_hash"
     }
-    body["v1_capture_root"] = _directory_record(v1_root)
-    payload = {**body, "context_hash": canonical_json_hash(body)}
-    atomic_replace(
-        _context_path(root, game_date), canonical_json_bytes(payload)
+    body["v1_capture_root"] = _directory_record(
+        root, v1_root, "V1 capture root"
     )
+    payload = {**body, "context_hash": canonical_json_hash(body)}
+    _write_context(root, game_date, payload)
     return payload
 
 
-def _load_optional_context(root, game_date):
+def _load_optional_context(root, game_date, *, verify_records=True):
     path = _context_path(root, game_date)
-    if not path.is_file():
+    if not path.exists() and not path.is_symlink():
         return None
-    return _load_context(root, game_date)
+    return _load_context(root, game_date, verify_records=verify_records)
 
 
-def _load_context(root, game_date):
+def _load_context(root, game_date, *, verify_records=True):
     root = Path(root).resolve(strict=True)
     path = _context_path(root, game_date)
-    payload = read_strict_json(path, label="operation CLI context")
+    payload = _read_secure_json(
+        root, path, label="operation CLI context"
+    )
     _validate_finite_json(payload, "operation CLI context")
     expected_fields = {
         "schema_version",
@@ -401,54 +479,53 @@ def _load_context(root, game_date):
     body = {key: value for key, value in payload.items() if key != "context_hash"}
     if payload["context_hash"] != canonical_json_hash(body):
         raise ValueError("operation CLI context hash mismatch")
-    for label in ("expected_lineups", "inputs"):
-        _verify_file_record(payload[label], label)
-    if payload["confirmed_lineups"] is not None:
-        _verify_file_record(payload["confirmed_lineups"], "confirmed_lineups")
-    if payload["v1_capture_root"] is not None:
-        _verify_directory_record(payload["v1_capture_root"])
+    if verify_records:
+        for label in ("expected_lineups", "inputs"):
+            _verify_file_record(root, payload[label], label)
+        if payload["confirmed_lineups"] is not None:
+            _verify_file_record(
+                root, payload["confirmed_lineups"], "confirmed_lineups"
+            )
+        if payload["v1_capture_root"] is not None:
+            _verify_directory_record(root, payload["v1_capture_root"])
     return payload
 
 
-def _file_record(path):
-    target = Path(path)
-    if target.is_symlink():
-        raise ValueError("context files must not be symlinks")
-    target = target.resolve(strict=True)
-    if not target.is_file():
-        raise ValueError("context path must be a file")
-    return {"path": str(target), "sha256": _file_hash(target)}
+def _file_record(root, path, label):
+    target, raw = _secure_file_bytes(root, path, label=label)
+    return {
+        "path": str(target),
+        "sha256": "sha256:" + hashlib.sha256(raw).hexdigest(),
+    }
 
 
-def _verify_file_record(record, label):
+def _verify_file_record(root, record, label):
     if not isinstance(record, Mapping) or set(record) != {"path", "sha256"}:
         raise ValueError(f"{label} context record is invalid")
-    path = Path(record["path"])
-    if path.is_symlink():
-        raise ValueError("context files must not be symlinks")
-    path = path.resolve(strict=True)
-    if not path.is_file() or _file_hash(path) != record["sha256"]:
+    _path, raw = _secure_file_bytes(
+        root, record["path"], label=label
+    )
+    if (
+        "sha256:" + hashlib.sha256(raw).hexdigest()
+        != record["sha256"]
+    ):
         raise ValueError(f"context file hash mismatch: {label}")
 
 
-def _directory_record(path):
-    root = Path(path)
-    if root.is_symlink():
-        raise ValueError("V1 capture root must not be a symlink")
-    root = root.resolve(strict=True)
-    if not root.is_dir():
-        raise ValueError("V1 capture root must be a directory")
+def _directory_record(repository_root, path, label):
+    root = _secure_directory(repository_root, path, label=label)
     return {"path": str(root), "sha256": _directory_hash(root)}
 
 
-def _verify_directory_record(record):
+def _verify_directory_record(repository_root, record):
     if not isinstance(record, Mapping) or set(record) != {"path", "sha256"}:
         raise ValueError("V1 context record is invalid")
-    root = Path(record["path"])
-    if root.is_symlink():
-        raise ValueError("V1 capture root must not be a symlink")
-    root = root.resolve(strict=True)
-    if not root.is_dir() or _directory_hash(root) != record["sha256"]:
+    root = _secure_directory(
+        repository_root,
+        record["path"],
+        label="V1 capture root",
+    )
+    if _directory_hash(root) != record["sha256"]:
         raise ValueError("V1 capture root hash mismatch")
 
 
@@ -499,16 +576,12 @@ def _validate_input_descriptor(payload, *, game_date):
     return payload
 
 
-def _read_bound_json(record, *, label):
+def _read_bound_json(root, record, *, label):
     if not isinstance(record, Mapping) or set(record) != {"path", "sha256"}:
         raise ValueError(f"{label} context record is invalid")
-    path = Path(record["path"])
-    if path.is_symlink():
-        raise ValueError("context files must not be symlinks")
-    path = path.resolve(strict=True)
-    if not path.is_file():
-        raise ValueError(f"{label} context path must be a file")
-    raw = path.read_bytes()
+    _path, raw = _secure_file_bytes(
+        root, record["path"], label=label
+    )
     if len(raw) > 16 * 1024 * 1024:
         raise ValueError(f"{label} exceeds size limit")
     if "sha256:" + hashlib.sha256(raw).hexdigest() != record["sha256"]:
@@ -543,6 +616,201 @@ def _read_bound_json(record, *, label):
     if not isinstance(payload, dict):
         raise ValueError(f"{label} root must be an object")
     return payload
+
+
+def _repository_path(root, value, *, label):
+    root = Path(root).resolve(strict=True)
+    candidate = Path(value)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    candidate = Path(os.path.abspath(os.fspath(candidate)))
+    try:
+        relative = candidate.relative_to(root)
+    except ValueError:
+        cursor = candidate
+        while cursor != cursor.parent:
+            if cursor.resolve(strict=False) == root:
+                break
+            if cursor.is_symlink():
+                raise ValueError(f"{label} contains a symlink")
+            cursor = cursor.parent
+        resolved_candidate = candidate.resolve(strict=False)
+        try:
+            relative = resolved_candidate.relative_to(root)
+        except ValueError as error:
+            raise ValueError(
+                f"{label} must stay inside repository root"
+            ) from error
+        candidate = root / relative
+    if not relative.parts:
+        return root, relative
+    if any(part in {"", ".", ".."} for part in relative.parts):
+        raise ValueError(f"{label} path is not canonical")
+    return candidate, relative
+
+
+def _secure_file_bytes(root, value, *, label):
+    target, relative = _repository_path(root, value, label=label)
+    root_fd = os.open(
+        Path(root).resolve(strict=True),
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0),
+    )
+    parent_fd = root_fd
+    opened = []
+    file_fd = -1
+    try:
+        for part in relative.parts[:-1]:
+            entry = os.stat(part, dir_fd=parent_fd, follow_symlinks=False)
+            if stat.S_ISLNK(entry.st_mode):
+                raise ValueError(f"{label} contains a symlink")
+            next_fd = os.open(
+                part,
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=parent_fd,
+            )
+            opened.append(next_fd)
+            parent_fd = next_fd
+        if not relative.parts:
+            raise ValueError(f"{label} must be a file")
+        leaf = relative.parts[-1]
+        entry = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+        if stat.S_ISLNK(entry.st_mode):
+            raise ValueError(f"{label} contains a symlink")
+        file_fd = os.open(
+            leaf,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=parent_fd,
+        )
+        before = os.fstat(file_fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"{label} must be a regular file")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(file_fd, 1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 16 * 1024 * 1024:
+                raise ValueError(f"{label} exceeds size limit")
+            chunks.append(chunk)
+        after = os.fstat(file_fd)
+        current = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+        expected = (before.st_dev, before.st_ino)
+        if (
+            expected != (after.st_dev, after.st_ino)
+            or expected != (current.st_dev, current.st_ino)
+            or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+        ):
+            raise ValueError(f"{label} changed while being read")
+        return target, b"".join(chunks)
+    except OSError as error:
+        if error.errno in {
+            getattr(os, "ELOOP", 62),
+            getattr(os, "ENOTDIR", 20),
+        }:
+            raise ValueError(f"{label} contains a symlink") from error
+        raise
+    finally:
+        if file_fd >= 0:
+            os.close(file_fd)
+        for descriptor in reversed(opened):
+            os.close(descriptor)
+        os.close(root_fd)
+
+
+def _secure_directory(root, value, *, label):
+    target, relative = _repository_path(root, value, label=label)
+    root_fd = os.open(
+        Path(root).resolve(strict=True),
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0),
+    )
+    descriptor = root_fd
+    opened = []
+    try:
+        for part in relative.parts:
+            entry = os.stat(part, dir_fd=descriptor, follow_symlinks=False)
+            if stat.S_ISLNK(entry.st_mode):
+                raise ValueError(f"{label} contains a symlink")
+            next_fd = os.open(
+                part,
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=descriptor,
+            )
+            opened.append(next_fd)
+            descriptor = next_fd
+        opened_stat = os.fstat(descriptor)
+        lexical_stat = os.stat(target, follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(opened_stat.st_mode)
+            or (opened_stat.st_dev, opened_stat.st_ino)
+            != (lexical_stat.st_dev, lexical_stat.st_ino)
+        ):
+            raise ValueError(f"{label} directory identity mismatch")
+        return target
+    except OSError as error:
+        if error.errno in {
+            getattr(os, "ELOOP", 62),
+            getattr(os, "ENOTDIR", 20),
+        }:
+            raise ValueError(f"{label} contains a symlink") from error
+        raise
+    finally:
+        for opened_fd in reversed(opened):
+            os.close(opened_fd)
+        os.close(root_fd)
+
+
+def _read_secure_json(root, path, *, label):
+    _path, raw = _secure_file_bytes(root, path, label=label)
+    temporary = Path(path)
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate JSON key in {label}: {key}")
+            result[key] = value
+        return result
+
+    try:
+        payload = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=unique_object,
+            parse_constant=lambda _value: (_ for _ in ()).throw(
+                ValueError(f"{label} must contain finite JSON")
+            ),
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"{label} is invalid JSON: {temporary}") from error
+    if not isinstance(payload, dict):
+        raise ValueError(f"{label} root must be an object")
+    _validate_finite_json(payload, label)
+    return payload
+
+
+def _validate_output_path(root, path, *, label):
+    target, relative = _repository_path(root, path, label=label)
+    current = Path(root).resolve(strict=True)
+    for part in relative.parts[:-1]:
+        current = current / part
+        if current.exists() or current.is_symlink():
+            if current.is_symlink():
+                raise ValueError(f"{label} contains a symlink")
+            if not current.is_dir():
+                raise ValueError(f"{label} parent must be a directory")
+        else:
+            current.mkdir()
+    return target
 
 
 def _descriptor_profiles(descriptor):
@@ -636,7 +904,11 @@ def _materialize_resume_v1(
     if current.staging_root is None or not current.run_id:
         raise ValueError("verified analysis staging root is unavailable")
     repository_root = Path(root).resolve(strict=True)
-    staging = Path(current.staging_root).resolve(strict=True)
+    staging_value, _relative = _repository_path(
+        repository_root,
+        current.staging_root,
+        label="analysis staging root",
+    )
     expected_staging = (
         repository_root
         / "cache"
@@ -644,14 +916,28 @@ def _materialize_resume_v1(
         / game_date.isoformat()
         / "staging"
         / current.run_id
-    ).resolve()
-    if staging != expected_staging or not staging.is_dir():
-        raise ValueError("analysis staging root identity mismatch")
-    packet = read_strict_json(
-        staging / "analysis-packet.json", label="analysis packet"
     )
-    pipeline_run = read_strict_json(
-        staging / "pipeline-run.json", label="pipeline run"
+    if staging_value != expected_staging:
+        raise ValueError("analysis staging root identity mismatch")
+    staging = _secure_directory(
+        repository_root,
+        staging_value,
+        label="analysis staging root",
+    )
+    packet = _read_secure_json(
+        repository_root,
+        staging / "analysis-packet.json",
+        label="analysis packet",
+    )
+    pipeline_run = _read_secure_json(
+        repository_root,
+        staging / "pipeline-run.json",
+        label="pipeline run",
+    )
+    declared_staging, _relative = _repository_path(
+        repository_root,
+        str(pipeline_run.get("staging_root")),
+        label="pipeline staging root",
     )
     if (
         pipeline_run.get("schema_version") != "pregame-pipeline-run.v1"
@@ -659,19 +945,29 @@ def _materialize_resume_v1(
         or pipeline_run.get("run_id") != current.run_id
         or pipeline_run.get("status")
         not in {"v1_input_required", "complete"}
-        or Path(str(pipeline_run.get("staging_root"))).resolve() != staging
+        or declared_staging != staging
     ):
         raise ValueError("pipeline run identity is not finalized")
     slate_path = (
         staging / "v2-output" / game_date.isoformat() / "slate.json"
     )
-    v2_slate = read_strict_json(slate_path, label="V2 slate")
-    binding = _v1_binding_from_staging(
-        game_date, staging, packet, v2_slate
+    v2_slate = _read_secure_json(
+        repository_root, slate_path, label="V2 slate"
     )
-    if Path(v1_slate_path).is_symlink():
-        raise ValueError("one-shot V1 slate must not be a symlink")
-    payload = read_strict_json(v1_slate_path, label="one-shot V1 slate")
+    payload = _read_secure_json(
+        repository_root,
+        v1_slate_path,
+        label="one-shot V1 slate",
+    )
+    v1_freeze_hash = v1_slate_freeze_hash(payload)
+    binding = _v1_binding_from_staging(
+        repository_root,
+        game_date,
+        staging,
+        packet,
+        v2_slate,
+        v1_freeze_hash=v1_freeze_hash,
+    )
     validate_v1_slate(payload, binding)
     stored_at = clock()
     if not isinstance(stored_at, datetime) or stored_at.utcoffset() is None:
@@ -679,7 +975,7 @@ def _materialize_resume_v1(
     stored_at = stored_at.astimezone(KST)
     identity_hash = canonical_json_hash(
         {
-            "v1_slate_hash": canonical_json_hash(payload),
+            "v1_slate_hash": v1_freeze_hash,
             "binding": binding,
         }
     ).removeprefix("sha256:")
@@ -691,8 +987,10 @@ def _materialize_resume_v1(
         / "v1-captures"
         / identity_hash
     )
-    if output.exists():
-        _verify_existing_v1_root(output, binding)
+    if output.exists() or output.is_symlink():
+        _verify_existing_v1_root(
+            repository_root, output, payload, binding
+        )
         return output
     return materialize_v1_captures(
         payload,
@@ -702,7 +1000,15 @@ def _materialize_resume_v1(
     )
 
 
-def _v1_binding_from_staging(game_date, staging, packet, v2_slate):
+def _v1_binding_from_staging(
+    repository_root,
+    game_date,
+    staging,
+    packet,
+    v2_slate,
+    *,
+    v1_freeze_hash,
+):
     if (
         packet.get("schema_version") != "pregame-analysis-packet.v1"
         or packet.get("game_date") != game_date.isoformat()
@@ -714,8 +1020,10 @@ def _v1_binding_from_staging(game_date, staging, packet, v2_slate):
     frozen_bundle_hash = _verified_frozen_input_hash(staging)
     if frozen_hash != frozen_bundle_hash:
         raise ValueError("analysis packet frozen input hash mismatch")
-    snapshot = read_strict_json(
-        staging / "v2-input/final-snapshot.json", label="final snapshot"
+    snapshot = _read_secure_json(
+        repository_root,
+        staging / "v2-input/final-snapshot.json",
+        label="final snapshot",
     )
     packet_games = packet.get("confirmed_lineups")
     if not isinstance(packet_games, Mapping) or not packet_games:
@@ -761,13 +1069,19 @@ def _v1_binding_from_staging(game_date, staging, packet, v2_slate):
     date_root = staging / "v2-output" / game_date.isoformat()
     for game_id in sorted(identities):
         v2_row = _mapping(v2_games[game_id], f"V2 slate game {game_id}")
-        expected_path = (date_root / f"{game_id}.json").resolve()
-        declared_path = Path(
-            _text(v2_row.get("artifact_path"), "V2 artifact path")
-        ).resolve()
+        expected_path = date_root / f"{game_id}.json"
+        declared_path, _relative = _repository_path(
+            repository_root,
+            _text(v2_row.get("artifact_path"), "V2 artifact path"),
+            label="V2 artifact path",
+        )
         if declared_path != expected_path:
             raise ValueError("V2 artifact path mismatch")
-        artifact = read_strict_json(expected_path, label=f"V2 artifact {game_id}")
+        artifact = _read_secure_json(
+            repository_root,
+            expected_path,
+            label=f"V2 artifact {game_id}",
+        )
         unsigned = {
             key: value for key, value in artifact.items() if key != "artifact_hash"
         }
@@ -780,18 +1094,21 @@ def _v1_binding_from_staging(game_date, staging, packet, v2_slate):
             or v2_row.get("artifact_hash") != artifact_hash
         ):
             raise ValueError("V2 artifact integrity mismatch")
-        required = (
-            artifact.get("v1_freeze_hash"),
-            artifact.get("threshold_snapshot_hash"),
-            artifact.get("artifact_store_revision"),
+        market = _mapping(
+            artifact.get("market_evaluation"),
+            f"V2 artifact {game_id} market evaluation",
         )
-        if any(not isinstance(value, str) or not _HASH.fullmatch(value) for value in required):
-            raise ValueError("V2 binding fields are unavailable")
+        if "threshold_snapshot" not in market:
+            raise ValueError("V2 threshold snapshot is unavailable")
         identities[game_id].update(
             {
-                "v1_freeze_hash": required[0],
-                "threshold_snapshot_hash": required[1],
-                "artifact_store_revision": required[2],
+                "v1_freeze_hash": _hash_value(
+                    v1_freeze_hash, "V1 freeze hash"
+                ),
+                "threshold_snapshot_hash": threshold_snapshot_hash(
+                    market["threshold_snapshot"]
+                ),
+                "artifact_store_revision": V1_ARTIFACT_STORE_REVISION,
             }
         )
     if _verified_frozen_input_hash(staging) != frozen_bundle_hash:
@@ -803,8 +1120,10 @@ def _v1_binding_from_staging(game_date, staging, packet, v2_slate):
             / game_date.isoformat()
             / f"{game_id}.json"
         )
-        current = read_strict_json(
-            expected_path, label=f"V2 artifact {game_id}"
+        current = _read_secure_json(
+            repository_root,
+            expected_path,
+            label=f"V2 artifact {game_id}",
         )
         current_hash = canonical_json_hash(
             {
@@ -863,8 +1182,10 @@ def _verified_frozen_input_hash(staging):
     return canonical_json_hash(pairs)
 
 
-def _verify_existing_v1_root(root, binding):
-    root = Path(root).resolve(strict=True)
+def _verify_existing_v1_root(repository_root, root, slate, binding):
+    root = _secure_directory(
+        repository_root, root, label="existing V1 capture root"
+    )
     children = tuple(sorted(root.iterdir()))
     if any(
         path.is_symlink() or not path.is_file() or path.suffix != ".json"
@@ -874,11 +1195,31 @@ def _verify_existing_v1_root(root, binding):
     candidates = children
     if {path.stem for path in candidates} != set(binding):
         raise ValueError("existing V1 capture set mismatch")
+    stored_values = set()
+    loaded = {}
     for path in candidates:
         payload = read_strict_json(path, label="existing V1 capture")
+        loaded[path.stem] = payload
+        if not isinstance(payload.get("artifact_store"), Mapping):
+            raise ValueError("existing V1 capture content mismatch")
+        stored_values.add(payload["artifact_store"]["stored_at"])
+    if len(stored_values) != 1:
+        raise ValueError("existing V1 capture stored_at values differ")
+    expected = {
+        row["game_id"]: row
+        for row in build_v1_captures(
+            slate,
+            binding,
+            stored_at=stored_values.pop(),
+        )
+    }
+    for path in candidates:
+        raw = path.read_bytes()
+        if raw != canonical_json_bytes(expected[path.stem]):
+            raise ValueError("existing V1 capture content mismatch")
         identity = binding[path.stem]
         validate_v1_binding(
-            payload,
+            loaded[path.stem],
             game_identity=identity,
             frozen_input_hash=identity["frozen_input_hash"],
         )

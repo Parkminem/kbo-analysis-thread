@@ -71,6 +71,9 @@ _PRIORITY_PRODUCTS = (
 )
 _RENAME_EXCL = 0x00000004
 _RENAME_NOREPLACE = 0x00000001
+V1_ARTIFACT_STORE_REVISION = (
+    "sha256:706ed98b3d0accb58738756169e5e4a23062993c6db5775c5fa7f57e2c0819bc"
+)
 
 
 @dataclass(frozen=True)
@@ -149,7 +152,16 @@ def validate_v1_slate(payload, binding):
     return payload
 
 
-def materialize_v1_captures(payload, binding, output, *, stored_at):
+def v1_slate_freeze_hash(payload):
+    """Hash the complete canonical one-shot slate without dropping fields."""
+
+    if not isinstance(payload, Mapping):
+        raise ValueError("V1 slate must be an object")
+    _validate_finite_json(payload)
+    return canonical_json_hash(payload)
+
+
+def build_v1_captures(payload, binding, *, stored_at):
     slate = validate_v1_slate(payload, binding)
     generated = _kst_timestamp(
         slate["generated_at"], "V1 slate generated_at"
@@ -167,7 +179,6 @@ def materialize_v1_captures(payload, binding, output, *, stored_at):
             raise ValueError(
                 "V1 capture stored_at must be before every first pitch"
             )
-    root = Path(output)
     artifacts = []
     for row in sorted(slate["games"], key=lambda item: item["game_id"]):
         game_id = row["game_id"]
@@ -179,6 +190,16 @@ def materialize_v1_captures(payload, binding, output, *, stored_at):
             frozen_input_hash=identity["frozen_input_hash"],
         )
         artifacts.append(artifact)
+    return tuple(artifacts)
+
+
+def materialize_v1_captures(payload, binding, output, *, stored_at):
+    artifacts = build_v1_captures(
+        payload,
+        binding,
+        stored_at=stored_at,
+    )
+    root = Path(output)
     _publish_capture_root(root, artifacts)
     return root
 
