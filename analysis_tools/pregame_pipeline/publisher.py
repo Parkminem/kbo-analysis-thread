@@ -24,7 +24,10 @@ from typing import Any
 
 from analysis_tools.model_v2.config import load_config_bytes
 from analysis_tools.model_v2.live_input import compile_live_game
-from analysis_tools.model_v2.live_pipeline import project_live_slate
+from analysis_tools.model_v2.live_pipeline import (
+    project_live_slate,
+    threshold_snapshot_hash,
+)
 from analysis_tools.model_v2.live_priors import load_live_prior_snapshot
 from analysis_tools.model_v2.live_report import render_live_slate_report
 from analysis_tools.model_v2.live_sources import load_live_source_manifest_bytes
@@ -47,6 +50,22 @@ class PublishedRun:
     root: Path
     run_id: str
     checksums: dict[str, str]
+
+
+@dataclass(frozen=True)
+class ValidatedV2Authority:
+    pipeline_run: dict[str, Any]
+    analysis_packet: dict[str, Any]
+    slate: dict[str, Any]
+    artifacts: dict[str, dict[str, Any]]
+    artifact_bytes: dict[str, bytes]
+    frozen_input_hash: str
+
+
+@dataclass(frozen=True)
+class _RunIdentity:
+    game_date: date
+    run_id: str
 
 
 @dataclass(frozen=True)
@@ -630,32 +649,15 @@ def _copy_precomputed_v2_result(
         raise ValueError(
             "precomputed V2 result must be the current run slate"
         )
-    result_bytes, payload = _read_pinned_json(
-        result_path, label="precomputed V2 result"
+    payload, artifacts, artifact_bytes = _validate_precomputed_v2_result(
+        result_path,
+        bundle_root=bundle_root,
+        fitted_path=fitted_path,
+        config_path=config_path,
+        game_date=game_date,
+        game_ids=game_ids,
     )
-    if canonical_json_bytes(payload) != result_bytes:
-        raise ValueError("precomputed V2 result must be canonical JSON")
-    declared_hash = payload.get("slate_hash")
-    hash_input = dict(payload)
-    hash_input.pop("slate_hash", None)
-    hash_input.pop("slate_path", None)
-    if (
-        payload.get("schema_version") != "v2-live-slate.v1"
-        or payload.get("game_date") != game_date.isoformat()
-        or payload.get("mode") != "prospective"
-        or payload.get("blocked") != 0
-        or declared_hash != _hash_json(hash_input)
-    ):
-        raise ValueError("precomputed V2 result contract is invalid")
-    games = payload.get("games")
-    if (
-        not isinstance(games, dict)
-        or set(games) != set(game_ids)
-        or payload.get("projected") != len(game_ids)
-    ):
-        raise ValueError("precomputed V2 result game set is invalid")
-
-    source_date_root = result_path.parent
+    games = payload["games"]
     destination_date_root = (
         Path(destination_root) / game_date.isoformat()
     )
@@ -663,64 +665,17 @@ def _copy_precomputed_v2_result(
     publication_date_root = (
         publication_root / game_date.isoformat()
     )
-    expected_provenance = _expected_precomputed_provenance(
-        bundle_root=bundle_root,
-        fitted_path=fitted_path,
-        config_path=config_path,
-        game_ids=game_ids,
-    )
     rewritten_games = {}
     render_games = {}
     for game_id in game_ids:
         row = games[game_id]
-        if (
-            not isinstance(row, dict)
-            or row.get("game_id") != game_id
-            or row.get("status") != "projected"
-        ):
-            raise ValueError("precomputed V2 result game is invalid")
-        artifact_path = Path(str(row.get("artifact_path"))).resolve(
-            strict=True
-        )
-        expected_artifact = source_date_root / f"{game_id}.json"
-        if artifact_path != expected_artifact:
-            raise ValueError(
-                "precomputed V2 result artifact path is invalid"
-            )
-        artifact_bytes, artifact = _read_pinned_json(
-            artifact_path, label="precomputed V2 artifact"
-        )
-        if canonical_json_bytes(artifact) != artifact_bytes:
-            raise ValueError(
-                "precomputed V2 result artifact must be canonical JSON"
-            )
-        declared_artifact_hash = artifact.get("artifact_hash")
-        actual_artifact_hash = _hash_json(
-            {
-                key: value
-                for key, value in artifact.items()
-                if key != "artifact_hash"
-            }
-        )
-        provenance = artifact.get("provenance")
-        if (
-            artifact.get("schema_version") != "v2-live-game.v1"
-            or artifact.get("game_id") != game_id
-            or artifact.get("game_date") != game_date.isoformat()
-            or artifact.get("mode") != "prospective"
-            or artifact.get("status") != "projected"
-            or declared_artifact_hash != actual_artifact_hash
-            or row.get("artifact_hash") != declared_artifact_hash
-            or not isinstance(provenance, dict)
-            or provenance != expected_provenance[game_id]
-        ):
-            raise ValueError(
-                "precomputed V2 result artifact contract is invalid"
-            )
+        artifact = artifacts[game_id]
+        data = artifact_bytes[game_id]
+        artifact_path = Path(str(row["artifact_path"]))
         destination = destination_date_root / artifact_path.name
-        atomic_replace(destination, artifact_bytes)
+        atomic_replace(destination, data)
         binding_hash = "sha256:" + hashlib.sha256(
-            artifact_bytes
+            data
         ).hexdigest()
         rewritten_games[game_id] = {
             **row,
@@ -768,6 +723,325 @@ def _copy_precomputed_v2_result(
         }
     )
     return render_payload
+
+
+def validate_precomputed_v2_authority(
+    *,
+    repository_root,
+    staging_root,
+    game_date,
+    run_id,
+    fitted_path,
+    config_path,
+):
+    """Validate the current run's prospective V2 artifacts without copying."""
+
+    root = _repository_root(repository_root)
+    _validate_date(game_date)
+    _validate_run_id(run_id)
+    staging = Path(staging_root).resolve(strict=True)
+    expected_staging = (
+        root
+        / "cache"
+        / "pregame"
+        / game_date.isoformat()
+        / "staging"
+        / run_id
+    )
+    expected_staging = expected_staging.resolve(strict=True)
+    if staging != expected_staging:
+        raise ValueError("precomputed V2 staging identity is invalid")
+    _reject_symlinks(staging)
+    pipeline_bytes, pipeline = _read_pinned_json(
+        staging / "pipeline-run.json", label="pipeline run"
+    )
+    packet_bytes, packet = _read_pinned_json(
+        staging / "analysis-packet.json", label="analysis packet"
+    )
+    if (
+        canonical_json_bytes(pipeline) != pipeline_bytes
+        or canonical_json_bytes(packet) != packet_bytes
+    ):
+        raise ValueError("precomputed V2 authority must be canonical JSON")
+    identity = _RunIdentity(game_date=game_date, run_id=run_id)
+    _validate_run_payload(pipeline, identity)
+    declared_staging = Path(
+        str(pipeline.get("staging_root"))
+    ).resolve(strict=True)
+    if declared_staging != expected_staging:
+        raise ValueError("pipeline run staging identity is invalid")
+    if (
+        packet.get("schema_version") != "pregame-analysis-packet.v1"
+        or packet.get("game_date") != game_date.isoformat()
+    ):
+        raise ValueError("analysis packet identity is invalid")
+    game_ids = tuple(sorted(_packet_game_ids(packet)))
+    if not game_ids:
+        raise ValueError("analysis packet contains no confirmed games")
+    with tempfile.TemporaryDirectory(
+        prefix=".v2-authority.", dir=staging.parent
+    ) as temporary:
+        bundle_snapshot = Path(temporary) / "v2-input"
+        _snapshot_v2_bundle_pinned(
+            staging / "v2-input", bundle_snapshot
+        )
+        _validate_nested_bundle_checksum(
+            Path(temporary), required=True
+        )
+        frozen_hash = _frozen_bundle_hash(bundle_snapshot)
+        if packet.get("frozen_input_hash") != frozen_hash:
+            raise ValueError("analysis packet frozen input hash is invalid")
+        slate, artifacts, artifact_bytes = _validate_precomputed_v2_result(
+            staging
+            / "v2-output"
+            / game_date.isoformat()
+            / "slate.json",
+            bundle_root=bundle_snapshot,
+            fitted_path=fitted_path,
+            config_path=config_path,
+            game_date=game_date,
+            game_ids=game_ids,
+        )
+    expected_v2_counts = {
+        key: slate["counts"][key]
+        for key in ("projected", "blocked", "market_partial")
+    }
+    if pipeline.get("v2_counts") != expected_v2_counts:
+        raise ValueError("V2 count authority mismatch")
+    packet_thresholds = packet.get("market_thresholds")
+    run_thresholds = pipeline.get("threshold_hashes")
+    if (
+        not isinstance(packet_thresholds, dict)
+        or set(packet_thresholds) != set(game_ids)
+        or not isinstance(run_thresholds, dict)
+        or set(run_thresholds) != set(game_ids)
+    ):
+        raise ValueError("V2 threshold authority game set is invalid")
+    for game_id in game_ids:
+        expected_hash = threshold_snapshot_hash(
+            packet_thresholds[game_id]
+        )
+        artifact_hash = threshold_snapshot_hash(
+            artifacts[game_id]["market_evaluation"][
+                "threshold_snapshot"
+            ]
+        )
+        if (
+            run_thresholds[game_id] != expected_hash
+            or artifact_hash != expected_hash
+        ):
+            raise ValueError("V2 threshold authority mismatch")
+    return ValidatedV2Authority(
+        pipeline_run=pipeline,
+        analysis_packet=packet,
+        slate=slate,
+        artifacts=artifacts,
+        artifact_bytes=artifact_bytes,
+        frozen_input_hash=frozen_hash,
+    )
+
+
+def _before_v2_bundle_final_check(bundle_fd, expected_identity):
+    """Test seam before final source-bundle pathname verification."""
+
+
+def _snapshot_v2_bundle_pinned(source, destination):
+    source = Path(source)
+    descriptor = os.open(
+        source,
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0),
+    )
+    try:
+        opened = os.fstat(descriptor)
+        identity = (opened.st_dev, opened.st_ino)
+        names = tuple(sorted(os.listdir(descriptor)))
+        if not names or any(
+            name != "SHA256SUMS"
+            and re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json", name
+            )
+            is None
+            for name in names
+        ):
+            raise ValueError("frozen bundle contains an invalid entry")
+        snapshots = {
+            name: _read_pinned_file_at(
+                descriptor, name, label="frozen bundle entry"
+            )
+            for name in names
+        }
+        _before_v2_bundle_final_check(descriptor, identity)
+        current = os.stat(source, follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(current.st_mode)
+            or (current.st_dev, current.st_ino) != identity
+        ):
+            raise ValueError("frozen bundle changed during validation")
+        destination.mkdir(parents=True)
+        for name, data in snapshots.items():
+            atomic_replace(destination / name, data)
+    finally:
+        os.close(descriptor)
+
+
+def _read_pinned_file_at(directory_fd, name, *, label):
+    entry = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    if not stat.S_ISREG(entry.st_mode):
+        raise ValueError(f"{label} must be a regular file")
+    descriptor = os.open(
+        name,
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+        dir_fd=directory_fd,
+    )
+    try:
+        before = os.fstat(descriptor)
+        if before.st_size > _MAX_PINNED_BYTES:
+            raise ValueError(f"{label} is too large")
+        chunks = []
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        after = os.fstat(descriptor)
+        current = os.stat(
+            name, dir_fd=directory_fd, follow_symlinks=False
+        )
+        identity = (before.st_dev, before.st_ino)
+        if (
+            identity != (after.st_dev, after.st_ino)
+            or identity != (current.st_dev, current.st_ino)
+            or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_ctime_ns != after.st_ctime_ns
+        ):
+            raise ValueError(f"{label} changed while being read")
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def _frozen_bundle_hash(bundle_root):
+    bundle = Path(bundle_root)
+    marker_bytes = _read_pinned_file(bundle / "SHA256SUMS")
+    declared = {}
+    try:
+        lines = marker_bytes.decode("ascii").splitlines()
+    except UnicodeDecodeError as error:
+        raise ValueError("frozen bundle checksum marker is invalid") from error
+    for line in lines:
+        parts = line.split("  ", 1)
+        if len(parts) != 2:
+            raise ValueError("frozen bundle checksum marker is invalid")
+        digest, name = parts
+        if (
+            re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            or name in declared
+        ):
+            raise ValueError("frozen bundle checksum marker is invalid")
+        declared[name] = digest
+    pairs = sorted(
+        (name, "sha256:" + digest)
+        for name, digest in declared.items()
+        if name != "manifest.json"
+    )
+    return _hash_json(pairs)
+
+
+def _validate_precomputed_v2_result(
+    result_path,
+    *,
+    bundle_root,
+    fitted_path,
+    config_path,
+    game_date,
+    game_ids,
+):
+    result_path = Path(result_path).resolve(strict=True)
+    result_bytes, payload = _read_pinned_json(
+        result_path, label="precomputed V2 result"
+    )
+    if canonical_json_bytes(payload) != result_bytes:
+        raise ValueError("precomputed V2 result must be canonical JSON")
+    hash_input = dict(payload)
+    hash_input.pop("slate_hash", None)
+    hash_input.pop("slate_path", None)
+    counts = payload.get("counts")
+    if (
+        payload.get("schema_version") != "v2-live-slate.v1"
+        or payload.get("game_date") != game_date.isoformat()
+        or payload.get("mode") != "prospective"
+        or payload.get("blocked") != 0
+        or payload.get("projected") != len(game_ids)
+        or not isinstance(counts, dict)
+        or counts.get("projected") != len(game_ids)
+        or counts.get("blocked") != 0
+        or payload.get("slate_hash") != _hash_json(hash_input)
+    ):
+        raise ValueError("precomputed V2 result contract is invalid")
+    games = payload.get("games")
+    if not isinstance(games, dict) or set(games) != set(game_ids):
+        raise ValueError("precomputed V2 result game set is invalid")
+
+    expected_provenance = _expected_precomputed_provenance(
+        bundle_root=bundle_root,
+        fitted_path=fitted_path,
+        config_path=config_path,
+        game_ids=game_ids,
+    )
+    artifacts = {}
+    bytes_by_game = {}
+    for game_id in game_ids:
+        row = games[game_id]
+        if (
+            not isinstance(row, dict)
+            or row.get("game_id") != game_id
+            or row.get("status") != "projected"
+        ):
+            raise ValueError("precomputed V2 result game is invalid")
+        artifact_path = Path(str(row.get("artifact_path"))).resolve(
+            strict=True
+        )
+        if artifact_path != result_path.parent / f"{game_id}.json":
+            raise ValueError(
+                "precomputed V2 result artifact path is invalid"
+            )
+        data, artifact = _read_pinned_json(
+            artifact_path, label="precomputed V2 artifact"
+        )
+        if canonical_json_bytes(artifact) != data:
+            raise ValueError(
+                "precomputed V2 result artifact must be canonical JSON"
+            )
+        declared_hash = artifact.get("artifact_hash")
+        actual_hash = _hash_json(
+            {
+                key: value
+                for key, value in artifact.items()
+                if key != "artifact_hash"
+            }
+        )
+        market = artifact.get("market_evaluation")
+        if (
+            artifact.get("schema_version") != "v2-live-game.v1"
+            or artifact.get("game_id") != game_id
+            or artifact.get("game_date") != game_date.isoformat()
+            or artifact.get("mode") != "prospective"
+            or artifact.get("status") != "projected"
+            or declared_hash != actual_hash
+            or row.get("artifact_hash") != declared_hash
+            or artifact.get("provenance") != expected_provenance[game_id]
+            or not isinstance(market, dict)
+            or "threshold_snapshot" not in market
+        ):
+            raise ValueError(
+                "precomputed V2 result artifact contract is invalid"
+            )
+        artifacts[game_id] = artifact
+        bytes_by_game[game_id] = data
+    return payload, artifacts, bytes_by_game
 
 
 def _expected_precomputed_provenance(

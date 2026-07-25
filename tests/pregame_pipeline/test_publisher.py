@@ -20,6 +20,7 @@ from analysis_tools.pregame_pipeline.publisher import (
     V1InputRequiredError,
     publish_day,
     publish_run,
+    validate_precomputed_v2_authority,
     verify_checksums,
 )
 from analysis_tools.pregame_operations.report import render_confirmed_report
@@ -132,6 +133,145 @@ class PublisherTest(unittest.TestCase):
                 / ".final.changed-run.tmp"
             ).is_dir()
         )
+
+    def test_precomputed_v2_authority_validates_current_prospective_run(self):
+        fixture, game_id, options, _result_path = self.precomputed_fixture()
+
+        authority = validate_precomputed_v2_authority(
+            repository_root=options.repository_root,
+            staging_root=(
+                options.repository_root
+                / "cache"
+                / "pregame"
+                / options.game_date.isoformat()
+                / "staging"
+                / options.run_id
+            ),
+            game_date=options.game_date,
+            run_id=options.run_id,
+            fitted_path=options.fitted_path,
+            config_path=options.config_path,
+        )
+
+        self.assertEqual(set(authority.artifacts), {game_id})
+        self.assertEqual(authority.slate["mode"], "prospective")
+
+    def test_precomputed_v2_authority_rejects_pipeline_threshold_mismatch(self):
+        fixture, game_id, options, _result_path = self.precomputed_fixture()
+        pipeline_path = (
+            options.repository_root
+            / "cache"
+            / "pregame"
+            / options.game_date.isoformat()
+            / "staging"
+            / options.run_id
+            / "pipeline-run.json"
+        )
+        pipeline = json.loads(pipeline_path.read_text(encoding="utf-8"))
+        pipeline["threshold_hashes"][game_id] = "sha256:" + "0" * 64
+        pipeline_path.write_bytes(
+            publisher_module.canonical_json_bytes(pipeline)
+        )
+
+        with self.assertRaisesRegex(ValueError, "threshold authority"):
+            validate_precomputed_v2_authority(
+                repository_root=options.repository_root,
+                staging_root=pipeline_path.parent,
+                game_date=options.game_date,
+                run_id=options.run_id,
+                fitted_path=options.fitted_path,
+                config_path=options.config_path,
+            )
+
+    def test_precomputed_v2_authority_rejects_pipeline_count_mismatch(self):
+        fixture, game_id, options, _result_path = self.precomputed_fixture()
+        pipeline_path = (
+            options.repository_root
+            / "cache"
+            / "pregame"
+            / options.game_date.isoformat()
+            / "staging"
+            / options.run_id
+            / "pipeline-run.json"
+        )
+        pipeline = json.loads(pipeline_path.read_text(encoding="utf-8"))
+        pipeline["v2_counts"]["projected"] = 0
+        pipeline_path.write_bytes(
+            publisher_module.canonical_json_bytes(pipeline)
+        )
+
+        with self.assertRaisesRegex(ValueError, "V2 count authority"):
+            validate_precomputed_v2_authority(
+                repository_root=options.repository_root,
+                staging_root=pipeline_path.parent,
+                game_date=options.game_date,
+                run_id=options.run_id,
+                fitted_path=options.fitted_path,
+                config_path=options.config_path,
+            )
+
+    def test_precomputed_v2_authority_rejects_replay_artifact(self):
+        fixture, game_id, options, result_path = self.precomputed_fixture()
+        artifact_path = result_path.parent / f"{game_id}.json"
+        artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+        artifact["mode"] = "replay"
+        artifact["artifact_hash"] = publisher_module._hash_json(
+            {
+                key: value
+                for key, value in artifact.items()
+                if key != "artifact_hash"
+            }
+        )
+        artifact_path.write_bytes(
+            publisher_module.canonical_json_bytes(artifact)
+        )
+        slate = json.loads(result_path.read_text(encoding="utf-8"))
+        slate["games"][game_id]["artifact_hash"] = artifact["artifact_hash"]
+        slate["slate_hash"] = publisher_module._hash_json(
+            {
+                key: value
+                for key, value in slate.items()
+                if key != "slate_hash"
+            }
+        )
+        result_path.write_bytes(publisher_module.canonical_json_bytes(slate))
+
+        with self.assertRaisesRegex(ValueError, "artifact contract"):
+            validate_precomputed_v2_authority(
+                repository_root=options.repository_root,
+                staging_root=result_path.parents[2],
+                game_date=options.game_date,
+                run_id=options.run_id,
+                fitted_path=options.fitted_path,
+                config_path=options.config_path,
+            )
+
+    def test_precomputed_v2_authority_rejects_frozen_bundle_replacement(self):
+        fixture, _game_id, options, result_path = self.precomputed_fixture()
+        bundle = result_path.parents[2] / "v2-input"
+        moved = bundle.with_name("v2-input-moved")
+
+        def replace_bundle(_bundle_fd, _identity):
+            bundle.rename(moved)
+            bundle.mkdir()
+
+        with (
+            patch.object(
+                publisher_module,
+                "_before_v2_bundle_final_check",
+                side_effect=replace_bundle,
+                create=True,
+            ),
+            self.assertRaisesRegex(ValueError, "frozen bundle changed"),
+        ):
+            validate_precomputed_v2_authority(
+                repository_root=options.repository_root,
+                staging_root=result_path.parents[2],
+                game_date=options.game_date,
+                run_id=options.run_id,
+                fitted_path=options.fitted_path,
+                config_path=options.config_path,
+            )
 
     def test_existing_identical_output_is_idempotent(self):
         first = publish_run(self.fixture_run(), repository_root=self.root)

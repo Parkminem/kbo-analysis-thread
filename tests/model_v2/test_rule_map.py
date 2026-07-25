@@ -10,6 +10,7 @@ ROOT = Path(__file__).parents[2]
 RULE_MAP = ROOT / "analysis-model" / "v2" / "rule-map.csv"
 V1_MAIN = ROOT / "analysis-model" / "main.md"
 V1_FREEZE = ROOT / "analysis-model" / "versions" / "v1-frozen.json"
+V1_SNAPSHOT = ROOT / "analysis-model" / "versions" / "v1-frozen.md"
 
 PRIMARY_CAUSES = {
     "starter",
@@ -113,11 +114,13 @@ class RuleMapTest(unittest.TestCase):
             if row["destination_document"] == "analysis-model/v2/core.md":
                 self.assertEqual(row["disposition"], "live")
 
-    def test_v1_main_matches_recorded_freeze_hash(self):
+    def test_v1_snapshot_matches_recorded_freeze_hash_and_length(self):
         with V1_FREEZE.open(encoding="utf-8") as handle:
             frozen = json.load(handle)
-        actual = hashlib.sha256(V1_MAIN.read_bytes()).hexdigest()
+        snapshot = V1_SNAPSHOT.read_bytes()
+        actual = hashlib.sha256(snapshot).hexdigest()
         self.assertEqual(actual, frozen["sha256"])
+        self.assertEqual(len(snapshot), frozen["byte_length"])
 
 
 if __name__ == "__main__":

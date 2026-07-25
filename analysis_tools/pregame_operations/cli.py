@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import sys
 import time
@@ -33,15 +34,16 @@ from analysis_tools.pregame_operations.v1_slate import (
     build_v1_captures,
     materialize_v1_captures,
     validate_v1_slate,
-    v1_slate_freeze_hash,
 )
 from analysis_tools.pregame_operations.visual import build_visual_manifest
 from analysis_tools.pregame_pipeline.lineups import normalize_lineup_document
 from analysis_tools.pregame_pipeline.orchestrator import KST
 from analysis_tools.pregame_pipeline.prepared_cache import (
-    atomic_replace,
     canonical_json_bytes,
     read_strict_json,
+)
+from analysis_tools.pregame_pipeline.publisher import (
+    validate_precomputed_v2_authority,
 )
 from analysis_tools.pregame_pipeline.v1_adapter import validate_v1_binding
 
@@ -67,6 +69,9 @@ _INPUT_OPTIONAL_FIELDS = frozenset(
         "raw_visual_profiles",
         "visual_cache_responses",
     }
+)
+_V1_FREEZE_METADATA_FIELDS = frozenset(
+    {"schema_version", "source_commit", "sha256", "byte_length"}
 )
 
 
@@ -277,6 +282,7 @@ def main(argv=None, *, factory=None, clock=None) -> int:
                     "resume requires persisted confirmed lineup context"
                 )
             v1_root = _context_v1_root(context)
+            candidate_context = None
             if args.v1_slate:
                 status_options = factory.build(context, phase="final")
                 current = operation_status(status_options)
@@ -284,20 +290,31 @@ def main(argv=None, *, factory=None, clock=None) -> int:
                     raise ValueError(
                         "V1 resume requires a verified finalized analysis"
                     )
-                v1_root = _materialize_resume_v1(
+                candidate_root = _materialize_resume_v1(
                     root,
                     game_date,
                     Path(args.v1_slate),
                     current,
                     clock=clock,
                 )
-                context = _persist_v1_context(
-                    root, game_date, context, v1_root
-                )
+                if v1_root is not None:
+                    if _directory_hash(v1_root) != _directory_hash(
+                        candidate_root
+                    ):
+                        raise ValueError(
+                            "resume V1 slate differs from authoritative context"
+                        )
+                else:
+                    v1_root = candidate_root
+                    candidate_context = _context_with_v1(
+                        root, context, v1_root
+                    )
             options = factory.build(
                 context, phase="final", v1_capture_root=v1_root
             )
             result = resume_operation(options)
+            if candidate_context is not None and result.status == "complete":
+                pending_context = candidate_context
 
         payload = _result_payload(result)
         if pending_context is not None:
@@ -341,6 +358,79 @@ def _game_date(value):
     if parsed.isoformat() != value:
         raise ValueError("date must be a canonical ISO date")
     return parsed
+
+
+def _approved_v1_freeze_hash(repository_root):
+    root = Path(repository_root).resolve(strict=True)
+    versions = root / "analysis-model" / "versions"
+    metadata_path = versions / "v1-frozen.json"
+    snapshot_path = versions / "v1-frozen.md"
+    _metadata_target, metadata_bytes = _secure_file_bytes(
+        root, metadata_path, label="V1 freeze metadata"
+    )
+    _snapshot_target, snapshot_bytes = _secure_file_bytes(
+        root, snapshot_path, label="V1 freeze snapshot"
+    )
+    metadata = _strict_json_object_bytes(
+        metadata_bytes, label="V1 freeze metadata"
+    )
+    if set(metadata) != _V1_FREEZE_METADATA_FIELDS:
+        raise ValueError("V1 freeze metadata schema is invalid")
+    if (
+        metadata.get("schema_version") != "1.0"
+        or re.fullmatch(r"[0-9a-f]{40}", str(metadata.get("source_commit")))
+        is None
+        or re.fullmatch(r"[0-9a-f]{64}", str(metadata.get("sha256")))
+        is None
+        or isinstance(metadata.get("byte_length"), bool)
+        or not isinstance(metadata.get("byte_length"), int)
+        or metadata["byte_length"] < 0
+    ):
+        raise ValueError("V1 freeze metadata is invalid")
+    if (
+        len(snapshot_bytes) != metadata["byte_length"]
+        or hashlib.sha256(snapshot_bytes).hexdigest() != metadata["sha256"]
+    ):
+        raise ValueError("V1 freeze snapshot does not match metadata")
+    _before_v1_freeze_final_check()
+    _metadata_target, current_metadata = _secure_file_bytes(
+        root, metadata_path, label="V1 freeze metadata"
+    )
+    _snapshot_target, current_snapshot = _secure_file_bytes(
+        root, snapshot_path, label="V1 freeze snapshot"
+    )
+    if current_metadata != metadata_bytes or current_snapshot != snapshot_bytes:
+        raise ValueError("V1 freeze changed during validation")
+    return "sha256:" + metadata["sha256"]
+
+
+def _before_v1_freeze_final_check():
+    """Test seam before the V1 freeze pair is re-read."""
+
+
+def _strict_json_object_bytes(raw, *, label):
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate JSON key in {label}: {key}")
+            result[key] = value
+        return result
+
+    try:
+        payload = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=unique_object,
+            parse_constant=lambda _value: (_ for _ in ()).throw(
+                ValueError(f"{label} must contain finite JSON")
+            ),
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"{label} is invalid JSON") from error
+    if not isinstance(payload, dict):
+        raise ValueError(f"{label} root must be an object")
+    _validate_finite_json(payload, label)
+    return payload
 
 
 def _context_path(root, game_date):
@@ -415,8 +505,139 @@ def _build_context(
 
 def _write_context(root, game_date, payload):
     path = _context_path(root, game_date)
-    _validate_output_path(root, path, label="operation context")
-    atomic_replace(path, canonical_json_bytes(payload))
+    _atomic_context_replace(
+        root,
+        path,
+        canonical_json_bytes(payload),
+        label="operation context",
+    )
+
+
+def _before_context_replace(parent_fd, target, expected_identity):
+    """Test seam immediately before the descriptor-relative rename."""
+
+
+def _atomic_context_replace(root, path, data, *, label):
+    target, relative = _repository_path(root, path, label=label)
+    if not relative.parts:
+        raise ValueError(f"{label} must name a file")
+    root_fd = os.open(
+        Path(root).resolve(strict=True),
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0),
+    )
+    parent_fd = root_fd
+    opened = []
+    temporary_name = None
+    temporary_fd = -1
+    try:
+        for part in relative.parts[:-1]:
+            try:
+                entry = os.stat(
+                    part, dir_fd=parent_fd, follow_symlinks=False
+                )
+            except FileNotFoundError:
+                os.mkdir(part, 0o755, dir_fd=parent_fd)
+                entry = os.stat(
+                    part, dir_fd=parent_fd, follow_symlinks=False
+                )
+            if not stat.S_ISDIR(entry.st_mode):
+                if stat.S_ISLNK(entry.st_mode):
+                    raise ValueError(f"{label} contains a symlink")
+                raise ValueError(f"{label} parent must be a directory")
+            next_fd = os.open(
+                part,
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=parent_fd,
+            )
+            opened.append(next_fd)
+            parent_fd = next_fd
+        parent_stat = os.fstat(parent_fd)
+        parent_identity = (parent_stat.st_dev, parent_stat.st_ino)
+        _verify_context_parent(parent_fd, target.parent, parent_identity)
+        leaf = relative.parts[-1]
+        try:
+            existing = os.stat(
+                leaf, dir_fd=parent_fd, follow_symlinks=False
+            )
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and not stat.S_ISREG(existing.st_mode):
+            if stat.S_ISLNK(existing.st_mode):
+                raise ValueError(f"{label} contains a symlink")
+            raise ValueError(f"{label} destination must be a regular file")
+        temporary_name = f".{leaf}.{secrets.token_hex(16)}.tmp"
+        temporary_fd = os.open(
+            temporary_name,
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+            dir_fd=parent_fd,
+        )
+        view = memoryview(data)
+        while view:
+            written = os.write(temporary_fd, view)
+            view = view[written:]
+        os.fsync(temporary_fd)
+        written_stat = os.fstat(temporary_fd)
+        written_identity = (written_stat.st_dev, written_stat.st_ino)
+        _before_context_replace(parent_fd, target, parent_identity)
+        _verify_context_parent(parent_fd, target.parent, parent_identity)
+        os.rename(
+            temporary_name,
+            leaf,
+            src_dir_fd=parent_fd,
+            dst_dir_fd=parent_fd,
+        )
+        temporary_name = None
+        os.fsync(parent_fd)
+        current = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(current.st_mode)
+            or (current.st_dev, current.st_ino) != written_identity
+        ):
+            raise ValueError(f"{label} changed during publication")
+        _verify_context_parent(parent_fd, target.parent, parent_identity)
+    except OSError as error:
+        if error.errno in {
+            getattr(os, "ELOOP", 62),
+            getattr(os, "ENOTDIR", 20),
+        }:
+            raise ValueError(f"{label} contains a symlink") from error
+        raise
+    finally:
+        if temporary_fd >= 0:
+            os.close(temporary_fd)
+        if temporary_name is not None:
+            try:
+                os.unlink(temporary_name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                pass
+        for descriptor in reversed(opened):
+            os.close(descriptor)
+        os.close(root_fd)
+
+
+def _verify_context_parent(parent_fd, parent, expected_identity):
+    opened = os.fstat(parent_fd)
+    try:
+        lexical = os.stat(parent, follow_symlinks=False)
+    except FileNotFoundError as error:
+        raise ValueError(
+            "operation context parent directory changed"
+        ) from error
+    if (
+        not stat.S_ISDIR(opened.st_mode)
+        or not stat.S_ISDIR(lexical.st_mode)
+        or (opened.st_dev, opened.st_ino) != expected_identity
+        or (lexical.st_dev, lexical.st_ino) != expected_identity
+    ):
+        raise ValueError("operation context parent directory changed")
 
 
 def _bound_context_inputs(context):
@@ -431,6 +652,12 @@ def _bound_context_inputs(context):
 
 
 def _persist_v1_context(root, game_date, context, v1_root):
+    payload = _context_with_v1(root, context, v1_root)
+    _write_context(root, game_date, payload)
+    return payload
+
+
+def _context_with_v1(root, context, v1_root):
     body = {
         key: deepcopy(value)
         for key, value in context.items()
@@ -439,9 +666,7 @@ def _persist_v1_context(root, game_date, context, v1_root):
     body["v1_capture_root"] = _directory_record(
         root, v1_root, "V1 capture root"
     )
-    payload = {**body, "context_hash": canonical_json_hash(body)}
-    _write_context(root, game_date, payload)
-    return payload
+    return {**body, "context_hash": canonical_json_hash(body)}
 
 
 def _load_optional_context(root, game_date, *, verify_records=True):
@@ -798,21 +1023,6 @@ def _read_secure_json(root, path, *, label):
     return payload
 
 
-def _validate_output_path(root, path, *, label):
-    target, relative = _repository_path(root, path, label=label)
-    current = Path(root).resolve(strict=True)
-    for part in relative.parts[:-1]:
-        current = current / part
-        if current.exists() or current.is_symlink():
-            if current.is_symlink():
-                raise ValueError(f"{label} contains a symlink")
-            if not current.is_dir():
-                raise ValueError(f"{label} parent must be a directory")
-        else:
-            current.mkdir()
-    return target
-
-
 def _descriptor_profiles(descriptor):
     merged = {}
     for field in ("raw_visual_profiles", "visual_cache_responses"):
@@ -924,49 +1134,29 @@ def _materialize_resume_v1(
         staging_value,
         label="analysis staging root",
     )
-    packet = _read_secure_json(
-        repository_root,
-        staging / "analysis-packet.json",
-        label="analysis packet",
-    )
-    pipeline_run = _read_secure_json(
-        repository_root,
-        staging / "pipeline-run.json",
-        label="pipeline run",
-    )
-    declared_staging, _relative = _repository_path(
-        repository_root,
-        str(pipeline_run.get("staging_root")),
-        label="pipeline staging root",
-    )
-    if (
-        pipeline_run.get("schema_version") != "pregame-pipeline-run.v1"
-        or pipeline_run.get("game_date") != game_date.isoformat()
-        or pipeline_run.get("run_id") != current.run_id
-        or pipeline_run.get("status")
-        not in {"v1_input_required", "complete"}
-        or declared_staging != staging
-    ):
-        raise ValueError("pipeline run identity is not finalized")
-    slate_path = (
-        staging / "v2-output" / game_date.isoformat() / "slate.json"
-    )
-    v2_slate = _read_secure_json(
-        repository_root, slate_path, label="V2 slate"
+    authority = validate_precomputed_v2_authority(
+        repository_root=repository_root,
+        staging_root=staging,
+        game_date=game_date,
+        run_id=current.run_id,
+        fitted_path=repository_root / "data/fitted/v2-initial.json",
+        config_path=repository_root / "config/model_v2.yaml",
     )
     payload = _read_secure_json(
         repository_root,
         v1_slate_path,
         label="one-shot V1 slate",
     )
-    v1_freeze_hash = v1_slate_freeze_hash(payload)
+    v1_freeze_hash = _approved_v1_freeze_hash(repository_root)
+    v1_slate_hash = canonical_json_hash(payload)
     binding = _v1_binding_from_staging(
         repository_root,
         game_date,
         staging,
-        packet,
-        v2_slate,
+        authority.analysis_packet,
+        authority.slate,
         v1_freeze_hash=v1_freeze_hash,
+        authority=authority,
     )
     validate_v1_slate(payload, binding)
     stored_at = clock()
@@ -975,7 +1165,7 @@ def _materialize_resume_v1(
     stored_at = stored_at.astimezone(KST)
     identity_hash = canonical_json_hash(
         {
-            "v1_slate_hash": v1_freeze_hash,
+            "v1_slate_hash": v1_slate_hash,
             "binding": binding,
         }
     ).removeprefix("sha256:")
@@ -1008,6 +1198,7 @@ def _v1_binding_from_staging(
     v2_slate,
     *,
     v1_freeze_hash,
+    authority=None,
 ):
     if (
         packet.get("schema_version") != "pregame-analysis-packet.v1"
@@ -1017,7 +1208,11 @@ def _v1_binding_from_staging(
     frozen_hash = _hash_value(
         packet.get("frozen_input_hash"), "frozen input hash"
     )
-    frozen_bundle_hash = _verified_frozen_input_hash(staging)
+    frozen_bundle_hash = (
+        authority.frozen_input_hash
+        if authority is not None
+        else _verified_frozen_input_hash(staging)
+    )
     if frozen_hash != frozen_bundle_hash:
         raise ValueError("analysis packet frozen input hash mismatch")
     snapshot = _read_secure_json(
@@ -1053,11 +1248,12 @@ def _v1_binding_from_staging(
         }
     if set(identities) != set(packet_games):
         raise ValueError("final snapshot and analysis packet game sets differ")
-    unsigned_slate = {
-        key: value for key, value in v2_slate.items() if key != "slate_hash"
-    }
-    if v2_slate.get("slate_hash") != canonical_json_hash(unsigned_slate):
-        raise ValueError("V2 slate hash mismatch")
+    if authority is None:
+        unsigned_slate = {
+            key: value for key, value in v2_slate.items() if key != "slate_hash"
+        }
+        if v2_slate.get("slate_hash") != canonical_json_hash(unsigned_slate):
+            raise ValueError("V2 slate hash mismatch")
     if (
         v2_slate.get("schema_version") != "v2-live-slate.v1"
         or v2_slate.get("game_date") != game_date.isoformat()
@@ -1077,15 +1273,23 @@ def _v1_binding_from_staging(
         )
         if declared_path != expected_path:
             raise ValueError("V2 artifact path mismatch")
-        artifact = _read_secure_json(
-            repository_root,
-            expected_path,
-            label=f"V2 artifact {game_id}",
+        artifact = (
+            authority.artifacts[game_id]
+            if authority is not None
+            else _read_secure_json(
+                repository_root,
+                expected_path,
+                label=f"V2 artifact {game_id}",
+            )
         )
         unsigned = {
             key: value for key, value in artifact.items() if key != "artifact_hash"
         }
-        artifact_hash = canonical_json_hash(unsigned)
+        artifact_hash = (
+            artifact.get("artifact_hash")
+            if authority is not None
+            else canonical_json_hash(unsigned)
+        )
         if (
             artifact.get("schema_version") != "v2-live-game.v1"
             or artifact.get("game_id") != game_id
@@ -1111,19 +1315,27 @@ def _v1_binding_from_staging(
                 "artifact_store_revision": V1_ARTIFACT_STORE_REVISION,
             }
         )
-    if _verified_frozen_input_hash(staging) != frozen_bundle_hash:
+    if authority is None and (
+        _verified_frozen_input_hash(staging) != frozen_bundle_hash
+    ):
         raise ValueError("frozen bundle changed during V1 binding")
-    for game_id, v2_row in sorted(v2_games.items()):
+    for game_id, v2_row in (
+        () if authority is not None else sorted(v2_games.items())
+    ):
         expected_path = (
             staging
             / "v2-output"
             / game_date.isoformat()
             / f"{game_id}.json"
         )
-        current = _read_secure_json(
-            repository_root,
-            expected_path,
-            label=f"V2 artifact {game_id}",
+        current = (
+            authority.artifacts[game_id]
+            if authority is not None
+            else _read_secure_json(
+                repository_root,
+                expected_path,
+                label=f"V2 artifact {game_id}",
+            )
         )
         current_hash = canonical_json_hash(
             {
@@ -1142,87 +1354,208 @@ def _v1_binding_from_staging(
 
 def _verified_frozen_input_hash(staging):
     bundle = Path(staging) / "v2-input"
-    marker = bundle / "SHA256SUMS"
-    if marker.is_symlink() or not marker.is_file():
-        raise ValueError("frozen bundle checksum marker is missing")
-    declared = {}
-    try:
-        lines = marker.read_text(encoding="ascii").splitlines()
-    except UnicodeError as error:
-        raise ValueError("frozen bundle checksum marker is invalid") from error
-    for line in lines:
-        parts = line.split("  ", 1)
-        if len(parts) != 2:
-            raise ValueError("frozen bundle checksum marker is invalid")
-        digest, name = parts
-        if (
-            re.fullmatch(r"[0-9a-f]{64}", digest) is None
-            or re.fullmatch(
-                r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json", name
-            )
-            is None
-            or name in declared
-        ):
-            raise ValueError("frozen bundle checksum marker is invalid")
-        declared[name] = digest
-    actual = {}
-    for path in bundle.iterdir():
-        if path.name == "SHA256SUMS":
-            continue
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("frozen bundle contains an invalid entry")
-        actual[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
-    if declared != actual:
-        raise ValueError("frozen bundle checksum marker does not match bundle")
-    pairs = sorted(
-        (name, "sha256:" + digest)
-        for name, digest in actual.items()
-        if name != "manifest.json"
+    bundle_fd = os.open(
+        bundle,
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0),
     )
-    return canonical_json_hash(pairs)
+    try:
+        opened = os.fstat(bundle_fd)
+        bundle_identity = (opened.st_dev, opened.st_ino)
+        marker_bytes = _read_pinned_entry(
+            bundle_fd, "SHA256SUMS", label="frozen bundle checksum marker"
+        )
+        declared = {}
+        try:
+            lines = marker_bytes.decode("ascii").splitlines()
+        except UnicodeError as error:
+            raise ValueError(
+                "frozen bundle checksum marker is invalid"
+            ) from error
+        for line in lines:
+            parts = line.split("  ", 1)
+            if len(parts) != 2:
+                raise ValueError(
+                    "frozen bundle checksum marker is invalid"
+                )
+            digest, name = parts
+            if (
+                re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                or re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json", name
+                )
+                is None
+                or name in declared
+            ):
+                raise ValueError(
+                    "frozen bundle checksum marker is invalid"
+                )
+            declared[name] = digest
+        names = set(os.listdir(bundle_fd))
+        if names != {*declared, "SHA256SUMS"}:
+            raise ValueError(
+                "frozen bundle checksum marker does not match bundle"
+            )
+        actual = {
+            name: hashlib.sha256(
+                _read_pinned_entry(
+                    bundle_fd, name, label="frozen bundle entry"
+                )
+            ).hexdigest()
+            for name in sorted(declared)
+        }
+        if declared != actual:
+            raise ValueError(
+                "frozen bundle checksum marker does not match bundle"
+            )
+        _before_frozen_bundle_final_check(bundle_fd, bundle_identity)
+        _verify_named_directory_identity(
+            bundle, bundle_identity, "frozen bundle changed during validation"
+        )
+        pairs = sorted(
+            (name, "sha256:" + digest)
+            for name, digest in actual.items()
+            if name != "manifest.json"
+        )
+        return "sha256:" + hashlib.sha256(
+            canonical_json_bytes(pairs)
+        ).hexdigest()
+    finally:
+        os.close(bundle_fd)
 
 
 def _verify_existing_v1_root(repository_root, root, slate, binding):
     root = _secure_directory(
         repository_root, root, label="existing V1 capture root"
     )
-    children = tuple(sorted(root.iterdir()))
-    if any(
-        path.is_symlink() or not path.is_file() or path.suffix != ".json"
-        for path in children
+    root_fd = os.open(
+        root,
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0),
+    )
+    try:
+        opened = os.fstat(root_fd)
+        root_identity = (opened.st_dev, opened.st_ino)
+        names = tuple(sorted(os.listdir(root_fd)))
+        if any(
+            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json", name)
+            is None
+            for name in names
+        ):
+            raise ValueError(
+                "existing V1 capture root contains extra entries"
+            )
+        if {name.removesuffix(".json") for name in names} != set(binding):
+            raise ValueError("existing V1 capture set mismatch")
+        stored_values = set()
+        loaded = {}
+        raw_by_game = {}
+        for name in names:
+            game_id = name.removesuffix(".json")
+            raw = _read_pinned_entry(
+                root_fd, name, label="existing V1 capture"
+            )
+            payload = _strict_json_object_bytes(
+                raw, label="existing V1 capture"
+            )
+            loaded[game_id] = payload
+            raw_by_game[game_id] = raw
+            if not isinstance(payload.get("artifact_store"), Mapping):
+                raise ValueError("existing V1 capture content mismatch")
+            stored_values.add(payload["artifact_store"]["stored_at"])
+        if len(stored_values) != 1:
+            raise ValueError("existing V1 capture stored_at values differ")
+        expected = {
+            row["game_id"]: row
+            for row in build_v1_captures(
+                slate,
+                binding,
+                stored_at=stored_values.pop(),
+            )
+        }
+        for game_id in sorted(binding):
+            if raw_by_game[game_id] != canonical_json_bytes(
+                expected[game_id]
+            ):
+                raise ValueError("existing V1 capture content mismatch")
+            identity = binding[game_id]
+            validate_v1_binding(
+                loaded[game_id],
+                game_identity=identity,
+                frozen_input_hash=identity["frozen_input_hash"],
+            )
+        _before_existing_capture_final_check(root_fd, root_identity)
+        _verify_named_directory_identity(
+            root, root_identity, "existing V1 capture root changed"
+        )
+    finally:
+        os.close(root_fd)
+
+
+def _before_frozen_bundle_final_check(bundle_fd, expected_identity):
+    """Test seam before the frozen bundle pathname identity check."""
+
+
+def _before_existing_capture_final_check(root_fd, expected_identity):
+    """Test seam before the existing capture pathname identity check."""
+
+
+def _verify_named_directory_identity(path, expected_identity, message):
+    try:
+        current = os.stat(path, follow_symlinks=False)
+    except FileNotFoundError as error:
+        raise ValueError(message) from error
+    if (
+        not stat.S_ISDIR(current.st_mode)
+        or (current.st_dev, current.st_ino) != expected_identity
     ):
-        raise ValueError("existing V1 capture root contains extra entries")
-    candidates = children
-    if {path.stem for path in candidates} != set(binding):
-        raise ValueError("existing V1 capture set mismatch")
-    stored_values = set()
-    loaded = {}
-    for path in candidates:
-        payload = read_strict_json(path, label="existing V1 capture")
-        loaded[path.stem] = payload
-        if not isinstance(payload.get("artifact_store"), Mapping):
-            raise ValueError("existing V1 capture content mismatch")
-        stored_values.add(payload["artifact_store"]["stored_at"])
-    if len(stored_values) != 1:
-        raise ValueError("existing V1 capture stored_at values differ")
-    expected = {
-        row["game_id"]: row
-        for row in build_v1_captures(
-            slate,
-            binding,
-            stored_at=stored_values.pop(),
+        raise ValueError(message)
+
+
+def _read_pinned_entry(directory_fd, name, *, label):
+    try:
+        entry = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError as error:
+        raise ValueError(f"{label} is missing") from error
+    if not stat.S_ISREG(entry.st_mode):
+        if stat.S_ISLNK(entry.st_mode):
+            raise ValueError(f"{label} contains a symlink")
+        raise ValueError(f"{label} must be a regular file")
+    descriptor = os.open(
+        name,
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+        dir_fd=directory_fd,
+    )
+    try:
+        before = os.fstat(descriptor)
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 16 * 1024 * 1024:
+                raise ValueError(f"{label} exceeds size limit")
+            chunks.append(chunk)
+        after = os.fstat(descriptor)
+        current = os.stat(
+            name, dir_fd=directory_fd, follow_symlinks=False
         )
-    }
-    for path in candidates:
-        raw = path.read_bytes()
-        if raw != canonical_json_bytes(expected[path.stem]):
-            raise ValueError("existing V1 capture content mismatch")
-        identity = binding[path.stem]
-        validate_v1_binding(
-            loaded[path.stem],
-            game_identity=identity,
-            frozen_input_hash=identity["frozen_input_hash"],
-        )
+        identity = (before.st_dev, before.st_ino)
+        if (
+            identity != (after.st_dev, after.st_ino)
+            or identity != (current.st_dev, current.st_ino)
+            or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_ctime_ns != after.st_ctime_ns
+        ):
+            raise ValueError(f"{label} changed while being read")
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
 
 
 def _result_payload(result):
