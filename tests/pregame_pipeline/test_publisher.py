@@ -1459,6 +1459,141 @@ class PublisherTest(unittest.TestCase):
 
         self.assertNotEqual(baseline, changed)
 
+    def test_runtime_renderer_annotation_read_requires_explicit_authority(self):
+        options, source = self._publish_options_fixture(self.root)
+        module = types.ModuleType("runtime_renderer_annotation_reader")
+        exec(
+            compile(
+                "class Strategy:\n"
+                "    label = 'first'\n"
+                "def render(*_args):\n"
+                "    def annotation():\n"
+                "        return render.__annotations__['return']\n"
+                "    return annotation().label\n",
+                "<runtime-renderer-annotation-reader>",
+                "exec",
+            ),
+            module.__dict__,
+        )
+        renderer = module.render
+        renderer.__annotations__["return"] = module.Strategy
+        renderer.publication_identity = (
+            "tests.runtime-renderer-annotation-reader.v1"
+        )
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+
+        for label in ("first", "second"):
+            module.Strategy.label = label
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "publication revision",
+                ):
+                    publisher_module._build_input_contract(
+                        options=replace(
+                            options,
+                            report_renderer=renderer,
+                        ),
+                        **arguments,
+                    )
+
+    def test_runtime_helper_annotation_read_requires_explicit_authority(self):
+        options, source = self._publish_options_fixture(self.root)
+        module = types.ModuleType("runtime_helper_annotation_reader")
+        exec(
+            compile(
+                "class Strategy:\n"
+                "    label = 'first'\n"
+                "def helper():\n"
+                "    return helper.__annotations__['return'].label\n"
+                "def render(*_args):\n"
+                "    return helper()\n",
+                "<runtime-helper-annotation-reader>",
+                "exec",
+            ),
+            module.__dict__,
+        )
+        module.helper.__annotations__["return"] = module.Strategy
+        renderer = module.render
+        renderer.publication_identity = (
+            "tests.runtime-helper-annotation-reader.v1"
+        )
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+
+        for label in ("first", "second"):
+            module.Strategy.label = label
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "publication revision",
+                ):
+                    publisher_module._build_input_contract(
+                        options=replace(
+                            options,
+                            report_renderer=renderer,
+                        ),
+                        **arguments,
+                    )
+
+    def test_runtime_annotation_read_accepts_explicit_authority(self):
+        options, source = self._publish_options_fixture(self.root)
+        module = types.ModuleType("runtime_authorized_annotation_reader")
+        exec(
+            compile(
+                "class Strategy:\n"
+                "    label = 'first'\n"
+                "def helper():\n"
+                "    return helper.__annotations__['return'].label\n"
+                "def render(*_args):\n"
+                "    return helper()\n",
+                "<runtime-authorized-annotation-reader>",
+                "exec",
+            ),
+            module.__dict__,
+        )
+        module.helper.__annotations__["return"] = module.Strategy
+        renderer = module.render
+        renderer.publication_identity = (
+            "tests.runtime-authorized-annotation-reader.v1"
+        )
+        renderer.publication_revision = "runtime-annotation-reader-v1"
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+
+        renderer.publication_config = {"strategy_label": "first"}
+        first = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        module.Strategy.label = "second"
+        renderer.publication_config = {"strategy_label": "second"}
+        second = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+
+        self.assertNotEqual(first, second)
+        self.assertEqual(
+            second["report_renderer"]["implementation"][
+                "publication_revision"
+            ],
+            "runtime-annotation-reader-v1",
+        )
+
     def test_executable_class_global_requires_explicit_authority(self):
         options, source = self._publish_options_fixture(self.root)
         module = types.ModuleType("runtime_class_global_renderer")

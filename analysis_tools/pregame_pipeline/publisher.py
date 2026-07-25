@@ -1487,6 +1487,13 @@ def _python_function_graph(function, *, allow_unsupported):
             return identity
         objects[identity] = candidate
         nodes[identity] = {"pending": True}
+        if (
+            _code_reads_runtime_annotations(candidate.__code__)
+            and not allow_unsupported
+        ):
+            raise _UnsupportedRuntimeState(
+                "runtime annotation reads require explicit authority"
+            )
         globals_snapshot = {}
         for name in sorted(_code_global_names(candidate.__code__)):
             if name not in candidate.__globals__:
@@ -1603,6 +1610,16 @@ def _code_global_names(code):
         if isinstance(constant, types.CodeType):
             names.update(_code_global_names(constant))
     return names
+
+
+def _code_reads_runtime_annotations(code):
+    if "__annotations__" in code.co_names:
+        return True
+    return any(
+        _code_reads_runtime_annotations(constant)
+        for constant in code.co_consts
+        if isinstance(constant, types.CodeType)
+    )
 
 
 def _runtime_json_snapshot(value):
