@@ -27,6 +27,8 @@ from analysis_tools.pregame_pipeline.prepared_cache import canonical_json_bytes
 GAME_DATE = date(2026, 7, 24)
 OBSERVED_AT = "2026-07-24T16:00:00+09:00"
 SOURCE_HASH = "sha256:" + "a" * 64
+BETMAN_HASH = "sha256:" + "b" * 64
+ODDSPORTAL_HASH = "sha256:" + "c" * 64
 PITCH_TRANSLATIONS = {
     "포심": "fastball",
     "투심": "two_seam",
@@ -66,6 +68,7 @@ def raw_profile(player_id):
 def weighted_profile(player_id):
     return {
         "player_id": player_id,
+        "season": 2026,
         "observed_at": OBSERVED_AT,
         "pitch_avg": 0.275,
         "velocity_avg": 0.280,
@@ -170,6 +173,24 @@ def baseball_game(game):
 
 
 def market_game(game):
+    fields = {
+        "full_game_total": {
+            "source_kind": "betman",
+            "content_hash": BETMAN_HASH,
+        },
+        "first_five_total": {
+            "source_kind": "betman",
+            "content_hash": BETMAN_HASH,
+        },
+        "full_game_handicap": {
+            "source_kind": "oddsportal",
+            "content_hash": ODDSPORTAL_HASH,
+        },
+        "side": {
+            "source_kind": "oddsportal",
+            "content_hash": ODDSPORTAL_HASH,
+        },
+    }
     return {
         "schema_version": "market-thresholds.v1",
         "game_id": game.game_id,
@@ -186,9 +207,17 @@ def market_game(game):
         },
         "provenance": {
             "fetched_at": OBSERVED_AT,
+            "prices_excluded_from_model": True,
+            "fields": fields,
             "sources": {
-                "betman": {"fetched_at": OBSERVED_AT},
-                "oddsportal": {"fetched_at": OBSERVED_AT},
+                "betman": {
+                    "fetched_at": OBSERVED_AT,
+                    "content_hash": BETMAN_HASH,
+                },
+                "oddsportal": {
+                    "fetched_at": OBSERVED_AT,
+                    "content_hash": ODDSPORTAL_HASH,
+                },
             },
         },
     }
@@ -1025,6 +1054,59 @@ class SourceCompilerTest(unittest.TestCase):
                     f"market-{case}",
                 )
 
+    def test_requires_complete_field_level_market_authority(self):
+        cases = (
+            (
+                "missing-threshold",
+                lambda game: game["thresholds"].pop("first_five_total"),
+                "market threshold fields are invalid",
+            ),
+            (
+                "missing-authority",
+                lambda game: game["provenance"]["fields"].pop(
+                    "full_game_total"
+                ),
+                "market authority field set is invalid",
+            ),
+            (
+                "wrong-source",
+                lambda game: game["provenance"]["fields"][
+                    "full_game_total"
+                ].__setitem__("source_kind", "oddsportal"),
+                "market authority source mismatch",
+            ),
+            (
+                "wrong-hash",
+                lambda game: game["provenance"]["fields"][
+                    "full_game_total"
+                ].__setitem__("content_hash", ODDSPORTAL_HASH),
+                "market authority hash mismatch",
+            ),
+            (
+                "price-injection",
+                lambda game: game["thresholds"].__setitem__(
+                    "moneyline_price", 1.82
+                ),
+                "market threshold fields are invalid",
+            ),
+            (
+                "odds-injection",
+                lambda game: game["thresholds"]["side"].__setitem__(
+                    "odds", -120
+                ),
+                "market side fields are invalid",
+            ),
+        )
+        for case, mutate, message in cases:
+            with self.subTest(case=case):
+                inputs = self.inputs()
+                mutate(inputs.market_thresholds["games"][0])
+                self.assert_rejected_before_writes(
+                    inputs,
+                    message,
+                    f"market-authority-{case}",
+                )
+
     def test_rejects_weighted_only_player_before_pipeline_prepare(self):
         inputs = self.inputs()
         profiles = {
@@ -1058,6 +1140,77 @@ class SourceCompilerTest(unittest.TestCase):
             "raw Visual profile unavailable: P1",
         ):
             compile_operation_sources(inputs)
+
+    def test_compiles_game_bound_visual_source_failure_without_raw_parity(self):
+        inputs = self.inputs()
+        profiles = {
+            player_id: (
+                weighted_profile(player_id)
+                if player_id == "P1"
+                else raw_profile(player_id)
+            )
+            for player_id in inputs.reliable_player_ids
+        }
+        player_game_ids = {
+            player.player_id: (game.game_id,)
+            for game in inputs.slate.games
+            for team in (game.away, game.home)
+            for player in team.players
+        }
+        inputs = replace(
+            inputs,
+            reliable_player_ids=tuple(
+                player_id
+                for player_id in inputs.reliable_player_ids
+                if player_id != "P1"
+            ),
+            visual_manifest=build_visual_manifest(
+                profiles,
+                player_game_ids=player_game_ids,
+                game_first_pitches={
+                    game.game_id: game.scheduled_first_pitch
+                    for game in inputs.slate.games
+                },
+            ),
+            visual_source_failures=(
+                compiler_module.VisualSourceFailure(
+                    player_id="P1",
+                    game_ids=("G0",),
+                    reason="raw_profile_unavailable",
+                ),
+            ),
+        )
+
+        result = compile_operation_sources(inputs)
+        raw = json.loads(result.raw_response_path.read_text())
+
+        self.assertNotIn("P1", raw["batters"])
+        self.assertEqual(
+            raw["source_failures"],
+            [
+                {
+                    "player_id": "P1",
+                    "game_ids": ["G0"],
+                    "reason": "raw_profile_unavailable",
+                }
+            ],
+        )
+
+        invalid = replace(
+            inputs,
+            visual_source_failures=(
+                compiler_module.VisualSourceFailure(
+                    player_id="P1",
+                    game_ids=("WRONG",),
+                    reason="raw_profile_unavailable",
+                ),
+            ),
+        )
+        self.assert_rejected_before_writes(
+            invalid,
+            "Visual source failure game scope mismatch",
+            "visual-failure-scope",
+        )
 
     def test_rejects_tampered_visual_manifest(self):
         inputs = self.inputs()

@@ -63,6 +63,87 @@ class PublisherTest(unittest.TestCase):
             hitter_count=0,
         )
 
+    def test_market_authority_is_revalidated_at_publication_boundary(self):
+        game_id = "20260723-NC-LG"
+        betman_hash = "sha256:" + "b" * 64
+        oddsportal_hash = "sha256:" + "c" * 64
+        thresholds = {
+            "full_game_total": 8.5,
+            "first_five_total": 4.5,
+            "full_game_handicap": {"team_id": "LG", "line": -1.5},
+            "side": {"team_id": "LG"},
+        }
+        provenance = {
+            "fetched_at": "2026-07-23T16:00:00+09:00",
+            "prices_excluded_from_model": True,
+            "fields": {
+                "full_game_total": {
+                    "source_kind": "betman",
+                    "content_hash": betman_hash,
+                },
+                "first_five_total": {
+                    "source_kind": "betman",
+                    "content_hash": betman_hash,
+                },
+                "full_game_handicap": {
+                    "source_kind": "oddsportal",
+                    "content_hash": oddsportal_hash,
+                },
+                "side": {
+                    "source_kind": "oddsportal",
+                    "content_hash": oddsportal_hash,
+                },
+            },
+            "sources": {
+                "betman": {
+                    "fetched_at": "2026-07-23T16:00:00+09:00",
+                    "content_hash": betman_hash,
+                },
+                "oddsportal": {
+                    "fetched_at": "2026-07-23T15:00:00+09:00",
+                    "content_hash": oddsportal_hash,
+                },
+            },
+        }
+        payload = {
+            "schema_version": "market-thresholds-bundle.v1",
+            "game_date": "2026-07-23",
+            "games": [
+                {
+                    "schema_version": "market-thresholds.v1",
+                    "game_id": game_id,
+                    "away_team_id": "NC",
+                    "home_team_id": "LG",
+                    "thresholds": thresholds,
+                    "provenance": provenance,
+                }
+            ],
+        }
+        path = self.root / "thresholds.json"
+        path.write_bytes(publisher_module.canonical_json_bytes(payload))
+        packet = {"market_thresholds": {game_id: thresholds}}
+
+        publisher_module._validate_packet_market_thresholds(
+            packet,
+            path,
+            game_ids=(game_id,),
+            game_date=date(2026, 7, 23),
+        )
+
+        payload["games"][0]["provenance"]["fields"][
+            "full_game_total"
+        ]["source_kind"] = "oddsportal"
+        path.write_bytes(publisher_module.canonical_json_bytes(payload))
+        with self.assertRaisesRegex(
+            ValueError, "market authority source mismatch"
+        ):
+            publisher_module._validate_packet_market_thresholds(
+                packet,
+                path,
+                game_ids=(game_id,),
+                game_date=date(2026, 7, 23),
+            )
+
     def precomputed_fixture(self):
         from analysis_tools.pregame_pipeline.orchestrator import finalize_day
         from tests.pregame_pipeline.test_orchestrator import OrchestratorTest

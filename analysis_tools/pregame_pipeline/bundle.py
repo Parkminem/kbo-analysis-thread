@@ -11,6 +11,7 @@ from typing import Any
 
 from .bullpen import build_bullpen_ledger, build_team_bullpen_profile, merge_role_evidence
 from .contracts import CanonicalGame, CanonicalPlayer, CanonicalSlate, SourceRecord
+from .market_authority import validate_market_authority
 from .prepared_cache import canonical_json_bytes
 from .response import PlayerResponse
 
@@ -53,6 +54,7 @@ class FrozenBundleInputs:
     thresholds: dict[str, dict[str, Any]]
     source_records: tuple[SourceRecord, ...]
     fitted_path: Path
+    market_authority: dict[str, dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)
@@ -349,6 +351,22 @@ def _validate_inputs(inputs: FrozenBundleInputs) -> None:
         raise ValueError("fitted artifact is unavailable")
     if len({game.game_id for game in inputs.final_slate.games}) != len(inputs.final_slate.games):
         raise ValueError("final slate game IDs must be unique")
+    if inputs.market_authority is not None:
+        for game in inputs.final_slate.games:
+            try:
+                thresholds = inputs.thresholds[game.game_id]
+                authority = inputs.market_authority[game.game_id]
+            except KeyError as error:
+                raise ValueError(
+                    f"market authority unavailable: {game.game_id}"
+                ) from error
+            validate_market_authority(
+                thresholds,
+                authority,
+                game_id=game.game_id,
+                away_team_id=game.away.team_id,
+                home_team_id=game.home.team_id,
+            )
 
 
 def _validate_freeze_time(slate: CanonicalSlate, frozen_at: datetime) -> None:
@@ -506,7 +524,23 @@ def _threshold_game(game, inputs):
         thresholds = dict(inputs.thresholds[game.game_id])
     except KeyError as error:
         raise ValueError(f"market thresholds unavailable: {game.game_id}") from error
-    return {"schema_version": "market-thresholds.v1", "game_id": game.game_id, "away_team_id": game.away.team_id, "home_team_id": game.home.team_id, "thresholds": thresholds}
+    result = {"schema_version": "market-thresholds.v1", "game_id": game.game_id, "away_team_id": game.away.team_id, "home_team_id": game.home.team_id, "thresholds": thresholds}
+    if inputs.market_authority is not None:
+        try:
+            provenance = dict(inputs.market_authority[game.game_id])
+        except KeyError as error:
+            raise ValueError(
+                f"market authority unavailable: {game.game_id}"
+            ) from error
+        validate_market_authority(
+            thresholds,
+            provenance,
+            game_id=game.game_id,
+            away_team_id=game.away.team_id,
+            home_team_id=game.home.team_id,
+        )
+        result["provenance"] = provenance
+    return result
 
 
 def _manifest_sources(inputs, file_hashes):

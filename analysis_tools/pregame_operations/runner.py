@@ -14,6 +14,7 @@ from typing import Any, Protocol
 from analysis_tools.model_v2.sources import canonical_json_hash
 from analysis_tools.pregame_operations.compiler import (
     CompileInputs,
+    VisualSourceFailure,
     compile_operation_sources,
 )
 from analysis_tools.pregame_operations.contracts import (
@@ -37,9 +38,11 @@ from analysis_tools.pregame_pipeline.lineups import (
 from analysis_tools.pregame_pipeline.orchestrator import (
     KST,
     PipelineOptions,
+    RefreshResult,
     finalize_day,
     prepare_day,
 )
+from analysis_tools.pregame_pipeline.contracts import PipelineIssue
 from analysis_tools.pregame_pipeline.prepared_cache import (
     atomic_replace,
     canonical_json_bytes,
@@ -141,6 +144,9 @@ class OperationOptions:
     v1_capture_root: Path | None
     visual_provider: RawVisualProvider
     compile_inputs: CompileInputs
+    candidate_player_game_ids: tuple[
+        tuple[str, tuple[str, ...]], ...
+    ] = ()
     budget: TimeBudget = TimeBudget()
     clock: Any = lambda: datetime.now(KST)
     monotonic_clock: Any = time.perf_counter
@@ -157,12 +163,21 @@ class OperationResult:
     reused_stages: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class _SourceFailureScope:
+    target_ids: tuple[str, ...]
+    failures: tuple[VisualSourceFailure, ...]
+
+
 class _BudgetWindow:
-    def __init__(self, budget, clock):
+    def __init__(self, budget, clock, *, elapsed_seconds=0.0):
         self.budget = budget
         self.clock = clock
         self.started = float(clock())
-        self.deadline = self.started + budget.absolute_seconds
+        self.deadline = self.started + max(
+            0.0,
+            budget.absolute_seconds - float(elapsed_seconds),
+        )
 
     def remaining(self):
         return max(0.0, self.deadline - float(self.clock()))
@@ -196,7 +211,7 @@ def prepare_operation(options: OperationOptions) -> OperationResult:
         expected_path=options.expected_lineups,
         confirmed_path=None,
     )
-    manifest, source_result = _source_manifest(
+    manifest, source_failures = _source_manifest(
         options,
         store,
         budget,
@@ -204,14 +219,29 @@ def prepare_operation(options: OperationOptions) -> OperationResult:
         final=None,
         input_hash=operation_hash,
     )
-    if source_result is not None:
-        return source_result
+    compile_failures = _compile_source_failures(
+        source_failures, expected
+    )
+    if (
+        compile_failures
+        and _all_games_affected(expected, compile_failures)
+    ):
+        return _blocked_source_result(
+            options,
+            store.load(),
+            budget,
+            target_ids=source_failures.target_ids,
+            missing_ids=tuple(
+                failure.player_id for failure in compile_failures
+            ),
+        )
     if budget.remaining() <= 0:
         return _budget_result(options, store, budget, stage="prepare")
 
     compile_inputs = _compile_inputs_with_manifest(
         options.compile_inputs,
         manifest,
+        source_failures=compile_failures,
     )
     compiled = compile_operation_sources(compile_inputs)
     if budget.remaining() <= 0:
@@ -223,6 +253,7 @@ def prepare_operation(options: OperationOptions) -> OperationResult:
         budget,
         compiled,
         operation_input_hash=operation_hash,
+        source_failures=compile_failures,
     )
     if payload is None:
         return _budget_result(options, store, budget, stage="prepare")
@@ -289,6 +320,7 @@ def operation_status(options: OperationOptions) -> OperationResult:
             },
         )
     state = store.load()
+    budget = _budget_for_state(options, state)
     analysis = None
     if confirmed_path is not None:
         analysis = _read_matching_result(
@@ -412,8 +444,11 @@ def operation_status(options: OperationOptions) -> OperationResult:
 
 
 def _finalize_operation(options, *, resumed):
-    budget = _BudgetWindow(options.budget, options.monotonic_clock)
     store, _state = _store_and_state(options)
+    state = store.ensure_final_request(
+        request_received_at=options.clock()
+    )
+    budget = _budget_for_state(options, state)
     expected = _lineup_snapshot(
         options.expected_lineups,
         game_date=options.game_date,
@@ -467,7 +502,7 @@ def _finalize_operation(options, *, resumed):
         output_hash=lineup_output_hash,
     )
 
-    manifest, source_result = _source_manifest(
+    manifest, source_failures = _source_manifest(
         options,
         store,
         budget,
@@ -475,14 +510,29 @@ def _finalize_operation(options, *, resumed):
         final=final,
         input_hash=analysis_hash,
     )
-    if source_result is not None:
-        return source_result
+    compile_failures = _compile_source_failures(
+        source_failures, final
+    )
+    if (
+        compile_failures
+        and _all_games_affected(final, compile_failures)
+    ):
+        return _blocked_source_result(
+            options,
+            store.load(),
+            budget,
+            target_ids=source_failures.target_ids,
+            missing_ids=tuple(
+                failure.player_id for failure in compile_failures
+            ),
+        )
     if budget.remaining() <= 0:
         return _budget_result(options, store, budget, stage="analysis")
 
     compile_inputs = _compile_inputs_with_manifest(
         options.compile_inputs,
         manifest,
+        source_failures=compile_failures,
     )
     compiled = compile_operation_sources(compile_inputs)
     if budget.remaining() <= 0:
@@ -494,10 +544,14 @@ def _finalize_operation(options, *, resumed):
         budget,
         compiled,
         operation_input_hash=analysis_hash,
+        source_failures=compile_failures,
     )
     if prepared_payload is None:
         return _budget_result(options, store, budget, stage="prepare")
-    if prepared_payload["status"] != "prepared":
+    if (
+        prepared_payload["status"] != "prepared"
+        and not compile_failures
+    ):
         return _result_from_payload(
             prepared_payload,
             state=store.load(),
@@ -514,6 +568,7 @@ def _finalize_operation(options, *, resumed):
             options,
             lineup_path=options.confirmed_lineups,
             budget=budget,
+            source_failures=compile_failures,
         )
     )
     if budget.remaining() <= 0:
@@ -570,12 +625,7 @@ def _after_analysis(
         )
     if options.v1_capture_root is None:
         awaiting_hash = _awaiting_v1_hash(payload, analysis_hash)
-        store.begin("awaiting_v1", input_hash=awaiting_hash)
-        state = store.complete(
-            "awaiting_v1",
-            input_hash=awaiting_hash,
-            output_hash=awaiting_hash,
-        )
+        state = store.begin("awaiting_v1", input_hash=awaiting_hash)
         return _result_from_payload(
             {**payload, "status": "awaiting_v1"},
             state=state,
@@ -584,6 +634,12 @@ def _after_analysis(
             resumed=resumed,
             reused_stages=reused_stages,
         )
+    awaiting_hash = _awaiting_v1_hash(payload, analysis_hash)
+    store.complete_operator_wait(
+        "awaiting_v1",
+        input_hash=awaiting_hash,
+        output_hash=awaiting_hash,
+    )
     if budget.remaining() <= 0:
         return _budget_result(options, store, budget, stage="publish")
     return _publish(
@@ -736,6 +792,7 @@ def _prepare_stage(
     compiled,
     *,
     operation_input_hash,
+    source_failures=(),
 ):
     expected_lineup_hash = _file_hash(options.expected_lineups)
     if budget.remaining() <= 0:
@@ -772,6 +829,7 @@ def _prepare_stage(
             options,
             lineup_path=None,
             budget=budget,
+            source_failures=source_failures,
         )
     )
     if budget.remaining() <= 0:
@@ -929,15 +987,28 @@ def _source_manifest(
     base = options.compile_inputs.visual_manifest
     assess_visual_readiness(base, ())
     relationships = _player_game_ids(expected, final)
+    candidates = dict(options.candidate_player_game_ids)
+    for player_id, game_ids in candidates.items():
+        relationships[player_id] = tuple(
+            sorted(set(relationships.get(player_id, ())) | set(game_ids))
+        )
+    base = _merge_persisted_candidate_profiles(
+        store,
+        base=base,
+        candidate_player_ids=tuple(candidates),
+        player_game_ids=relationships,
+    )
+    _write_candidate_roster(options, store)
     prepare_ids = _player_ids(expected)
     prepare_queue = build_visual_work_queue(
         mode="prepare",
         manifest=base,
         player_game_ids=relationships,
         expected_player_ids=prepare_ids,
+        candidate_player_ids=tuple(candidates),
     )
     final_queue = ()
-    required_ids = set(prepare_ids)
+    required_ids = set(prepare_ids) | set(candidates)
     if final is not None:
         delta = diff_lineups(expected, final)
         final_ids = _player_ids(final)
@@ -992,8 +1063,18 @@ def _source_manifest(
             output_hash=current["manifest_hash"],
         )
         _write_manifest(store, current)
+        _write_source_readiness(
+            options,
+            store,
+            current,
+            required_player_ids=required_ids,
+        )
         return current, None
 
+    source_deadline = float(options.monotonic_clock()) + min(
+        options.budget.targeted_source_seconds,
+        budget.remaining(),
+    )
     max_attempts = options.budget.source_retry_limit + 1
     while True:
         missing = tuple(
@@ -1009,13 +1090,27 @@ def _source_manifest(
                 output_hash=current["manifest_hash"],
             )
             _write_manifest(store, current)
+            _write_source_readiness(
+                options,
+                store,
+                current,
+                required_player_ids=required_ids,
+            )
             return current, None
         remaining = tuple(
             player_id
             for player_id in missing
             if player_progress[player_id]["attempt_count"] < max_attempts
         )
-        if not remaining or budget.remaining() <= 0:
+        source_remaining = max(
+            0.0,
+            source_deadline - float(options.monotonic_clock()),
+        )
+        if (
+            not remaining
+            or source_remaining <= 0
+            or budget.remaining() <= 0
+        ):
             break
         is_retry = any(
             player_progress[player_id]["attempt_count"] > 0
@@ -1045,9 +1140,16 @@ def _source_manifest(
             response = _fetch_visual_profiles(
                 options.visual_provider,
                 remaining,
-                timeout_seconds=budget.timeout(),
+                timeout_seconds=min(source_remaining, budget.remaining()),
                 monotonic_clock=options.monotonic_clock,
             )
+            if (
+                float(options.monotonic_clock()) > source_deadline
+                or budget.remaining() <= 0
+            ):
+                raise TimeoutError(
+                    "targeted Visual source deadline exhausted"
+                )
             if not isinstance(response, Mapping):
                 raise TypeError("Visual provider result must be a mapping")
             requested = set(remaining)
@@ -1124,15 +1226,26 @@ def _source_manifest(
                 external_wait_seconds=elapsed,
             )
 
-    return None, _blocked_source_result(
+    missing_ids = tuple(
+        player_id
+        for player_id in target_ids
+        if player_progress[player_id]["status"] != "success"
+    )
+    _write_source_readiness(
         options,
-        store.load(),
-        budget,
+        store,
+        current,
+        required_player_ids=required_ids,
+    )
+    return current, _SourceFailureScope(
         target_ids=target_ids,
-        missing_ids=tuple(
-            player_id
-            for player_id in target_ids
-            if player_progress[player_id]["status"] != "success"
+        failures=tuple(
+            VisualSourceFailure(
+                player_id=player_id,
+                game_ids=relationships[player_id],
+                reason="raw_profile_unavailable",
+            )
+            for player_id in missing_ids
         ),
     )
 
@@ -1164,19 +1277,82 @@ def _rebuild_manifest(
     )
 
 
-def _compile_inputs_with_manifest(inputs, manifest):
+def _merge_persisted_candidate_profiles(
+    store,
+    *,
+    base,
+    candidate_player_ids,
+    player_game_ids,
+):
+    path = store.path.parent / "visual-manifest.json"
+    if not candidate_player_ids or not path.is_file():
+        return base
+    persisted = read_strict_json(path, label="persisted Visual manifest")
+    assess_visual_readiness(persisted, ())
+    fetched = {}
+    for player_id in candidate_player_ids:
+        row = persisted["players"].get(player_id)
+        if row is None or row["status"] != "raw_ready":
+            continue
+        fetched[player_id] = {
+            key: deepcopy(value)
+            for key, value in row.items()
+            if key not in _MANIFEST_METADATA
+        }
+    if not fetched:
+        return base
+    return _rebuild_manifest(
+        base,
+        fetched,
+        player_game_ids=player_game_ids,
+    )
+
+
+def _compile_inputs_with_manifest(
+    inputs,
+    manifest,
+    *,
+    source_failures=(),
+):
     required = _player_ids(inputs.slate)
     readiness = assess_visual_readiness(manifest, required)
-    if not readiness.ready:
-        missing = (*readiness.weighted_only_ids, *readiness.missing_ids)
+    failure_ids = {
+        failure.player_id for failure in source_failures
+    }
+    missing = set(
+        (*readiness.weighted_only_ids, *readiness.missing_ids)
+    )
+    undeclared = sorted(missing - failure_ids)
+    if undeclared:
         raise ValueError(
-            f"raw Visual profile unavailable: {sorted(missing)[0]}"
+            f"raw Visual profile unavailable: {undeclared[0]}"
         )
     return replace(
         inputs,
         visual_manifest=manifest,
         reliable_player_ids=readiness.raw_ready_ids,
+        visual_source_failures=tuple(source_failures),
     )
+
+
+def _compile_source_failures(scope, slate):
+    if scope is None:
+        return ()
+    player_ids = set(_player_ids(slate))
+    return tuple(
+        failure
+        for failure in scope.failures
+        if failure.player_id in player_ids
+    )
+
+
+def _all_games_affected(slate, failures):
+    affected = {
+        game_id
+        for failure in failures
+        for game_id in failure.game_ids
+    }
+    return affected == {game.game_id for game in slate.games}
 
 
 def _validated_options(options, *, require_confirmed):
@@ -1235,13 +1411,19 @@ def _validated_options(options, *, require_confirmed):
 def _validate_budget(budget):
     if not isinstance(budget, TimeBudget):
         raise TypeError("budget must be TimeBudget")
-    for field in ("normal_seconds", "targeted_seconds", "absolute_seconds"):
+    for field in (
+        "normal_seconds",
+        "targeted_seconds",
+        "targeted_source_seconds",
+        "absolute_seconds",
+    ):
         value = float(getattr(budget, field))
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"budget {field} must be finite and positive")
     for field, cap in (
         ("normal_seconds", 300.0),
         ("targeted_seconds", 480.0),
+        ("targeted_source_seconds", 90.0),
         ("absolute_seconds", 600.0),
     ):
         if float(getattr(budget, field)) > cap:
@@ -1350,6 +1532,9 @@ def _operation_input_hash(
     return canonical_json_hash(
         {
             "compile_inputs": _json_value(options.compile_inputs),
+            "candidate_player_game_ids": _json_value(
+                options.candidate_player_game_ids
+            ),
             "expected_lineups": _file_hash(expected_path),
             "confirmed_lineups": (
                 _file_hash(confirmed_path)
@@ -1402,7 +1587,13 @@ def _path_hash(path):
     return canonical_json_hash(rows)
 
 
-def _pipeline_options(options, *, lineup_path, budget):
+def _pipeline_options(
+    options,
+    *,
+    lineup_path,
+    budget,
+    source_failures=(),
+):
     return PipelineOptions(
         repository_root=options.repository_root,
         game_date=options.game_date,
@@ -1418,6 +1609,11 @@ def _pipeline_options(options, *, lineup_path, budget):
         ),
         clock=options.clock,
         monotonic_clock=options.monotonic_clock,
+        targeted_refresher=(
+            _OperationSourceFailureRefresher(source_failures)
+            if source_failures
+            else None
+        ),
     )
 
 
@@ -1435,6 +1631,20 @@ def _store_and_state(options):
     if store.path.is_file():
         return store, store.load()
     return store, store.start(request_received_at=options.clock())
+
+
+def _budget_for_state(options, state):
+    epoch = state.final_request_received_at
+    if epoch is None:
+        return _BudgetWindow(options.budget, options.monotonic_clock)
+    started = datetime.fromisoformat(epoch)
+    now = options.clock()
+    elapsed = max(0.0, (now - started).total_seconds())
+    return _BudgetWindow(
+        options.budget,
+        options.monotonic_clock,
+        elapsed_seconds=elapsed,
+    )
 
 
 def _pipeline_payload(
@@ -1455,6 +1665,7 @@ def _pipeline_payload(
         "run_id": run.run_id,
         "staging_root": str(run.staging_root),
         "metrics": deepcopy(run.metrics),
+        "games": deepcopy(run.games),
         "counts": deepcopy(run.counts),
         "parity": deepcopy(run.parity),
         "v2_counts": deepcopy(run.v2_counts),
@@ -1472,6 +1683,52 @@ def _write_manifest(store, manifest):
     atomic_replace(
         store.path.parent / "visual-manifest.json",
         canonical_json_bytes(manifest),
+    )
+
+
+def _write_candidate_roster(options, store):
+    body = {
+        "schema_version": "pregame-candidate-roster.v1",
+        "game_date": options.game_date.isoformat(),
+        "players": [
+            {"player_id": player_id, "game_ids": list(game_ids)}
+            for player_id, game_ids in options.candidate_player_game_ids
+        ],
+    }
+    atomic_replace(
+        store.path.parent / "candidate-roster.json",
+        canonical_json_bytes(
+            {**body, "roster_hash": canonical_json_hash(body)}
+        ),
+    )
+
+
+def _write_source_readiness(
+    options,
+    store,
+    manifest,
+    *,
+    required_player_ids,
+):
+    readiness = assess_visual_readiness(manifest, required_player_ids)
+    body = {
+        "schema_version": "pregame-source-readiness.v1",
+        "game_date": options.game_date.isoformat(),
+        "manifest_hash": manifest["manifest_hash"],
+        "required_player_ids": list(readiness.required_ids),
+        "raw_ready_ids": list(readiness.raw_ready_ids),
+        "approved_exclusion_ids": list(
+            readiness.approved_exclusion_ids
+        ),
+        "weighted_only_ids": list(readiness.weighted_only_ids),
+        "missing_ids": list(readiness.missing_ids),
+        "ready": readiness.ready,
+    }
+    atomic_replace(
+        store.path.parent / "source-readiness.json",
+        canonical_json_bytes(
+            {**body, "readiness_hash": canonical_json_hash(body)}
+        ),
     )
 
 
@@ -1679,6 +1936,8 @@ def _result_from_payload(
     reused_stages=(),
 ):
     metrics = deepcopy(payload.get("metrics", {}))
+    metrics["games"] = deepcopy(payload.get("games", {}))
+    metrics["counts"] = deepcopy(payload.get("counts", {}))
     metrics.update(timing_summary(state, now=options.clock()))
     if budget is None:
         elapsed = metrics["user_wait_seconds"]
@@ -1715,6 +1974,44 @@ def _result_from_payload(
         ),
         reused_stages=tuple(reused_stages),
     )
+
+
+class _OperationSourceFailureRefresher:
+    def __init__(self, failures):
+        self.failures = tuple(failures)
+
+    def refresh(
+        self,
+        *,
+        source_kind,
+        game_ids,
+        player_ids,
+        timeout_seconds=None,
+    ):
+        if source_kind != "visual_batter":
+            return RefreshResult((), ())
+        game_scope = set(game_ids)
+        player_scope = set(player_ids)
+        issues = []
+        for failure in self.failures:
+            if failure.player_id not in player_scope:
+                continue
+            for game_id in failure.game_ids:
+                if game_id not in game_scope:
+                    continue
+                issues.append(
+                    PipelineIssue(
+                        stage="visual_batter_delta",
+                        game_id=game_id,
+                        player_id=failure.player_id,
+                        reason=failure.reason,
+                        retry="operator_source_session",
+                        quality_impact=(
+                            "blocked_missing_visual_source"
+                        ),
+                    )
+                )
+        return RefreshResult((), tuple(issues))
 
 
 def _blocked_source_result(

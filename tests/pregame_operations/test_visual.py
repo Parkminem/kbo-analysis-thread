@@ -45,6 +45,7 @@ def raw_profile(player_id="P1", *, observed_at=OBSERVED_AT):
 def weighted_profile(player_id="P1", *, observed_at=OBSERVED_AT):
     return {
         "player_id": player_id,
+        "season": 2026,
         "observed_at": observed_at,
         "pitch_avg": 0.300,
         "velocity_avg": 0.280,
@@ -184,6 +185,58 @@ class VisualReadinessTest(unittest.TestCase):
                 player_game_ids=PLAYER_GAME_IDS,
                 game_first_pitches=naive_first_pitch,
             )
+
+    def test_season_cumulative_freshness_accepts_fifteen_calendar_days(self):
+        manifest = build_manifest(
+            {
+                "P1": raw_profile(
+                    observed_at="2026-07-09T00:00:00+09:00"
+                )
+            }
+        )
+
+        self.assertTrue(assess_visual_readiness(manifest, ("P1",)).ready)
+
+    def test_season_cumulative_freshness_rejects_stale_and_future_rows(self):
+        for message, observed_at in (
+            ("stale", "2026-07-08T23:59:59+09:00"),
+            ("strictly before first pitch", "2026-07-24T18:30:00+09:00"),
+            ("strictly before first pitch", "2026-07-25T00:00:00+09:00"),
+        ):
+            with self.subTest(message=message, observed_at=observed_at):
+                with self.assertRaisesRegex(ValueError, message):
+                    build_manifest(
+                        {"P1": raw_profile(observed_at=observed_at)}
+                    )
+
+    def test_profile_season_must_match_game_season(self):
+        profile = raw_profile()
+        profile["season"] = 2025
+
+        with self.assertRaisesRegex(ValueError, "season.*2026"):
+            build_manifest({"P1": profile})
+
+    def test_legacy_seasonless_rows_are_preserved_but_require_refresh(self):
+        profile = raw_profile()
+        del profile["season"]
+
+        manifest = build_manifest({"P1": profile})
+
+        self.assertEqual(manifest["players"]["P1"]["status"], "missing")
+        self.assertEqual(
+            manifest["players"]["P1"]["stuffStats"],
+            profile["stuffStats"],
+        )
+        readiness = assess_visual_readiness(manifest, ("P1",))
+        self.assertFalse(readiness.ready)
+        self.assertEqual(readiness.missing_ids, ("P1",))
+        queue = build_visual_work_queue(
+            mode="prepare",
+            manifest=manifest,
+            player_game_ids=PLAYER_GAME_IDS,
+            expected_player_ids=("P1",),
+        )
+        self.assertEqual([row.player_id for row in queue], ["P1"])
 
     def test_raw_profile_rejects_invalid_averages_and_opportunities(self):
         invalid_profiles = []

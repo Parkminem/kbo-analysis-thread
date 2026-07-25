@@ -11,6 +11,7 @@ from analysis_tools.model_v2.sources import canonical_json_hash
 
 
 REQUIRED_VELOCITY_BANDS = {"~120", "120~135", "135~150", "150+"}
+MAX_SEASON_PROFILE_AGE_DAYS = 15
 APPROVED_EXCLUSION_REASONS = frozenset(
     {"approved_frozen_sample_exclusion"}
 )
@@ -51,12 +52,25 @@ class SourceWorkItem:
 def classify_profile(profile: Mapping[str, Any]) -> str:
     stuff = profile.get("stuffStats")
     velocity = profile.get("velocityAvg")
-    if isinstance(stuff, list) and stuff and isinstance(velocity, list) and velocity:
-        return "raw_ready"
-    if (
+    weighted = (
         profile.get("pitch_avg") is not None
         and profile.get("velocity_avg") is not None
-    ):
+    )
+    has_source_evidence = (
+        isinstance(stuff, list)
+        and bool(stuff)
+        and isinstance(velocity, list)
+        and bool(velocity)
+    ) or weighted
+    if "season" not in profile:
+        return "missing"
+    if type(profile["season"]) is not int:
+        if has_source_evidence:
+            raise ValueError("Visual profile season must be an integer")
+        return "missing"
+    if isinstance(stuff, list) and stuff and isinstance(velocity, list) and velocity:
+        return "raw_ready"
+    if weighted:
         return "weighted_only"
     return "missing"
 
@@ -360,10 +374,20 @@ def _validate_evidence_row(
         label=f"{expected_player_id}.observed_at",
     )
     for game_id in game_ids:
-        if observed >= first_pitches[game_id]:
+        first_pitch = first_pitches[game_id]
+        if observed >= first_pitch:
             raise ValueError(
                 f"{expected_player_id} observed_at must be strictly before "
                 f"first pitch for {game_id}"
+            )
+        observed_on_game_clock = observed.astimezone(first_pitch.tzinfo)
+        age_days = (
+            first_pitch.date() - observed_on_game_clock.date()
+        ).days
+        if age_days > MAX_SEASON_PROFILE_AGE_DAYS:
+            raise ValueError(
+                f"{expected_player_id} Visual profile is stale for "
+                f"{game_id}: {age_days} calendar days"
             )
 
     expected_status = classify_profile(source)
@@ -373,8 +397,20 @@ def _validate_evidence_row(
             f"expected {expected_status}"
         )
     if expected_status == "raw_ready":
+        _validate_profile_season(
+            expected_player_id,
+            source["season"],
+            game_ids=game_ids,
+            first_pitches=first_pitches,
+        )
         _validate_raw_profile(expected_player_id, source)
     elif expected_status == "weighted_only":
+        _validate_profile_season(
+            expected_player_id,
+            source["season"],
+            game_ids=game_ids,
+            first_pitches=first_pitches,
+        )
         _validate_avg(
             source["pitch_avg"],
             label=f"{expected_player_id}.pitch_avg",
@@ -388,8 +424,27 @@ def _validate_evidence_row(
         expected_hash = canonical_json_hash(source)
         if row.get("content_hash") != expected_hash:
             raise ValueError(
-                f"Visual content hash mismatch for {expected_player_id}"
-            )
+            f"Visual content hash mismatch for {expected_player_id}"
+        )
+
+
+def _validate_profile_season(
+    player_id,
+    season,
+    *,
+    game_ids,
+    first_pitches,
+):
+    expected_seasons = {
+        first_pitches[game_id].year for game_id in game_ids
+    }
+    if len(expected_seasons) != 1:
+        raise ValueError("Visual game scope crosses operation seasons")
+    expected = next(iter(expected_seasons))
+    if type(season) is not int or season != expected:
+        raise ValueError(
+            f"{player_id} Visual profile season must equal {expected}"
+        )
 
 
 def _validate_raw_profile(
@@ -701,6 +756,7 @@ def _validate_game_id(game_id: Any) -> None:
 
 __all__ = [
     "APPROVED_EXCLUSION_REASONS",
+    "MAX_SEASON_PROFILE_AGE_DAYS",
     "REQUIRED_VELOCITY_BANDS",
     "Readiness",
     "SourceWorkItem",

@@ -1,9 +1,11 @@
 import json
 import unittest
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
+from unittest.mock import patch
 
 from analysis_tools.pregame_operations import (
     OperationState,
@@ -12,6 +14,7 @@ from analysis_tools.pregame_operations import (
     TimeBudget,
     timing_summary,
 )
+from analysis_tools.pregame_operations import state as state_module
 
 
 KST = timezone(timedelta(hours=9))
@@ -64,6 +67,161 @@ class OperationStateTest(unittest.TestCase):
         )
         self.assertEqual(list(store.path.parent.glob(f".{store.path.name}.*")), [])
 
+    def test_concurrent_resume_updates_do_not_lose_a_generation(self):
+        first = self.make_store()
+        first.start(request_received_at=self.clock())
+        second = self.make_store()
+        barrier = threading.Barrier(2)
+        errors = []
+
+        for store in (first, second):
+            real_load = store.load
+
+            def synchronized_load(real_load=real_load):
+                state = real_load()
+                barrier.wait(timeout=5.0)
+                return state
+
+            store.load = synchronized_load
+
+        def resume(store):
+            try:
+                store.resume()
+            except BaseException as error:
+                errors.append(error)
+
+        threads = [
+            threading.Thread(target=resume, args=(store,))
+            for store in (first, second)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10.0)
+
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertFalse(errors)
+        state = self.make_store().load()
+        self.assertEqual(state.resume_count, 2)
+        self.assertEqual(state.generation, 3)
+
+    def test_direct_write_rejects_stale_generation(self):
+        store = self.make_store()
+        started = store.start(request_received_at=self.clock())
+        stale = store.load()
+
+        updated = store.write(replace(started, resume_count=1))
+
+        self.assertEqual(updated.generation, 2)
+        with self.assertRaisesRegex(
+            ValueError, "stale operation state generation"
+        ):
+            store.write(replace(stale, source_retry_count=1))
+        self.assertEqual(store.load().resume_count, 1)
+        self.assertEqual(store.load().source_retry_count, 0)
+
+    def test_symlinked_operation_parent_is_rejected(self):
+        store = self.make_store()
+        store.start(request_received_at=self.clock())
+        operations = store.path.parent
+        displaced = operations.with_name("displaced-operations")
+        attacker = operations.with_name("attacker-operations")
+        operations.rename(displaced)
+        attacker.mkdir()
+        (attacker / "state.json").write_bytes(
+            (displaced / "state.json").read_bytes()
+        )
+        operations.symlink_to(attacker, target_is_directory=True)
+
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            store.resume()
+
+        self.assertEqual(
+            json.loads((attacker / "state.json").read_text())["resume_count"],
+            0,
+        )
+
+    def test_parent_swap_before_state_replace_is_rejected(self):
+        store = self.make_store()
+        started = store.start(request_received_at=self.clock())
+        operations = store.path.parent
+        displaced = operations.with_name("owned-operations")
+        swapped = False
+
+        def swap_parent(*_args):
+            nonlocal swapped
+            if swapped:
+                return
+            swapped = True
+            operations.rename(displaced)
+            operations.mkdir()
+
+        with (
+            patch.object(
+                state_module,
+                "_before_state_replace",
+                side_effect=swap_parent,
+            ),
+            self.assertRaisesRegex(
+                ValueError, "parent directory changed"
+            ),
+        ):
+            store.resume()
+
+        self.assertTrue(swapped)
+        self.assertFalse((operations / "state.json").exists())
+        displaced_payload = json.loads(
+            (displaced / "state.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(displaced_payload["generation"], started.generation)
+        self.assertEqual(displaced_payload["resume_count"], 0)
+
+    def test_interrupted_state_write_preserves_previous_generation(self):
+        store = self.make_store()
+        started = store.start(request_received_at=self.clock())
+        before = store.path.read_bytes()
+
+        with (
+            patch.object(
+                state_module,
+                "_before_state_replace",
+                side_effect=OSError("injected state write interruption"),
+                create=True,
+            ),
+            self.assertRaisesRegex(
+                OSError, "injected state write interruption"
+            ),
+        ):
+            store.resume()
+
+        self.assertEqual(store.path.read_bytes(), before)
+        self.assertEqual(store.load(), started)
+        self.assertEqual(
+            [
+                path.name
+                for path in store.path.parent.iterdir()
+                if path.name.startswith(".state.")
+            ],
+            [],
+        )
+
+    def test_legacy_state_without_generation_migrates_on_next_write(self):
+        store = self.make_store()
+        store.start(request_received_at=self.clock())
+        payload = json.loads(store.path.read_text(encoding="utf-8"))
+        payload.pop("generation")
+        store.path.write_text(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+
+        legacy = store.load()
+        migrated = store.resume()
+
+        self.assertEqual(legacy.generation, 0)
+        self.assertEqual(migrated.generation, 1)
+        self.assertEqual(store.load().resume_count, 1)
+
     def test_summary_separates_user_wait_external_operator_and_compute(self):
         checkpoint = StageCheckpoint(
             stage="analysis",
@@ -79,7 +237,7 @@ class OperationStateTest(unittest.TestCase):
         state = OperationState(
             schema_version="pregame-operation.v1",
             game_date="2026-07-24",
-            request_received_at="2026-07-24T17:48:00+09:00",
+            request_received_at="2026-07-24T15:00:00+09:00",
             lineup_captured_at=None,
             prepare_ready_at=None,
             analysis_ready_at=None,
@@ -88,6 +246,7 @@ class OperationStateTest(unittest.TestCase):
             resume_count=0,
             source_retry_count=0,
             checkpoints=(checkpoint,),
+            final_request_received_at="2026-07-24T17:48:00+09:00",
         )
 
         self.assertEqual(timing_summary(state)["user_wait_seconds"], 300.0)

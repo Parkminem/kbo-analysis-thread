@@ -32,6 +32,7 @@ from analysis_tools.model_v2.live_priors import load_live_prior_snapshot
 from analysis_tools.model_v2.live_report import render_live_slate_report
 from analysis_tools.model_v2.live_sources import load_live_source_manifest_bytes
 
+from .market_authority import validate_market_authority
 from .orchestrator import PipelineRun
 from .prepared_cache import atomic_replace, canonical_json_bytes, read_strict_json
 from .v1_adapter import load_v1_root
@@ -1527,6 +1528,13 @@ def _validate_packet_market_thresholds(
             or raw.get("schema_version") != "market-thresholds.v1"
         ):
             raise ValueError("market threshold row identity is invalid")
+        validate_market_authority(
+            raw.get("thresholds"),
+            raw.get("provenance"),
+            game_id=game_id,
+            away_team_id=raw.get("away_team_id"),
+            home_team_id=raw.get("home_team_id"),
+        )
         thresholds[game_id] = raw.get("thresholds")
     if (
         set(thresholds) != set(game_ids)

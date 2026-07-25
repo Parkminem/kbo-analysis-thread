@@ -44,6 +44,13 @@
 6. `pipeline-run.json`은 내부 계산시간만 기록해 외부 조회와 사람 판단
    시간을 사용자 대기시간에서 분리하지 못했다.
 
+2026-07-25에 승인된 회귀 fixture 계약은 실제 경기 전 원시 자료가 있는
+81명, 원시 배열이 없는 `weighted_only` 2명(`52415` 이재현, `65898`
+김웅빈), 기존 승인 제외 7명이다. 두 가중 프로필은 동결된 근거를
+보존하지만 원시 준비 또는 parity를 만족하지 않는다. 따라서 회귀 실행은
+앞의 3경기만 완전한 staging 입력으로 만들고, 두 선수가 속한 뒤의 2경기를
+명시적으로 차단하며 최종 발행하지 않는다.
+
 ## 3. 범위와 비범위
 
 ### 3.1 포함
@@ -159,7 +166,7 @@ cache/pregame/YYYY-MM-DD/operations/
 `prepare` 완료 조건은 다음과 같다.
 
 1. 예상 선발 신원이 고정됐다.
-2. 예상 라인업 90명의 원시 Visual 계약이 충족됐다.
+2. 예상 라인업 선수의 원시 Visual 또는 승인 제외 계약이 충족됐다.
 3. 네이버 후보 명단의 추가 타자는 확보 또는 명시적 미확보 상태다.
 4. 타격 사이클, 불펜, 시장, 구장 자료의 신선도가 검사됐다.
 5. 전체 재계산 dry-run이 원시 자료 부족 없이 시작될 수 있다.
@@ -167,12 +174,25 @@ cache/pregame/YYYY-MM-DD/operations/
 가중 평균만 있고 원시 배열이 없는 응답은 `weighted_only`로 표시하며,
 원시 parity 준비 완료로 세지 않는다.
 
+Visual 타자 프로필은 경기 연도와 같은 시즌을 명시해야 한다. 시즌 누적
+프로필과 경기 전 캐시의 결정적 freshness 기준은 각 경기의 현지
+`scheduled_first_pitch` 날짜를 기준으로 관측 날짜가 0일부터 15일 전까지인
+것이다. 관측 시각은 첫 투구보다 엄격히 빨라야 한다. 시즌이 없는 기존
+프로필은 원본을 보존하되 `missing`으로 이관하여 표적 갱신 대상으로
+취급하고, 잘못된 시즌, 미래 관측, 15일 초과 관측은 거부한다.
+
+시장 threshold는 필드별 권한을 가진다. Betman은 정규 경기 합계와
+5이닝 합계, OddsPortal은 승리 선호 팀과 정확한 정규 경기 `+/-1.5`
+핸디캡의 권한 소스다. 각 필드는 source ID, 수집 시각, content hash에
+결합하며 필수 필드의 누락, 다른 소스, 다른 핸디캡은 발행을 차단한다.
+배당률과 가격은 모델 입력에서 거부한다.
+
 ## 7. Final 작업 흐름
 
 `pregame_day.py final`은 다음 순서로 동작한다.
 
 1. 네이버 FINAL 라인업 또는 전달받은 canonical 파일을 검증한다.
-2. `state.json`에 `lineup_captured_at`과 사용자 요청 시작시각을 기록한다.
+2. `state.json`에 `lineup_captured_at`과 최초 확정 요청 epoch를 기록한다.
 3. 예상·확정 delta를 계산한다.
 4. source 작업 큐를 만든다.
 5. 캐시 miss 선수만 병렬 표적 보강한다.
@@ -266,6 +286,10 @@ renderer는 publisher가 최종 체크섬을 계산하기 전에 실행한다. �
 10분을 넘기며 무한 재시도하지 않는다.
 
 동일한 `(source_kind, player_id, reason)` 실패는 한 번만 자동 재시도한다.
+최초 조회와 재시도는 별도의 창을 받지 않고 하나의 90초 monotonic
+deadline을 공유하며, 이 deadline은 전체 작업의 절대 상한보다 먼저
+끝난다. 재개해도 최초 확정 요청 epoch에서 계산한 절대 창을 다시 받지
+않는다.
 두 번째 실패 시 상태를 고정하고 다음 단계로 진행한다. 완전한 경기만
 발행하며, 제한 경기는 숨기지 않고 `partial` 또는 `blocked`로 보고한다.
 
@@ -285,6 +309,7 @@ renderer는 publisher가 최종 체크섬을 계산하기 전에 실행한다. �
 - `compute_seconds`
 - `resume_count`
 - `source_retry_count`
+- `generation`
 
 `user_wait_seconds`는 확정 분석 요청 수신부터 최종 응답 준비까지다.
 라인업 파일의 과거 생성시각만으로 대기시간을 축소해서 보고하지 않는다.
@@ -302,7 +327,12 @@ V1 판단 대기
 
 ## 12. 오류 처리와 재개
 
-- `state.json`은 원자적으로 갱신한다.
+- `state.json` 전이는 작업 디렉터리에 고정된 lock으로 직렬화하고
+  generation CAS로 오래된 쓰기를 거부한다.
+- 상태 임시 파일과 원자적 rename은 no-follow 디렉터리 descriptor에
+  상대적으로 수행하고 파일과 디렉터리를 fsync한다.
+- 기존 generation 없는 v1 상태는 generation 0으로 읽고 다음 쓰기에서
+  이관한다.
 - 각 단계는 입력 hash와 출력 hash를 기록한다.
 - 입력 hash가 같으면 완료 단계를 재사용한다.
 - source 보강 실패는 해당 선수·경기에만 연결한다.
@@ -324,22 +354,24 @@ V1 판단 대기
 - V1 binding 실패 후 V2 재계산 0회
 - 보고서와 V1 캡처가 같은 선택을 표시
 - user wall-clock과 compute 시간이 별도로 기록됨
+- 동시 상태 갱신, stale generation, symlink parent, 중단된 쓰기 격리
 
 ### 13.2 통합
 
 - 2026-07-24를 회귀 fixture로 사용
 - 예상 단계에서 원시 Visual 누락을 발견해 확정 전 보강
-- 확정 라인업 17명 변경에서 필요한 선수만 표적 처리
-- 5경기 completed, 0 blocked, V2 5 projected
+- 원시 81명, `weighted_only` 2명, 승인 제외 7명 계약 검증
+- 확정 라인업 17명 변경과 `weighted_only` 2명만 표적 처리
+- 3경기 completed, 2 blocked, V2 3 projected
 - parity `1e-9` 통과
-- V1 슬레이트 한 파일로 최종 발행
-- 최종 checksum 검증
+- 제한 없는 경기만 권한 일관적인 staging 입력으로 생성
+- 제한 경기가 있는 fixture는 최종 발행하지 않음
 
 ### 13.3 성능
 
 - 네트워크 없는 warm fixture: 15초 이내
 - 모의 신규 선수 20명, 각 1초 지연 병렬 조회: 30초 이내
-- V1 binding 오류 후 resume: 5초 이내
+- 동일 partial 입력 재실행: 5초 이내
 - 동일 입력 재실행에서 외부 조회와 V2 야구 재계산 0회
 
 실제 10분 SLA는 5일 연속 운영 기록으로 검증한다. 성공 기준은 일반

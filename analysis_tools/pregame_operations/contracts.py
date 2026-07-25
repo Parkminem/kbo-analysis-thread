@@ -7,6 +7,7 @@ from dataclasses import dataclass
 class TimeBudget:
     normal_seconds: float = 300.0
     targeted_seconds: float = 480.0
+    targeted_source_seconds: float = 90.0
     absolute_seconds: float = 600.0
     source_retry_limit: int = 1
 
@@ -37,3 +38,5 @@ class OperationState:
     resume_count: int
     source_retry_count: int
     checkpoints: tuple[StageCheckpoint, ...]
+    final_request_received_at: str | None = None
+    generation: int = 0

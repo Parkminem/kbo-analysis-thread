@@ -3,7 +3,7 @@ import json
 import tempfile
 import unittest
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -56,6 +56,7 @@ def raw_profile(player_id):
 def weighted_profile(player_id):
     return {
         "player_id": player_id,
+        "season": 2026,
         "observed_at": OBSERVED_AT,
         "pitch_avg": 0.300,
         "velocity_avg": 0.280,
@@ -139,6 +140,17 @@ class MutableMonotonic:
 
     def advance(self, seconds):
         self.value += seconds
+
+
+class MutableClock:
+    def __init__(self, value):
+        self.value = value
+
+    def __call__(self):
+        return self.value
+
+    def advance(self, seconds):
+        self.value += timedelta(seconds=seconds)
 
 
 class OperationRunnerTest(unittest.TestCase):
@@ -411,6 +423,139 @@ class OperationRunnerTest(unittest.TestCase):
         self.assertEqual(events, ["compile", "prepare"])
         self.assertEqual(result.state.source_retry_count, 0)
 
+    def test_prepare_prefetches_candidate_and_final_reuses_raw_profile(self):
+        expected_inputs = self.compile_inputs(
+            missing=(),
+            phase="EXPECTED",
+        )
+        profiles = {
+            player_id: {
+                key: value
+                for key, value in row.items()
+                if key not in {"status", "content_hash", "game_ids"}
+            }
+            for player_id, row in
+            expected_inputs.visual_manifest["players"].items()
+        }
+        profiles["C1"] = weighted_profile("C1")
+        candidate_manifest = build_visual_manifest(
+            profiles,
+            player_game_ids={
+                **{
+                    player_id: ("G1",)
+                    for player_id in
+                    expected_inputs.visual_manifest["players"]
+                },
+                "C1": ("G1",),
+            },
+            game_first_pitches={"G1": FIRST_PITCH},
+        )
+        expected_inputs = replace(
+            expected_inputs,
+            visual_manifest=candidate_manifest,
+        )
+        provider = CountingProvider({"C1": raw_profile("C1")})
+        candidate_roster = (("C1", ("G1",)),)
+        prepare_options = replace(
+            self.options(
+                provider=provider,
+                compile_inputs=expected_inputs,
+            ),
+            candidate_player_game_ids=candidate_roster,
+        )
+
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+        ):
+            prepared = prepare_operation(prepare_options)
+
+        self.assertEqual(prepared.status, "prepared")
+        self.assertEqual(provider.batches, [("C1",)])
+        operation_root = (
+            self.root
+            / "cache"
+            / "pregame"
+            / GAME_DATE.isoformat()
+            / "operations"
+        )
+        roster = json.loads(
+            (operation_root / "candidate-roster.json").read_text()
+        )
+        self.assertEqual(
+            roster["players"],
+            [{"player_id": "C1", "game_ids": ["G1"]}],
+        )
+        readiness = json.loads(
+            (operation_root / "source-readiness.json").read_text()
+        )
+        self.assertIn("C1", readiness["required_player_ids"])
+        self.assertIn("C1", readiness["raw_ready_ids"])
+        self.assertEqual(readiness["weighted_only_ids"], [])
+        alternate_options = replace(
+            prepare_options,
+            candidate_player_game_ids=(("C2", ("G1",)),),
+        )
+        self.assertNotEqual(
+            runner_module._operation_input_hash(
+                prepare_options,
+                expected_path=self.expected_path,
+                confirmed_path=None,
+            ),
+            runner_module._operation_input_hash(
+                alternate_options,
+                expected_path=self.expected_path,
+                confirmed_path=None,
+            ),
+        )
+
+        final_document = lineup_document(phase="FINAL")
+        final_document["games"][0]["home_lineup"][-1] = {
+            "slot": 9,
+            "player_id": "C1",
+            "name": "Candidate One",
+            "position": "CF",
+        }
+        self.confirmed_path.write_text(json.dumps(final_document))
+        final_inputs = replace(
+            expected_inputs,
+            slate=normalize_lineup_document(
+                final_document,
+                game_date=GAME_DATE,
+                phase="FINAL",
+            ),
+        )
+        final_options = replace(
+            prepare_options,
+            compile_inputs=final_inputs,
+        )
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+        ):
+            finalized = finalize_operation(final_options)
+
+        self.assertEqual(finalized.status, "awaiting_v1")
+        self.assertEqual(provider.batches, [("C1",)])
+
     def test_same_visual_failure_retries_once(self):
         provider = CountingProvider(always_fail=True)
 
@@ -423,6 +568,239 @@ class OperationRunnerTest(unittest.TestCase):
         self.assertEqual(provider.batches, [("H9",), ("H9",)])
         self.assertEqual(result.status, "blocked")
         self.assertEqual(result.state.source_retry_count, 1)
+        compiler.assert_not_called()
+
+    def test_five_game_source_failure_continues_four_unaffected_games(self):
+        expected_document = lineup_document(phase="EXPECTED")
+        final_document = lineup_document(phase="FINAL")
+        expected_document["games"] = []
+        final_document["games"] = []
+        for index in range(1, 6):
+            for document, phase in (
+                (expected_document, "EXPECTED"),
+                (final_document, "FINAL"),
+            ):
+                game = lineup_document(phase=phase)["games"][0]
+                game["game_id"] = f"G{index}"
+                game["away"] = f"A{index}"
+                game["home"] = f"H{index}"
+                game["away_starter"]["player_id"] = f"ASP{index}"
+                game["home_starter"]["player_id"] = f"HSP{index}"
+                for side, prefix in (
+                    ("away_lineup", f"A{index}P"),
+                    ("home_lineup", f"H{index}P"),
+                ):
+                    for slot, player in enumerate(
+                        game[side], start=1
+                    ):
+                        player["player_id"] = f"{prefix}{slot}"
+                document["games"].append(game)
+        self.expected_path.write_text(json.dumps(expected_document))
+        self.confirmed_path.write_text(json.dumps(final_document))
+        slate = normalize_lineup_document(
+            final_document,
+            game_date=GAME_DATE,
+            phase="FINAL",
+        )
+        player_game_ids = {
+            player.player_id: (game.game_id,)
+            for game in slate.games
+            for team in (game.away, game.home)
+            for player in team.players
+        }
+        failed_player = "H5P9"
+        profiles = {
+            player_id: (
+                weighted_profile(player_id)
+                if player_id == failed_player
+                else raw_profile(player_id)
+            )
+            for player_id in player_game_ids
+        }
+        compile_inputs = CompileInputs(
+            repository_root=self.root,
+            game_date=GAME_DATE,
+            slate=slate,
+            reliable_player_ids=tuple(
+                sorted(set(player_game_ids) - {failed_player})
+            ),
+            visual_manifest=build_visual_manifest(
+                profiles,
+                player_game_ids=player_game_ids,
+                game_first_pitches={
+                    game.game_id: game.scheduled_first_pitch
+                    for game in slate.games
+                },
+            ),
+            starter_profiles={},
+            baseball_evidence={},
+            market_thresholds={},
+            game_context={},
+            approved_exclusions=(),
+        )
+        provider = CountingProvider(always_fail=True)
+        compiled_failures = []
+
+        def compile_sources(actual):
+            compiled_failures.extend(actual.visual_source_failures)
+            return self.compiled_sources()
+
+        def multi_run(status, *, affected_status):
+            games = {
+                f"G{index}": {
+                    "status": (
+                        affected_status if index == 5 else "completed"
+                    ),
+                    "issues": (
+                        [
+                            {
+                                "stage": "visual_batter_delta",
+                                "game_id": "G5",
+                                "player_id": failed_player,
+                                "reason": "raw_profile_unavailable",
+                                "retry": "operator_source_session",
+                                "quality_impact": (
+                                    "blocked_missing_visual_source"
+                                ),
+                            }
+                        ]
+                        if index == 5
+                        else []
+                    ),
+                }
+                for index in range(1, 6)
+            }
+            counts = {
+                key: sum(
+                    row["status"] == key for row in games.values()
+                )
+                for key in ("completed", "blocked", "partial")
+            }
+            return replace(
+                self.pipeline_run(status),
+                games=games,
+                counts=counts,
+                v2_counts={
+                    "projected": 4,
+                    "blocked": 1,
+                    "market_partial": 0,
+                },
+                hitter_count=72,
+            )
+
+        def finalize(options):
+            self.assertIsNotNone(options.targeted_refresher)
+            return multi_run("partial", affected_status="blocked")
+
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                side_effect=compile_sources,
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=multi_run(
+                    "partial", affected_status="partial"
+                ),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                side_effect=finalize,
+            ),
+        ):
+            result = finalize_operation(
+                self.options(
+                    provider=provider,
+                    compile_inputs=compile_inputs,
+                )
+            )
+
+        self.assertEqual(result.status, "partial")
+        self.assertEqual(provider.batches, [(failed_player,), (failed_player,)])
+        self.assertEqual(len(compiled_failures), 1)
+        self.assertEqual(compiled_failures[0].player_id, failed_player)
+        self.assertEqual(compiled_failures[0].game_ids, ("G5",))
+        self.assertEqual(
+            result.metrics["counts"],
+            {"completed": 4, "blocked": 1, "partial": 0},
+        )
+        self.assertEqual(
+            result.metrics["games"]["G5"]["issues"][0]["player_id"],
+            failed_player,
+        )
+
+    def test_initial_and_retry_share_one_ninety_second_source_deadline(self):
+        class InitialThenRetryProvider:
+            def __init__(inner_self):
+                inner_self.calls = 0
+                inner_self.timeouts = []
+
+            def fetch_many(inner_self, player_ids, *, timeout_seconds):
+                inner_self.calls += 1
+                inner_self.timeouts.append(timeout_seconds)
+                if inner_self.calls == 1:
+                    self.monotonic.advance(70.0)
+                    return {}
+                self.monotonic.advance(19.0)
+                return {"H9": raw_profile("H9")}
+
+        provider = InitialThenRetryProvider()
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+        ):
+            result = finalize_operation(self.options(provider=provider))
+
+        self.assertEqual(result.status, "awaiting_v1")
+        self.assertEqual(provider.timeouts, [90.0, 20.0])
+
+    def test_retry_result_after_shared_source_deadline_is_discarded(self):
+        class LateRetryProvider:
+            def __init__(inner_self):
+                inner_self.calls = 0
+                inner_self.timeouts = []
+
+            def fetch_many(inner_self, player_ids, *, timeout_seconds):
+                inner_self.calls += 1
+                inner_self.timeouts.append(timeout_seconds)
+                if inner_self.calls == 1:
+                    self.monotonic.advance(85.0)
+                    return {}
+                self.monotonic.advance(6.0)
+                return {"H9": raw_profile("H9")}
+
+        provider = LateRetryProvider()
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ) as compiler,
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+        ):
+            result = finalize_operation(self.options(provider=provider))
+
+        self.assertEqual(result.status, "blocked")
+        self.assertEqual(provider.timeouts, [90.0, 5.0])
         compiler.assert_not_called()
 
     def test_absolute_budget_stops_before_retry_and_pipeline(self):
@@ -444,7 +822,7 @@ class OperationRunnerTest(unittest.TestCase):
 
         self.assertEqual(result.status, "blocked")
         self.assertEqual(provider.batches, [("H9",)])
-        self.assertEqual(provider.timeouts, [480.0])
+        self.assertEqual(provider.timeouts, [90.0])
         self.assertEqual(result.state.source_retry_count, 0)
         self.assertEqual(result.metrics["budget"]["remaining_seconds"], 0.0)
         compiler.assert_not_called()
@@ -1236,7 +1614,7 @@ class OperationRunnerTest(unittest.TestCase):
             def fetch_many(inner_self, player_ids, *, timeout_seconds):
                 inner_self.batches.append(player_ids)
                 if len(inner_self.batches) == 1:
-                    self.monotonic.advance(600.0)
+                    self.monotonic.advance(90.0)
                     return {"H8": raw_profile("H8")}
                 return {"H9": raw_profile("H9")}
 
@@ -1428,6 +1806,7 @@ class OperationRunnerTest(unittest.TestCase):
         for budget in (
             TimeBudget(normal_seconds=300.1),
             TimeBudget(targeted_seconds=480.1),
+            TimeBudget(targeted_source_seconds=90.1),
             TimeBudget(absolute_seconds=600.1),
             TimeBudget(source_retry_limit=2),
         ):
@@ -1439,6 +1818,99 @@ class OperationRunnerTest(unittest.TestCase):
             self.options(budget=TimeBudget(source_retry_limit=0))
         )
         self.assertEqual(status.status, "not_started")
+
+    def test_delayed_v1_resume_preserves_final_epoch_and_operator_wait(self):
+        provider = CountingProvider({"H9": raw_profile("H9")})
+        inputs = self.compile_inputs()
+        wall_clock = MutableClock(
+            datetime.fromisoformat("2026-07-24T17:00:00+09:00")
+        )
+        options = replace(
+            self.options(provider=provider, compile_inputs=inputs),
+            clock=wall_clock,
+        )
+        published = self.valid_published_run()
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.publish_day",
+                return_value=published,
+            ),
+        ):
+            first = finalize_operation(options)
+            wall_clock.advance(420.0)
+            self.monotonic.advance(420.0)
+            status = operation_status(options)
+            resumed = resume_operation(
+                replace(options, v1_capture_root=self.v1_root)
+            )
+
+        self.assertEqual(first.status, "awaiting_v1")
+        self.assertEqual(status.metrics["budget"]["remaining_seconds"], 180.0)
+        self.assertEqual(resumed.status, "complete")
+        self.assertEqual(resumed.metrics["budget"]["remaining_seconds"], 180.0)
+        self.assertEqual(
+            resumed.state.final_request_received_at,
+            "2026-07-24T17:00:00+09:00",
+        )
+        self.assertEqual(resumed.metrics["user_wait_seconds"], 420.0)
+        self.assertEqual(resumed.metrics["operator_wait_seconds"], 420.0)
+        self.assertEqual(resumed.metrics["external_wait_seconds"], 0.0)
+        self.assertEqual(resumed.metrics["compute_seconds"], 0.0)
+
+    def test_resume_after_original_absolute_deadline_cannot_publish(self):
+        provider = CountingProvider({"H9": raw_profile("H9")})
+        inputs = self.compile_inputs()
+        wall_clock = MutableClock(
+            datetime.fromisoformat("2026-07-24T17:00:00+09:00")
+        )
+        options = replace(
+            self.options(provider=provider, compile_inputs=inputs),
+            clock=wall_clock,
+        )
+        published = self.valid_published_run()
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.publish_day",
+                return_value=published,
+            ) as publish,
+        ):
+            first = finalize_operation(options)
+            wall_clock.advance(601.0)
+            self.monotonic.advance(601.0)
+            resumed = resume_operation(
+                replace(options, v1_capture_root=self.v1_root)
+            )
+
+        self.assertEqual(first.status, "awaiting_v1")
+        self.assertEqual(resumed.status, "partial")
+        self.assertEqual(resumed.metrics["budget"]["remaining_seconds"], 0.0)
+        publish.assert_not_called()
 
     def test_deadline_crossing_during_v1_hashing_prevents_publication(self):
         provider = CountingProvider({"H9": raw_profile("H9")})

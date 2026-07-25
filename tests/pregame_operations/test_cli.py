@@ -96,6 +96,7 @@ def _lineup_document(*, phase):
 def _raw_profile(player_id):
     return {
         "player_id": player_id,
+        "season": 2026,
         "observed_at": "2026-07-23T17:00:00+09:00",
         "stuffStats": [
             {
@@ -609,6 +610,59 @@ class PregameDayCliTest(unittest.TestCase):
             ("A1", "H9", "MISSING"), timeout_seconds=1.0
         )
         self.assertEqual(set(fetched), {"A1", "H9"})
+        self.assertEqual(options.candidate_player_game_ids, ())
+
+    def test_descriptor_factory_binds_canonical_candidate_roster(self):
+        payload = json.loads(self.inputs.read_text(encoding="utf-8"))
+        body = {
+            "schema_version": "pregame-candidate-roster.v1",
+            "game_date": GAME_DATE.isoformat(),
+            "players": [
+                {"player_id": "C1", "game_ids": ["G1"]},
+                {"player_id": "C2", "game_ids": ["G1"]},
+            ],
+        }
+        payload["candidate_roster"] = {
+            **body,
+            "roster_hash": canonical_json_hash(body),
+        }
+        self.inputs.write_bytes(canonical_json_bytes(payload))
+        context = _persist_context(
+            self.root,
+            GAME_DATE,
+            expected_lineups=self.expected,
+            confirmed_lineups=None,
+            inputs_path=self.inputs,
+        )
+
+        options = _DescriptorOperationFactory(
+            clock=lambda: NOW
+        ).build(context, phase="prepare")
+
+        self.assertEqual(
+            options.candidate_player_game_ids,
+            (("C1", ("G1",)), ("C2", ("G1",))),
+        )
+
+        payload["candidate_roster"]["players"].reverse()
+        roster = payload["candidate_roster"]
+        roster_body = {
+            key: value for key, value in roster.items()
+            if key != "roster_hash"
+        }
+        roster["roster_hash"] = canonical_json_hash(roster_body)
+        self.inputs.write_bytes(canonical_json_bytes(payload))
+        context = _persist_context(
+            self.root,
+            GAME_DATE,
+            expected_lineups=self.expected,
+            confirmed_lineups=None,
+            inputs_path=self.inputs,
+        )
+        with self.assertRaisesRegex(ValueError, "candidate roster.*canonical"):
+            _DescriptorOperationFactory(clock=lambda: NOW).build(
+                context, phase="prepare"
+            )
 
     def test_descriptor_factory_rechecks_context_hash_at_point_of_read(self):
         context = _persist_context(

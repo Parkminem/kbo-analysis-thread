@@ -1,14 +1,19 @@
 from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
 import unittest
 
 from analysis_tools.model_v2.sources import canonical_json_hash
-from analysis_tools.pregame_pipeline.publisher import verify_checksums
+from analysis_tools.pregame_operations.visual import (
+    assess_visual_readiness,
+    build_visual_manifest,
+    classify_profile,
+)
 from tests.pregame_operations.july24_fixture import (
-    EXPECTED_FINAL_TREE,
     July24Fixture,
     load_fixture_manifest,
+    load_raw_visual_profiles,
     load_source_values,
 )
 
@@ -187,7 +192,11 @@ class July24FixtureContractTest(unittest.TestCase):
             self.assertEqual(len(manifest["game_ids"]), 5)
             self.assertEqual(len(fixture.final_player_ids), 90)
             self.assertEqual(len(set(fixture.final_player_ids)), 90)
-            self.assertEqual(len(fixture.raw_ready_player_ids), 83)
+            self.assertEqual(len(fixture.raw_ready_player_ids), 81)
+            self.assertEqual(
+                fixture.weighted_only_player_ids,
+                ("T07-H8", "T09-H5"),
+            )
             self.assertEqual(
                 len(manifest["visual"]["approved_exclusions"]), 7
             )
@@ -239,41 +248,169 @@ class July24FixtureContractTest(unittest.TestCase):
                     for row in artifacts
                 )
             )
-            self.assertEqual(
-                manifest["source_snapshot"]["visual_profile_derivation"],
-                {
-                    "source_id": "final_visual_response",
-                    "mapping": (
-                        "document_order_to_sorted_sanitized_"
-                        "raw_ready_player_ids"
-                    ),
-                    "fields": [
-                        "pitch_avg",
-                        "pitch_opportunities",
-                        "velocity_avg",
-                        "velocity_opportunities",
-                    ],
-                },
+            self.assertNotIn(
+                "visual_profile_derivation",
+                manifest["source_snapshot"],
             )
-            visual_vectors = [
-                tuple(vector)
-                for vectors in manifest["source_snapshot"][
-                    "visual_profile_vectors"
-                ].values()
-                for vector in vectors
-            ]
-            self.assertEqual(len(visual_vectors), 83)
-            self.assertEqual(
-                {vector[0] for vector in visual_vectors},
-                set(fixture.raw_ready_player_ids),
-            )
-            self.assertGreater(
-                len({tuple(vector[1:]) for vector in visual_vectors}),
-                70,
+            self.assertNotIn(
+                "visual_profile_vectors",
+                manifest["source_snapshot"],
             )
             self.assertFalse(fixture.forbidden_fixture_keys)
             self.assertFalse(fixture.contains_mutable_cache_paths)
             self.assertFalse(fixture.contains_postgame_outcomes)
+
+    def test_raw_visual_subset_is_source_backed_and_recomputes_aggregates(self):
+        manifest = load_fixture_manifest()
+        fixture_document = load_raw_visual_profiles()
+        subset_metadata = manifest["source_snapshot"]["raw_visual_subset"]
+        raw_profiles = fixture_document["raw_profiles"]
+        weighted_only = fixture_document["weighted_only_profiles"]
+        sources = {
+            row["source_id"]: row
+            for row in fixture_document["sources"]
+        }
+
+        fixture_bytes = (
+            Path(__file__).with_name("fixtures")
+            / "2026-07-24"
+            / subset_metadata["artifact_name"]
+        ).read_bytes()
+        self.assertEqual(
+            "sha256:" + hashlib.sha256(fixture_bytes).hexdigest(),
+            subset_metadata["sha256"],
+        )
+        fixture_body = {
+            key: value
+            for key, value in fixture_document.items()
+            if key != "fixture_hash"
+        }
+        self.assertEqual(
+            canonical_json_hash(fixture_body),
+            fixture_document["fixture_hash"],
+        )
+        self.assertEqual(
+            fixture_document["fixture_hash"],
+            subset_metadata["fixture_hash"],
+        )
+        self.assertEqual(len(raw_profiles), 81)
+        self.assertEqual(len(weighted_only), 2)
+        self.assertEqual(
+            set(weighted_only),
+            {"T07-H8", "T09-H5"},
+        )
+        self.assertEqual(
+            {
+                player_id: (
+                    profile["source_provenance"]["source_player_id"],
+                    profile["source_provenance"]["public_name"],
+                )
+                for player_id, profile in weighted_only.items()
+            },
+            {
+                "T07-H8": ("52415", "이재현"),
+                "T09-H5": ("65898", "김웅빈"),
+            },
+        )
+        self.assertTrue(
+            all(
+                "/" not in source["artifact_name"]
+                and "\\" not in source["artifact_name"]
+                and source["sha256"].startswith("sha256:")
+                and len(source["sha256"]) == len("sha256:") + 64
+                for source in sources.values()
+            )
+        )
+
+        for player_id, profile in raw_profiles.items():
+            with self.subTest(player_id=player_id):
+                stuff_rows = profile["stuffStats"]
+                velocity_rows = profile["velocityAvg"]
+                pitch_opportunities = sum(row["total"] for row in stuff_rows)
+                velocity_opportunities = sum(
+                    row["abs"] for row in velocity_rows
+                )
+                expected = profile["expected_source_weighted"]
+                self.assertEqual(classify_profile(profile), "raw_ready")
+                self.assertEqual(
+                    pitch_opportunities,
+                    expected["pitch_opportunities"],
+                )
+                self.assertEqual(
+                    velocity_opportunities,
+                    expected["velocity_opportunities"],
+                )
+                self.assertAlmostEqual(
+                    sum(row["avg"] * row["total"] for row in stuff_rows)
+                    / pitch_opportunities,
+                    expected["pitch_avg"],
+                    places=14,
+                )
+                self.assertAlmostEqual(
+                    sum(row["avg"] * row["abs"] for row in velocity_rows)
+                    / velocity_opportunities,
+                    expected["velocity_avg"],
+                    places=14,
+                )
+                provenance = profile["source_provenance"]
+                self.assertEqual(
+                    canonical_json_hash(
+                        {
+                            "stuffStats": stuff_rows,
+                            "velocityAvg": velocity_rows,
+                        }
+                    ),
+                    provenance["raw_row_hash"],
+                )
+                self.assertEqual(
+                    provenance["source_artifact_sha256"],
+                    sources[provenance["source_id"]]["sha256"],
+                )
+
+        self.assertTrue(
+            all(
+                classify_profile(profile) == "weighted_only"
+                and "stuffStats" not in profile
+                and "velocityAvg" not in profile
+                for profile in weighted_only.values()
+            )
+        )
+        with July24Fixture.from_manifest(manifest) as fixture:
+            final_game_ids = {
+                game["game_id"]: game["scheduled_first_pitch"]
+                for game in fixture.final_document["games"]
+            }
+            player_game_ids = {
+                player["player_id"]: (game["game_id"],)
+                for game in fixture.final_document["games"]
+                for side in ("away_lineup", "home_lineup")
+                for player in game[side]
+            }
+            visual_manifest = build_visual_manifest(
+                fixture.raw_profiles,
+                player_game_ids=player_game_ids,
+                game_first_pitches=final_game_ids,
+                approved_exclusions=[
+                    {
+                        "player_id": row["player_id"],
+                        "reason": row["reason"],
+                        "game_ids": [row["game_id"]],
+                    }
+                    for row in manifest["visual"]["approved_exclusions"]
+                ],
+            )
+            readiness = assess_visual_readiness(
+                visual_manifest,
+                fixture.final_player_ids,
+            )
+            self.assertFalse(readiness.ready)
+            self.assertEqual(len(readiness.raw_ready_ids), 81)
+            self.assertEqual(len(readiness.approved_exclusion_ids), 7)
+            self.assertEqual(
+                readiness.weighted_only_ids,
+                ("T07-H8", "T09-H5"),
+            )
+            self.assertFalse(readiness.missing_ids)
 
     def test_operational_values_are_source_backed_and_immutable(self):
         manifest = load_fixture_manifest()
@@ -400,17 +537,12 @@ class July24FixtureContractTest(unittest.TestCase):
 
 
 class July24GoldenTest(unittest.TestCase):
-    def test_v1_timestamp_follows_sources_and_analysis(self):
+    def test_analysis_timestamp_follows_sources_and_precedes_first_pitch(self):
         with July24Fixture.create() as fixture:
-            prepared = fixture.run_until_awaiting_v1()
-            v1_path = fixture._write_v1_slate(
-                prepared,
-                name="temporal-v1-slate.json",
-            )
-            v1_slate = json.loads(v1_path.read_text(encoding="utf-8"))
+            result = fixture.run_until_partial()
             pipeline_run = json.loads(
                 (
-                    Path(prepared.staging_root) / "pipeline-run.json"
+                    Path(result.staging_root) / "pipeline-run.json"
                 ).read_text(encoding="utf-8")
             )
 
@@ -430,9 +562,6 @@ class July24GoldenTest(unittest.TestCase):
             analysis_at = datetime.fromisoformat(
                 pipeline_run["generated_at"]
             )
-            v1_generated_at = datetime.fromisoformat(
-                v1_slate["generated_at"]
-            )
             first_pitch = min(
                 datetime.fromisoformat(game["scheduled_first_pitch"])
                 for game in fixture.final_document["games"]
@@ -444,50 +573,76 @@ class July24GoldenTest(unittest.TestCase):
                     for value in (
                         *source_times,
                         analysis_at,
-                        v1_generated_at,
                         first_pitch,
                     )
                 )
             )
             self.assertLessEqual(max(source_times), analysis_at)
-            self.assertLessEqual(analysis_at, v1_generated_at)
-            self.assertLess(v1_generated_at, first_pitch)
+            self.assertLess(analysis_at, first_pitch)
 
-    def test_confirmed_operation_publishes_all_five_games(self):
+    def test_confirmed_operation_stages_three_and_blocks_weighted_only_games(self):
         with July24Fixture.create() as fixture:
             result = fixture.run_confirmed_operation()
-            resumed = fixture.resume_completed_operation()
 
             self.assertEqual(
                 result.counts,
-                {"completed": 5, "partial": 0, "blocked": 0},
+                {"completed": 3, "partial": 0, "blocked": 2},
             )
             self.assertEqual(
                 result.v2_counts,
-                {"projected": 5, "blocked": 0, "market_partial": 0},
+                {"projected": 3, "blocked": 0, "market_partial": 0},
             )
             self.assertEqual(result.parity["status"], "passed")
-            self.assertTrue(verify_checksums(result.published_root))
-            review = (
-                Path(result.published_root) / "final-review.md"
-            ).read_text(encoding="utf-8")
-            self.assertIn("# KBO 확정 라인업 정밀분석", review)
-            checksum_rows = (
-                Path(result.published_root) / "SHA256SUMS"
-            ).read_text(encoding="ascii")
-            self.assertIn("  final-review.md\n", checksum_rows)
-            self.assertEqual(
-                resumed.metrics["v2_recomputes_after_resume"],
-                0,
+            self.assertIsNone(result.published_root)
+            self.assertIsNotNone(result.staging_root)
+            pipeline_run = json.loads(
+                (
+                    Path(result.staging_root) / "pipeline-run.json"
+                ).read_text(encoding="utf-8")
             )
-            self.assertEqual(resumed.external_fetch_count, 0)
-            self.assertEqual(resumed.v2_compute_count, 0)
-            tree = {
-                path.relative_to(result.published_root).as_posix()
-                for path in Path(result.published_root).rglob("*")
-                if path.is_file()
-            }
-            self.assertEqual(tree, EXPECTED_FINAL_TREE)
+            complete_game_ids = set(fixture.manifest["game_ids"][:3])
+            blocked_game_ids = set(fixture.manifest["game_ids"][3:])
+            self.assertEqual(
+                {
+                    game_id
+                    for game_id, game in pipeline_run["games"].items()
+                    if game["status"] == "completed"
+                },
+                complete_game_ids,
+            )
+            self.assertEqual(
+                {
+                    game_id
+                    for game_id, game in pipeline_run["games"].items()
+                    if game["status"] == "blocked"
+                },
+                blocked_game_ids,
+            )
+            self.assertEqual(
+                {
+                    issue["player_id"]
+                    for issue in pipeline_run["metrics"]["limitations"]
+                    if issue["quality_impact"]
+                    == "blocked_missing_visual_source"
+                },
+                {"T07-H8", "T09-H5"},
+            )
+            for artifact_name in (
+                "baseball-evidence.json",
+                "thresholds.json",
+                "game-context.json",
+            ):
+                document = json.loads(
+                    (
+                        Path(result.staging_root)
+                        / "v2-input"
+                        / artifact_name
+                    ).read_text(encoding="utf-8")
+                )
+                self.assertEqual(
+                    {game["game_id"] for game in document["games"]},
+                    complete_game_ids,
+                )
 
 
 if __name__ == "__main__":

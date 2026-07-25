@@ -63,7 +63,7 @@ class PregameOperationsPerformanceTest(unittest.TestCase):
         self.assertLess(min(provider.timeouts), 0.10)
         self.assertLessEqual(max(provider.timeouts), 0.25)
 
-    def test_twenty_parallel_one_second_fetches_finish_under_thirty_seconds(self):
+    def test_parallel_one_second_fetches_finish_under_thirty_seconds(self):
         manifest = deepcopy(load_fixture_manifest())
         manifest["delta"]["changed_final_player_ids"].extend(
             ("T09-H2", "T10-H3", "T10-H4")
@@ -71,15 +71,15 @@ class PregameOperationsPerformanceTest(unittest.TestCase):
         provider = DelayedProvider(delay=1.0, count=20)
         with July24Fixture.from_manifest(manifest) as fixture:
             started = time.perf_counter()
-            result = fixture.run_until_awaiting_v1(
+            result = fixture.run_until_partial(
                 provider_wrapper=provider.bind
             )
             elapsed = time.perf_counter() - started
 
         self.assertLess(elapsed, 30.0)
-        self.assertEqual(result.status, "awaiting_v1")
-        self.assertEqual(result.external_fetch_count, 20)
-        self.assertEqual(len(result.targeted_player_ids), 20)
+        self.assertEqual(result.status, "partial")
+        self.assertEqual(result.external_fetch_count, 24)
+        self.assertEqual(len(result.targeted_player_ids), 22)
         self.assertTrue(math.isfinite(VISUAL_REFRESH_MAX_WORKERS))
         self.assertGreater(VISUAL_REFRESH_MAX_WORKERS, 1)
         self.assertLess(
@@ -99,14 +99,18 @@ class PregameOperationsPerformanceTest(unittest.TestCase):
 
             result = fixture.run_confirmed_operation()
 
-            self.assertEqual(prepared.status, "prepared")
+            self.assertEqual(prepared.status, "partial")
+            self.assertEqual(
+                prepared.counts,
+                {"completed": 3, "partial": 2, "blocked": 0},
+            )
             self.assertLess(time.perf_counter() - started, 15.0)
-            self.assertEqual(result.status, "complete")
-            self.assertEqual(result.external_fetch_count, 17)
+            self.assertEqual(result.status, "partial")
+            self.assertEqual(result.external_fetch_count, 21)
 
-    def test_july24_delta_targets_only_seventeen_changed_players(self):
+    def test_july24_delta_and_weighted_only_targets_are_exact(self):
         with July24Fixture.create() as fixture:
-            result = fixture.run_until_awaiting_v1()
+            result = fixture.run_until_partial()
 
             self.assertTrue(
                 fixture.manifest["delta"]["reordered_only_player_ids"]
@@ -115,31 +119,29 @@ class PregameOperationsPerformanceTest(unittest.TestCase):
                 result.targeted_player_ids,
                 tuple(
                     sorted(
-                        fixture.manifest["delta"][
-                            "changed_final_player_ids"
-                        ]
+                        set(
+                            fixture.manifest["delta"][
+                                "changed_final_player_ids"
+                            ]
+                        )
+                        | set(fixture.weighted_only_player_ids)
                     )
                 ),
             )
             self.assertEqual(result.reordered_player_queries, 0)
+            self.assertEqual(result.external_fetch_count, 21)
 
-    def test_resume_is_under_five_seconds_without_external_or_v2_work(self):
+    def test_partial_rerun_is_under_five_seconds_without_external_or_v2_work(self):
         with July24Fixture.create() as fixture:
-            prepared = fixture.run_until_awaiting_v1()
-            rejected = fixture.resume_with_invalid_v1(prepared)
+            fixture.run_until_partial()
             started = time.perf_counter()
 
-            resumed = fixture.resume_with_valid_v1(prepared)
+            rerun = fixture.run_confirmed_operation()
 
-            self.assertEqual(rejected.status, "invalid_contract")
-            self.assertEqual(rejected.v2_compute_count, 0)
             self.assertLess(time.perf_counter() - started, 5.0)
-            self.assertEqual(resumed.external_fetch_count, 0)
-            self.assertEqual(resumed.v2_compute_count, 0)
-            self.assertEqual(
-                resumed.metrics["v2_recomputes_after_resume"],
-                0,
-            )
+            self.assertEqual(rerun.status, "partial")
+            self.assertEqual(rerun.external_fetch_count, 0)
+            self.assertEqual(rerun.v2_compute_count, 0)
 
     def test_identical_rerun_reuses_sources_and_v2(self):
         with July24Fixture.create() as fixture:

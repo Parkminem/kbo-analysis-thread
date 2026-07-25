@@ -66,6 +66,7 @@ _INPUT_REQUIRED_FIELDS = frozenset(
 )
 _INPUT_OPTIONAL_FIELDS = frozenset(
     {
+        "candidate_roster",
         "visual_manifest",
         "raw_visual_profiles",
         "visual_cache_responses",
@@ -146,6 +147,13 @@ class _DescriptorOperationFactory:
             ),
             game_date=game_date,
         )
+        candidate_player_game_ids = _candidate_player_game_ids(
+            descriptor.get("candidate_roster"),
+            game_date=game_date,
+            known_game_ids={
+                game.game_id for game in slate.games
+            },
+        )
         profiles = _descriptor_profiles(descriptor)
         manifest = descriptor.get("visual_manifest")
         if manifest is None:
@@ -210,6 +218,7 @@ class _DescriptorOperationFactory:
             ),
             visual_provider=_LocalVisualProvider(profiles),
             compile_inputs=compile_inputs,
+            candidate_player_game_ids=candidate_player_game_ids,
             clock=self.clock,
             monotonic_clock=self.monotonic_clock,
         )
@@ -1042,6 +1051,63 @@ def _validate_input_descriptor(payload, *, game_date):
     if payload["game_date"] != game_date.isoformat():
         raise ValueError("operation input game date mismatch")
     return payload
+
+
+def _candidate_player_game_ids(
+    roster,
+    *,
+    game_date,
+    known_game_ids,
+):
+    if roster is None:
+        return ()
+    if not isinstance(roster, Mapping) or set(roster) != {
+        "schema_version",
+        "game_date",
+        "players",
+        "roster_hash",
+    }:
+        raise ValueError("candidate roster fields are invalid")
+    body = {
+        key: roster[key]
+        for key in ("schema_version", "game_date", "players")
+    }
+    if roster["schema_version"] != "pregame-candidate-roster.v1":
+        raise ValueError("candidate roster schema is unsupported")
+    if roster["game_date"] != game_date.isoformat():
+        raise ValueError("candidate roster game date mismatch")
+    if roster["roster_hash"] != canonical_json_hash(body):
+        raise ValueError("candidate roster hash mismatch")
+    players = roster["players"]
+    if not isinstance(players, list):
+        raise ValueError("candidate roster players must be a list")
+    normalized = []
+    for row in players:
+        if not isinstance(row, Mapping) or set(row) != {
+            "player_id",
+            "game_ids",
+        }:
+            raise ValueError("candidate roster player fields are invalid")
+        player_id = row["player_id"]
+        game_ids = row["game_ids"]
+        if not isinstance(player_id, str) or not player_id:
+            raise ValueError("candidate roster player ID is invalid")
+        if (
+            not isinstance(game_ids, list)
+            or not game_ids
+            or any(
+                not isinstance(game_id, str)
+                or not game_id
+                or game_id not in known_game_ids
+                for game_id in game_ids
+            )
+            or game_ids != sorted(set(game_ids))
+        ):
+            raise ValueError("candidate roster game IDs are invalid")
+        normalized.append((player_id, tuple(game_ids)))
+    if normalized != sorted(set(normalized)):
+        raise ValueError("candidate roster players must be canonical")
+    return tuple(normalized)
 
 
 def _read_bound_json(root, record, *, label):

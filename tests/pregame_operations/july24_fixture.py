@@ -23,6 +23,7 @@ from analysis_tools.pregame_operations.cli import (
     main as operations_main,
 )
 from analysis_tools.pregame_operations.visual import build_visual_manifest
+from analysis_tools.pregame_operations.visual import classify_profile
 from analysis_tools.pregame_pipeline.prepared_cache import canonical_json_bytes
 from tests.model_v2.live_test_support import (
     fitted_artifact,
@@ -35,6 +36,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_ROOT = Path(__file__).with_name("fixtures") / "2026-07-24"
 MANIFEST_PATH = FIXTURE_ROOT / "fixture-manifest.json"
 SOURCE_VALUES_PATH = FIXTURE_ROOT / "source-backed-values.json"
+RAW_VISUAL_PATH = FIXTURE_ROOT / "raw-visual-profiles.json"
 GAME_DATE = date(2026, 7, 24)
 OBSERVED_AT = "2026-07-24T16:00:00+09:00"
 CAPTURED_AT = "2026-07-24T17:30:00+09:00"
@@ -102,6 +104,10 @@ def load_source_values() -> dict:
     return json.loads(SOURCE_VALUES_PATH.read_text(encoding="utf-8"))
 
 
+def load_raw_visual_profiles() -> dict:
+    return json.loads(RAW_VISUAL_PATH.read_text(encoding="utf-8"))
+
+
 EXPECTED_FINAL_TREE = _expected_final_tree(
     tuple(load_fixture_manifest()["game_ids"])
 )
@@ -111,73 +117,24 @@ def _sha256_bytes(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def _visual_profile_vectors(manifest: dict) -> dict[str, tuple]:
-    rows = {
-        row[0]: tuple(row[1:])
-        for team_rows in manifest["source_snapshot"][
-            "visual_profile_vectors"
-        ].values()
-        for row in team_rows
-    }
-    if len(rows) != 83:
-        raise ValueError("sanitized Visual profile vector count is invalid")
-    return rows
-
-
-def _raw_profile(
+def _visual_profile(
     player_id: str,
-    vectors: dict[str, tuple],
-    source_values: dict,
+    raw_visual_fixture: dict,
 ) -> dict:
     source_player_id = player_id.removeprefix("EXPECTED-")
+    profiles = {
+        **raw_visual_fixture["raw_profiles"],
+        **raw_visual_fixture["weighted_only_profiles"],
+    }
     try:
-        (
-            pitch_avg,
-            pitch_opportunities,
-            velocity_avg,
-            velocity_opportunities,
-        ) = vectors[source_player_id]
+        profile = deepcopy(profiles[source_player_id])
     except KeyError as error:
         raise ValueError(
-            f"sanitized Visual vector unavailable: {source_player_id}"
+            f"sanitized Visual profile unavailable: {source_player_id}"
         ) from error
-    team_id = source_player_id.split("-H", 1)[0]
-    team_number = int(team_id.removeprefix("T"))
-    opponent_number = (
-        team_number + 1 if team_number % 2 else team_number - 1
-    )
-    opponent_id = f"T{opponent_number:02d}"
-    opponent_starter = _lane_rows(source_values, "starters")[
-        opponent_id
-    ]
-    opposing_pitch_type = opponent_starter[13][0][0]
-    return {
-        "player_id": player_id,
-        "name": f"Sanitized {player_id}",
-        "season": 2026,
-        "observed_at": OBSERVED_AT,
-        "stuffStats": [
-            {
-                "stuff": opposing_pitch_type,
-                "total": pitch_opportunities,
-                "avg": pitch_avg,
-            },
-        ],
-        "velocityAvg": [
-            {"label": "~120", "abs": 0, "avg": velocity_avg},
-            {"label": "120~135", "abs": 0, "avg": velocity_avg},
-            {
-                "label": "135~150",
-                "abs": velocity_opportunities,
-                "avg": velocity_avg,
-            },
-            {"label": "150+", "abs": 0, "avg": velocity_avg},
-        ],
-        "opportunity_metadata": {
-            "pitch_opportunities": pitch_opportunities,
-            "velocity_opportunities": velocity_opportunities,
-        },
-    }
+    profile["player_id"] = player_id
+    profile["name"] = f"Sanitized {player_id}"
+    return profile
 
 
 def _lane_rows(source_values: dict, lane_name: str) -> dict:
@@ -511,6 +468,7 @@ def _baseball_game(
 
 
 def _market_game(game: dict, source_values: dict) -> dict:
+    lane = source_values["lanes"]["markets"]
     row = _lane_rows(source_values, "markets")[game["game_id"]]
     (
         _game_id,
@@ -523,6 +481,7 @@ def _market_game(game: dict, source_values: dict) -> dict:
         oddsportal_fetched_at,
     ) = row
     favorite_team = game[favorite_side]
+    source_hash = lane["source_sha256"]
     return {
         "schema_version": "market-thresholds.v1",
         "game_id": game["game_id"],
@@ -539,10 +498,33 @@ def _market_game(game: dict, source_values: dict) -> dict:
         },
         "provenance": {
             "fetched_at": fetched_at,
+            "prices_excluded_from_model": True,
+            "fields": {
+                "full_game_total": {
+                    "source_kind": "betman",
+                    "content_hash": source_hash,
+                },
+                "first_five_total": {
+                    "source_kind": "betman",
+                    "content_hash": source_hash,
+                },
+                "full_game_handicap": {
+                    "source_kind": "oddsportal",
+                    "content_hash": source_hash,
+                },
+                "side": {
+                    "source_kind": "oddsportal",
+                    "content_hash": source_hash,
+                },
+            },
             "sources": {
-                "betman": {"fetched_at": betman_fetched_at},
+                "betman": {
+                    "fetched_at": betman_fetched_at,
+                    "content_hash": source_hash,
+                },
                 "oddsportal": {
-                    "fetched_at": oddsportal_fetched_at
+                    "fetched_at": oddsportal_fetched_at,
+                    "content_hash": source_hash,
                 },
             },
         },
@@ -616,34 +598,32 @@ def _operation_descriptor(
     exclusions = deepcopy(manifest["visual"]["approved_exclusions"])
     excluded_ids = {row["player_id"] for row in exclusions}
     changed_ids = set(manifest["delta"]["changed_final_player_ids"])
-    profile_vectors = _visual_profile_vectors(manifest)
+    raw_visual_fixture = load_raw_visual_profiles()
     all_player_ids = tuple(
         player["player_id"]
         for game in final_document["games"]
         for side in ("away_lineup", "home_lineup")
         for player in game[side]
     )
-    raw_profiles = {
-        player_id: _raw_profile(
+    visual_profiles = {
+        player_id: _visual_profile(
             player_id,
-            profile_vectors,
-            source_values,
+            raw_visual_fixture,
         )
         for player_id in all_player_ids
         if player_id not in excluded_ids
     }
     initially_ready = {
         player_id: profile
-        for player_id, profile in raw_profiles.items()
+        for player_id, profile in visual_profiles.items()
         if player_id not in changed_ids
     }
     expected_game_ids = _player_game_ids(expected_document)
     for final_player_id in sorted(changed_ids):
         expected_player_id = f"EXPECTED-{final_player_id}"
-        initially_ready[expected_player_id] = _raw_profile(
+        initially_ready[expected_player_id] = _visual_profile(
             expected_player_id,
-            profile_vectors,
-            source_values,
+            raw_visual_fixture,
         )
     player_game_ids = _player_game_ids(final_document)
     player_game_ids.update(expected_game_ids)
@@ -671,9 +651,13 @@ def _operation_descriptor(
     descriptor = {
         "schema_version": "pregame-operation-inputs.v1",
         "game_date": GAME_DATE.isoformat(),
-        "reliable_player_ids": sorted(raw_profiles),
+        "reliable_player_ids": sorted(
+            player_id
+            for player_id, profile in visual_profiles.items()
+            if classify_profile(profile) == "raw_ready"
+        ),
         "visual_manifest": visual_manifest,
-        "raw_visual_profiles": raw_profiles,
+        "raw_visual_profiles": visual_profiles,
         "starter_profiles": starter_profiles,
         "baseball_evidence": {
             "schema_version": "baseball-evidence-bundle.v1",
@@ -722,7 +706,7 @@ def _operation_descriptor(
         },
         "approved_exclusions": exclusions,
     }
-    return descriptor, raw_profiles
+    return descriptor, visual_profiles
 
 
 def _walk(value):
@@ -806,6 +790,7 @@ class July24Fixture:
     def __init__(self, manifest, temporary):
         self.manifest = deepcopy(manifest)
         self.source_values = load_source_values()
+        self.raw_visual_fixture = load_raw_visual_profiles()
         self._temporary = temporary
         self.root = Path(temporary.name)
         self.expected_path = self.root / "inputs" / "expected-lineups.json"
@@ -869,7 +854,23 @@ class July24Fixture:
 
     @property
     def raw_ready_player_ids(self):
-        return tuple(sorted(self.raw_profiles))
+        return tuple(
+            sorted(
+                player_id
+                for player_id, profile in self.raw_profiles.items()
+                if classify_profile(profile) == "raw_ready"
+            )
+        )
+
+    @property
+    def weighted_only_player_ids(self):
+        return tuple(
+            sorted(
+                player_id
+                for player_id, profile in self.raw_profiles.items()
+                if classify_profile(profile) == "weighted_only"
+            )
+        )
 
     @property
     def frozen_hashes(self):
@@ -889,7 +890,11 @@ class July24Fixture:
     def forbidden_fixture_keys(self):
         return tuple(
             key
-            for document in (self.manifest, self.source_values)
+            for document in (
+                self.manifest,
+                self.source_values,
+                self.raw_visual_fixture,
+            )
             for key, _value in _walk(document)
             if key in FORBIDDEN_FIXTURE_KEYS
         )
@@ -902,7 +907,11 @@ class July24Fixture:
                 value.startswith("cache/")
                 or "/cache/" in value
             )
-            for document in (self.manifest, self.source_values)
+            for document in (
+                self.manifest,
+                self.source_values,
+                self.raw_visual_fixture,
+            )
             for _key, value in _walk(document)
         )
 
@@ -941,6 +950,25 @@ class July24Fixture:
         if result.status != "awaiting_v1":
             raise AssertionError(
                 f"fixture expected awaiting_v1, got {result.status}"
+            )
+        return result
+
+    def run_until_partial(self, *, provider_wrapper=None):
+        result = self._run_cli(
+            "final",
+            "--date",
+            GAME_DATE.isoformat(),
+            "--repo",
+            str(self.root),
+            "--expected-lineups",
+            str(self.expected_path),
+            "--lineups",
+            str(self.final_path),
+            provider_wrapper=provider_wrapper,
+        )
+        if result.status != "partial":
+            raise AssertionError(
+                f"fixture expected partial, got {result.status}"
             )
         return result
 
@@ -1017,31 +1045,16 @@ class July24Fixture:
         return slate_path
 
     def run_confirmed_operation(self, *, previous=None):
-        if previous is not None or self._published_root().is_dir():
-            return self._run_cli(
-                "final",
-                "--date",
-                GAME_DATE.isoformat(),
-                "--repo",
-                str(self.root),
-                "--expected-lineups",
-                str(self.expected_path),
-                "--lineups",
-                str(self.final_path),
-            )
-        prepared = self.run_until_awaiting_v1()
-        resumed = self.resume_with_valid_v1(prepared)
-        return replace(
-            resumed,
-            targeted_player_ids=prepared.targeted_player_ids,
-            reordered_player_queries=prepared.reordered_player_queries,
-            external_fetch_count=(
-                prepared.external_fetch_count
-                + resumed.external_fetch_count
-            ),
-            v2_compute_count=(
-                prepared.v2_compute_count + resumed.v2_compute_count
-            ),
+        return self._run_cli(
+            "final",
+            "--date",
+            GAME_DATE.isoformat(),
+            "--repo",
+            str(self.root),
+            "--expected-lineups",
+            str(self.expected_path),
+            "--lineups",
+            str(self.final_path),
         )
 
     def resume_completed_operation(self):
@@ -1213,6 +1226,7 @@ class July24Fixture:
             "prepared": 0,
             "awaiting_v1": 3,
             "complete": 0,
+            "partial": 4,
         }
         if (
             payload.get("status") not in expected_codes
@@ -1230,6 +1244,18 @@ class July24Fixture:
         reordered_ids = set(
             self.manifest["delta"]["reordered_only_player_ids"]
         )
+        staging_root = (
+            Path(payload["staging_root"])
+            if payload.get("staging_root")
+            else None
+        )
+        pipeline_metrics = {}
+        if staging_root is not None:
+            pipeline_path = staging_root / "pipeline-run.json"
+            if pipeline_path.is_file():
+                pipeline_metrics = json.loads(
+                    pipeline_path.read_text(encoding="utf-8")
+                ).get("metrics", {})
         return FixtureRun(
             status=payload["status"],
             counts=payload["games"],
@@ -1240,17 +1266,18 @@ class July24Fixture:
                 if payload.get("published_root")
                 else None
             ),
-            staging_root=(
-                Path(payload["staging_root"])
-                if payload.get("staging_root")
-                else None
-            ),
+            staging_root=staging_root,
             targeted_player_ids=targeted_player_ids,
             reordered_player_queries=len(
                 set(targeted_player_ids) & reordered_ids
             ),
             external_fetch_count=counter["external"],
-            v2_compute_count=counter["v2"],
+            v2_compute_count=int(
+                pipeline_metrics.get(
+                    "v2_baseball_recomputes",
+                    counter["v2"],
+                )
+            ),
             metrics={
                 "v2_recomputes_after_resume": (
                     0 if "analysis" in reused else counter["v2"]

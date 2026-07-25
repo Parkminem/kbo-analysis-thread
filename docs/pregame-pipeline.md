@@ -198,7 +198,11 @@ audit.
 .venv/bin/python -m unittest discover -s tests -p 'test_*.py'
 ```
 
-The July 24 operation fixture requires five completed games, 90 unique
-hitters, 83 raw-ready profiles, seven approved exclusions, passed parity, five
-V2 projections, valid final checksums, zero V2 work after resume, a 17-player
-delta with no reordered-only query, and the documented performance gates.
+The July 24 operation fixture requires 90 unique hitters: 81 source-backed
+raw-ready profiles, two `weighted_only` profiles, and seven approved
+exclusions. The truthful golden result stages three complete games with passed
+parity and three V2 projections, blocks the two games containing the
+weighted-only players, and does not publish a final tree. It targets the
+17-player lineup delta plus those two non-ready profiles, never queries
+reordered-only players, performs zero external or V2 baseball recomputation on
+an identical partial rerun, and enforces the documented performance gates.

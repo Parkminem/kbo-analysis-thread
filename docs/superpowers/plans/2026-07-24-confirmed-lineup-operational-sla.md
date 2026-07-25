@@ -684,6 +684,7 @@ git commit -m "feat: add pregame operations CLI"
 
 **Files:**
 - Create: `tests/pregame_operations/fixtures/2026-07-24/fixture-manifest.json`
+- Create: `tests/pregame_operations/fixtures/2026-07-24/raw-visual-profiles.json`
 - Create: `tests/pregame_operations/test_golden_20260724.py`
 - Create: `tests/pregame_operations/test_performance.py`
 - Modify: `docs/pregame-pipeline.md`
@@ -694,20 +695,24 @@ git commit -m "feat: add pregame operations CLI"
 
 - [ ] **Step 1: Build a minimal sanitized fixture**
 
-The fixture manifest must list five game IDs, 90 lineup identities, 83 raw-ready Visual players, seven approved exclusions, ten starters, five market rows, ten bullpen rows, ten cycle rows, and expected frozen hashes. Do not copy mutable cache paths or postgame results.
+The 2026-07-25 approval supersedes the impossible exact-83-raw expectation.
+The fixture manifest must list five game IDs, 90 lineup identities, 81
+source-backed raw-ready Visual players, two `weighted_only` players, seven
+approved exclusions, ten starters, five market rows, ten bullpen rows, ten
+cycle rows, and expected frozen hashes. Do not copy mutable cache paths or
+postgame results.
 
 - [ ] **Step 2: Write the golden regression**
 
 ```python
 class July24GoldenTest(unittest.TestCase):
-    def test_confirmed_operation_publishes_all_five_games(self):
+    def test_confirmed_operation_stages_three_and_blocks_weighted_only_games(self):
         result = run_july24_fixture()
-        self.assertEqual(result.counts, {"completed": 5, "partial": 0, "blocked": 0})
-        self.assertEqual(result.v2_counts, {"projected": 5, "blocked": 0,
+        self.assertEqual(result.counts, {"completed": 3, "partial": 0, "blocked": 2})
+        self.assertEqual(result.v2_counts, {"projected": 3, "blocked": 0,
                                             "market_partial": 0})
         self.assertEqual(result.parity["status"], "passed")
-        self.assertTrue(verify_checksums(result.published_root))
-        self.assertEqual(result.metrics["v2_recomputes_after_resume"], 0)
+        self.assertIsNone(result.published_root)
 ```
 
 - [ ] **Step 3: Write performance and retry tests**
@@ -728,16 +733,16 @@ def test_warm_end_to_end_fixture_is_under_fifteen_seconds():
 
 def test_july24_delta_targets_only_seventeen_changed_players():
     result = run_july24_fixture(stage="delta")
-    self.assertEqual(len(result.targeted_player_ids), 17)
+    self.assertEqual(len(result.targeted_player_ids), 19)
     self.assertEqual(result.reordered_player_queries, 0)
 
-def test_resume_is_under_five_seconds_without_external_or_v2_work():
-    prepared = run_july24_fixture(stop_after="awaiting_v1")
+def test_partial_rerun_is_under_five_seconds_without_external_or_v2_work():
+    prepared = run_july24_fixture(stop_after="partial")
     started = time.perf_counter()
-    resumed = run_july24_fixture(resume_from=prepared, v1_slate="valid")
+    rerun = run_july24_fixture(previous=prepared)
     self.assertLess(time.perf_counter() - started, 5.0)
-    self.assertEqual(resumed.external_fetch_count, 0)
-    self.assertEqual(resumed.metrics["v2_recomputes_after_resume"], 0)
+    self.assertEqual(rerun.external_fetch_count, 0)
+    self.assertEqual(rerun.v2_compute_count, 0)
 
 def test_identical_rerun_reuses_sources_and_v2():
     first = run_july24_fixture(warm=True)

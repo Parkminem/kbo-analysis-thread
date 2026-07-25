@@ -437,6 +437,107 @@ class OrchestratorTest(unittest.TestCase):
             },
         )
 
+    def test_missing_market_authority_blocks_game_before_frozen_bundle(self):
+        game = self._game("20260723-NC-LG", "NC", "LG")
+        expected_path, final_path = self._write_lineups([game])
+        self._write_prepared([game])
+        cache = PreparedCache(self.root / "cache" / "pregame")
+        market = cache.read(GAME_DATE, "market").payload
+        market["authority"].pop(game["game_id"])
+        cache.write(GAME_DATE, "market", market)
+        refresher = FixtureRefresher(
+            {"market": RefreshResult((), ())}
+        )
+
+        result = finalize_day(
+            self._options(
+                expected_path=expected_path,
+                final_path=final_path,
+                targeted_refresher=refresher,
+            )
+        )
+
+        self.assertEqual(
+            result.games[game["game_id"]]["status"],
+            "blocked",
+        )
+        self.assertIn(
+            "market authority",
+            result.games[game["game_id"]]["issues"][0]["reason"],
+        )
+        self.assertNotEqual(result.status, "complete")
+        self.assertEqual(result.counts["blocked"], 1)
+
+    def test_five_game_visual_failure_stages_four_unaffected_games(self):
+        games = [
+            self._game(f"G{index}", f"A{index}", f"H{index}")
+            for index in range(1, 6)
+        ]
+        expected_path, final_path = self._write_lineups(games)
+        self._write_prepared(games)
+        failed_player = "H5-H9"
+        cache = PreparedCache(self.root / "cache" / "pregame")
+        players = cache.read(GAME_DATE, "player-index").payload
+        players["visual_batters"].pop(failed_player)
+        players["visual_source_hashes"].pop(failed_player)
+        cache.write(GAME_DATE, "player-index", players)
+        refresher = FixtureRefresher(
+            {
+                "visual_batter": RefreshResult(
+                    (),
+                    (
+                        PipelineIssue(
+                            stage="visual_batter_delta",
+                            game_id="G5",
+                            player_id=failed_player,
+                            reason="raw_profile_unavailable",
+                            retry="operator_source_session",
+                            quality_impact=(
+                                "blocked_missing_visual_source"
+                            ),
+                        ),
+                    ),
+                )
+            }
+        )
+
+        result = finalize_day(
+            self._options(
+                expected_path=expected_path,
+                final_path=final_path,
+                targeted_refresher=refresher,
+            )
+        )
+
+        self.assertEqual(result.status, "partial")
+        self.assertEqual(
+            result.counts,
+            {"completed": 4, "blocked": 1, "partial": 0},
+        )
+        self.assertEqual(result.games["G5"]["status"], "blocked")
+        self.assertEqual(result.v2_counts["projected"], 4)
+        thresholds = json.loads(
+            (result.staging_root / "v2-input/thresholds.json").read_text()
+        )
+        self.assertEqual(
+            {row["game_id"] for row in thresholds["games"]},
+            {"G1", "G2", "G3", "G4"},
+        )
+        packet = json.loads(
+            (result.staging_root / "analysis-packet.json").read_text()
+        )
+        self.assertEqual(
+            set(packet["confirmed_lineups"]),
+            {"G1", "G2", "G3", "G4"},
+        )
+        self.assertTrue(
+            any(
+                row["game_id"] == "G5"
+                and row["player_id"] == failed_player
+                for row in packet["data_limitations"]
+            )
+        )
+
     def test_full_verification_fails_when_raw_response_computation_fails(self):
         game = self._game("20260723-NC-LG", "NC", "LG")
         expected_path, final_path = self._write_lineups([game])
@@ -1043,6 +1144,7 @@ class OrchestratorTest(unittest.TestCase):
                             "first5_total": {"line": 4.5},
                         },
                         "oddsportal": {
+                            "moneyline": {"favorite": "home"},
                             "asian_handicap_1_5": {
                                 "-1.5": {"line": -1.5}
                             }
@@ -1071,6 +1173,13 @@ class OrchestratorTest(unittest.TestCase):
         self.assertEqual(
             threshold["full_game_handicap"],
             {"team_id": "LG", "line": -1.5},
+        )
+        self.assertEqual(threshold["side"], {"team_id": "LG"})
+        self.assertEqual(
+            cache.read(GAME_DATE, "market").payload["authority"][
+                game["game_id"]
+            ]["fields"]["side"]["source_kind"],
+            "oddsportal",
         )
 
     def test_market_refresh_canonicalizes_korean_team_alias_pairs(self):
@@ -1106,6 +1215,7 @@ class OrchestratorTest(unittest.TestCase):
                             "first5_total": {"line": 4.5},
                         },
                         "oddsportal": {
+                            "moneyline": {"favorite": "home"},
                             "asian_handicap_1_5": {
                                 "-1.5": {"line": -1.5}
                             }
@@ -1257,6 +1367,12 @@ class OrchestratorTest(unittest.TestCase):
             "line"
         ] = -2.5
         cache.write(GAME_DATE, "market", market)
+        options = replace(
+            options,
+            targeted_refresher=FixtureRefresher(
+                {"market": RefreshResult((), ())}
+            ),
+        )
 
         result = finalize_day(options)
 
@@ -1266,7 +1382,7 @@ class OrchestratorTest(unittest.TestCase):
             result.games[unsupported["game_id"]]["status"], "blocked"
         )
         self.assertEqual(result.v2_counts["projected"], 1)
-        self.assertEqual(result.v2_counts["blocked"], 1)
+        self.assertEqual(result.v2_counts["blocked"], 0)
 
     def test_null_and_empty_final_starters_use_fallback_and_remain_delta(self):
         game = self._game("20260723-NC-LG", "NC", "LG")
@@ -1430,9 +1546,11 @@ class OrchestratorTest(unittest.TestCase):
             / "shared"
             / "v2"
             / (
-                target_artifact["baseball_input_hash"].removeprefix(
-                    "sha256:"
+                orchestrator_module._v2_cache_record_key(
+                    target_id,
+                    target_artifact["baseball_input_hash"],
                 )
+                .removeprefix("sha256:")
                 + ".json"
             )
         )
@@ -1936,7 +2054,10 @@ class OrchestratorTest(unittest.TestCase):
             (
                 "market-lines.json",
                 "market",
-                {"games": components["thresholds"]},
+                {
+                    "games": components["thresholds"],
+                    "market_authority": components["market_authority"],
+                },
             ),
             (
                 "weather.json",
@@ -1988,6 +2109,7 @@ class OrchestratorTest(unittest.TestCase):
         cycles = components["cycles"]
         contexts = components["contexts"]
         thresholds = components["thresholds"]
+        market_authority = components["market_authority"]
         source_records = []
         for source_kind in (
             "statiz",
@@ -2040,6 +2162,7 @@ class OrchestratorTest(unittest.TestCase):
             "market": {
                 "schema_version": "pregame-market.v1",
                 "games": thresholds,
+                "authority": market_authority,
             },
             "expected-lineups": {
                 "schema_version": "pregame-lineups.v1",
@@ -2124,6 +2247,7 @@ class OrchestratorTest(unittest.TestCase):
         cycles = {}
         contexts = {}
         thresholds = {}
+        market_authority = {}
         for game in games:
             game_id = game["game_id"]
             starter_games[game_id] = {
@@ -2144,6 +2268,7 @@ class OrchestratorTest(unittest.TestCase):
                 },
                 "side": {"team_id": game["home"]},
             }
+            market_authority[game_id] = self._market_authority()
             for team_id, starter in (
                 (game["away"], game["away_starter"]),
                 (game["home"], game["home_starter"]),
@@ -2202,6 +2327,45 @@ class OrchestratorTest(unittest.TestCase):
             "cycles": cycles,
             "contexts": contexts,
             "thresholds": thresholds,
+            "market_authority": market_authority,
+        }
+
+    @staticmethod
+    def _market_authority():
+        betman_hash = "sha256:" + "b" * 64
+        oddsportal_hash = "sha256:" + "c" * 64
+        fetched_at = "2026-07-23T16:00:00+09:00"
+        return {
+            "fetched_at": fetched_at,
+            "prices_excluded_from_model": True,
+            "fields": {
+                "full_game_total": {
+                    "source_kind": "betman",
+                    "content_hash": betman_hash,
+                },
+                "first_five_total": {
+                    "source_kind": "betman",
+                    "content_hash": betman_hash,
+                },
+                "full_game_handicap": {
+                    "source_kind": "oddsportal",
+                    "content_hash": oddsportal_hash,
+                },
+                "side": {
+                    "source_kind": "oddsportal",
+                    "content_hash": oddsportal_hash,
+                },
+            },
+            "sources": {
+                "betman": {
+                    "fetched_at": fetched_at,
+                    "content_hash": betman_hash,
+                },
+                "oddsportal": {
+                    "fetched_at": fetched_at,
+                    "content_hash": oddsportal_hash,
+                },
+            },
         }
 
     @staticmethod

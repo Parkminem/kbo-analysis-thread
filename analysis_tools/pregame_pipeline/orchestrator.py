@@ -45,6 +45,7 @@ from .contracts import (
     SourceRecord,
 )
 from .lineups import diff_lineups, normalize_lineup_document
+from .market_authority import validate_market_authority
 from .prepared_cache import (
     PreparedCache,
     atomic_replace,
@@ -509,6 +510,9 @@ def prepare_day(options: PipelineOptions) -> PipelineRun:
         payloads["market"] = {
             "schema_version": "pregame-market.v1",
             "games": _collect_market_games(
+                source_documents, expected_slate
+            ),
+            "authority": _collect_market_authority(
                 source_documents, expected_slate
             ),
         }
@@ -1600,6 +1604,7 @@ def _refresh_requests(final_slate, player_index, starter_index, market):
     visual = player_index.get("visual_batters", {})
     starter_profiles = starter_index.get("profiles", {})
     market_games = market.get("games", {})
+    market_authority = market.get("authority", {})
     statiz_by_game = {}
     visual_by_game = {}
     naver_games = set()
@@ -1643,7 +1648,15 @@ def _refresh_requests(final_slate, player_index, starter_index, market):
             for starter in (game.away_starter, game.home_starter)
         ):
             naver_games.add(game.game_id)
-        if game.game_id not in market_games:
+        try:
+            validate_market_authority(
+                market_games[game.game_id],
+                market_authority.get(game.game_id),
+                game_id=game.game_id,
+                away_team_id=game.away.team_id,
+                home_team_id=game.home.team_id,
+            )
+        except (KeyError, TypeError, ValueError):
             missing_market_games.add(game.game_id)
     requests = []
     for source_kind, rows in (
@@ -1905,8 +1918,14 @@ def _merge_refreshed_document(
         games = _refreshed_market_games(
             document, final_slate, request.game_ids
         )
+        authority = _refreshed_market_authority(
+            document, final_slate, request.game_ids
+        )
         if games:
             prepared["market"].setdefault("games", {}).update(games)
+            prepared["market"].setdefault("authority", {}).update(
+                authority
+            )
             changed.add("market")
         return
     raise ValueError(f"unsupported refreshed source: {source_kind}")
@@ -1970,22 +1989,9 @@ def _refreshed_market_games(document, slate, game_ids):
     canonical_games = {game.game_id: game for game in slate.games}
     prepared = {}
     for game_id in game_ids:
-        source_game_id = game_id
-        row = games.get(source_game_id)
-        if not isinstance(row, Mapping):
-            game = canonical_games.get(game_id)
-            matches = [
-                (key, value)
-                for key, value in games.items()
-                if isinstance(value, Mapping)
-                and game is not None
-                and _canonical_market_team(value.get("home"))
-                == game.home.team_id
-                and _canonical_market_team(value.get("away"))
-                == game.away.team_id
-            ]
-            if len(matches) == 1:
-                source_game_id, row = matches[0]
+        source_game_id, row = _market_row_for_game(
+            games, canonical_games, game_id
+        )
         if isinstance(row, Mapping) and any(
             key in row
             for key in (
@@ -2012,10 +2018,132 @@ def _refreshed_market_games(document, slate, game_ids):
             )
         except MarketThresholdError:
             continue
-        prepared[game_id] = _canonical_market_threshold_teams(
+        thresholds = _canonical_market_threshold_teams(
             snapshot["thresholds"]
         )
+        side_team_id = _market_snapshot_side_team(row)
+        if side_team_id is not None:
+            thresholds["side"] = {"team_id": side_team_id}
+        prepared[game_id] = thresholds
     return prepared
+
+
+def _refreshed_market_authority(document, slate, game_ids):
+    candidate = document.get("payload", document)
+    if not isinstance(candidate, Mapping):
+        return {}
+    explicit = candidate.get("market_authority")
+    if isinstance(explicit, Mapping):
+        return {
+            game_id: copy.deepcopy(explicit[game_id])
+            for game_id in game_ids
+            if isinstance(explicit.get(game_id), Mapping)
+        }
+    games = candidate.get("games")
+    if not isinstance(games, Mapping):
+        return {}
+    canonical_games = {game.game_id: game for game in slate.games}
+    fetched_at = candidate.get("metadata", {}).get("fetched_at")
+    result = {}
+    for game_id in game_ids:
+        _source_game_id, row = _market_row_for_game(
+            games, canonical_games, game_id
+        )
+        if not isinstance(row, Mapping):
+            continue
+        if isinstance(row.get("provenance"), Mapping):
+            result[game_id] = copy.deepcopy(row["provenance"])
+            continue
+        betman = row.get("betman")
+        oddsportal = row.get("oddsportal")
+        if not isinstance(betman, Mapping) or not isinstance(
+            oddsportal, Mapping
+        ):
+            continue
+        betman_fetched_at = betman.get("fetched_at", fetched_at)
+        oddsportal_fetched_at = oddsportal.get(
+            "fetched_at", fetched_at
+        )
+        if not isinstance(betman_fetched_at, str) or not isinstance(
+            oddsportal_fetched_at, str
+        ):
+            continue
+        betman_hash = canonical_json_hash(betman)
+        oddsportal_hash = canonical_json_hash(oddsportal)
+        result[game_id] = {
+            "fetched_at": max(
+                betman_fetched_at,
+                oddsportal_fetched_at,
+            ),
+            "prices_excluded_from_model": True,
+            "fields": {
+                "full_game_total": {
+                    "source_kind": "betman",
+                    "content_hash": betman_hash,
+                },
+                "first_five_total": {
+                    "source_kind": "betman",
+                    "content_hash": betman_hash,
+                },
+                "full_game_handicap": {
+                    "source_kind": "oddsportal",
+                    "content_hash": oddsportal_hash,
+                },
+                "side": {
+                    "source_kind": "oddsportal",
+                    "content_hash": oddsportal_hash,
+                },
+            },
+            "sources": {
+                "betman": {
+                    "fetched_at": betman_fetched_at,
+                    "content_hash": betman_hash,
+                },
+                "oddsportal": {
+                    "fetched_at": oddsportal_fetched_at,
+                    "content_hash": oddsportal_hash,
+                },
+            },
+        }
+    return result
+
+
+def _market_row_for_game(games, canonical_games, game_id):
+    row = games.get(game_id)
+    if isinstance(row, Mapping):
+        return game_id, row
+    game = canonical_games.get(game_id)
+    matches = [
+        (key, value)
+        for key, value in games.items()
+        if isinstance(value, Mapping)
+        and game is not None
+        and _canonical_market_team(value.get("home"))
+        == game.home.team_id
+        and _canonical_market_team(value.get("away"))
+        == game.away.team_id
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    return game_id, None
+
+
+def _market_snapshot_side_team(row):
+    oddsportal = row.get("oddsportal")
+    if not isinstance(oddsportal, Mapping):
+        return None
+    moneyline = oddsportal.get("moneyline")
+    if not isinstance(moneyline, Mapping):
+        return None
+    favorite = moneyline.get("favorite")
+    if not isinstance(favorite, str):
+        return None
+    normalized = favorite.casefold().strip()
+    if normalized == "home":
+        favorite = row.get("home")
+    elif normalized == "away":
+        favorite = row.get("away")
+    return _canonical_market_team(favorite)
 
 
 def _canonical_market_team(value):
@@ -2404,6 +2532,7 @@ def _bundle_inputs(
         visual_responses=visual_by_id,
         contexts=source_index.get("contexts", {}),
         thresholds=prepared["market"].get("games", {}),
+        market_authority=prepared["market"].get("authority", {}),
         source_records=source_records,
         fitted_path=Path(fitted_path),
     )
@@ -2434,6 +2563,7 @@ def _bundle_input_issues(slate, prepared):
     bullpens = prepared["bullpen-index"].get("teams", {})
     cycles = prepared["source-index"].get("batting_cycles", {})
     thresholds = prepared["market"].get("games", {})
+    market_authority = prepared["market"].get("authority", {})
     issues = []
     for game in slate.games:
         missing = []
@@ -2456,6 +2586,19 @@ def _bundle_input_issues(slate, prepared):
         )
         if game.game_id not in thresholds:
             missing.append(f"market thresholds {game.game_id}")
+        else:
+            try:
+                validate_market_authority(
+                    thresholds[game.game_id],
+                    market_authority.get(game.game_id),
+                    game_id=game.game_id,
+                    away_team_id=game.away.team_id,
+                    home_team_id=game.home.team_id,
+                )
+            except (TypeError, ValueError) as error:
+                missing.append(
+                    f"market authority {game.game_id}: {error}"
+                )
         if missing:
             issues.append(
                 PipelineIssue(
@@ -2551,23 +2694,33 @@ def _project_or_reprice(
     )
     cached = {}
     for game in slate.games:
-        artifact_hash = index.get("baseball_keys", {}).get(
+        cache_key = index.get("baseball_keys", {}).get(
             baseball_keys[game.game_id]
         )
         if (
-            not isinstance(artifact_hash, str)
-            or not re.fullmatch(r"sha256:[0-9a-f]{64}", artifact_hash)
+            not isinstance(cache_key, str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", cache_key)
         ):
             continue
-        path = shared / f"{artifact_hash.removeprefix('sha256:')}.json"
+        path = shared / f"{cache_key.removeprefix('sha256:')}.json"
         try:
             artifact = read_strict_json(
                 path, label="prepared V2 artifact"
             )
+            baseball_input_hash = artifact.get("baseball_input_hash")
+            expected_cache_key = _v2_cache_record_key(
+                game.game_id,
+                baseball_input_hash,
+            )
+            if cache_key not in {
+                expected_cache_key,
+                baseball_input_hash,
+            }:
+                raise ValueError("cached V2 record key mismatch")
             _validate_cached_v2_artifact(
                 artifact,
                 game=game,
-                cache_identity=artifact_hash,
+                cache_identity=baseball_input_hash,
                 expected_provenance=expected_provenance,
             )
         except (FileNotFoundError, OSError, TypeError, ValueError):
@@ -2681,6 +2834,7 @@ def _project_or_reprice(
     metrics["v2_market_retranslations"] = len(cached)
     for game_id, artifact in artifacts.items():
         input_hash = str(artifact["baseball_input_hash"])
+        cache_key = _v2_cache_record_key(game_id, input_hash)
         cached_artifact = copy.deepcopy(artifact)
         cached_artifact["artifact_hash"] = canonical_json_hash(
             {
@@ -2690,15 +2844,26 @@ def _project_or_reprice(
             }
         )
         atomic_replace(
-            shared / f"{input_hash.removeprefix('sha256:')}.json",
+            shared / f"{cache_key.removeprefix('sha256:')}.json",
             canonical_json_bytes(cached_artifact),
         )
-        index.setdefault("baseball_keys", {})[baseball_keys[game_id]] = input_hash
+        index.setdefault("baseball_keys", {})[
+            baseball_keys[game_id]
+        ] = cache_key
     atomic_replace(index_path, canonical_json_bytes(index))
     result = _combined_v2_result(
         options, staging_root, games, artifacts
     )
     return result, artifacts, bool(cached)
+
+
+def _v2_cache_record_key(game_id, baseball_input_hash):
+    return canonical_json_hash(
+        {
+            "game_id": game_id,
+            "baseball_input_hash": baseball_input_hash,
+        }
+    )
 
 
 def _expected_v2_cache_provenance(options, bundle):
@@ -2783,8 +2948,7 @@ def _validate_cached_v2_artifact(
             and re.fullmatch(r"sha256:[0-9a-f]{64}", value)
             for value in declared_sources
         )
-        or not set(expected_provenance["baseball_source_hashes"])
-        .issubset(declared_sources)
+        or declared_sources != sorted(set(declared_sources))
     ):
         raise ValueError("cached V2 source hashes mismatch")
 
@@ -3403,6 +3567,27 @@ def _collect_market_games(documents, slate):
     return result
 
 
+def _collect_market_authority(documents, slate):
+    result = {}
+    game_ids = tuple(game.game_id for game in slate.games)
+    for document in documents:
+        if document.get("_source_kind") != "market":
+            continue
+        prepared = document.get("market_authority")
+        if isinstance(prepared, dict):
+            result.update(copy.deepcopy(prepared))
+        rows = document.get("games")
+        if isinstance(rows, Mapping):
+            for game_id in game_ids:
+                row = rows.get(game_id)
+                if (
+                    isinstance(row, Mapping)
+                    and isinstance(row.get("provenance"), Mapping)
+                ):
+                    result[game_id] = copy.deepcopy(row["provenance"])
+    return result
+
+
 def _normalize_local_source_document(document, source_kind):
     result = dict(document)
     schema = str(result.get("schema_version", ""))
@@ -3511,6 +3696,13 @@ def _normalize_local_source_document(document, source_kind):
             if isinstance(row, Mapping)
             and row.get("game_id")
             and isinstance(row.get("thresholds"), Mapping)
+        }
+        result["market_authority"] = {
+            str(row["game_id"]): copy.deepcopy(dict(row["provenance"]))
+            for row in result.get("games", ())
+            if isinstance(row, Mapping)
+            and row.get("game_id")
+            and isinstance(row.get("provenance"), Mapping)
         }
     result["_source_kind"] = source_kind
     return result

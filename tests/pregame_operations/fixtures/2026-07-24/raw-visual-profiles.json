@@ -1,0 +1,6985 @@
+{
+  "fixture_hash": "sha256:1bf38c1a439fcd555646874b56e182abc76ec678ccf8c54ee3ccd6f2f00a4c23",
+  "freshness_policy": {
+    "as_of": "scheduled_first_pitch",
+    "maximum_calendar_age_days": 15,
+    "profile_kind": "season_cumulative",
+    "season": 2026
+  },
+  "game_date": "2026-07-24",
+  "raw_profiles": {
+    "T01-H1": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.32128717598908596,
+        "pitch_opportunities": 1466,
+        "velocity_avg": 0.31704923076923075,
+        "velocity_opportunities": 325
+      },
+      "name": "Sanitized T01-H1",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T01-H1",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "최원준",
+        "raw_row_hash": "sha256:13f692aa6795f52a6d88b5bd0e9c9f5eb5afdfe56faf072376dc7fe76a8cdfb8",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "66606"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.346,
+          "stuff": "포심",
+          "total": 647
+        },
+        {
+          "avg": 0.245,
+          "stuff": "슬라이더",
+          "total": 211
+        },
+        {
+          "avg": 0.217,
+          "stuff": "포크",
+          "total": 148
+        },
+        {
+          "avg": 0.379,
+          "stuff": "투심",
+          "total": 113
+        },
+        {
+          "avg": 0.333,
+          "stuff": "체인지업",
+          "total": 112
+        },
+        {
+          "avg": 0.393,
+          "stuff": "커브",
+          "total": 107
+        },
+        {
+          "avg": 0.357,
+          "stuff": "커터",
+          "total": 74
+        },
+        {
+          "avg": 0.273,
+          "stuff": "스위퍼",
+          "total": 54
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 12,
+          "avg": 0.333,
+          "label": "~120"
+        },
+        {
+          "abs": 100,
+          "avg": 0.26,
+          "label": "120~135"
+        },
+        {
+          "abs": 184,
+          "avg": 0.359,
+          "label": "135~150"
+        },
+        {
+          "abs": 29,
+          "avg": 0.241,
+          "label": "150+"
+        }
+      ]
+    },
+    "T01-H2": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.26597200839748075,
+        "pitch_opportunities": 1429,
+        "velocity_avg": 0.26998533724340174,
+        "velocity_opportunities": 341
+      },
+      "name": "Sanitized T01-H2",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T01-H2",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "김현수",
+        "raw_row_hash": "sha256:999dfb608ce87f9f3a7f9239c673a38b284ce86af169df58e61e5d766b175bd3",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "76290"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.278,
+          "stuff": "포심",
+          "total": 592
+        },
+        {
+          "avg": 0.255,
+          "stuff": "슬라이더",
+          "total": 232
+        },
+        {
+          "avg": 0.195,
+          "stuff": "포크",
+          "total": 157
+        },
+        {
+          "avg": 0.296,
+          "stuff": "체인지업",
+          "total": 114
+        },
+        {
+          "avg": 0.118,
+          "stuff": "커브",
+          "total": 108
+        },
+        {
+          "avg": 0.345,
+          "stuff": "투심",
+          "total": 105
+        },
+        {
+          "avg": 0.5,
+          "stuff": "커터",
+          "total": 66
+        },
+        {
+          "avg": 0.182,
+          "stuff": "스위퍼",
+          "total": 55
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 6,
+          "avg": 0,
+          "label": "~120"
+        },
+        {
+          "abs": 80,
+          "avg": 0.25,
+          "label": "120~135"
+        },
+        {
+          "abs": 220,
+          "avg": 0.273,
+          "label": "135~150"
+        },
+        {
+          "abs": 35,
+          "avg": 0.343,
+          "label": "150+"
+        }
+      ]
+    },
+    "T01-H3": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2986748554913295,
+        "pitch_opportunities": 692,
+        "velocity_avg": 0.31275,
+        "velocity_opportunities": 112
+      },
+      "name": "Sanitized T01-H3",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T01-H3",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "안현민",
+        "raw_row_hash": "sha256:141c0529b3d34e9b235646935af9c87024123df32bcf169e7eaf6da6113e64e3",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "52001"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.326,
+          "stuff": "포심",
+          "total": 276
+        },
+        {
+          "avg": 0.188,
+          "stuff": "슬라이더",
+          "total": 128
+        },
+        {
+          "avg": 0.385,
+          "stuff": "커브",
+          "total": 68
+        },
+        {
+          "avg": 0.357,
+          "stuff": "체인지업",
+          "total": 62
+        },
+        {
+          "avg": 0.3,
+          "stuff": "투심",
+          "total": 51
+        },
+        {
+          "avg": 0.286,
+          "stuff": "커터",
+          "total": 43
+        },
+        {
+          "avg": 0.429,
+          "stuff": "포크",
+          "total": 39
+        },
+        {
+          "avg": 0,
+          "stuff": "스위퍼",
+          "total": 25
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.4,
+          "label": "~120"
+        },
+        {
+          "abs": 32,
+          "avg": 0.344,
+          "label": "120~135"
+        },
+        {
+          "abs": 60,
+          "avg": 0.267,
+          "label": "135~150"
+        },
+        {
+          "abs": 15,
+          "avg": 0.4,
+          "label": "150+"
+        }
+      ]
+    },
+    "T01-H4": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2631668956043956,
+        "pitch_opportunities": 1456,
+        "velocity_avg": 0.26439817629179335,
+        "velocity_opportunities": 329
+      },
+      "name": "Sanitized T01-H4",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T01-H4",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "힐리어드",
+        "raw_row_hash": "sha256:3d53f1540fafb8085bce157913f38374aa1c8df6a4ea844794da91399dfd5c7c",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "56034"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.233,
+          "stuff": "포심",
+          "total": 542
+        },
+        {
+          "avg": 0.22,
+          "stuff": "슬라이더",
+          "total": 239
+        },
+        {
+          "avg": 0.208,
+          "stuff": "커브",
+          "total": 158
+        },
+        {
+          "avg": 0.297,
+          "stuff": "체인지업",
+          "total": 147
+        },
+        {
+          "avg": 0.412,
+          "stuff": "포크",
+          "total": 137
+        },
+        {
+          "avg": 0.375,
+          "stuff": "투심",
+          "total": 92
+        },
+        {
+          "avg": 0.278,
+          "stuff": "커터",
+          "total": 82
+        },
+        {
+          "avg": 0.238,
+          "stuff": "스위퍼",
+          "total": 59
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 10,
+          "avg": 0.3,
+          "label": "~120"
+        },
+        {
+          "abs": 112,
+          "avg": 0.268,
+          "label": "120~135"
+        },
+        {
+          "abs": 181,
+          "avg": 0.265,
+          "label": "135~150"
+        },
+        {
+          "abs": 26,
+          "avg": 0.231,
+          "label": "150+"
+        }
+      ]
+    },
+    "T01-H5": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.1742085682074408,
+        "pitch_opportunities": 887,
+        "velocity_avg": 0.18698795180722894,
+        "velocity_opportunities": 166
+      },
+      "name": "Sanitized T01-H5",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T01-H5",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "장성우",
+        "raw_row_hash": "sha256:d281158a81a6e673870ff0c90fc4bd95b637246ecc89798cd88dac45e7be5dae",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "78548"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.188,
+          "stuff": "포심",
+          "total": 334
+        },
+        {
+          "avg": 0.034,
+          "stuff": "슬라이더",
+          "total": 220
+        },
+        {
+          "avg": 0.167,
+          "stuff": "체인지업",
+          "total": 90
+        },
+        {
+          "avg": 0.375,
+          "stuff": "커브",
+          "total": 60
+        },
+        {
+          "avg": 0.125,
+          "stuff": "커터",
+          "total": 52
+        },
+        {
+          "avg": 0.364,
+          "stuff": "포크",
+          "total": 49
+        },
+        {
+          "avg": 0.333,
+          "stuff": "투심",
+          "total": 45
+        },
+        {
+          "avg": 0.2,
+          "stuff": "스위퍼",
+          "total": 37
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.6,
+          "label": "~120"
+        },
+        {
+          "abs": 46,
+          "avg": 0.152,
+          "label": "120~135"
+        },
+        {
+          "abs": 97,
+          "avg": 0.186,
+          "label": "135~150"
+        },
+        {
+          "abs": 18,
+          "avg": 0.167,
+          "label": "150+"
+        }
+      ]
+    },
+    "T01-H6": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2546952,
+        "pitch_opportunities": 1250,
+        "velocity_avg": 0.25301976284584976,
+        "velocity_opportunities": 253
+      },
+      "name": "Sanitized T01-H6",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T01-H6",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "김상수",
+        "raw_row_hash": "sha256:a3f218212fadeb69d95ef8adcabb2d075c03d047f6ea6e85a7f860d19f3698a7",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "79402"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.233,
+          "stuff": "포심",
+          "total": 634
+        },
+        {
+          "avg": 0.273,
+          "stuff": "슬라이더",
+          "total": 214
+        },
+        {
+          "avg": 0.276,
+          "stuff": "투심",
+          "total": 113
+        },
+        {
+          "avg": 0.364,
+          "stuff": "커브",
+          "total": 90
+        },
+        {
+          "avg": 0.2,
+          "stuff": "체인지업",
+          "total": 61
+        },
+        {
+          "avg": 0.222,
+          "stuff": "커터",
+          "total": 59
+        },
+        {
+          "avg": 0.4,
+          "stuff": "포크",
+          "total": 42
+        },
+        {
+          "avg": 0.167,
+          "stuff": "스위퍼",
+          "total": 37
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.4,
+          "label": "~120"
+        },
+        {
+          "abs": 55,
+          "avg": 0.255,
+          "label": "120~135"
+        },
+        {
+          "abs": 166,
+          "avg": 0.259,
+          "label": "135~150"
+        },
+        {
+          "abs": 27,
+          "avg": 0.185,
+          "label": "150+"
+        }
+      ]
+    },
+    "T01-H7": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2943387096774194,
+        "pitch_opportunities": 744,
+        "velocity_avg": 0.29437058823529416,
+        "velocity_opportunities": 170
+      },
+      "name": "Sanitized T01-H7",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T01-H7",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "허경민",
+        "raw_row_hash": "sha256:f656ea8902a04c21f33bcb85e5404b5ed1752335b5b7432558d2bfca37df30a0",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "79240"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.273,
+          "stuff": "포심",
+          "total": 309
+        },
+        {
+          "avg": 0.37,
+          "stuff": "슬라이더",
+          "total": 128
+        },
+        {
+          "avg": 0.333,
+          "stuff": "투심",
+          "total": 118
+        },
+        {
+          "avg": 0.286,
+          "stuff": "체인지업",
+          "total": 50
+        },
+        {
+          "avg": 0.4,
+          "stuff": "커브",
+          "total": 44
+        },
+        {
+          "avg": 0.167,
+          "stuff": "스위퍼",
+          "total": 38
+        },
+        {
+          "avg": 0.083,
+          "stuff": "커터",
+          "total": 37
+        },
+        {
+          "avg": 0.333,
+          "stuff": "포크",
+          "total": 20
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.429,
+          "label": "~120"
+        },
+        {
+          "abs": 37,
+          "avg": 0.27,
+          "label": "120~135"
+        },
+        {
+          "abs": 114,
+          "avg": 0.325,
+          "label": "135~150"
+        },
+        {
+          "abs": 12,
+          "avg": 0,
+          "label": "150+"
+        }
+      ]
+    },
+    "T01-H8": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.19191397849462366,
+        "pitch_opportunities": 837,
+        "velocity_avg": 0.19541420118343195,
+        "velocity_opportunities": 169
+      },
+      "name": "Sanitized T01-H8",
+      "observed_at": "2026-07-09T23:59:59+09:00",
+      "player_id": "T01-H8",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-09",
+        "public_name": null,
+        "raw_row_hash": "sha256:93655e925d23f12093a774fe9e76060c68f87db807fe2e733171a0920bda71a3",
+        "source_artifact_sha256": "sha256:322ede2d8007c71d710727851fff0466a1723630c9dc445226f4b405944fead4",
+        "source_id": "visual_confirmed_2026_07_09",
+        "source_player_id": "63722"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.213,
+          "stuff": "포심",
+          "total": 352
+        },
+        {
+          "avg": 0.103,
+          "stuff": "슬라이더",
+          "total": 183
+        },
+        {
+          "avg": 0.143,
+          "stuff": "투심",
+          "total": 67
+        },
+        {
+          "avg": 0.267,
+          "stuff": "체인지업",
+          "total": 64
+        },
+        {
+          "avg": 0.364,
+          "stuff": "커브",
+          "total": 61
+        },
+        {
+          "avg": 0.1,
+          "stuff": "스위퍼",
+          "total": 47
+        },
+        {
+          "avg": 0.182,
+          "stuff": "포크",
+          "total": 37
+        },
+        {
+          "avg": 0.25,
+          "stuff": "커터",
+          "total": 26
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 3,
+          "avg": 0.333,
+          "label": "~120"
+        },
+        {
+          "abs": 48,
+          "avg": 0.229,
+          "label": "120~135"
+        },
+        {
+          "abs": 104,
+          "avg": 0.183,
+          "label": "135~150"
+        },
+        {
+          "abs": 14,
+          "avg": 0.143,
+          "label": "150+"
+        }
+      ]
+    },
+    "T02-H1": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.24633933933933932,
+        "pitch_opportunities": 666,
+        "velocity_avg": 0.2631203007518797,
+        "velocity_opportunities": 133
+      },
+      "name": "Sanitized T02-H1",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T02-H1",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "권동진",
+        "raw_row_hash": "sha256:7351c11515144f85b9403b29f3b972a3b8cbdf767b4b91122f147feda14497c9",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "51003"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.18,
+          "stuff": "포심",
+          "total": 304
+        },
+        {
+          "avg": 0.118,
+          "stuff": "슬라이더",
+          "total": 91
+        },
+        {
+          "avg": 0.286,
+          "stuff": "투심",
+          "total": 62
+        },
+        {
+          "avg": 0.294,
+          "stuff": "포크",
+          "total": 60
+        },
+        {
+          "avg": 0.231,
+          "stuff": "체인지업",
+          "total": 53
+        },
+        {
+          "avg": 0.429,
+          "stuff": "커브",
+          "total": 41
+        },
+        {
+          "avg": 0.7,
+          "stuff": "커터",
+          "total": 38
+        },
+        {
+          "avg": 0.4,
+          "stuff": "스위퍼",
+          "total": 17
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 4,
+          "avg": 0.75,
+          "label": "~120"
+        },
+        {
+          "abs": 33,
+          "avg": 0.242,
+          "label": "120~135"
+        },
+        {
+          "abs": 87,
+          "avg": 0.253,
+          "label": "135~150"
+        },
+        {
+          "abs": 9,
+          "avg": 0.222,
+          "label": "150+"
+        }
+      ]
+    },
+    "T02-H2": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.21998622047244096,
+        "pitch_opportunities": 1016,
+        "velocity_avg": 0.22219341563786008,
+        "velocity_opportunities": 243
+      },
+      "name": "Sanitized T02-H2",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T02-H2",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "황성빈",
+        "raw_row_hash": "sha256:c62a9b6f13d094240d0c1c6ea032a113619e52453cab9788f157902a11d1ffb7",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "50500"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.245,
+          "stuff": "포심",
+          "total": 498
+        },
+        {
+          "avg": 0.226,
+          "stuff": "슬라이더",
+          "total": 109
+        },
+        {
+          "avg": 0.143,
+          "stuff": "체인지업",
+          "total": 86
+        },
+        {
+          "avg": 0.25,
+          "stuff": "커터",
+          "total": 82
+        },
+        {
+          "avg": 0.292,
+          "stuff": "포크",
+          "total": 77
+        },
+        {
+          "avg": 0.105,
+          "stuff": "투심",
+          "total": 76
+        },
+        {
+          "avg": 0.1,
+          "stuff": "커브",
+          "total": 56
+        },
+        {
+          "avg": 0.25,
+          "stuff": "스위퍼",
+          "total": 32
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 10,
+          "avg": 0.1,
+          "label": "~120"
+        },
+        {
+          "abs": 59,
+          "avg": 0.237,
+          "label": "120~135"
+        },
+        {
+          "abs": 148,
+          "avg": 0.223,
+          "label": "135~150"
+        },
+        {
+          "abs": 26,
+          "avg": 0.231,
+          "label": "150+"
+        }
+      ]
+    },
+    "T02-H3": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.26285482233502544,
+        "pitch_opportunities": 985,
+        "velocity_avg": 0.2578914027149321,
+        "velocity_opportunities": 221
+      },
+      "name": "Sanitized T02-H3",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T02-H3",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "고승민",
+        "raw_row_hash": "sha256:a12d2b28007f59ad285cfad0a87098d5119d7eabf3d5c34c9e4086f40c47b76c",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "69517"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.229,
+          "stuff": "포심",
+          "total": 376
+        },
+        {
+          "avg": 0.2,
+          "stuff": "슬라이더",
+          "total": 142
+        },
+        {
+          "avg": 0.207,
+          "stuff": "포크",
+          "total": 116
+        },
+        {
+          "avg": 0.455,
+          "stuff": "체인지업",
+          "total": 106
+        },
+        {
+          "avg": 0.308,
+          "stuff": "커브",
+          "total": 70
+        },
+        {
+          "avg": 0.333,
+          "stuff": "커터",
+          "total": 68
+        },
+        {
+          "avg": 0.286,
+          "stuff": "투심",
+          "total": 59
+        },
+        {
+          "avg": 0.231,
+          "stuff": "스위퍼",
+          "total": 48
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 6,
+          "avg": 0.333,
+          "label": "~120"
+        },
+        {
+          "abs": 76,
+          "avg": 0.289,
+          "label": "120~135"
+        },
+        {
+          "abs": 120,
+          "avg": 0.217,
+          "label": "135~150"
+        },
+        {
+          "abs": 19,
+          "avg": 0.368,
+          "label": "150+"
+        }
+      ]
+    },
+    "T02-H4": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.33047639182522903,
+        "pitch_opportunities": 1419,
+        "velocity_avg": 0.3273660714285714,
+        "velocity_opportunities": 336
+      },
+      "name": "Sanitized T02-H4",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T02-H4",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "레이예스",
+        "raw_row_hash": "sha256:b70e73351ddb34ef60657ec564ac5ad33fdc4bb5e841d0cf9a7942cbe05912e4",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "54529"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.33,
+          "stuff": "포심",
+          "total": 613
+        },
+        {
+          "avg": 0.2,
+          "stuff": "체인지업",
+          "total": 174
+        },
+        {
+          "avg": 0.421,
+          "stuff": "포크",
+          "total": 143
+        },
+        {
+          "avg": 0.389,
+          "stuff": "슬라이더",
+          "total": 133
+        },
+        {
+          "avg": 0.242,
+          "stuff": "커브",
+          "total": 126
+        },
+        {
+          "avg": 0.5,
+          "stuff": "투심",
+          "total": 100
+        },
+        {
+          "avg": 0.28,
+          "stuff": "커터",
+          "total": 94
+        },
+        {
+          "avg": 0.364,
+          "stuff": "스위퍼",
+          "total": 36
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 13,
+          "avg": 0.385,
+          "label": "~120"
+        },
+        {
+          "abs": 113,
+          "avg": 0.31,
+          "label": "120~135"
+        },
+        {
+          "abs": 180,
+          "avg": 0.372,
+          "label": "135~150"
+        },
+        {
+          "abs": 30,
+          "avg": 0.1,
+          "label": "150+"
+        }
+      ]
+    },
+    "T02-H5": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.26904881266490766,
+        "pitch_opportunities": 758,
+        "velocity_avg": 0.2637032967032967,
+        "velocity_opportunities": 182
+      },
+      "name": "Sanitized T02-H5",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T02-H5",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "한동희",
+        "raw_row_hash": "sha256:f7d21a4362a38d295bd93a0887f5e40d33dbce9d3406934a77f755c14ea3e594",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "68525"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.225,
+          "stuff": "포심",
+          "total": 266
+        },
+        {
+          "avg": 0.333,
+          "stuff": "슬라이더",
+          "total": 187
+        },
+        {
+          "avg": 0.273,
+          "stuff": "체인지업",
+          "total": 72
+        },
+        {
+          "avg": 0.167,
+          "stuff": "투심",
+          "total": 64
+        },
+        {
+          "avg": 0.286,
+          "stuff": "커브",
+          "total": 57
+        },
+        {
+          "avg": 0.167,
+          "stuff": "스위퍼",
+          "total": 47
+        },
+        {
+          "avg": 0.5,
+          "stuff": "커터",
+          "total": 34
+        },
+        {
+          "avg": 0.333,
+          "stuff": "포크",
+          "total": 31
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.286,
+          "label": "~120"
+        },
+        {
+          "abs": 52,
+          "avg": 0.288,
+          "label": "120~135"
+        },
+        {
+          "abs": 103,
+          "avg": 0.272,
+          "label": "135~150"
+        },
+        {
+          "abs": 20,
+          "avg": 0.15,
+          "label": "150+"
+        }
+      ]
+    },
+    "T02-H6": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2374162162162162,
+        "pitch_opportunities": 740,
+        "velocity_avg": 0.22924117647058825,
+        "velocity_opportunities": 170
+      },
+      "name": "Sanitized T02-H6",
+      "observed_at": "2026-07-21T23:59:59+09:00",
+      "player_id": "T02-H6",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-21",
+        "public_name": "나승엽",
+        "raw_row_hash": "sha256:40092cf461b7a7ed388e42b9055cb00b3bf883ab86c581f3f3b7bb10da160447",
+        "source_artifact_sha256": "sha256:2980fb653186efc331a4302b432d9e79a6225c9ea91beb4c8790a8511e93424a",
+        "source_id": "visual_addendum_2026_07_21",
+        "source_player_id": "51551"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.206,
+          "stuff": "포심",
+          "total": 295
+        },
+        {
+          "avg": 0.217,
+          "stuff": "슬라이더",
+          "total": 108
+        },
+        {
+          "avg": 0.105,
+          "stuff": "포크",
+          "total": 84
+        },
+        {
+          "avg": 0.294,
+          "stuff": "체인지업",
+          "total": 78
+        },
+        {
+          "avg": 0.278,
+          "stuff": "커브",
+          "total": 55
+        },
+        {
+          "avg": 0.556,
+          "stuff": "커터",
+          "total": 53
+        },
+        {
+          "avg": 0.154,
+          "stuff": "투심",
+          "total": 41
+        },
+        {
+          "avg": 0.333,
+          "stuff": "스위퍼",
+          "total": 26
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 11,
+          "avg": 0.273,
+          "label": "~120"
+        },
+        {
+          "abs": 49,
+          "avg": 0.224,
+          "label": "120~135"
+        },
+        {
+          "abs": 88,
+          "avg": 0.25,
+          "label": "135~150"
+        },
+        {
+          "abs": 22,
+          "avg": 0.136,
+          "label": "150+"
+        }
+      ]
+    },
+    "T02-H7": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2440748987854251,
+        "pitch_opportunities": 494,
+        "velocity_avg": 0.24983333333333332,
+        "velocity_opportunities": 108
+      },
+      "name": "Sanitized T02-H7",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T02-H7",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "한태양",
+        "raw_row_hash": "sha256:dd27205a6b39ff314534e2f8ec001d347903c8875117406a1ceec7534a69e92f",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "52568"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.205,
+          "stuff": "포심",
+          "total": 171
+        },
+        {
+          "avg": 0.063,
+          "stuff": "슬라이더",
+          "total": 80
+        },
+        {
+          "avg": 0.308,
+          "stuff": "투심",
+          "total": 62
+        },
+        {
+          "avg": 0.231,
+          "stuff": "체인지업",
+          "total": 60
+        },
+        {
+          "avg": 0.25,
+          "stuff": "스위퍼",
+          "total": 42
+        },
+        {
+          "avg": 0.571,
+          "stuff": "커브",
+          "total": 32
+        },
+        {
+          "avg": 0.625,
+          "stuff": "커터",
+          "total": 30
+        },
+        {
+          "avg": 0,
+          "stuff": "포크",
+          "total": 17
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 3,
+          "avg": 0.667,
+          "label": "~120"
+        },
+        {
+          "abs": 40,
+          "avg": 0.2,
+          "label": "120~135"
+        },
+        {
+          "abs": 58,
+          "avg": 0.241,
+          "label": "135~150"
+        },
+        {
+          "abs": 7,
+          "avg": 0.429,
+          "label": "150+"
+        }
+      ]
+    },
+    "T02-H8": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.20695484727755642,
+        "pitch_opportunities": 753,
+        "velocity_avg": 0.21355974842767297,
+        "velocity_opportunities": 159
+      },
+      "name": "Sanitized T02-H8",
+      "observed_at": "2026-07-21T23:59:59+09:00",
+      "player_id": "T02-H8",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-21",
+        "public_name": "윤동희",
+        "raw_row_hash": "sha256:43a16aa61966cb079de08d77cb13be4d986096ebbedcb1fc32df5c9e42399353",
+        "source_artifact_sha256": "sha256:2980fb653186efc331a4302b432d9e79a6225c9ea91beb4c8790a8511e93424a",
+        "source_id": "visual_addendum_2026_07_21",
+        "source_player_id": "52591"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.211,
+          "stuff": "포심",
+          "total": 284
+        },
+        {
+          "avg": 0.111,
+          "stuff": "슬라이더",
+          "total": 138
+        },
+        {
+          "avg": 0.3,
+          "stuff": "체인지업",
+          "total": 86
+        },
+        {
+          "avg": 0.286,
+          "stuff": "커브",
+          "total": 77
+        },
+        {
+          "avg": 0.286,
+          "stuff": "투심",
+          "total": 62
+        },
+        {
+          "avg": 0.25,
+          "stuff": "커터",
+          "total": 39
+        },
+        {
+          "avg": 0.143,
+          "stuff": "스위퍼",
+          "total": 37
+        },
+        {
+          "avg": 0,
+          "stuff": "포크",
+          "total": 30
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 10,
+          "avg": 0.4,
+          "label": "~120"
+        },
+        {
+          "abs": 47,
+          "avg": 0.17,
+          "label": "120~135"
+        },
+        {
+          "abs": 87,
+          "avg": 0.218,
+          "label": "135~150"
+        },
+        {
+          "abs": 15,
+          "avg": 0.2,
+          "label": "150+"
+        }
+      ]
+    },
+    "T03-H1": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.24236835891381345,
+        "pitch_opportunities": 847,
+        "velocity_avg": 0.22075263157894737,
+        "velocity_opportunities": 190
+      },
+      "name": "Sanitized T03-H1",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T03-H1",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "손성빈",
+        "raw_row_hash": "sha256:8707dd2c528bbb2f8d58933ab076c0117cbb4cfedc3d25579b246300227e3fa7",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "51528"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.224,
+          "stuff": "포심",
+          "total": 339
+        },
+        {
+          "avg": 0.458,
+          "stuff": "슬라이더",
+          "total": 149
+        },
+        {
+          "avg": 0.074,
+          "stuff": "투심",
+          "total": 84
+        },
+        {
+          "avg": 0.167,
+          "stuff": "체인지업",
+          "total": 75
+        },
+        {
+          "avg": 0.111,
+          "stuff": "커브",
+          "total": 72
+        },
+        {
+          "avg": 0.286,
+          "stuff": "커터",
+          "total": 47
+        },
+        {
+          "avg": 0.333,
+          "stuff": "스위퍼",
+          "total": 41
+        },
+        {
+          "avg": 0.182,
+          "stuff": "포크",
+          "total": 40
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.2,
+          "label": "~120"
+        },
+        {
+          "abs": 56,
+          "avg": 0.232,
+          "label": "120~135"
+        },
+        {
+          "abs": 108,
+          "avg": 0.231,
+          "label": "135~150"
+        },
+        {
+          "abs": 21,
+          "avg": 0.143,
+          "label": "150+"
+        }
+      ]
+    },
+    "T03-H2": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2620671506352087,
+        "pitch_opportunities": 1102,
+        "velocity_avg": 0.2632631578947368,
+        "velocity_opportunities": 266
+      },
+      "name": "Sanitized T03-H2",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T03-H2",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "전민재",
+        "raw_row_hash": "sha256:3d680b62dbe9d54712fe43a23f73ca29690c312b3cac5d07c310d37eb7bfef8f",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "68205"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.239,
+          "stuff": "포심",
+          "total": 421
+        },
+        {
+          "avg": 0.319,
+          "stuff": "슬라이더",
+          "total": 220
+        },
+        {
+          "avg": 0.229,
+          "stuff": "투심",
+          "total": 115
+        },
+        {
+          "avg": 0.263,
+          "stuff": "커브",
+          "total": 96
+        },
+        {
+          "avg": 0.188,
+          "stuff": "체인지업",
+          "total": 82
+        },
+        {
+          "avg": 0.2,
+          "stuff": "포크",
+          "total": 67
+        },
+        {
+          "avg": 0.5,
+          "stuff": "커터",
+          "total": 58
+        },
+        {
+          "avg": 0.2,
+          "stuff": "스위퍼",
+          "total": 43
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 10,
+          "avg": 0.3,
+          "label": "~120"
+        },
+        {
+          "abs": 60,
+          "avg": 0.217,
+          "label": "120~135"
+        },
+        {
+          "abs": 170,
+          "avg": 0.253,
+          "label": "135~150"
+        },
+        {
+          "abs": 26,
+          "avg": 0.423,
+          "label": "150+"
+        }
+      ]
+    },
+    "T03-H3": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.24896091205211723,
+        "pitch_opportunities": 1535,
+        "velocity_avg": 0.24514869888475835,
+        "velocity_opportunities": 269
+      },
+      "name": "Sanitized T03-H3",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T03-H3",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "홍창기",
+        "raw_row_hash": "sha256:b1508c8a9e3dd7d9233e102878cc5b68a047e109f27cf15d91e2395eeacfc754",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "66108"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.313,
+          "stuff": "포심",
+          "total": 762
+        },
+        {
+          "avg": 0.114,
+          "stuff": "슬라이더",
+          "total": 188
+        },
+        {
+          "avg": 0.143,
+          "stuff": "커터",
+          "total": 153
+        },
+        {
+          "avg": 0.174,
+          "stuff": "투심",
+          "total": 129
+        },
+        {
+          "avg": 0.118,
+          "stuff": "포크",
+          "total": 99
+        },
+        {
+          "avg": 0.263,
+          "stuff": "체인지업",
+          "total": 85
+        },
+        {
+          "avg": 0.364,
+          "stuff": "커브",
+          "total": 70
+        },
+        {
+          "avg": 0.375,
+          "stuff": "스위퍼",
+          "total": 49
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 4,
+          "avg": 0.5,
+          "label": "~120"
+        },
+        {
+          "abs": 60,
+          "avg": 0.2,
+          "label": "120~135"
+        },
+        {
+          "abs": 177,
+          "avg": 0.237,
+          "label": "135~150"
+        },
+        {
+          "abs": 28,
+          "avg": 0.357,
+          "label": "150+"
+        }
+      ]
+    },
+    "T03-H4": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.24641249092229484,
+        "pitch_opportunities": 1377,
+        "velocity_avg": 0.25016666666666665,
+        "velocity_opportunities": 300
+      },
+      "name": "Sanitized T03-H4",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T03-H4",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "박해민",
+        "raw_row_hash": "sha256:3b10ce746c0aad766e285e74028eb37ca153157e7ecefc9ac6e72f193a28ba3a",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "62415"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.266,
+          "stuff": "포심",
+          "total": 585
+        },
+        {
+          "avg": 0.195,
+          "stuff": "슬라이더",
+          "total": 203
+        },
+        {
+          "avg": 0.343,
+          "stuff": "포크",
+          "total": 131
+        },
+        {
+          "avg": 0.256,
+          "stuff": "투심",
+          "total": 121
+        },
+        {
+          "avg": 0.222,
+          "stuff": "체인지업",
+          "total": 106
+        },
+        {
+          "avg": 0.167,
+          "stuff": "커터",
+          "total": 104
+        },
+        {
+          "avg": 0.333,
+          "stuff": "커브",
+          "total": 82
+        },
+        {
+          "avg": 0,
+          "stuff": "스위퍼",
+          "total": 45
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.2,
+          "label": "~120"
+        },
+        {
+          "abs": 71,
+          "avg": 0.268,
+          "label": "120~135"
+        },
+        {
+          "abs": 183,
+          "avg": 0.246,
+          "label": "135~150"
+        },
+        {
+          "abs": 41,
+          "avg": 0.244,
+          "label": "150+"
+        }
+      ]
+    },
+    "T03-H5": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.28574355495251014,
+        "pitch_opportunities": 737,
+        "velocity_avg": 0.2751345029239766,
+        "velocity_opportunities": 171
+      },
+      "name": "Sanitized T03-H5",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T03-H5",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "문성주",
+        "raw_row_hash": "sha256:f608c431bce3c884bdae09a3b23a8a2ef2063bb9955754e1c853546f8167d02c",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "68119"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.301,
+          "stuff": "포심",
+          "total": 321
+        },
+        {
+          "avg": 0.242,
+          "stuff": "슬라이더",
+          "total": 112
+        },
+        {
+          "avg": 0.278,
+          "stuff": "투심",
+          "total": 82
+        },
+        {
+          "avg": 0.167,
+          "stuff": "포크",
+          "total": 60
+        },
+        {
+          "avg": 0.222,
+          "stuff": "커터",
+          "total": 54
+        },
+        {
+          "avg": 0.364,
+          "stuff": "체인지업",
+          "total": 50
+        },
+        {
+          "avg": 0.5,
+          "stuff": "커브",
+          "total": 34
+        },
+        {
+          "avg": 0.286,
+          "stuff": "스위퍼",
+          "total": 24
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 1,
+          "avg": 0,
+          "label": "~120"
+        },
+        {
+          "abs": 47,
+          "avg": 0.277,
+          "label": "120~135"
+        },
+        {
+          "abs": 105,
+          "avg": 0.267,
+          "label": "135~150"
+        },
+        {
+          "abs": 18,
+          "avg": 0.333,
+          "label": "150+"
+        }
+      ]
+    },
+    "T03-H6": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.32649831876260926,
+        "pitch_opportunities": 1487,
+        "velocity_avg": 0.3260975609756097,
+        "velocity_opportunities": 328
+      },
+      "name": "Sanitized T03-H6",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T03-H6",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "오스틴",
+        "raw_row_hash": "sha256:3643b5968952c989f14fed7596a26e09ff559a0e950445a6f99c51228b834a1d",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "53123"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.327,
+          "stuff": "포심",
+          "total": 567
+        },
+        {
+          "avg": 0.274,
+          "stuff": "슬라이더",
+          "total": 248
+        },
+        {
+          "avg": 0.357,
+          "stuff": "투심",
+          "total": 164
+        },
+        {
+          "avg": 0.31,
+          "stuff": "커브",
+          "total": 130
+        },
+        {
+          "avg": 0.35,
+          "stuff": "체인지업",
+          "total": 126
+        },
+        {
+          "avg": 0.292,
+          "stuff": "스위퍼",
+          "total": 94
+        },
+        {
+          "avg": 0.333,
+          "stuff": "포크",
+          "total": 85
+        },
+        {
+          "avg": 0.471,
+          "stuff": "커터",
+          "total": 71
+        },
+        {
+          "avg": 0,
+          "stuff": "너클볼",
+          "total": 2
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.4,
+          "label": "~120"
+        },
+        {
+          "abs": 105,
+          "avg": 0.286,
+          "label": "120~135"
+        },
+        {
+          "abs": 191,
+          "avg": 0.34,
+          "label": "135~150"
+        },
+        {
+          "abs": 27,
+          "avg": 0.37,
+          "label": "150+"
+        }
+      ]
+    },
+    "T03-H7": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.326290243902439,
+        "pitch_opportunities": 410,
+        "velocity_avg": 0.3137325581395349,
+        "velocity_opportunities": 86
+      },
+      "name": "Sanitized T03-H7",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T03-H7",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "문정빈",
+        "raw_row_hash": "sha256:d29c9feb8550b4554e1d955add43971b586b6c5b01eb644ecee3594440bc74a0",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "52121"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.423,
+          "stuff": "포심",
+          "total": 129
+        },
+        {
+          "avg": 0.333,
+          "stuff": "슬라이더",
+          "total": 103
+        },
+        {
+          "avg": 0.083,
+          "stuff": "체인지업",
+          "total": 51
+        },
+        {
+          "avg": 0.4,
+          "stuff": "투심",
+          "total": 33
+        },
+        {
+          "avg": 0.286,
+          "stuff": "커브",
+          "total": 30
+        },
+        {
+          "avg": 0,
+          "stuff": "스위퍼",
+          "total": 22
+        },
+        {
+          "avg": 0.5,
+          "stuff": "커터",
+          "total": 21
+        },
+        {
+          "avg": 0.4,
+          "stuff": "포크",
+          "total": 21
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 1,
+          "avg": 0,
+          "label": "~120"
+        },
+        {
+          "abs": 36,
+          "avg": 0.25,
+          "label": "120~135"
+        },
+        {
+          "abs": 41,
+          "avg": 0.341,
+          "label": "135~150"
+        },
+        {
+          "abs": 8,
+          "avg": 0.5,
+          "label": "150+"
+        }
+      ]
+    },
+    "T03-H8": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.23214348591549294,
+        "pitch_opportunities": 1136,
+        "velocity_avg": 0.24095918367346938,
+        "velocity_opportunities": 245
+      },
+      "name": "Sanitized T03-H8",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T03-H8",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "오지환",
+        "raw_row_hash": "sha256:9cd5d0ebdd524a017166f873f1bb00c3340338f7193390a35c6d63d0527c5f67",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "79109"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.33,
+          "stuff": "포심",
+          "total": 372
+        },
+        {
+          "avg": 0.229,
+          "stuff": "슬라이더",
+          "total": 171
+        },
+        {
+          "avg": 0.174,
+          "stuff": "체인지업",
+          "total": 130
+        },
+        {
+          "avg": 0.179,
+          "stuff": "포크",
+          "total": 122
+        },
+        {
+          "avg": 0,
+          "stuff": "커브",
+          "total": 101
+        },
+        {
+          "avg": 0.24,
+          "stuff": "투심",
+          "total": 99
+        },
+        {
+          "avg": 0.308,
+          "stuff": "커터",
+          "total": 91
+        },
+        {
+          "avg": 0.111,
+          "stuff": "스위퍼",
+          "total": 50
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 2,
+          "avg": 0,
+          "label": "~120"
+        },
+        {
+          "abs": 73,
+          "avg": 0.137,
+          "label": "120~135"
+        },
+        {
+          "abs": 141,
+          "avg": 0.284,
+          "label": "135~150"
+        },
+        {
+          "abs": 29,
+          "avg": 0.31,
+          "label": "150+"
+        }
+      ]
+    },
+    "T04-H1": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2545148698884758,
+        "pitch_opportunities": 1076,
+        "velocity_avg": 0.25249514563106795,
+        "velocity_opportunities": 206
+      },
+      "name": "Sanitized T04-H1",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T04-H1",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "문보경",
+        "raw_row_hash": "sha256:8025dbd426049a6e8031122e2ffb3fe4d239f14b8f1428a81a971c0ff79baff9",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "69102"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.26,
+          "stuff": "포심",
+          "total": 400
+        },
+        {
+          "avg": 0.222,
+          "stuff": "슬라이더",
+          "total": 137
+        },
+        {
+          "avg": 0.194,
+          "stuff": "포크",
+          "total": 129
+        },
+        {
+          "avg": 0.263,
+          "stuff": "체인지업",
+          "total": 104
+        },
+        {
+          "avg": 0.235,
+          "stuff": "커터",
+          "total": 94
+        },
+        {
+          "avg": 0.313,
+          "stuff": "투심",
+          "total": 77
+        },
+        {
+          "avg": 0.385,
+          "stuff": "커브",
+          "total": 75
+        },
+        {
+          "avg": 0.2,
+          "stuff": "스위퍼",
+          "total": 60
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 4,
+          "avg": 0.25,
+          "label": "~120"
+        },
+        {
+          "abs": 66,
+          "avg": 0.212,
+          "label": "120~135"
+        },
+        {
+          "abs": 109,
+          "avg": 0.248,
+          "label": "135~150"
+        },
+        {
+          "abs": 27,
+          "avg": 0.37,
+          "label": "150+"
+        }
+      ]
+    },
+    "T04-H2": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.21240219378427788,
+        "pitch_opportunities": 1094,
+        "velocity_avg": 0.2194035874439462,
+        "velocity_opportunities": 223
+      },
+      "name": "Sanitized T04-H2",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T04-H2",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "박동원",
+        "raw_row_hash": "sha256:bc5475f4201d6bddb864ecd5a251bb253ebf101fe74070af965f37913a9c9933",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "79365"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.23,
+          "stuff": "포심",
+          "total": 327
+        },
+        {
+          "avg": 0.182,
+          "stuff": "슬라이더",
+          "total": 237
+        },
+        {
+          "avg": 0.364,
+          "stuff": "커브",
+          "total": 124
+        },
+        {
+          "avg": 0.095,
+          "stuff": "투심",
+          "total": 116
+        },
+        {
+          "avg": 0.077,
+          "stuff": "체인지업",
+          "total": 98
+        },
+        {
+          "avg": 0.154,
+          "stuff": "스위퍼",
+          "total": 68
+        },
+        {
+          "avg": 0.25,
+          "stuff": "포크",
+          "total": 65
+        },
+        {
+          "avg": 0.4,
+          "stuff": "커터",
+          "total": 59
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 9,
+          "avg": 0.444,
+          "label": "~120"
+        },
+        {
+          "abs": 69,
+          "avg": 0.159,
+          "label": "120~135"
+        },
+        {
+          "abs": 127,
+          "avg": 0.228,
+          "label": "135~150"
+        },
+        {
+          "abs": 18,
+          "avg": 0.278,
+          "label": "150+"
+        }
+      ]
+    },
+    "T04-H3": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.22447710843373495,
+        "pitch_opportunities": 830,
+        "velocity_avg": 0.23047549019607844,
+        "velocity_opportunities": 204
+      },
+      "name": "Sanitized T04-H3",
+      "observed_at": "2026-07-24T17:56:37.206000+09:00",
+      "player_id": "T04-H3",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "source_observed_at",
+        "observed_date": "2026-07-24",
+        "public_name": "구본혁",
+        "raw_row_hash": "sha256:9f449e420d344fb5ff8a818c1b317fc15d954eb86b47665e232bcff297bfed3f",
+        "source_artifact_sha256": "sha256:f9de2c04018ff7e1e8b2ad81de778130e7632f727e7b75e232afa276ad0fed8b",
+        "source_id": "pregame_prepared_player_index",
+        "source_player_id": "69100"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.184,
+          "stuff": "fastball",
+          "total": 394
+        },
+        {
+          "avg": 0.281,
+          "stuff": "slider",
+          "total": 148
+        },
+        {
+          "avg": 0.361,
+          "stuff": "two_seam",
+          "total": 115
+        },
+        {
+          "avg": 0.1,
+          "stuff": "cutter",
+          "total": 49
+        },
+        {
+          "avg": 0.133,
+          "stuff": "changeup",
+          "total": 41
+        },
+        {
+          "avg": 0.333,
+          "stuff": "curveball",
+          "total": 33
+        },
+        {
+          "avg": 0.375,
+          "stuff": "forkball",
+          "total": 25
+        },
+        {
+          "avg": 0.0,
+          "stuff": "sweeper",
+          "total": 25
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 3,
+          "avg": 0.333,
+          "label": "~120"
+        },
+        {
+          "abs": 54,
+          "avg": 0.204,
+          "label": "120~135"
+        },
+        {
+          "abs": 128,
+          "avg": 0.25,
+          "label": "135~150"
+        },
+        {
+          "abs": 19,
+          "avg": 0.158,
+          "label": "150+"
+        }
+      ]
+    },
+    "T04-H4": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.15901004016064257,
+        "pitch_opportunities": 498,
+        "velocity_avg": 0.15530172413793103,
+        "velocity_opportunities": 116
+      },
+      "name": "Sanitized T04-H4",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T04-H4",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "오재원",
+        "raw_row_hash": "sha256:509ab8a2d5c864edca8e1db87525373fcb7d740f892e1cc096e09f330a33e84a",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "56754"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.185,
+          "stuff": "포심",
+          "total": 255
+        },
+        {
+          "avg": 0.063,
+          "stuff": "슬라이더",
+          "total": 65
+        },
+        {
+          "avg": 0,
+          "stuff": "포크",
+          "total": 49
+        },
+        {
+          "avg": 0.111,
+          "stuff": "투심",
+          "total": 39
+        },
+        {
+          "avg": 0.25,
+          "stuff": "커브",
+          "total": 31
+        },
+        {
+          "avg": 0.167,
+          "stuff": "체인지업",
+          "total": 29
+        },
+        {
+          "avg": 0.4,
+          "stuff": "커터",
+          "total": 15
+        },
+        {
+          "avg": 0.333,
+          "stuff": "스위퍼",
+          "total": 15
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 3,
+          "avg": 0.667,
+          "label": "~120"
+        },
+        {
+          "abs": 34,
+          "avg": 0.059,
+          "label": "120~135"
+        },
+        {
+          "abs": 64,
+          "avg": 0.172,
+          "label": "135~150"
+        },
+        {
+          "abs": 15,
+          "avg": 0.2,
+          "label": "150+"
+        }
+      ]
+    },
+    "T04-H5": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2975997349237906,
+        "pitch_opportunities": 1509,
+        "velocity_avg": 0.30048692810457517,
+        "velocity_opportunities": 306
+      },
+      "name": "Sanitized T04-H5",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T04-H5",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "페라자",
+        "raw_row_hash": "sha256:7dd23bbceb2f7378abf8d100a757d6e9efe99dfe5ff75fef370367a45c962d84",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "54730"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.336,
+          "stuff": "포심",
+          "total": 568
+        },
+        {
+          "avg": 0.364,
+          "stuff": "슬라이더",
+          "total": 217
+        },
+        {
+          "avg": 0.25,
+          "stuff": "포크",
+          "total": 198
+        },
+        {
+          "avg": 0.275,
+          "stuff": "체인지업",
+          "total": 163
+        },
+        {
+          "avg": 0.1,
+          "stuff": "커브",
+          "total": 134
+        },
+        {
+          "avg": 0.273,
+          "stuff": "커터",
+          "total": 107
+        },
+        {
+          "avg": 0.333,
+          "stuff": "투심",
+          "total": 82
+        },
+        {
+          "avg": 0.375,
+          "stuff": "스위퍼",
+          "total": 40
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 8,
+          "avg": 0.25,
+          "label": "~120"
+        },
+        {
+          "abs": 102,
+          "avg": 0.216,
+          "label": "120~135"
+        },
+        {
+          "abs": 171,
+          "avg": 0.327,
+          "label": "135~150"
+        },
+        {
+          "abs": 25,
+          "avg": 0.48,
+          "label": "150+"
+        }
+      ]
+    },
+    "T04-H6": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2959243816254417,
+        "pitch_opportunities": 1415,
+        "velocity_avg": 0.2919037267080745,
+        "velocity_opportunities": 322
+      },
+      "name": "Sanitized T04-H6",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T04-H6",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "문현빈",
+        "raw_row_hash": "sha256:9e270e49e18f797b2093afff52f013a89a54aee1dc744a6e25e315fcf4e676de",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "53764"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.31,
+          "stuff": "포심",
+          "total": 529
+        },
+        {
+          "avg": 0.277,
+          "stuff": "슬라이더",
+          "total": 239
+        },
+        {
+          "avg": 0.205,
+          "stuff": "포크",
+          "total": 188
+        },
+        {
+          "avg": 0.2,
+          "stuff": "투심",
+          "total": 115
+        },
+        {
+          "avg": 0.273,
+          "stuff": "체인지업",
+          "total": 108
+        },
+        {
+          "avg": 0.444,
+          "stuff": "커브",
+          "total": 107
+        },
+        {
+          "avg": 0.444,
+          "stuff": "커터",
+          "total": 83
+        },
+        {
+          "avg": 0.286,
+          "stuff": "스위퍼",
+          "total": 46
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 6,
+          "avg": 0.5,
+          "label": "~120"
+        },
+        {
+          "abs": 97,
+          "avg": 0.309,
+          "label": "120~135"
+        },
+        {
+          "abs": 189,
+          "avg": 0.27,
+          "label": "135~150"
+        },
+        {
+          "abs": 30,
+          "avg": 0.333,
+          "label": "150+"
+        }
+      ]
+    },
+    "T04-H7": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.24133978494623654,
+        "pitch_opportunities": 1395,
+        "velocity_avg": 0.2459468438538206,
+        "velocity_opportunities": 301
+      },
+      "name": "Sanitized T04-H7",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T04-H7",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "노시환",
+        "raw_row_hash": "sha256:49caf0a09798ac988ef1d9903bd8ea87c6925dcce42abf839664acf7e4b86c36",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "69737"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.311,
+          "stuff": "포심",
+          "total": 488
+        },
+        {
+          "avg": 0.267,
+          "stuff": "슬라이더",
+          "total": 307
+        },
+        {
+          "avg": 0.286,
+          "stuff": "투심",
+          "total": 165
+        },
+        {
+          "avg": 0.263,
+          "stuff": "커브",
+          "total": 102
+        },
+        {
+          "avg": 0,
+          "stuff": "포크",
+          "total": 97
+        },
+        {
+          "avg": 0.067,
+          "stuff": "체인지업",
+          "total": 90
+        },
+        {
+          "avg": 0.118,
+          "stuff": "스위퍼",
+          "total": 77
+        },
+        {
+          "avg": 0.2,
+          "stuff": "커터",
+          "total": 69
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.2,
+          "label": "~120"
+        },
+        {
+          "abs": 96,
+          "avg": 0.177,
+          "label": "120~135"
+        },
+        {
+          "abs": 169,
+          "avg": 0.296,
+          "label": "135~150"
+        },
+        {
+          "abs": 31,
+          "avg": 0.194,
+          "label": "150+"
+        }
+      ]
+    },
+    "T04-H8": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.29251626442812173,
+        "pitch_opportunities": 953,
+        "velocity_avg": 0.2961407766990291,
+        "velocity_opportunities": 206
+      },
+      "name": "Sanitized T04-H8",
+      "observed_at": "2026-07-09T23:59:59+09:00",
+      "player_id": "T04-H8",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-09",
+        "public_name": null,
+        "raw_row_hash": "sha256:5f735c971fd739b20e60acce2abf98bc37a63cce4e4155a7b2feee9e1a4fedd1",
+        "source_artifact_sha256": "sha256:322ede2d8007c71d710727851fff0466a1723630c9dc445226f4b405944fead4",
+        "source_id": "visual_confirmed_2026_07_09",
+        "source_player_id": "52764"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.322,
+          "stuff": "포심",
+          "total": 283
+        },
+        {
+          "avg": 0.279,
+          "stuff": "슬라이더",
+          "total": 244
+        },
+        {
+          "avg": 0.368,
+          "stuff": "투심",
+          "total": 87
+        },
+        {
+          "avg": 0.353,
+          "stuff": "커브",
+          "total": 83
+        },
+        {
+          "avg": 0.421,
+          "stuff": "포크",
+          "total": 74
+        },
+        {
+          "avg": 0.067,
+          "stuff": "체인지업",
+          "total": 70
+        },
+        {
+          "avg": 0.286,
+          "stuff": "스위퍼",
+          "total": 57
+        },
+        {
+          "avg": 0.111,
+          "stuff": "커터",
+          "total": 55
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.571,
+          "label": "~120"
+        },
+        {
+          "abs": 77,
+          "avg": 0.26,
+          "label": "120~135"
+        },
+        {
+          "abs": 107,
+          "avg": 0.299,
+          "label": "135~150"
+        },
+        {
+          "abs": 15,
+          "avg": 0.333,
+          "label": "150+"
+        }
+      ]
+    },
+    "T05-H1": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.28318619246861926,
+        "pitch_opportunities": 956,
+        "velocity_avg": 0.28083257918552035,
+        "velocity_opportunities": 221
+      },
+      "name": "Sanitized T05-H1",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T05-H1",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "김태연",
+        "raw_row_hash": "sha256:1bbbabf216199d5d2c85e45c2e454608d0d567dbc4dea12fb0ac8fb076d062bd",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "66704"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.304,
+          "stuff": "포심",
+          "total": 371
+        },
+        {
+          "avg": 0.283,
+          "stuff": "슬라이더",
+          "total": 215
+        },
+        {
+          "avg": 0.1,
+          "stuff": "투심",
+          "total": 86
+        },
+        {
+          "avg": 0.357,
+          "stuff": "포크",
+          "total": 65
+        },
+        {
+          "avg": 0.5,
+          "stuff": "체인지업",
+          "total": 63
+        },
+        {
+          "avg": 0.1,
+          "stuff": "스위퍼",
+          "total": 54
+        },
+        {
+          "avg": 0.364,
+          "stuff": "커브",
+          "total": 54
+        },
+        {
+          "avg": 0.182,
+          "stuff": "커터",
+          "total": 48
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 2,
+          "avg": 0.5,
+          "label": "~120"
+        },
+        {
+          "abs": 69,
+          "avg": 0.29,
+          "label": "120~135"
+        },
+        {
+          "abs": 134,
+          "avg": 0.269,
+          "label": "135~150"
+        },
+        {
+          "abs": 16,
+          "avg": 0.313,
+          "label": "150+"
+        }
+      ]
+    },
+    "T05-H2": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.23225181347150262,
+        "pitch_opportunities": 965,
+        "velocity_avg": 0.23293333333333335,
+        "velocity_opportunities": 240
+      },
+      "name": "Sanitized T05-H2",
+      "observed_at": "2026-07-21T23:59:59+09:00",
+      "player_id": "T05-H2",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-21",
+        "public_name": "이도윤",
+        "raw_row_hash": "sha256:93453c2d051f8102ca5d5b22e92a1ddcd71586074d1007b110ae118ce62b3309",
+        "source_artifact_sha256": "sha256:2980fb653186efc331a4302b432d9e79a6225c9ea91beb4c8790a8511e93424a",
+        "source_id": "visual_addendum_2026_07_21",
+        "source_player_id": "65703"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.28,
+          "stuff": "포심",
+          "total": 427
+        },
+        {
+          "avg": 0.167,
+          "stuff": "슬라이더",
+          "total": 154
+        },
+        {
+          "avg": 0.19,
+          "stuff": "포크",
+          "total": 107
+        },
+        {
+          "avg": 0.222,
+          "stuff": "투심",
+          "total": 77
+        },
+        {
+          "avg": 0.261,
+          "stuff": "체인지업",
+          "total": 62
+        },
+        {
+          "avg": 0.357,
+          "stuff": "커터",
+          "total": 60
+        },
+        {
+          "avg": 0.067,
+          "stuff": "커브",
+          "total": 57
+        },
+        {
+          "avg": 0,
+          "stuff": "스위퍼",
+          "total": 21
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 6,
+          "avg": 0,
+          "label": "~120"
+        },
+        {
+          "abs": 61,
+          "avg": 0.18,
+          "label": "120~135"
+        },
+        {
+          "abs": 149,
+          "avg": 0.268,
+          "label": "135~150"
+        },
+        {
+          "abs": 24,
+          "avg": 0.208,
+          "label": "150+"
+        }
+      ]
+    },
+    "T05-H3": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.23031737588652482,
+        "pitch_opportunities": 1128,
+        "velocity_avg": 0.22922077922077924,
+        "velocity_opportunities": 231
+      },
+      "name": "Sanitized T05-H3",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T05-H3",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "심우준",
+        "raw_row_hash": "sha256:a47c4dd62bc43280be1b9c2fe4614b14689d96c1c74a602e3f465a6f19fca47d",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "64006"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.276,
+          "stuff": "포심",
+          "total": 456
+        },
+        {
+          "avg": 0.267,
+          "stuff": "슬라이더",
+          "total": 270
+        },
+        {
+          "avg": 0.185,
+          "stuff": "투심",
+          "total": 116
+        },
+        {
+          "avg": 0.313,
+          "stuff": "포크",
+          "total": 66
+        },
+        {
+          "avg": 0.214,
+          "stuff": "커터",
+          "total": 65
+        },
+        {
+          "avg": 0.091,
+          "stuff": "커브",
+          "total": 64
+        },
+        {
+          "avg": 0,
+          "stuff": "체인지업",
+          "total": 50
+        },
+        {
+          "avg": 0,
+          "stuff": "스위퍼",
+          "total": 41
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0,
+          "label": "~120"
+        },
+        {
+          "abs": 64,
+          "avg": 0.219,
+          "label": "120~135"
+        },
+        {
+          "abs": 135,
+          "avg": 0.207,
+          "label": "135~150"
+        },
+        {
+          "abs": 27,
+          "avg": 0.407,
+          "label": "150+"
+        }
+      ]
+    },
+    "T05-H4": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2896155433287483,
+        "pitch_opportunities": 1454,
+        "velocity_avg": 0.29005246913580246,
+        "velocity_opportunities": 324
+      },
+      "name": "Sanitized T05-H4",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T05-H4",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "김주원",
+        "raw_row_hash": "sha256:29c3e08599fcb56ea476bdb9b64ec3245a33c16a9d4587ed33d8ea2b972e62f5",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "51907"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.333,
+          "stuff": "포심",
+          "total": 647
+        },
+        {
+          "avg": 0.257,
+          "stuff": "슬라이더",
+          "total": 193
+        },
+        {
+          "avg": 0.213,
+          "stuff": "체인지업",
+          "total": 165
+        },
+        {
+          "avg": 0.162,
+          "stuff": "포크",
+          "total": 140
+        },
+        {
+          "avg": 0.176,
+          "stuff": "커브",
+          "total": 117
+        },
+        {
+          "avg": 0.474,
+          "stuff": "커터",
+          "total": 92
+        },
+        {
+          "avg": 0.391,
+          "stuff": "투심",
+          "total": 64
+        },
+        {
+          "avg": 0.25,
+          "stuff": "스위퍼",
+          "total": 36
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.429,
+          "label": "~120"
+        },
+        {
+          "abs": 89,
+          "avg": 0.202,
+          "label": "120~135"
+        },
+        {
+          "abs": 186,
+          "avg": 0.301,
+          "label": "135~150"
+        },
+        {
+          "abs": 42,
+          "avg": 0.405,
+          "label": "150+"
+        }
+      ]
+    },
+    "T05-H5": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.26108702064896755,
+        "pitch_opportunities": 678,
+        "velocity_avg": 0.24835200000000002,
+        "velocity_opportunities": 125
+      },
+      "name": "Sanitized T05-H5",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T05-H5",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "권희동",
+        "raw_row_hash": "sha256:d52fc42132a4f60dd6e8433baf469cdc4749f95f8f8af9e6a249a01b21828f81",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "63963"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.319,
+          "stuff": "포심",
+          "total": 293
+        },
+        {
+          "avg": 0.32,
+          "stuff": "슬라이더",
+          "total": 135
+        },
+        {
+          "avg": 0.3,
+          "stuff": "투심",
+          "total": 56
+        },
+        {
+          "avg": 0.083,
+          "stuff": "커브",
+          "total": 50
+        },
+        {
+          "avg": 0,
+          "stuff": "커터",
+          "total": 45
+        },
+        {
+          "avg": 0,
+          "stuff": "포크",
+          "total": 37
+        },
+        {
+          "avg": 0.5,
+          "stuff": "체인지업",
+          "total": 33
+        },
+        {
+          "avg": 0.1,
+          "stuff": "스위퍼",
+          "total": 29
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 2,
+          "avg": 0.5,
+          "label": "~120"
+        },
+        {
+          "abs": 42,
+          "avg": 0.167,
+          "label": "120~135"
+        },
+        {
+          "abs": 65,
+          "avg": 0.262,
+          "label": "135~150"
+        },
+        {
+          "abs": 16,
+          "avg": 0.375,
+          "label": "150+"
+        }
+      ]
+    },
+    "T05-H6": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2940061162079511,
+        "pitch_opportunities": 1308,
+        "velocity_avg": 0.3095503597122302,
+        "velocity_opportunities": 278
+      },
+      "name": "Sanitized T05-H6",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T05-H6",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "박민우",
+        "raw_row_hash": "sha256:ecc64be334973f28fab4200e3c63dee76bf0989eee301bcbb0032770101c2182",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "62907"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.336,
+          "stuff": "포심",
+          "total": 554
+        },
+        {
+          "avg": 0.303,
+          "stuff": "슬라이더",
+          "total": 221
+        },
+        {
+          "avg": 0.143,
+          "stuff": "포크",
+          "total": 139
+        },
+        {
+          "avg": 0.071,
+          "stuff": "커터",
+          "total": 103
+        },
+        {
+          "avg": 0.357,
+          "stuff": "체인지업",
+          "total": 95
+        },
+        {
+          "avg": 0.286,
+          "stuff": "커브",
+          "total": 86
+        },
+        {
+          "avg": 0.364,
+          "stuff": "투심",
+          "total": 68
+        },
+        {
+          "avg": 0.5,
+          "stuff": "스위퍼",
+          "total": 42
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0,
+          "label": "~120"
+        },
+        {
+          "abs": 64,
+          "avg": 0.375,
+          "label": "120~135"
+        },
+        {
+          "abs": 177,
+          "avg": 0.311,
+          "label": "135~150"
+        },
+        {
+          "abs": 32,
+          "avg": 0.219,
+          "label": "150+"
+        }
+      ]
+    },
+    "T05-H7": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.29221321070234113,
+        "pitch_opportunities": 1196,
+        "velocity_avg": 0.29189667896678967,
+        "velocity_opportunities": 271
+      },
+      "name": "Sanitized T05-H7",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T05-H7",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "박건우",
+        "raw_row_hash": "sha256:45dae9ac25dfcbf5a016b08ebbdfe94e4027b5b5c516426c14a7f44bab79bdf9",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "79215"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.306,
+          "stuff": "포심",
+          "total": 479
+        },
+        {
+          "avg": 0.21,
+          "stuff": "슬라이더",
+          "total": 268
+        },
+        {
+          "avg": 0.235,
+          "stuff": "체인지업",
+          "total": 103
+        },
+        {
+          "avg": 0.158,
+          "stuff": "투심",
+          "total": 83
+        },
+        {
+          "avg": 0.588,
+          "stuff": "커브",
+          "total": 70
+        },
+        {
+          "avg": 0.5,
+          "stuff": "커터",
+          "total": 65
+        },
+        {
+          "avg": 0.25,
+          "stuff": "포크",
+          "total": 65
+        },
+        {
+          "avg": 0.308,
+          "stuff": "스위퍼",
+          "total": 63
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 4,
+          "avg": 0.5,
+          "label": "~120"
+        },
+        {
+          "abs": 97,
+          "avg": 0.32,
+          "label": "120~135"
+        },
+        {
+          "abs": 142,
+          "avg": 0.268,
+          "label": "135~150"
+        },
+        {
+          "abs": 28,
+          "avg": 0.286,
+          "label": "150+"
+        }
+      ]
+    },
+    "T05-H8": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.3147593537414966,
+        "pitch_opportunities": 1176,
+        "velocity_avg": 0.31697909407665503,
+        "velocity_opportunities": 287
+      },
+      "name": "Sanitized T05-H8",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T05-H8",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "이우성",
+        "raw_row_hash": "sha256:13c929e62b74f755acc2f688a9f9194d537d809a1e52d762cfc0fa3dcaa6707f",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "63260"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.366,
+          "stuff": "포심",
+          "total": 483
+        },
+        {
+          "avg": 0.289,
+          "stuff": "슬라이더",
+          "total": 218
+        },
+        {
+          "avg": 0.217,
+          "stuff": "체인지업",
+          "total": 104
+        },
+        {
+          "avg": 0.296,
+          "stuff": "투심",
+          "total": 90
+        },
+        {
+          "avg": 0.125,
+          "stuff": "커터",
+          "total": 80
+        },
+        {
+          "avg": 0.455,
+          "stuff": "커브",
+          "total": 75
+        },
+        {
+          "avg": 0.294,
+          "stuff": "스위퍼",
+          "total": 70
+        },
+        {
+          "avg": 0.294,
+          "stuff": "포크",
+          "total": 56
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.4,
+          "label": "~120"
+        },
+        {
+          "abs": 83,
+          "avg": 0.301,
+          "label": "120~135"
+        },
+        {
+          "abs": 162,
+          "avg": 0.321,
+          "label": "135~150"
+        },
+        {
+          "abs": 37,
+          "avg": 0.324,
+          "label": "150+"
+        }
+      ]
+    },
+    "T06-H1": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.23585466377440348,
+        "pitch_opportunities": 461,
+        "velocity_avg": 0.23221212121212118,
+        "velocity_opportunities": 99
+      },
+      "name": "Sanitized T06-H1",
+      "observed_at": "2026-07-21T23:59:59+09:00",
+      "player_id": "T06-H1",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-21",
+        "public_name": "김휘집",
+        "raw_row_hash": "sha256:cf0cccb55392008f892f4aaa72badc93585f717da50bc841679eaa64040cede0",
+        "source_artifact_sha256": "sha256:2980fb653186efc331a4302b432d9e79a6225c9ea91beb4c8790a8511e93424a",
+        "source_id": "visual_addendum_2026_07_21",
+        "source_player_id": "51344"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.262,
+          "stuff": "포심",
+          "total": 197
+        },
+        {
+          "avg": 0.182,
+          "stuff": "슬라이더",
+          "total": 107
+        },
+        {
+          "avg": 0.333,
+          "stuff": "커브",
+          "total": 39
+        },
+        {
+          "avg": 0.143,
+          "stuff": "포크",
+          "total": 28
+        },
+        {
+          "avg": 0.4,
+          "stuff": "체인지업",
+          "total": 28
+        },
+        {
+          "avg": 0.2,
+          "stuff": "스위퍼",
+          "total": 21
+        },
+        {
+          "avg": 0.25,
+          "stuff": "투심",
+          "total": 21
+        },
+        {
+          "avg": 0,
+          "stuff": "커터",
+          "total": 20
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 4,
+          "avg": 0.5,
+          "label": "~120"
+        },
+        {
+          "abs": 34,
+          "avg": 0.206,
+          "label": "120~135"
+        },
+        {
+          "abs": 53,
+          "avg": 0.245,
+          "label": "135~150"
+        },
+        {
+          "abs": 8,
+          "avg": 0.125,
+          "label": "150+"
+        }
+      ]
+    },
+    "T06-H2": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.230052740434333,
+        "pitch_opportunities": 967,
+        "velocity_avg": 0.22970813397129186,
+        "velocity_opportunities": 209
+      },
+      "name": "Sanitized T06-H2",
+      "observed_at": "2026-07-21T23:59:59+09:00",
+      "player_id": "T06-H2",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-21",
+        "public_name": "김형준",
+        "raw_row_hash": "sha256:7ecc8ee5cba7121b006da47f5adc9bf1470740263a5cbb13085994563173b8d4",
+        "source_artifact_sha256": "sha256:2980fb653186efc331a4302b432d9e79a6225c9ea91beb4c8790a8511e93424a",
+        "source_id": "visual_addendum_2026_07_21",
+        "source_player_id": "68912"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.224,
+          "stuff": "포심",
+          "total": 393
+        },
+        {
+          "avg": 0.157,
+          "stuff": "슬라이더",
+          "total": 209
+        },
+        {
+          "avg": 0.2,
+          "stuff": "커브",
+          "total": 88
+        },
+        {
+          "avg": 0.471,
+          "stuff": "체인지업",
+          "total": 74
+        },
+        {
+          "avg": 0.333,
+          "stuff": "투심",
+          "total": 60
+        },
+        {
+          "avg": 0.133,
+          "stuff": "포크",
+          "total": 54
+        },
+        {
+          "avg": 0.2,
+          "stuff": "스위퍼",
+          "total": 47
+        },
+        {
+          "avg": 0.3,
+          "stuff": "커터",
+          "total": 42
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 11,
+          "avg": 0.273,
+          "label": "~120"
+        },
+        {
+          "abs": 68,
+          "avg": 0.221,
+          "label": "120~135"
+        },
+        {
+          "abs": 106,
+          "avg": 0.245,
+          "label": "135~150"
+        },
+        {
+          "abs": 24,
+          "avg": 0.167,
+          "label": "150+"
+        }
+      ]
+    },
+    "T06-H3": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2313649373881932,
+        "pitch_opportunities": 559,
+        "velocity_avg": 0.2500241935483871,
+        "velocity_opportunities": 124
+      },
+      "name": "Sanitized T06-H3",
+      "observed_at": "2026-07-21T23:59:59+09:00",
+      "player_id": "T06-H3",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-21",
+        "public_name": "천재환",
+        "raw_row_hash": "sha256:5b328531a98b48def17773c1438e55411a06426043643976cabf7e87f2a7477f",
+        "source_artifact_sha256": "sha256:2980fb653186efc331a4302b432d9e79a6225c9ea91beb4c8790a8511e93424a",
+        "source_id": "visual_addendum_2026_07_21",
+        "source_player_id": "67905"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.085,
+          "stuff": "포심",
+          "total": 253
+        },
+        {
+          "avg": 0.432,
+          "stuff": "슬라이더",
+          "total": 142
+        },
+        {
+          "avg": 0.222,
+          "stuff": "커브",
+          "total": 40
+        },
+        {
+          "avg": 0.333,
+          "stuff": "투심",
+          "total": 37
+        },
+        {
+          "avg": 0.333,
+          "stuff": "체인지업",
+          "total": 31
+        },
+        {
+          "avg": 0.25,
+          "stuff": "포크",
+          "total": 22
+        },
+        {
+          "avg": 0.333,
+          "stuff": "커터",
+          "total": 20
+        },
+        {
+          "avg": 0.2,
+          "stuff": "스위퍼",
+          "total": 14
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 3,
+          "avg": 0.333,
+          "label": "~120"
+        },
+        {
+          "abs": 49,
+          "avg": 0.327,
+          "label": "120~135"
+        },
+        {
+          "abs": 59,
+          "avg": 0.22,
+          "label": "135~150"
+        },
+        {
+          "abs": 13,
+          "avg": 0.077,
+          "label": "150+"
+        }
+      ]
+    },
+    "T06-H4": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.23719542772861357,
+        "pitch_opportunities": 1356,
+        "velocity_avg": 0.24735117056856187,
+        "velocity_opportunities": 299
+      },
+      "name": "Sanitized T06-H4",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T06-H4",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "정준재",
+        "raw_row_hash": "sha256:3453e774b64c686893450e4c9ad05228cadde857db9345aec787bc0372b19256",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "54812"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.244,
+          "stuff": "포심",
+          "total": 598
+        },
+        {
+          "avg": 0.237,
+          "stuff": "슬라이더",
+          "total": 203
+        },
+        {
+          "avg": 0.222,
+          "stuff": "포크",
+          "total": 123
+        },
+        {
+          "avg": 0.371,
+          "stuff": "투심",
+          "total": 122
+        },
+        {
+          "avg": 0.233,
+          "stuff": "체인지업",
+          "total": 110
+        },
+        {
+          "avg": 0.091,
+          "stuff": "커브",
+          "total": 76
+        },
+        {
+          "avg": 0.3,
+          "stuff": "커터",
+          "total": 75
+        },
+        {
+          "avg": 0,
+          "stuff": "스위퍼",
+          "total": 49
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 3,
+          "avg": 0.333,
+          "label": "~120"
+        },
+        {
+          "abs": 66,
+          "avg": 0.212,
+          "label": "120~135"
+        },
+        {
+          "abs": 199,
+          "avg": 0.246,
+          "label": "135~150"
+        },
+        {
+          "abs": 31,
+          "avg": 0.323,
+          "label": "150+"
+        }
+      ]
+    },
+    "T06-H5": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.31406253832004905,
+        "pitch_opportunities": 1631,
+        "velocity_avg": 0.312453125,
+        "velocity_opportunities": 320
+      },
+      "name": "Sanitized T06-H5",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T06-H5",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "박성한",
+        "raw_row_hash": "sha256:b4b0aadf36cb36c185f0b6ca386a78043a74e87076abfad3ec2d818085b4c73d",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "67893"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.352,
+          "stuff": "포심",
+          "total": 760
+        },
+        {
+          "avg": 0.388,
+          "stuff": "슬라이더",
+          "total": 175
+        },
+        {
+          "avg": 0.27,
+          "stuff": "체인지업",
+          "total": 151
+        },
+        {
+          "avg": 0.207,
+          "stuff": "포크",
+          "total": 133
+        },
+        {
+          "avg": 0.375,
+          "stuff": "투심",
+          "total": 120
+        },
+        {
+          "avg": 0.318,
+          "stuff": "커터",
+          "total": 120
+        },
+        {
+          "avg": 0.143,
+          "stuff": "커브",
+          "total": 103
+        },
+        {
+          "avg": 0.154,
+          "stuff": "스위퍼",
+          "total": 69
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 10,
+          "avg": 0.2,
+          "label": "~120"
+        },
+        {
+          "abs": 106,
+          "avg": 0.274,
+          "label": "120~135"
+        },
+        {
+          "abs": 167,
+          "avg": 0.353,
+          "label": "135~150"
+        },
+        {
+          "abs": 37,
+          "avg": 0.27,
+          "label": "150+"
+        }
+      ]
+    },
+    "T06-H6": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2012233870967742,
+        "pitch_opportunities": 1240,
+        "velocity_avg": 0.20663562753036435,
+        "velocity_opportunities": 247
+      },
+      "name": "Sanitized T06-H6",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T06-H6",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "김재환",
+        "raw_row_hash": "sha256:640bc66363336914e93ddaac8c87d6f8f07072e79071dc36c87da2c73be9e55e",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "78224"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.235,
+          "stuff": "포심",
+          "total": 422
+        },
+        {
+          "avg": 0.184,
+          "stuff": "체인지업",
+          "total": 179
+        },
+        {
+          "avg": 0.2,
+          "stuff": "슬라이더",
+          "total": 171
+        },
+        {
+          "avg": 0.148,
+          "stuff": "포크",
+          "total": 154
+        },
+        {
+          "avg": 0.3,
+          "stuff": "커터",
+          "total": 101
+        },
+        {
+          "avg": 0.2,
+          "stuff": "투심",
+          "total": 84
+        },
+        {
+          "avg": 0.111,
+          "stuff": "커브",
+          "total": 79
+        },
+        {
+          "avg": 0.091,
+          "stuff": "스위퍼",
+          "total": 50
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.2,
+          "label": "~120"
+        },
+        {
+          "abs": 69,
+          "avg": 0.174,
+          "label": "120~135"
+        },
+        {
+          "abs": 141,
+          "avg": 0.213,
+          "label": "135~150"
+        },
+        {
+          "abs": 32,
+          "avg": 0.25,
+          "label": "150+"
+        }
+      ]
+    },
+    "T06-H7": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2524918367346939,
+        "pitch_opportunities": 490,
+        "velocity_avg": 0.2502,
+        "velocity_opportunities": 100
+      },
+      "name": "Sanitized T06-H7",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T06-H7",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "전의산",
+        "raw_row_hash": "sha256:c9c0f878c4e8ceb8b6d0339b5e51729d1b585b3c54a7df7c4772e1734d9eb07b",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "50820"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.279,
+          "stuff": "포심",
+          "total": 187
+        },
+        {
+          "avg": 0.182,
+          "stuff": "슬라이더",
+          "total": 62
+        },
+        {
+          "avg": 0.2,
+          "stuff": "체인지업",
+          "total": 59
+        },
+        {
+          "avg": 0.133,
+          "stuff": "포크",
+          "total": 58
+        },
+        {
+          "avg": 0.375,
+          "stuff": "커터",
+          "total": 40
+        },
+        {
+          "avg": 0.25,
+          "stuff": "커브",
+          "total": 37
+        },
+        {
+          "avg": 0.5,
+          "stuff": "투심",
+          "total": 33
+        },
+        {
+          "avg": 0,
+          "stuff": "스위퍼",
+          "total": 14
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 3,
+          "avg": 0.333,
+          "label": "~120"
+        },
+        {
+          "abs": 29,
+          "avg": 0.207,
+          "label": "120~135"
+        },
+        {
+          "abs": 55,
+          "avg": 0.273,
+          "label": "135~150"
+        },
+        {
+          "abs": 13,
+          "avg": 0.231,
+          "label": "150+"
+        }
+      ]
+    },
+    "T06-H8": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2282220630372493,
+        "pitch_opportunities": 1396,
+        "velocity_avg": 0.23195924764890283,
+        "velocity_opportunities": 319
+      },
+      "name": "Sanitized T06-H8",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T06-H8",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "최지훈",
+        "raw_row_hash": "sha256:e8ec45b36b59cff10e0ee71bf4afd46bfe35badd473c91aecde7e5127a9c9d5e",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "50854"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.222,
+          "stuff": "포심",
+          "total": 563
+        },
+        {
+          "avg": 0.25,
+          "stuff": "슬라이더",
+          "total": 197
+        },
+        {
+          "avg": 0.057,
+          "stuff": "포크",
+          "total": 162
+        },
+        {
+          "avg": 0.316,
+          "stuff": "체인지업",
+          "total": 133
+        },
+        {
+          "avg": 0.296,
+          "stuff": "투심",
+          "total": 114
+        },
+        {
+          "avg": 0.118,
+          "stuff": "커브",
+          "total": 92
+        },
+        {
+          "avg": 0.45,
+          "stuff": "커터",
+          "total": 86
+        },
+        {
+          "avg": 0.2,
+          "stuff": "스위퍼",
+          "total": 49
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 8,
+          "avg": 0.25,
+          "label": "~120"
+        },
+        {
+          "abs": 89,
+          "avg": 0.236,
+          "label": "120~135"
+        },
+        {
+          "abs": 189,
+          "avg": 0.201,
+          "label": "135~150"
+        },
+        {
+          "abs": 33,
+          "avg": 0.394,
+          "label": "150+"
+        }
+      ]
+    },
+    "T06-H9": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2030727496917386,
+        "pitch_opportunities": 811,
+        "velocity_avg": 0.2052102564102564,
+        "velocity_opportunities": 195
+      },
+      "name": "Sanitized T06-H9",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T06-H9",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "조형우",
+        "raw_row_hash": "sha256:adfb62ddb4aaf0208d7d92a3166257709544e74d6ddc6cd77d3c3d9e2f2948a2",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "51865"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.221,
+          "stuff": "포심",
+          "total": 320
+        },
+        {
+          "avg": 0.163,
+          "stuff": "슬라이더",
+          "total": 141
+        },
+        {
+          "avg": 0.071,
+          "stuff": "체인지업",
+          "total": 70
+        },
+        {
+          "avg": 0.227,
+          "stuff": "투심",
+          "total": 63
+        },
+        {
+          "avg": 0.231,
+          "stuff": "커터",
+          "total": 62
+        },
+        {
+          "avg": 0.4,
+          "stuff": "커브",
+          "total": 58
+        },
+        {
+          "avg": 0.273,
+          "stuff": "포크",
+          "total": 52
+        },
+        {
+          "avg": 0,
+          "stuff": "스위퍼",
+          "total": 45
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.286,
+          "label": "~120"
+        },
+        {
+          "abs": 56,
+          "avg": 0.179,
+          "label": "120~135"
+        },
+        {
+          "abs": 117,
+          "avg": 0.205,
+          "label": "135~150"
+        },
+        {
+          "abs": 15,
+          "avg": 0.267,
+          "label": "150+"
+        }
+      ]
+    },
+    "T07-H1": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.23787640449438202,
+        "pitch_opportunities": 445,
+        "velocity_avg": 0.24254368932038833,
+        "velocity_opportunities": 103
+      },
+      "name": "Sanitized T07-H1",
+      "observed_at": "2026-07-24T17:56:37.206000+09:00",
+      "player_id": "T07-H1",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "source_observed_at",
+        "observed_date": "2026-07-24",
+        "public_name": "안상현",
+        "raw_row_hash": "sha256:48d975cbf7c1798dd01f7113e022a5b04ce545c8d9be7afd094a837b2d4f7ab3",
+        "source_artifact_sha256": "sha256:f9de2c04018ff7e1e8b2ad81de778130e7632f727e7b75e232afa276ad0fed8b",
+        "source_id": "pregame_prepared_player_index",
+        "source_player_id": "66864"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.2,
+          "stuff": "fastball",
+          "total": 196
+        },
+        {
+          "avg": 0.125,
+          "stuff": "slider",
+          "total": 71
+        },
+        {
+          "avg": 0.5,
+          "stuff": "curveball",
+          "total": 49
+        },
+        {
+          "avg": 0.357,
+          "stuff": "changeup",
+          "total": 40
+        },
+        {
+          "avg": 0.375,
+          "stuff": "two_seam",
+          "total": 36
+        },
+        {
+          "avg": 0.25,
+          "stuff": "forkball",
+          "total": 22
+        },
+        {
+          "avg": 0.0,
+          "stuff": "cutter",
+          "total": 18
+        },
+        {
+          "avg": 0.0,
+          "stuff": "sweeper",
+          "total": 13
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 4,
+          "avg": 0.25,
+          "label": "~120"
+        },
+        {
+          "abs": 33,
+          "avg": 0.303,
+          "label": "120~135"
+        },
+        {
+          "abs": 59,
+          "avg": 0.237,
+          "label": "135~150"
+        },
+        {
+          "abs": 7,
+          "avg": 0.0,
+          "label": "150+"
+        }
+      ]
+    },
+    "T07-H2": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.24486415711947632,
+        "pitch_opportunities": 1222,
+        "velocity_avg": 0.24517216117216112,
+        "velocity_opportunities": 273
+      },
+      "name": "Sanitized T07-H2",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T07-H2",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "김지찬",
+        "raw_row_hash": "sha256:e127cb4378b42b187d4248ca20d89bbf6761207969e379113325e22c8b47a4b1",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "50458"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.263,
+          "stuff": "포심",
+          "total": 579
+        },
+        {
+          "avg": 0.133,
+          "stuff": "슬라이더",
+          "total": 166
+        },
+        {
+          "avg": 0.233,
+          "stuff": "투심",
+          "total": 117
+        },
+        {
+          "avg": 0.12,
+          "stuff": "포크",
+          "total": 92
+        },
+        {
+          "avg": 0.313,
+          "stuff": "커브",
+          "total": 88
+        },
+        {
+          "avg": 0.192,
+          "stuff": "체인지업",
+          "total": 84
+        },
+        {
+          "avg": 0.526,
+          "stuff": "커터",
+          "total": 71
+        },
+        {
+          "avg": 0.222,
+          "stuff": "스위퍼",
+          "total": 25
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 11,
+          "avg": 0.364,
+          "label": "~120"
+        },
+        {
+          "abs": 71,
+          "avg": 0.169,
+          "label": "120~135"
+        },
+        {
+          "abs": 167,
+          "avg": 0.287,
+          "label": "135~150"
+        },
+        {
+          "abs": 24,
+          "avg": 0.125,
+          "label": "150+"
+        }
+      ]
+    },
+    "T07-H3": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2582059426229508,
+        "pitch_opportunities": 976,
+        "velocity_avg": 0.2576157205240175,
+        "velocity_opportunities": 229
+      },
+      "name": "Sanitized T07-H3",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T07-H3",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "김성윤",
+        "raw_row_hash": "sha256:a975db47bf2e2ef238156bda05a7ff262df73f3f5352931405fa29f853165958",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "67449"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.244,
+          "stuff": "포심",
+          "total": 396
+        },
+        {
+          "avg": 0.304,
+          "stuff": "슬라이더",
+          "total": 164
+        },
+        {
+          "avg": 0.143,
+          "stuff": "포크",
+          "total": 95
+        },
+        {
+          "avg": 0.192,
+          "stuff": "투심",
+          "total": 89
+        },
+        {
+          "avg": 0.316,
+          "stuff": "커터",
+          "total": 72
+        },
+        {
+          "avg": 0.278,
+          "stuff": "체인지업",
+          "total": 72
+        },
+        {
+          "avg": 0.444,
+          "stuff": "커브",
+          "total": 52
+        },
+        {
+          "avg": 0.25,
+          "stuff": "스위퍼",
+          "total": 36
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.429,
+          "label": "~120"
+        },
+        {
+          "abs": 69,
+          "avg": 0.275,
+          "label": "120~135"
+        },
+        {
+          "abs": 131,
+          "avg": 0.252,
+          "label": "135~150"
+        },
+        {
+          "abs": 22,
+          "avg": 0.182,
+          "label": "150+"
+        }
+      ]
+    },
+    "T07-H4": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.33207124239791486,
+        "pitch_opportunities": 1151,
+        "velocity_avg": 0.3319635627530364,
+        "velocity_opportunities": 247
+      },
+      "name": "Sanitized T07-H4",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T07-H4",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "구자욱",
+        "raw_row_hash": "sha256:6c8faa6bf91d89616c096743bba66aabe40926bdac658d804b5e0af6bf5b215b",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "62404"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.378,
+          "stuff": "포심",
+          "total": 431
+        },
+        {
+          "avg": 0.286,
+          "stuff": "슬라이더",
+          "total": 190
+        },
+        {
+          "avg": 0.345,
+          "stuff": "포크",
+          "total": 123
+        },
+        {
+          "avg": 0.273,
+          "stuff": "체인지업",
+          "total": 113
+        },
+        {
+          "avg": 0.313,
+          "stuff": "커브",
+          "total": 93
+        },
+        {
+          "avg": 0.409,
+          "stuff": "투심",
+          "total": 90
+        },
+        {
+          "avg": 0.143,
+          "stuff": "커터",
+          "total": 59
+        },
+        {
+          "avg": 0.333,
+          "stuff": "스위퍼",
+          "total": 52
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 8,
+          "avg": 0.375,
+          "label": "~120"
+        },
+        {
+          "abs": 75,
+          "avg": 0.293,
+          "label": "120~135"
+        },
+        {
+          "abs": 141,
+          "avg": 0.369,
+          "label": "135~150"
+        },
+        {
+          "abs": 23,
+          "avg": 0.217,
+          "label": "150+"
+        }
+      ]
+    },
+    "T07-H5": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.33169906407487404,
+        "pitch_opportunities": 1389,
+        "velocity_avg": 0.3228819444444444,
+        "velocity_opportunities": 288
+      },
+      "name": "Sanitized T07-H5",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T07-H5",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "최형우",
+        "raw_row_hash": "sha256:8694973bd4b2c699eec5f021990c50714c86e9a23e517a1fa1bd9e15045acb14",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "72443"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.333,
+          "stuff": "포심",
+          "total": 560
+        },
+        {
+          "avg": 0.255,
+          "stuff": "슬라이더",
+          "total": 202
+        },
+        {
+          "avg": 0.289,
+          "stuff": "포크",
+          "total": 136
+        },
+        {
+          "avg": 0.36,
+          "stuff": "체인지업",
+          "total": 124
+        },
+        {
+          "avg": 0.476,
+          "stuff": "투심",
+          "total": 103
+        },
+        {
+          "avg": 0.286,
+          "stuff": "커터",
+          "total": 101
+        },
+        {
+          "avg": 0.429,
+          "stuff": "커브",
+          "total": 96
+        },
+        {
+          "avg": 0.294,
+          "stuff": "스위퍼",
+          "total": 67
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.429,
+          "label": "~120"
+        },
+        {
+          "abs": 92,
+          "avg": 0.304,
+          "label": "120~135"
+        },
+        {
+          "abs": 162,
+          "avg": 0.315,
+          "label": "135~150"
+        },
+        {
+          "abs": 27,
+          "avg": 0.407,
+          "label": "150+"
+        }
+      ]
+    },
+    "T07-H6": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.28041414141414145,
+        "pitch_opportunities": 1485,
+        "velocity_avg": 0.28482121212121214,
+        "velocity_opportunities": 330
+      },
+      "name": "Sanitized T07-H6",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T07-H6",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "디아즈",
+        "raw_row_hash": "sha256:53cac2d897580825871f1888cc966c10b33efe190f44ec10e6a9e02d2489a6a6",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "54400"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.295,
+          "stuff": "포심",
+          "total": 560
+        },
+        {
+          "avg": 0.235,
+          "stuff": "슬라이더",
+          "total": 251
+        },
+        {
+          "avg": 0.294,
+          "stuff": "포크",
+          "total": 158
+        },
+        {
+          "avg": 0.28,
+          "stuff": "커브",
+          "total": 155
+        },
+        {
+          "avg": 0.281,
+          "stuff": "체인지업",
+          "total": 121
+        },
+        {
+          "avg": 0.387,
+          "stuff": "투심",
+          "total": 99
+        },
+        {
+          "avg": 0.167,
+          "stuff": "커터",
+          "total": 92
+        },
+        {
+          "avg": 0.3,
+          "stuff": "스위퍼",
+          "total": 49
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 10,
+          "avg": 0.3,
+          "label": "~120"
+        },
+        {
+          "abs": 96,
+          "avg": 0.323,
+          "label": "120~135"
+        },
+        {
+          "abs": 187,
+          "avg": 0.262,
+          "label": "135~150"
+        },
+        {
+          "abs": 37,
+          "avg": 0.297,
+          "label": "150+"
+        }
+      ]
+    },
+    "T07-H7": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2716836813611756,
+        "pitch_opportunities": 1293,
+        "velocity_avg": 0.27139560439560445,
+        "velocity_opportunities": 273
+      },
+      "name": "Sanitized T07-H7",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T07-H7",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "류지혁",
+        "raw_row_hash": "sha256:618a276fb7b6733cce69478c6249e84077d59ec0c2bf9cdfefc13b53f4c5ca85",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "62234"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.256,
+          "stuff": "포심",
+          "total": 559
+        },
+        {
+          "avg": 0.219,
+          "stuff": "슬라이더",
+          "total": 189
+        },
+        {
+          "avg": 0.379,
+          "stuff": "투심",
+          "total": 134
+        },
+        {
+          "avg": 0.217,
+          "stuff": "포크",
+          "total": 110
+        },
+        {
+          "avg": 0.25,
+          "stuff": "체인지업",
+          "total": 94
+        },
+        {
+          "avg": 0.353,
+          "stuff": "커브",
+          "total": 84
+        },
+        {
+          "avg": 0.25,
+          "stuff": "커터",
+          "total": 77
+        },
+        {
+          "avg": 0.429,
+          "stuff": "스위퍼",
+          "total": 46
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 9,
+          "avg": 0.333,
+          "label": "~120"
+        },
+        {
+          "abs": 63,
+          "avg": 0.302,
+          "label": "120~135"
+        },
+        {
+          "abs": 173,
+          "avg": 0.272,
+          "label": "135~150"
+        },
+        {
+          "abs": 28,
+          "avg": 0.179,
+          "label": "150+"
+        }
+      ]
+    },
+    "T08-H1": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2042134831460674,
+        "pitch_opportunities": 267,
+        "velocity_avg": 0.17746774193548387,
+        "velocity_opportunities": 62
+      },
+      "name": "Sanitized T08-H1",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T08-H1",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "김영웅",
+        "raw_row_hash": "sha256:c20d468c5fa1ba920456dcdb7766b5b607d8812ac050205ff626d2992935a0f4",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "52430"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.231,
+          "stuff": "포심",
+          "total": 84
+        },
+        {
+          "avg": 0.25,
+          "stuff": "슬라이더",
+          "total": 42
+        },
+        {
+          "avg": 0.125,
+          "stuff": "포크",
+          "total": 37
+        },
+        {
+          "avg": 0.111,
+          "stuff": "커브",
+          "total": 36
+        },
+        {
+          "avg": 0.5,
+          "stuff": "체인지업",
+          "total": 32
+        },
+        {
+          "avg": 0,
+          "stuff": "투심",
+          "total": 26
+        },
+        {
+          "avg": 0,
+          "stuff": "커터",
+          "total": 7
+        },
+        {
+          "avg": 0,
+          "stuff": "스위퍼",
+          "total": 3
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 2,
+          "avg": 0.5,
+          "label": "~120"
+        },
+        {
+          "abs": 16,
+          "avg": 0.063,
+          "label": "120~135"
+        },
+        {
+          "abs": 37,
+          "avg": 0.189,
+          "label": "135~150"
+        },
+        {
+          "abs": 7,
+          "avg": 0.286,
+          "label": "150+"
+        }
+      ]
+    },
+    "T08-H2": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.25045674300254456,
+        "pitch_opportunities": 786,
+        "velocity_avg": 0.24224242424242423,
+        "velocity_opportunities": 165
+      },
+      "name": "Sanitized T08-H2",
+      "observed_at": "2026-07-09T23:59:59+09:00",
+      "player_id": "T08-H2",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-09",
+        "public_name": null,
+        "raw_row_hash": "sha256:3074a566a969c3386943269fcfc9540bcd2ce3c58842ecf673d02c59e8b7c2c3",
+        "source_artifact_sha256": "sha256:322ede2d8007c71d710727851fff0466a1723630c9dc445226f4b405944fead4",
+        "source_id": "visual_confirmed_2026_07_09",
+        "source_player_id": "74540"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.241,
+          "stuff": "포심",
+          "total": 251
+        },
+        {
+          "avg": 0.259,
+          "stuff": "슬라이더",
+          "total": 155
+        },
+        {
+          "avg": 0.111,
+          "stuff": "투심",
+          "total": 84
+        },
+        {
+          "avg": 0.222,
+          "stuff": "커브",
+          "total": 82
+        },
+        {
+          "avg": 0.375,
+          "stuff": "포크",
+          "total": 61
+        },
+        {
+          "avg": 0.2,
+          "stuff": "체인지업",
+          "total": 56
+        },
+        {
+          "avg": 0.545,
+          "stuff": "커터",
+          "total": 56
+        },
+        {
+          "avg": 0.1,
+          "stuff": "스위퍼",
+          "total": 41
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.2,
+          "label": "~120"
+        },
+        {
+          "abs": 58,
+          "avg": 0.207,
+          "label": "120~135"
+        },
+        {
+          "abs": 90,
+          "avg": 0.244,
+          "label": "135~150"
+        },
+        {
+          "abs": 12,
+          "avg": 0.417,
+          "label": "150+"
+        }
+      ]
+    },
+    "T08-H3": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.24513400673400673,
+        "pitch_opportunities": 1485,
+        "velocity_avg": 0.2525076923076923,
+        "velocity_opportunities": 325
+      },
+      "name": "Sanitized T08-H3",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T08-H3",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "박찬호",
+        "raw_row_hash": "sha256:b3c06ebad4daf062dbd2a43c20e0d1a3b99d504ba32eeb3134c31261c02decb8",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "64646"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.318,
+          "stuff": "포심",
+          "total": 627
+        },
+        {
+          "avg": 0.246,
+          "stuff": "슬라이더",
+          "total": 278
+        },
+        {
+          "avg": 0.071,
+          "stuff": "체인지업",
+          "total": 132
+        },
+        {
+          "avg": 0.167,
+          "stuff": "커브",
+          "total": 123
+        },
+        {
+          "avg": 0.222,
+          "stuff": "투심",
+          "total": 93
+        },
+        {
+          "avg": 0.176,
+          "stuff": "스위퍼",
+          "total": 90
+        },
+        {
+          "avg": 0.3,
+          "stuff": "커터",
+          "total": 81
+        },
+        {
+          "avg": 0.091,
+          "stuff": "포크",
+          "total": 61
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.143,
+          "label": "~120"
+        },
+        {
+          "abs": 96,
+          "avg": 0.198,
+          "label": "120~135"
+        },
+        {
+          "abs": 184,
+          "avg": 0.272,
+          "label": "135~150"
+        },
+        {
+          "abs": 38,
+          "avg": 0.316,
+          "label": "150+"
+        }
+      ]
+    },
+    "T08-H4": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.29475528455284555,
+        "pitch_opportunities": 1230,
+        "velocity_avg": 0.30226356589147285,
+        "velocity_opportunities": 258
+      },
+      "name": "Sanitized T08-H4",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T08-H4",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "김민석",
+        "raw_row_hash": "sha256:31643d2444be1e0be21d6e36002531b9ac7fc67a5c74c63360cdd578ec631f35",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "53554"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.372,
+          "stuff": "포심",
+          "total": 519
+        },
+        {
+          "avg": 0.269,
+          "stuff": "슬라이더",
+          "total": 166
+        },
+        {
+          "avg": 0.258,
+          "stuff": "포크",
+          "total": 125
+        },
+        {
+          "avg": 0.167,
+          "stuff": "체인지업",
+          "total": 124
+        },
+        {
+          "avg": 0.154,
+          "stuff": "커브",
+          "total": 87
+        },
+        {
+          "avg": 0.278,
+          "stuff": "투심",
+          "total": 80
+        },
+        {
+          "avg": 0.286,
+          "stuff": "커터",
+          "total": 78
+        },
+        {
+          "avg": 0.273,
+          "stuff": "스위퍼",
+          "total": 51
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.143,
+          "label": "~120"
+        },
+        {
+          "abs": 66,
+          "avg": 0.258,
+          "label": "120~135"
+        },
+        {
+          "abs": 151,
+          "avg": 0.291,
+          "label": "135~150"
+        },
+        {
+          "abs": 34,
+          "avg": 0.471,
+          "label": "150+"
+        }
+      ]
+    },
+    "T08-H5": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.3045320435308343,
+        "pitch_opportunities": 827,
+        "velocity_avg": 0.30582191780821916,
+        "velocity_opportunities": 219
+      },
+      "name": "Sanitized T08-H5",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T08-H5",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "박준순",
+        "raw_row_hash": "sha256:32b085d888cde110d4d57b1b8e408a2be5d7d2939017d470e580e67f72ea977e",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "55252"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.31,
+          "stuff": "포심",
+          "total": 316
+        },
+        {
+          "avg": 0.313,
+          "stuff": "슬라이더",
+          "total": 155
+        },
+        {
+          "avg": 0.32,
+          "stuff": "커브",
+          "total": 94
+        },
+        {
+          "avg": 0.278,
+          "stuff": "포크",
+          "total": 73
+        },
+        {
+          "avg": 0.391,
+          "stuff": "투심",
+          "total": 65
+        },
+        {
+          "avg": 0.313,
+          "stuff": "체인지업",
+          "total": 51
+        },
+        {
+          "avg": 0.167,
+          "stuff": "스위퍼",
+          "total": 47
+        },
+        {
+          "avg": 0.222,
+          "stuff": "커터",
+          "total": 26
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 9,
+          "avg": 0.444,
+          "label": "~120"
+        },
+        {
+          "abs": 67,
+          "avg": 0.269,
+          "label": "120~135"
+        },
+        {
+          "abs": 115,
+          "avg": 0.304,
+          "label": "135~150"
+        },
+        {
+          "abs": 28,
+          "avg": 0.357,
+          "label": "150+"
+        }
+      ]
+    },
+    "T08-H6": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2426477093206951,
+        "pitch_opportunities": 1266,
+        "velocity_avg": 0.24189824561403508,
+        "velocity_opportunities": 285
+      },
+      "name": "Sanitized T08-H6",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T08-H6",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "양의지",
+        "raw_row_hash": "sha256:317e24f36bc0d77c6ba78a8ac4a22f7934a52bd7232c1f69c1e5a21ffec212b3",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "76232"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.29,
+          "stuff": "포심",
+          "total": 559
+        },
+        {
+          "avg": 0.238,
+          "stuff": "슬라이더",
+          "total": 222
+        },
+        {
+          "avg": 0.206,
+          "stuff": "투심",
+          "total": 121
+        },
+        {
+          "avg": 0.214,
+          "stuff": "체인지업",
+          "total": 92
+        },
+        {
+          "avg": 0.077,
+          "stuff": "스위퍼",
+          "total": 75
+        },
+        {
+          "avg": 0.357,
+          "stuff": "커브",
+          "total": 69
+        },
+        {
+          "avg": 0.143,
+          "stuff": "포크",
+          "total": 68
+        },
+        {
+          "avg": 0.125,
+          "stuff": "커터",
+          "total": 60
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0,
+          "label": "~120"
+        },
+        {
+          "abs": 76,
+          "avg": 0.25,
+          "label": "120~135"
+        },
+        {
+          "abs": 177,
+          "avg": 0.237,
+          "label": "135~150"
+        },
+        {
+          "abs": 27,
+          "avg": 0.296,
+          "label": "150+"
+        }
+      ]
+    },
+    "T08-H7": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2576869158878505,
+        "pitch_opportunities": 856,
+        "velocity_avg": 0.25752525252525255,
+        "velocity_opportunities": 198
+      },
+      "name": "Sanitized T08-H7",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T08-H7",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "안재석",
+        "raw_row_hash": "sha256:4aa43ede8729e1814b434a7de28e7761d69294479d726aecc0b09bd1f2bcca65",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "51203"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.257,
+          "stuff": "포심",
+          "total": 307
+        },
+        {
+          "avg": 0.269,
+          "stuff": "슬라이더",
+          "total": 141
+        },
+        {
+          "avg": 0.219,
+          "stuff": "포크",
+          "total": 94
+        },
+        {
+          "avg": 0.3,
+          "stuff": "체인지업",
+          "total": 84
+        },
+        {
+          "avg": 0.308,
+          "stuff": "커브",
+          "total": 82
+        },
+        {
+          "avg": 0.316,
+          "stuff": "커터",
+          "total": 70
+        },
+        {
+          "avg": 0.125,
+          "stuff": "투심",
+          "total": 58
+        },
+        {
+          "avg": 0.167,
+          "stuff": "스위퍼",
+          "total": 20
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.2,
+          "label": "~120"
+        },
+        {
+          "abs": 64,
+          "avg": 0.234,
+          "label": "120~135"
+        },
+        {
+          "abs": 112,
+          "avg": 0.268,
+          "label": "135~150"
+        },
+        {
+          "abs": 17,
+          "avg": 0.294,
+          "label": "150+"
+        }
+      ]
+    },
+    "T08-H8": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.22016008316008315,
+        "pitch_opportunities": 1443,
+        "velocity_avg": 0.21945847176079736,
+        "velocity_opportunities": 301
+      },
+      "name": "Sanitized T08-H8",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T08-H8",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "정수빈",
+        "raw_row_hash": "sha256:0bf3521c6862c2f1b660b3072f89afac258bbe95fb327f6efedac14112115bad",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "79231"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.289,
+          "stuff": "포심",
+          "total": 612
+        },
+        {
+          "avg": 0.235,
+          "stuff": "슬라이더",
+          "total": 257
+        },
+        {
+          "avg": 0.108,
+          "stuff": "포크",
+          "total": 156
+        },
+        {
+          "avg": 0.097,
+          "stuff": "체인지업",
+          "total": 147
+        },
+        {
+          "avg": 0.118,
+          "stuff": "커브",
+          "total": 107
+        },
+        {
+          "avg": 0.294,
+          "stuff": "투심",
+          "total": 69
+        },
+        {
+          "avg": 0.222,
+          "stuff": "커터",
+          "total": 64
+        },
+        {
+          "avg": 0.071,
+          "stuff": "스위퍼",
+          "total": 31
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 10,
+          "avg": 0.2,
+          "label": "~120"
+        },
+        {
+          "abs": 86,
+          "avg": 0.163,
+          "label": "120~135"
+        },
+        {
+          "abs": 173,
+          "avg": 0.243,
+          "label": "135~150"
+        },
+        {
+          "abs": 32,
+          "avg": 0.25,
+          "label": "150+"
+        }
+      ]
+    },
+    "T08-H9": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.23202507374631268,
+        "pitch_opportunities": 678,
+        "velocity_avg": 0.2315165562913907,
+        "velocity_opportunities": 151
+      },
+      "name": "Sanitized T08-H9",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T08-H9",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "강승호",
+        "raw_row_hash": "sha256:eb8ab10631fef000ef40cd44f55c97a9fd2432eb088f30a3be42310340d7408b",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "63123"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.212,
+          "stuff": "포심",
+          "total": 241
+        },
+        {
+          "avg": 0.371,
+          "stuff": "슬라이더",
+          "total": 158
+        },
+        {
+          "avg": 0,
+          "stuff": "스위퍼",
+          "total": 56
+        },
+        {
+          "avg": 0.154,
+          "stuff": "투심",
+          "total": 48
+        },
+        {
+          "avg": 0.154,
+          "stuff": "포크",
+          "total": 47
+        },
+        {
+          "avg": 0.25,
+          "stuff": "커브",
+          "total": 47
+        },
+        {
+          "avg": 0.167,
+          "stuff": "체인지업",
+          "total": 44
+        },
+        {
+          "avg": 0.375,
+          "stuff": "커터",
+          "total": 37
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 3,
+          "avg": 0.333,
+          "label": "~120"
+        },
+        {
+          "abs": 49,
+          "avg": 0.204,
+          "label": "120~135"
+        },
+        {
+          "abs": 87,
+          "avg": 0.264,
+          "label": "135~150"
+        },
+        {
+          "abs": 12,
+          "avg": 0.083,
+          "label": "150+"
+        }
+      ]
+    },
+    "T09-H1": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.26407868852459015,
+        "pitch_opportunities": 915,
+        "velocity_avg": 0.2618857142857143,
+        "velocity_opportunities": 210
+      },
+      "name": "Sanitized T09-H1",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T09-H1",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "서건창",
+        "raw_row_hash": "sha256:3b6ac4e93ed380f0e8bdf7f0e2a5815d5c9bf0e30d363690e812b87c991cf855",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "78168"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.292,
+          "stuff": "포심",
+          "total": 466
+        },
+        {
+          "avg": 0.29,
+          "stuff": "슬라이더",
+          "total": 128
+        },
+        {
+          "avg": 0.182,
+          "stuff": "포크",
+          "total": 81
+        },
+        {
+          "avg": 0.429,
+          "stuff": "투심",
+          "total": 71
+        },
+        {
+          "avg": 0,
+          "stuff": "체인지업",
+          "total": 59
+        },
+        {
+          "avg": 0.25,
+          "stuff": "커터",
+          "total": 49
+        },
+        {
+          "avg": 0.333,
+          "stuff": "커브",
+          "total": 33
+        },
+        {
+          "avg": 0,
+          "stuff": "스위퍼",
+          "total": 28
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 2,
+          "avg": 0,
+          "label": "~120"
+        },
+        {
+          "abs": 59,
+          "avg": 0.186,
+          "label": "120~135"
+        },
+        {
+          "abs": 129,
+          "avg": 0.318,
+          "label": "135~150"
+        },
+        {
+          "abs": 20,
+          "avg": 0.15,
+          "label": "150+"
+        }
+      ]
+    },
+    "T09-H2": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2629618320610687,
+        "pitch_opportunities": 393,
+        "velocity_avg": 0.2856190476190476,
+        "velocity_opportunities": 84
+      },
+      "name": "Sanitized T09-H2",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T09-H2",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "추재현",
+        "raw_row_hash": "sha256:dfc5ea6af8148936f5d4109fc975bbb9974feb25f13ebd0068587cf9856f9a5b",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "68362"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.185,
+          "stuff": "포심",
+          "total": 138
+        },
+        {
+          "avg": 0.333,
+          "stuff": "슬라이더",
+          "total": 65
+        },
+        {
+          "avg": 0.231,
+          "stuff": "포크",
+          "total": 53
+        },
+        {
+          "avg": 0.5,
+          "stuff": "커터",
+          "total": 40
+        },
+        {
+          "avg": 0.3,
+          "stuff": "투심",
+          "total": 30
+        },
+        {
+          "avg": 0,
+          "stuff": "커브",
+          "total": 26
+        },
+        {
+          "avg": 0.333,
+          "stuff": "스위퍼",
+          "total": 22
+        },
+        {
+          "avg": 0.4,
+          "stuff": "체인지업",
+          "total": 19
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 2,
+          "avg": 0.5,
+          "label": "~120"
+        },
+        {
+          "abs": 22,
+          "avg": 0.273,
+          "label": "120~135"
+        },
+        {
+          "abs": 54,
+          "avg": 0.296,
+          "label": "135~150"
+        },
+        {
+          "abs": 6,
+          "avg": 0.167,
+          "label": "150+"
+        }
+      ]
+    },
+    "T09-H3": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2707685185185185,
+        "pitch_opportunities": 1080,
+        "velocity_avg": 0.27583539094650206,
+        "velocity_opportunities": 243
+      },
+      "name": "Sanitized T09-H3",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T09-H3",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "데이비슨",
+        "raw_row_hash": "sha256:a8f6a9e77b603ca21b60cad5efe34f5b73ec42568de78bc283670eb0d5f462da",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "54944"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.244,
+          "stuff": "포심",
+          "total": 460
+        },
+        {
+          "avg": 0.327,
+          "stuff": "슬라이더",
+          "total": 206
+        },
+        {
+          "avg": 0.308,
+          "stuff": "체인지업",
+          "total": 84
+        },
+        {
+          "avg": 0.278,
+          "stuff": "스위퍼",
+          "total": 80
+        },
+        {
+          "avg": 0.333,
+          "stuff": "커브",
+          "total": 69
+        },
+        {
+          "avg": 0.231,
+          "stuff": "포크",
+          "total": 69
+        },
+        {
+          "avg": 0.25,
+          "stuff": "투심",
+          "total": 68
+        },
+        {
+          "avg": 0.2,
+          "stuff": "커터",
+          "total": 44
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.286,
+          "label": "~120"
+        },
+        {
+          "abs": 89,
+          "avg": 0.326,
+          "label": "120~135"
+        },
+        {
+          "abs": 118,
+          "avg": 0.229,
+          "label": "135~150"
+        },
+        {
+          "abs": 29,
+          "avg": 0.31,
+          "label": "150+"
+        }
+      ]
+    },
+    "T09-H4": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2276295358649789,
+        "pitch_opportunities": 1185,
+        "velocity_avg": 0.22678151260504203,
+        "velocity_opportunities": 238
+      },
+      "name": "Sanitized T09-H4",
+      "observed_at": "2026-07-09T23:59:59+09:00",
+      "player_id": "T09-H4",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-09",
+        "public_name": null,
+        "raw_row_hash": "sha256:2ccd7ef55eb304984404daeda74975181b8129e8d518f04c5804d97b1e215880",
+        "source_artifact_sha256": "sha256:322ede2d8007c71d710727851fff0466a1723630c9dc445226f4b405944fead4",
+        "source_id": "visual_confirmed_2026_07_09",
+        "source_player_id": "76267"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.224,
+          "stuff": "포심",
+          "total": 461
+        },
+        {
+          "avg": 0.156,
+          "stuff": "슬라이더",
+          "total": 182
+        },
+        {
+          "avg": 0.222,
+          "stuff": "포크",
+          "total": 117
+        },
+        {
+          "avg": 0.15,
+          "stuff": "커터",
+          "total": 108
+        },
+        {
+          "avg": 0.2,
+          "stuff": "체인지업",
+          "total": 100
+        },
+        {
+          "avg": 0.333,
+          "stuff": "투심",
+          "total": 91
+        },
+        {
+          "avg": 0.294,
+          "stuff": "커브",
+          "total": 82
+        },
+        {
+          "avg": 0.5,
+          "stuff": "스위퍼",
+          "total": 43
+        },
+        {
+          "avg": 0,
+          "stuff": "너클볼",
+          "total": 1
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 6,
+          "avg": 0.5,
+          "label": "~120"
+        },
+        {
+          "abs": 59,
+          "avg": 0.186,
+          "label": "120~135"
+        },
+        {
+          "abs": 148,
+          "avg": 0.25,
+          "label": "135~150"
+        },
+        {
+          "abs": 25,
+          "avg": 0.12,
+          "label": "150+"
+        }
+      ]
+    },
+    "T09-H6": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.23030323679727427,
+        "pitch_opportunities": 587,
+        "velocity_avg": 0.22532394366197184,
+        "velocity_opportunities": 142
+      },
+      "name": "Sanitized T09-H6",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T09-H6",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "박찬혁",
+        "raw_row_hash": "sha256:646cfca6afcf0e4ae69baafb069d6f7d601fd4145e0ed904308556f6913b8b39",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "52348"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.255,
+          "stuff": "포심",
+          "total": 206
+        },
+        {
+          "avg": 0.182,
+          "stuff": "슬라이더",
+          "total": 109
+        },
+        {
+          "avg": 0.154,
+          "stuff": "투심",
+          "total": 70
+        },
+        {
+          "avg": 0.313,
+          "stuff": "커브",
+          "total": 61
+        },
+        {
+          "avg": 0.154,
+          "stuff": "포크",
+          "total": 41
+        },
+        {
+          "avg": 0.167,
+          "stuff": "스위퍼",
+          "total": 39
+        },
+        {
+          "avg": 0.5,
+          "stuff": "체인지업",
+          "total": 31
+        },
+        {
+          "avg": 0.154,
+          "stuff": "커터",
+          "total": 30
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0.6,
+          "label": "~120"
+        },
+        {
+          "abs": 48,
+          "avg": 0.208,
+          "label": "120~135"
+        },
+        {
+          "abs": 79,
+          "avg": 0.228,
+          "label": "135~150"
+        },
+        {
+          "abs": 10,
+          "avg": 0.1,
+          "label": "150+"
+        }
+      ]
+    },
+    "T09-H7": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2522447643979058,
+        "pitch_opportunities": 764,
+        "velocity_avg": 0.24550920245398775,
+        "velocity_opportunities": 163
+      },
+      "name": "Sanitized T09-H7",
+      "observed_at": "2026-07-21T23:59:59+09:00",
+      "player_id": "T09-H7",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-21",
+        "public_name": "임병욱",
+        "raw_row_hash": "sha256:a7030ad1b6559d8e8d1f8b0e7329e6612056316b4e59b0cb347d0400c0aa6685",
+        "source_artifact_sha256": "sha256:2980fb653186efc331a4302b432d9e79a6225c9ea91beb4c8790a8511e93424a",
+        "source_id": "visual_addendum_2026_07_21",
+        "source_player_id": "64346"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.246,
+          "stuff": "포심",
+          "total": 315
+        },
+        {
+          "avg": 0.4,
+          "stuff": "슬라이더",
+          "total": 122
+        },
+        {
+          "avg": 0,
+          "stuff": "포크",
+          "total": 84
+        },
+        {
+          "avg": 0.182,
+          "stuff": "커브",
+          "total": 66
+        },
+        {
+          "avg": 0.2,
+          "stuff": "커터",
+          "total": 51
+        },
+        {
+          "avg": 0.455,
+          "stuff": "체인지업",
+          "total": 45
+        },
+        {
+          "avg": 0.286,
+          "stuff": "스위퍼",
+          "total": 41
+        },
+        {
+          "avg": 0.308,
+          "stuff": "투심",
+          "total": 39
+        },
+        {
+          "avg": 0,
+          "stuff": "너클볼",
+          "total": 1
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.286,
+          "label": "~120"
+        },
+        {
+          "abs": 50,
+          "avg": 0.2,
+          "label": "120~135"
+        },
+        {
+          "abs": 96,
+          "avg": 0.271,
+          "label": "135~150"
+        },
+        {
+          "abs": 10,
+          "avg": 0.2,
+          "label": "150+"
+        }
+      ]
+    },
+    "T09-H8": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.24234460694698354,
+        "pitch_opportunities": 1094,
+        "velocity_avg": 0.24410743801652895,
+        "velocity_opportunities": 242
+      },
+      "name": "Sanitized T09-H8",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T09-H8",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "김건희",
+        "raw_row_hash": "sha256:df1d350b34a8070caa7f962db3c7c7802532c00395ebad24125c31ff32e3de8a",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "53312"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.19,
+          "stuff": "포심",
+          "total": 439
+        },
+        {
+          "avg": 0.292,
+          "stuff": "슬라이더",
+          "total": 187
+        },
+        {
+          "avg": 0.241,
+          "stuff": "커브",
+          "total": 103
+        },
+        {
+          "avg": 0.261,
+          "stuff": "투심",
+          "total": 97
+        },
+        {
+          "avg": 0.294,
+          "stuff": "체인지업",
+          "total": 91
+        },
+        {
+          "avg": 0.167,
+          "stuff": "스위퍼",
+          "total": 71
+        },
+        {
+          "avg": 0.308,
+          "stuff": "커터",
+          "total": 64
+        },
+        {
+          "avg": 0.444,
+          "stuff": "포크",
+          "total": 42
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 9,
+          "avg": 0.222,
+          "label": "~120"
+        },
+        {
+          "abs": 83,
+          "avg": 0.229,
+          "label": "120~135"
+        },
+        {
+          "abs": 131,
+          "avg": 0.26,
+          "label": "135~150"
+        },
+        {
+          "abs": 19,
+          "avg": 0.211,
+          "label": "150+"
+        }
+      ]
+    },
+    "T10-H1": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.1604909747292419,
+        "pitch_opportunities": 554,
+        "velocity_avg": 0.15587407407407408,
+        "velocity_opportunities": 135
+      },
+      "name": "Sanitized T10-H1",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T10-H1",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "권혁빈",
+        "raw_row_hash": "sha256:0cf5cdf8e2ee253348a05cc9ef9dae16a805cd84ba37731f9084f47c6ec50987",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "55371"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.127,
+          "stuff": "포심",
+          "total": 217
+        },
+        {
+          "avg": 0.095,
+          "stuff": "슬라이더",
+          "total": 97
+        },
+        {
+          "avg": 0.071,
+          "stuff": "투심",
+          "total": 60
+        },
+        {
+          "avg": 0.222,
+          "stuff": "커브",
+          "total": 55
+        },
+        {
+          "avg": 0.2,
+          "stuff": "스위퍼",
+          "total": 36
+        },
+        {
+          "avg": 0.333,
+          "stuff": "커터",
+          "total": 32
+        },
+        {
+          "avg": 0.2,
+          "stuff": "포크",
+          "total": 29
+        },
+        {
+          "avg": 0.429,
+          "stuff": "체인지업",
+          "total": 28
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 4,
+          "avg": 0,
+          "label": "~120"
+        },
+        {
+          "abs": 33,
+          "avg": 0.152,
+          "label": "120~135"
+        },
+        {
+          "abs": 85,
+          "avg": 0.165,
+          "label": "135~150"
+        },
+        {
+          "abs": 13,
+          "avg": 0.154,
+          "label": "150+"
+        }
+      ]
+    },
+    "T10-H2": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.24618809318377913,
+        "pitch_opportunities": 1159,
+        "velocity_avg": 0.24848387096774194,
+        "velocity_opportunities": 310
+      },
+      "name": "Sanitized T10-H2",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T10-H2",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "박재현",
+        "raw_row_hash": "sha256:03ba836587a04857c5b616597cbcf1ab417e37a23817beec080cc2aa1949b756",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "55636"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.277,
+          "stuff": "포심",
+          "total": 488
+        },
+        {
+          "avg": 0.296,
+          "stuff": "슬라이더",
+          "total": 168
+        },
+        {
+          "avg": 0.256,
+          "stuff": "포크",
+          "total": 132
+        },
+        {
+          "avg": 0.154,
+          "stuff": "체인지업",
+          "total": 94
+        },
+        {
+          "avg": 0.214,
+          "stuff": "커브",
+          "total": 89
+        },
+        {
+          "avg": 0.211,
+          "stuff": "커터",
+          "total": 74
+        },
+        {
+          "avg": 0.2,
+          "stuff": "투심",
+          "total": 61
+        },
+        {
+          "avg": 0.1,
+          "stuff": "스위퍼",
+          "total": 53
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 10,
+          "avg": 0.4,
+          "label": "~120"
+        },
+        {
+          "abs": 96,
+          "avg": 0.219,
+          "label": "120~135"
+        },
+        {
+          "abs": 173,
+          "avg": 0.237,
+          "label": "135~150"
+        },
+        {
+          "abs": 31,
+          "avg": 0.355,
+          "label": "150+"
+        }
+      ]
+    },
+    "T10-H3": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.3073580060422961,
+        "pitch_opportunities": 662,
+        "velocity_avg": 0.3088518518518518,
+        "velocity_opportunities": 162
+      },
+      "name": "Sanitized T10-H3",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T10-H3",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "카스트로",
+        "raw_row_hash": "sha256:bd9c8ff34814d364d2acfcb7a45c901ef03452f0d534d94a1fc2a0c17c43991b",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "56626"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.339,
+          "stuff": "포심",
+          "total": 285
+        },
+        {
+          "avg": 0.227,
+          "stuff": "슬라이더",
+          "total": 105
+        },
+        {
+          "avg": 0.375,
+          "stuff": "포크",
+          "total": 76
+        },
+        {
+          "avg": 0.417,
+          "stuff": "커브",
+          "total": 51
+        },
+        {
+          "avg": 0.294,
+          "stuff": "투심",
+          "total": 49
+        },
+        {
+          "avg": 0.143,
+          "stuff": "커터",
+          "total": 34
+        },
+        {
+          "avg": 0.333,
+          "stuff": "스위퍼",
+          "total": 32
+        },
+        {
+          "avg": 0.111,
+          "stuff": "체인지업",
+          "total": 30
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 6,
+          "avg": 0.833,
+          "label": "~120"
+        },
+        {
+          "abs": 50,
+          "avg": 0.24,
+          "label": "120~135"
+        },
+        {
+          "abs": 85,
+          "avg": 0.318,
+          "label": "135~150"
+        },
+        {
+          "abs": 21,
+          "avg": 0.286,
+          "label": "150+"
+        }
+      ]
+    },
+    "T10-H4": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2633858615611193,
+        "pitch_opportunities": 1358,
+        "velocity_avg": 0.2646417445482866,
+        "velocity_opportunities": 321
+      },
+      "name": "Sanitized T10-H4",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T10-H4",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "김도영",
+        "raw_row_hash": "sha256:7a9be257214c9f167322c3aa4d749e914086cb4af1c053a2b117f2fb8e592ff8",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "52605"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.305,
+          "stuff": "포심",
+          "total": 483
+        },
+        {
+          "avg": 0.25,
+          "stuff": "슬라이더",
+          "total": 228
+        },
+        {
+          "avg": 0.267,
+          "stuff": "투심",
+          "total": 135
+        },
+        {
+          "avg": 0.364,
+          "stuff": "커브",
+          "total": 111
+        },
+        {
+          "avg": 0.286,
+          "stuff": "포크",
+          "total": 109
+        },
+        {
+          "avg": 0.16,
+          "stuff": "체인지업",
+          "total": 109
+        },
+        {
+          "avg": 0.2,
+          "stuff": "커터",
+          "total": 100
+        },
+        {
+          "avg": 0.1,
+          "stuff": "스위퍼",
+          "total": 83
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 5,
+          "avg": 0,
+          "label": "~120"
+        },
+        {
+          "abs": 79,
+          "avg": 0.278,
+          "label": "120~135"
+        },
+        {
+          "abs": 200,
+          "avg": 0.255,
+          "label": "135~150"
+        },
+        {
+          "abs": 37,
+          "avg": 0.324,
+          "label": "150+"
+        }
+      ]
+    },
+    "T10-H5": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.29688257575757576,
+        "pitch_opportunities": 1320,
+        "velocity_avg": 0.2945228070175439,
+        "velocity_opportunities": 285
+      },
+      "name": "Sanitized T10-H5",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T10-H5",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "나성범",
+        "raw_row_hash": "sha256:377ef28a4a7df2fe1cf6fe9a824622bd65b016dcc93e0d58a5b4ded16255084e",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "62947"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.398,
+          "stuff": "포심",
+          "total": 608
+        },
+        {
+          "avg": 0.186,
+          "stuff": "슬라이더",
+          "total": 200
+        },
+        {
+          "avg": 0.214,
+          "stuff": "포크",
+          "total": 124
+        },
+        {
+          "avg": 0.19,
+          "stuff": "커브",
+          "total": 93
+        },
+        {
+          "avg": 0.222,
+          "stuff": "커터",
+          "total": 92
+        },
+        {
+          "avg": 0.333,
+          "stuff": "체인지업",
+          "total": 75
+        },
+        {
+          "avg": 0.25,
+          "stuff": "투심",
+          "total": 72
+        },
+        {
+          "avg": 0.091,
+          "stuff": "스위퍼",
+          "total": 56
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.286,
+          "label": "~120"
+        },
+        {
+          "abs": 86,
+          "avg": 0.209,
+          "label": "120~135"
+        },
+        {
+          "abs": 165,
+          "avg": 0.315,
+          "label": "135~150"
+        },
+        {
+          "abs": 27,
+          "avg": 0.444,
+          "label": "150+"
+        }
+      ]
+    },
+    "T10-H6": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.30896989051094886,
+        "pitch_opportunities": 1096,
+        "velocity_avg": 0.3043594470046083,
+        "velocity_opportunities": 217
+      },
+      "name": "Sanitized T10-H6",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T10-H6",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "한준수",
+        "raw_row_hash": "sha256:1b9e018bf2b087814cc4a9040737f44f9c2cd8cae8ba40ca433202a82dd77733",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "68646"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.299,
+          "stuff": "포심",
+          "total": 470
+        },
+        {
+          "avg": 0.188,
+          "stuff": "포크",
+          "total": 160
+        },
+        {
+          "avg": 0.194,
+          "stuff": "슬라이더",
+          "total": 155
+        },
+        {
+          "avg": 0.429,
+          "stuff": "체인지업",
+          "total": 79
+        },
+        {
+          "avg": 0.438,
+          "stuff": "커브",
+          "total": 74
+        },
+        {
+          "avg": 0.273,
+          "stuff": "투심",
+          "total": 62
+        },
+        {
+          "avg": 0.7,
+          "stuff": "커터",
+          "total": 62
+        },
+        {
+          "avg": 0.333,
+          "stuff": "스위퍼",
+          "total": 34
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 7,
+          "avg": 0.286,
+          "label": "~120"
+        },
+        {
+          "abs": 66,
+          "avg": 0.288,
+          "label": "120~135"
+        },
+        {
+          "abs": 124,
+          "avg": 0.339,
+          "label": "135~150"
+        },
+        {
+          "abs": 20,
+          "avg": 0.15,
+          "label": "150+"
+        }
+      ]
+    },
+    "T10-H7": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.2598662832494608,
+        "pitch_opportunities": 1391,
+        "velocity_avg": 0.2581981981981982,
+        "velocity_opportunities": 333
+      },
+      "name": "Sanitized T10-H7",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T10-H7",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "김호령",
+        "raw_row_hash": "sha256:07b4f32e965b29e5c270c50ed5c71637366b1695f473451bd571493ab64e6295",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "65653"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.207,
+          "stuff": "포심",
+          "total": 590
+        },
+        {
+          "avg": 0.31,
+          "stuff": "슬라이더",
+          "total": 242
+        },
+        {
+          "avg": 0.344,
+          "stuff": "투심",
+          "total": 114
+        },
+        {
+          "avg": 0.286,
+          "stuff": "포크",
+          "total": 96
+        },
+        {
+          "avg": 0.176,
+          "stuff": "스위퍼",
+          "total": 93
+        },
+        {
+          "avg": 0.313,
+          "stuff": "커브",
+          "total": 92
+        },
+        {
+          "avg": 0.438,
+          "stuff": "커터",
+          "total": 86
+        },
+        {
+          "avg": 0.19,
+          "stuff": "체인지업",
+          "total": 78
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 3,
+          "avg": 0,
+          "label": "~120"
+        },
+        {
+          "abs": 90,
+          "avg": 0.322,
+          "label": "120~135"
+        },
+        {
+          "abs": 200,
+          "avg": 0.25,
+          "label": "135~150"
+        },
+        {
+          "abs": 40,
+          "avg": 0.175,
+          "label": "150+"
+        }
+      ]
+    },
+    "T10-H8": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.25191988130563797,
+        "pitch_opportunities": 337,
+        "velocity_avg": 0.2535211267605634,
+        "velocity_opportunities": 71
+      },
+      "name": "Sanitized T10-H8",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T10-H8",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "박상준",
+        "raw_row_hash": "sha256:976be383746222ff75eee22ce774d972fab05e0609a147de7572f164cdb2eca7",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "52634"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.105,
+          "stuff": "포심",
+          "total": 123
+        },
+        {
+          "avg": 0.214,
+          "stuff": "슬라이더",
+          "total": 60
+        },
+        {
+          "avg": 0.308,
+          "stuff": "포크",
+          "total": 46
+        },
+        {
+          "avg": 0.222,
+          "stuff": "체인지업",
+          "total": 42
+        },
+        {
+          "avg": 0.75,
+          "stuff": "커터",
+          "total": 19
+        },
+        {
+          "avg": 1,
+          "stuff": "투심",
+          "total": 18
+        },
+        {
+          "avg": 0.2,
+          "stuff": "커브",
+          "total": 17
+        },
+        {
+          "avg": 0,
+          "stuff": "스위퍼",
+          "total": 12
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 1,
+          "avg": 0,
+          "label": "~120"
+        },
+        {
+          "abs": 30,
+          "avg": 0.233,
+          "label": "120~135"
+        },
+        {
+          "abs": 35,
+          "avg": 0.286,
+          "label": "135~150"
+        },
+        {
+          "abs": 5,
+          "avg": 0.2,
+          "label": "150+"
+        }
+      ]
+    },
+    "T10-H9": {
+      "expected_source_weighted": {
+        "pitch_avg": 0.22587827426810478,
+        "pitch_opportunities": 649,
+        "velocity_avg": 0.22796644295302013,
+        "velocity_opportunities": 149
+      },
+      "name": "Sanitized T10-H9",
+      "observed_at": "2026-07-18T23:59:59+09:00",
+      "player_id": "T10-H9",
+      "season": 2026,
+      "source_provenance": {
+        "observed_at_basis": "capture_date_end_bound",
+        "observed_date": "2026-07-18",
+        "public_name": "김규성",
+        "raw_row_hash": "sha256:b40ec159293c94ff82ab87de3f359e044567b026dc3e48b8e89a3f83eba5b9a1",
+        "source_artifact_sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+        "source_id": "visual_prelineup_2026_07_18",
+        "source_player_id": "66614"
+      },
+      "stuffStats": [
+        {
+          "avg": 0.239,
+          "stuff": "포심",
+          "total": 282
+        },
+        {
+          "avg": 0.286,
+          "stuff": "포크",
+          "total": 90
+        },
+        {
+          "avg": 0.118,
+          "stuff": "슬라이더",
+          "total": 81
+        },
+        {
+          "avg": 0.333,
+          "stuff": "투심",
+          "total": 53
+        },
+        {
+          "avg": 0.3,
+          "stuff": "커브",
+          "total": 40
+        },
+        {
+          "avg": 0.125,
+          "stuff": "체인지업",
+          "total": 40
+        },
+        {
+          "avg": 0.25,
+          "stuff": "커터",
+          "total": 37
+        },
+        {
+          "avg": 0,
+          "stuff": "스위퍼",
+          "total": 26
+        }
+      ],
+      "velocityAvg": [
+        {
+          "abs": 2,
+          "avg": 0,
+          "label": "~120"
+        },
+        {
+          "abs": 41,
+          "avg": 0.244,
+          "label": "120~135"
+        },
+        {
+          "abs": 87,
+          "avg": 0.218,
+          "label": "135~150"
+        },
+        {
+          "abs": 19,
+          "avg": 0.263,
+          "label": "150+"
+        }
+      ]
+    }
+  },
+  "schema_version": "pregame-visual-raw-subset.v1",
+  "sources": [
+    {
+      "artifact_name": "confirmed-visual-response.json",
+      "capture_date": "2026-07-24",
+      "sha256": "sha256:e6f7ef10f09068df7fb7666427ac32e83fed65c4bf85721ae439427ce7e80c4f",
+      "source_id": "frozen_pregame_visual_response"
+    },
+    {
+      "artifact_name": "player-index.json",
+      "capture_date": "2026-07-24",
+      "sha256": "sha256:f9de2c04018ff7e1e8b2ad81de778130e7632f727e7b75e232afa276ad0fed8b",
+      "source_id": "pregame_prepared_player_index"
+    },
+    {
+      "artifact_name": "expected_lineup_batter_addendum.json",
+      "capture_date": "2026-07-21",
+      "sha256": "sha256:2980fb653186efc331a4302b432d9e79a6225c9ea91beb4c8790a8511e93424a",
+      "source_id": "visual_addendum_2026_07_21"
+    },
+    {
+      "artifact_name": "batter_savant_local_confirmed.json",
+      "capture_date": "2026-07-09",
+      "sha256": "sha256:322ede2d8007c71d710727851fff0466a1723630c9dc445226f4b405944fead4",
+      "source_id": "visual_confirmed_2026_07_09"
+    },
+    {
+      "artifact_name": "visual_api_raw.json",
+      "capture_date": "2026-07-18",
+      "sha256": "sha256:2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0",
+      "source_id": "visual_prelineup_2026_07_18"
+    }
+  ],
+  "weighted_only_profiles": {
+    "T07-H8": {
+      "name": "Sanitized T07-H8",
+      "observed_at": "2026-07-24T17:56:37.206000+09:00",
+      "opportunity_metadata": {
+        "pitch_opportunities": 105,
+        "velocity_opportunities": 62
+      },
+      "pitch_avg": 0.205,
+      "player_id": "T07-H8",
+      "season": 2026,
+      "source_provenance": {
+        "evidence_hash": "sha256:6d2595942d1ee3245666c7baf89c811abd330d2d632fa50230ac48d5c1b7e4fa",
+        "public_name": "이재현",
+        "source_artifact_sha256": "sha256:e6f7ef10f09068df7fb7666427ac32e83fed65c4bf85721ae439427ce7e80c4f",
+        "source_id": "frozen_pregame_visual_response",
+        "source_player_id": "52415"
+      },
+      "velocity_avg": 0.289
+    },
+    "T09-H5": {
+      "name": "Sanitized T09-H5",
+      "observed_at": "2026-07-24T17:56:37.206000+09:00",
+      "opportunity_metadata": {
+        "pitch_opportunities": 126,
+        "velocity_opportunities": 74
+      },
+      "pitch_avg": 0.067,
+      "player_id": "T09-H5",
+      "season": 2026,
+      "source_provenance": {
+        "evidence_hash": "sha256:c9e98d0a05c46937f7875043a1189f00861f9b3b8676dee216bb52ca62e6c213",
+        "public_name": "김웅빈",
+        "source_artifact_sha256": "sha256:e6f7ef10f09068df7fb7666427ac32e83fed65c4bf85721ae439427ce7e80c4f",
+        "source_id": "frozen_pregame_visual_response",
+        "source_player_id": "65898"
+      },
+      "velocity_avg": 0.229
+    }
+  }
+}

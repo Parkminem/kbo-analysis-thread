@@ -134,9 +134,51 @@ def make_minimal_bundle_inputs(game_date, root):
                 "side": {"team_id": "HOME"},
             },
         },
+        market_authority={
+            game_id: market_authority(
+                captured_at=f"{game_date}T16:00:00+09:00"
+            )
+        },
         source_records=source_records(captured_at),
         fitted_path=write_artifact(Path(root) / "fitted.json", fitted_artifact()),
     )
+
+
+def market_authority(*, captured_at):
+    betman_hash = "sha256:" + "b" * 64
+    oddsportal_hash = "sha256:" + "c" * 64
+    return {
+        "fetched_at": captured_at,
+        "prices_excluded_from_model": True,
+        "fields": {
+            "full_game_total": {
+                "source_kind": "betman",
+                "content_hash": betman_hash,
+            },
+            "first_five_total": {
+                "source_kind": "betman",
+                "content_hash": betman_hash,
+            },
+            "full_game_handicap": {
+                "source_kind": "oddsportal",
+                "content_hash": oddsportal_hash,
+            },
+            "side": {
+                "source_kind": "oddsportal",
+                "content_hash": oddsportal_hash,
+            },
+        },
+        "sources": {
+            "betman": {
+                "fetched_at": captured_at,
+                "content_hash": betman_hash,
+            },
+            "oddsportal": {
+                "fetched_at": captured_at,
+                "content_hash": oddsportal_hash,
+            },
+        },
+    }
 
 
 def write_legacy_daily_tree(game_date, root):

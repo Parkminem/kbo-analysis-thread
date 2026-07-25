@@ -2,198 +2,216 @@
 
 ## Status
 
-`BLOCKED`
+`COMPLETE`
 
-The final-fix brief requires the frozen July 24 fixture to contain actual
-source-backed per-pitch `stuffStats` rows and per-velocity-band `velocityAvg`
-rows. It also requires an immediate blocked result, before changing the
-83-player contract, when that exact count cannot be supported truthfully.
+All eight Important findings in `final-review-fix-brief.md` are implemented
+with tests. The approved July 24 contract is enforced as 81 source-backed raw
+Visual profiles, two `weighted_only` profiles, and seven approved exclusions.
+The two weighted-only profiles preserve frozen pregame weighted evidence but
+do not satisfy raw readiness or raw parity.
 
-The available read-only pregame caches support at most 81 of the 83 frozen
-Visual player identities as raw. The remaining two profiles exist only as
-weighted-response bridge derivations with missing raw opportunity counts.
-Representing them as raw-ready would fabricate evidence.
+Worktree:
+`/Users/minhyeok/workspaces/analytical_app/.worktrees/confirmed-lineup-operational-sla`
 
-No production code, test, fixture contract, plan, design, dependency, or
-protected file was changed. No implementation commit was created; this report
-is the sole intended tracked change.
+Branch: `codex/confirmed-lineup-operational-sla`
 
-## Branch State
+Implementation start HEAD:
+`351cbcea9c96d3204c7f90fa48ff4b8c5529ff46`
 
-- Worktree:
-  `/Users/minhyeok/workspaces/analytical_app/.worktrees/confirmed-lineup-operational-sla`
-- Branch: `codex/confirmed-lineup-operational-sla`
-- HEAD and requested base:
-  `b04e1a573a6268c46d19876b6f9c6d84e2160ab3`
-- Tracked worktree state before the evidence audit: clean
-- Tracked change after the audit:
-  `.superpowers/sdd/final-review-fix-report.md` only
+Review base:
+`b04e1a573a6268c46d19876b6f9c6d84e2160ab3`
 
-## Raw Source Inventory
+## Finding Resolution
 
-All three source snapshots are prospective, pre-July-24, season-cumulative
-2026 profiles. Each profile has a non-empty `stuffStats` array and a
-four-row `velocityAvg` array.
+### 1. Persisted End-to-End SLA Epoch
 
-### July 9 Confirmed Raw Cache
+- Added `final_request_received_at` to persisted operation state.
+- `final` records the epoch once; `resume` derives its remaining absolute
+  budget from that original wall-clock timestamp.
+- Resume cannot grant a fresh ten-minute window.
+- V1 waiting is completed as operator wait and remains separate from external
+  and compute time.
+- Delayed-resume tests cover budget continuity and timing categories.
 
-- Sanitized source date to preserve: `2026-07-09`
-- Source profiles: 94
-- `stuffStats` row distribution:
-  - 87 profiles with 8 rows
-  - 3 profiles with 9 rows
-  - 2 profiles with 7 rows
-  - 1 profile with 6 rows
-  - 1 profile with 3 rows
-- `velocityAvg`: 94 profiles with 4 rows
-- Season: 94 profiles with `year = 2026`
-- SHA-256:
-  `322ede2d8007c71d710727851fff0466a1723630c9dc445226f4b405944fead4`
-- Read-only source:
-  `cache/visualbaseball/2026-07-09/confirmed/raw/batter_savant_local_confirmed.json`
+### 2. One 90-Second Targeted Source Deadline
 
-### July 18 Prelineup Raw Cache
+- Added `targeted_source_seconds=90.0` to `TimeBudget`.
+- Initial source fetch and the single retry share one monotonic deadline.
+- The source deadline remains subordinate to the operation-wide remaining
+  budget.
+- Results that arrive after the shared deadline are discarded.
+- Deterministic tests cover initial-plus-retry timing and late results.
 
-- Sanitized source date to preserve: `2026-07-18`
-- Source profiles: 90
-- `stuffStats` row distribution:
-  - 87 profiles with 8 rows
-  - 2 profiles with 9 rows
-  - 1 profile with 7 rows
-- `velocityAvg`: 90 profiles with 4 rows
-- Season: 90 profiles with `year = 2026`
-- SHA-256:
-  `2b3ff8c2cc9728f0c2c9a0df9f8fde9b1197136e2788decc3d605bc2faf069b0`
-- Read-only source:
-  `cache/visualbaseball/2026-07-18/prelineup/raw/visual_api_raw.json`
+### 3. Candidate-Roster Prefetch
 
-### July 21 Addendum Raw Cache
+- Added an optional canonical `candidate_roster` CLI/input contract.
+- Candidate identity and player-to-game relationships are validated and bound
+  into immutable operation context.
+- Prepare warms expected and candidate players together.
+- Candidate roster and source readiness artifacts are persisted.
+- Legacy contexts without candidates remain valid.
+- Final processing stays delta-only and reuses prepared raw evidence.
 
-- Sanitized source date to preserve: `2026-07-21`
-- Source profiles: 21
-- `stuffStats` row distribution:
-  - 17 profiles with 8 rows
-  - 2 profiles with 7 rows
-  - 1 profile with 9 rows
-  - 1 profile with 4 rows
-- `velocityAvg`: 21 profiles with 4 rows
-- Season: 21 profiles with `year = 2026`
-- SHA-256:
-  `2980fb653186efc331a4302b432d9e79a6225c9ea91beb4c8790a8511e93424a`
-- Read-only source:
-  `cache/visualbaseball/2026-07-21/prelineup/raw/expected_lineup_batter_addendum.json`
+### 4. Raw Visual Season and Freshness
 
-### Combined Identity Inventory
+- Raw and weighted Visual profiles require an integer season equal to the game
+  season.
+- Season-cumulative freshness is defined by the local first-pitch date:
+  observation dates from 0 through 15 calendar days old are accepted.
+- Observations must be strictly before first pitch.
+- Future, stale, wrong-season, and invalid-season profiles are rejected.
+- Legacy seasonless evidence migrates to `missing`.
+- `weighted_only` never satisfies readiness or parity.
 
-- Raw source rows across the three files: 205
-- Unique public player IDs with 2026 raw arrays: 129
-- Frozen July 24 Visual response player IDs: 83
-- Direct identity matches in the three raw files: 79
-- The direct selection uses the latest available source date for duplicate
-  player IDs.
+### 5. Field-Level Market Authority
 
-The frozen Visual response hash is:
+- Added `analysis_tools/pregame_pipeline/market_authority.py`.
+- Required threshold fields are full-game total, first-five total, exact
+  full-game `+/-1.5` handicap, and side.
+- Betman is authoritative for both totals.
+- OddsPortal is authoritative for moneyline favorite/side and exact handicap.
+- Every field is bound to source identity and immutable source hash.
+- Price/odds fields are rejected from model-facing thresholds.
+- Compiler, frozen bundle, orchestrator, and publisher revalidate authority.
+- Missing, wrong-source, wrong-handicap, inconsistent, and price-injected
+  inputs block operational publication.
+- The deprecated direct replay builder remains compatible without weakening
+  operational compiler/orchestrator/publisher enforcement.
+- Multi-game V2 cache records are keyed by game plus frozen input identity, so
+  one cached game cannot overwrite another.
 
-`e6f7ef10f09068df7fb7666427ac32e83fed65c4bf85721ae439427ce7e80c4f`
+### 6. Game-Scoped Partial Workflow
 
-Its read-only source is:
+- Visual work items retain player-to-game mappings through fetch, retry,
+  compile, metrics, and result reporting.
+- Source failures are scoped to affected games.
+- Unaffected games continue through bundle construction, V2, parity, and
+  staging.
+- Authority artifacts are sliced consistently to eligible games.
+- A five-game regression proves four unaffected games continue when one game
+  has a Visual source failure.
 
-`data/pregame/2026-07-24/derived/confirmed-visual-response.json`
+### 7. Truly Raw July 24 Visual Fixture
 
-## Prepared Cache Audit
+- Added immutable sanitized
+  `tests/pregame_operations/fixtures/2026-07-24/raw-visual-profiles.json`.
+- Raw profile count: 81.
+- Weighted-only count: 2.
+- Approved exclusion count: 7.
+- Weighted-only identities:
+  - sanitized `T07-H8`, public `52415`, 이재현
+  - sanitized `T09-H5`, public `65898`, 김웅빈
+- Raw source distribution:
+  - July 18 prelineup raw cache: 68
+  - July 21 addendum raw cache: 7
+  - July 9 confirmed raw cache: 4
+  - July 24 prepared player index with complete source rows: 2
+- Every raw fixture profile includes actual `stuffStats` rows with `total` and
+  actual `velocityAvg` rows with `abs`.
+- Tests independently recompute pitch and velocity weighted averages and
+  opportunities for all 81 profiles.
+- Tests recompute every raw row hash and bind it to a listed source artifact
+  hash.
+- No raw rows are reconstructed from weighted aggregates.
+- The subset contains no postgame outcome, credential/session data, absolute
+  path, or mutable cache path.
+- Fixture file SHA-256:
+  `5896dc67d8d5217e76e5d9d35855f0326bc19428a96dfe472f65af8efdbfccca`
+- Fixture body hash:
+  `1bf38c1a439fcd555646874b56e182abc76ec678ccf8c54ee3ccd6f2f00a4c23`
+- Golden outcome: three games completed/staged, two games blocked, three V2
+  projections, parity passed at `1e-9`, and no final publication.
 
-The read-only July 24 prepared player index contains nested
-`response_equivalent_bridge.source_profile` records:
+### 8. Race-Safe Operation State Persistence
 
-- SHA-256:
-  `f9de2c04018ff7e1e8b2ad81de778130e7632f727e7b75e232afa276ad0fed8b`
-- Read-only source:
-  `cache/pregame/2026-07-24/prepared/player-index.json`
-- Frozen Visual identities with numeric `total` on every `stuffStats` row and
-  numeric `abs` on every `velocityAvg` row: 81
-- Frozen Visual identities without those raw opportunity counts: 2
+- Added an operation-scoped advisory lock and monotonic state generation.
+- Read-modify-write transitions execute while the operation directory is
+  pinned by a no-follow descriptor.
+- State temporary files are created descriptor-relative with `O_EXCL` and
+  `O_NOFOLLOW`, fsynced, identity-checked, and atomically renamed relative to
+  the pinned directory.
+- Parent and lock inode identities are validated before linearization.
+- Stale direct writes fail generation CAS.
+- Legacy generationless schema-v1 states load as generation zero and migrate
+  on their next write.
+- Tests cover synchronized concurrent updates, stale generation, symlinked
+  parent, parent swap at commit, interrupted write cleanup, and legacy
+  migration.
 
-The two unsupported profiles are:
+## Verification Evidence
 
-| Player ID | Player | Team | Raw defect | Required classification |
-|---|---|---|---|---|
-| `52415` | 이재현 | 삼성 | every pitch `total` is `null`; every velocity `abs` is `null` | `weighted_only` or approved exclusion |
-| `65898` | 김웅빈 | 키움 | every pitch `total` is `null`; every velocity `abs` is `null` | `weighted_only` or approved exclusion |
+All commands used `.venv/bin/python -m unittest`; `pytest` was not used.
 
-Both records are labeled:
+- Focused operations:
+  `Ran 210 tests in 45.796s` - `OK`
+- Focused pipeline:
+  `Ran 213 tests in 72.784s` - `OK`
+- Golden and performance gates:
+  `Ran 20 tests in 49.740s` - `OK`
+- Full repository suite:
+  `Ran 1406 tests in 152.250s` - `OK`
+- Protected compatibility regressions:
+  `Ran 2 tests in 0.644s` - `OK`
+- Focused bundle/publisher/authority:
+  `Ran 79 tests in 21.739s` - `OK`
+- `py_compile`: 21 changed Python files - `OK`
+- `git diff --check` - `OK`
+- Sanitized fixture audit:
+  `raw=81 weighted_only=2 exclusions=7` - `OK`
+- Dependency manifest audit - no changed dependency file
+- Protected-file diff audit - no changes to:
+  - `tools/build_daily_v2_bundle.py`
+  - `tests/model_v2/test_daily_replay_bundle.py`
 
-`lossless reconstruction of source-backed weighted response and sample totals`
+The full run emitted Python 3.14's non-failing multiprocessing `fork`
+deprecation warning; it did not affect test results.
 
-Those reconstructed arrays are precisely the evidence form prohibited by
-finding 7. Neither player ID appears in any of the three prospective raw
-source files. Searches of the other July 24 pregame JSON caches found no
-independent raw batter profile for either player.
+## Changed Files
 
-## Freshness Evidence
+The completed round contains 28 intended files: 10 production Python modules,
+14 test/support/fixture files, three documentation files, and this report. It
+adds no dependency.
 
-For a July 24 game date:
+Production:
 
-- July 9 profiles are 15 days old.
-- July 18 profiles are 6 days old.
-- July 21 profiles are 3 days old.
-- All three source dates are pregame and non-future.
-- All source profiles declare season 2026.
+- `analysis_tools/pregame_operations/cli.py`
+- `analysis_tools/pregame_operations/compiler.py`
+- `analysis_tools/pregame_operations/contracts.py`
+- `analysis_tools/pregame_operations/runner.py`
+- `analysis_tools/pregame_operations/state.py`
+- `analysis_tools/pregame_operations/visual.py`
+- `analysis_tools/pregame_pipeline/bundle.py`
+- `analysis_tools/pregame_pipeline/market_authority.py`
+- `analysis_tools/pregame_pipeline/orchestrator.py`
+- `analysis_tools/pregame_pipeline/publisher.py`
 
-A deterministic season-cumulative policy could truthfully accept these
-snapshots if its maximum age is at least 15 calendar days. That policy was not
-implemented because the hard 83-player evidence gate failed first.
+Tests and fixtures:
 
-## Weighted Parity Evidence
+- `tests/pregame_operations/fixtures/2026-07-24/fixture-manifest.json`
+- `tests/pregame_operations/fixtures/2026-07-24/raw-visual-profiles.json`
+- `tests/pregame_operations/july24_fixture.py`
+- `tests/pregame_operations/test_cli.py`
+- `tests/pregame_operations/test_compiler.py`
+- `tests/pregame_operations/test_golden_20260724.py`
+- `tests/pregame_operations/test_performance.py`
+- `tests/pregame_operations/test_runner.py`
+- `tests/pregame_operations/test_state.py`
+- `tests/pregame_operations/test_visual.py`
+- `tests/pregame_pipeline/fixtures/2026-07-23/thresholds.json`
+- `tests/pregame_pipeline/support.py`
+- `tests/pregame_pipeline/test_orchestrator.py`
+- `tests/pregame_pipeline/test_publisher.py`
 
-Selecting the latest profile from the three direct raw files supports 79
-frozen identities. Recomputing the rounded pipeline pitch and velocity
-aggregates from those selected snapshots matches 66 of the 79 frozen July 24
-weighted rows.
+Documentation:
 
-This mismatch is not evidence that the raw rows are invalid: the raw snapshots
-have different capture dates from the later frozen July 24 response. It does
-mean the current frozen weighted values cannot be claimed as recomputations of
-that exact sanitized source selection. A truthful fixture must freeze expected
-weighted values from the same raw snapshot chosen for each player and bind
-those source hashes.
+- `docs/pregame-pipeline.md`
+- `docs/superpowers/plans/2026-07-24-confirmed-lineup-operational-sla.md`
+- `docs/superpowers/specs/2026-07-24-confirmed-lineup-operational-sla-design.md`
 
-The exact-count blocker remains independent of parity: only 81 of the 83
-frozen identities have complete raw rows anywhere in the audited read-only
-pregame cache.
+## Residual Issue
 
-## Test And Change Evidence
-
-The required TDD implementation and verification gates were not started.
-The brief requires blocking before changing the 83-player contract when raw
-evidence cannot support it.
-
-Evidence-only commands completed successfully:
-
-- JSON shape, season, row-cardinality, and public-identity inventory
-- SHA-256 inventory for all candidate raw sources and frozen references
-- Direct raw-source overlap against the 83-player frozen response
-- Prepared-cache completeness check requiring numeric pitch `total` and
-  velocity `abs`
-- Repository-wide July 24 raw-key search
-- `git status --short --untracked-files=all`
-- `git diff --stat`
-- `git diff --check`
-
-Before this report was updated, the final three Git commands produced no
-output. Afterward, Git reports only this tracked report.
-
-## Unblocking Evidence Needed
-
-Provide immutable pregame 2026 raw Visual snapshots for both:
-
-- `52415` 이재현
-- `65898` 김웅빈
-
-Each profile must include source-backed per-pitch `stuffStats` rows with
-numeric `total`, per-band `velocityAvg` rows with numeric `abs`, a truthful
-pregame capture date, and a bindable immutable source hash. Weighted
-aggregates or bridge-derived arrays are insufficient.
-
-Once those two source profiles exist, the exact 83-player contract can be
-preserved and all eight Important findings can proceed through TDD in one
-coherent change.
+Actual raw arrays remain unavailable for public players `52415` and `65898`.
+This is represented truthfully by the approved `weighted_only` contract.
+Consequently their two July 24 games remain intentionally blocked and the
+golden fixture does not produce a final publication. No unapproved
+implementation or verification issue remains.

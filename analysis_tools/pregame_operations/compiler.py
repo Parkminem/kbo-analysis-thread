@@ -21,6 +21,9 @@ from analysis_tools.pregame_pipeline.bundle import (
     normalize_starter_profile,
 )
 from analysis_tools.pregame_pipeline.contracts import CanonicalSlate
+from analysis_tools.pregame_pipeline.market_authority import (
+    validate_market_authority,
+)
 from analysis_tools.pregame_pipeline.prepared_cache import (
     atomic_replace,
     canonical_json_bytes,
@@ -98,7 +101,6 @@ _FRESHNESS_FIELDS = frozenset(
     }
 )
 _MAX_SOURCE_JSON_BYTES = 16 * 1024 * 1024
-_SUPPORTED_HANDICAPS = frozenset({-1.5, 1.5})
 _SOURCE_PACKAGE_FILENAMES = frozenset(
     {
         "visual-raw-response.json",
@@ -107,6 +109,13 @@ _SOURCE_PACKAGE_FILENAMES = frozenset(
         "game-context.json",
     }
 )
+
+
+@dataclass(frozen=True)
+class VisualSourceFailure:
+    player_id: str
+    game_ids: tuple[str, ...]
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -121,6 +130,7 @@ class CompileInputs:
     market_thresholds: dict
     game_context: dict
     approved_exclusions: tuple[dict, ...]
+    visual_source_failures: tuple[VisualSourceFailure, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -318,13 +328,55 @@ def _require_raw_profiles(
     manifest_exclusions = set(
         inputs.visual_manifest.get("approved_exclusions", ())
     )
-    represented = set(reliable) | manifest_exclusions
+    failed_ids = set()
+    for failure in inputs.visual_source_failures:
+        if not isinstance(failure, VisualSourceFailure):
+            raise TypeError(
+                "visual_source_failures must contain VisualSourceFailure"
+            )
+        if (
+            not isinstance(failure.player_id, str)
+            or not failure.player_id
+            or failure.player_id in failed_ids
+            or failure.reason != "raw_profile_unavailable"
+        ):
+            raise ValueError("Visual source failure contract is invalid")
+        expected_game_ids = tuple(
+            sorted(
+                game_id
+                for game_id, _team_id, _starter_id
+                in bindings.get(failure.player_id, ())
+            )
+        )
+        if (
+            failure.game_ids != tuple(sorted(set(failure.game_ids)))
+            or failure.game_ids != expected_game_ids
+        ):
+            raise ValueError("Visual source failure game scope mismatch")
+        failed_ids.add(failure.player_id)
+    represented = set(reliable) | manifest_exclusions | failed_ids
     if represented != set(bindings) or set(reliable) & manifest_exclusions:
         raise ValueError("Visual coverage mismatch")
+    if (
+        failed_ids & set(reliable)
+        or failed_ids & manifest_exclusions
+    ):
+        raise ValueError("Visual source failure coverage overlaps")
+    failed_readiness = assess_visual_readiness(
+        inputs.visual_manifest,
+        tuple(sorted(failed_ids)),
+    )
+    if (
+        failed_readiness.raw_ready_ids
+        or failed_readiness.approved_exclusion_ids
+    ):
+        raise ValueError(
+            "Visual source failure cannot replace ready evidence"
+        )
 
     readiness = assess_visual_readiness(
         inputs.visual_manifest,
-        tuple(sorted(represented)),
+        tuple(sorted(set(reliable) | manifest_exclusions)),
     )
     raw_ready = set(readiness.raw_ready_ids)
     missing = sorted(set(reliable) - raw_ready)
@@ -367,6 +419,14 @@ def _raw_response_document(
         "batters": batters,
         "starters": starters,
         "approved_exclusions": list(exclusions),
+        "source_failures": [
+            {
+                "player_id": failure.player_id,
+                "game_ids": list(failure.game_ids),
+                "reason": failure.reason,
+            }
+            for failure in inputs.visual_source_failures
+        ],
     }
 
 
@@ -651,7 +711,13 @@ def _validate_source_game(row, game, *, attribute: str) -> None:
                 f"{game.game_id}"
             )
         _validate_finite_contract(thresholds, "market thresholds")
-        _validate_market_policy(thresholds, game)
+        validate_market_authority(
+            thresholds,
+            row.get("provenance"),
+            game_id=game.game_id,
+            away_team_id=game.away.team_id,
+            home_team_id=game.home.team_id,
+        )
     else:
         if not isinstance(row.get("context"), Mapping):
             raise ValueError(
@@ -712,44 +778,6 @@ def _validate_baseball_game(row: Mapping[str, Any], game) -> None:
                         f"baseball_evidence {side_name} starter "
                         f"{component} {field} mismatch: {game.game_id}"
                     )
-
-
-def _validate_market_policy(
-    thresholds: Mapping[str, Any],
-    game,
-) -> None:
-    canonical_teams = {game.away.team_id, game.home.team_id}
-    selections = {}
-    for field in ("full_game_handicap", "first_five_handicap", "side"):
-        value = thresholds.get(field)
-        if value is None:
-            continue
-        if not isinstance(value, Mapping):
-            raise ValueError(f"market threshold {field} must be a mapping")
-        team_id = value.get("team_id")
-        if team_id not in canonical_teams:
-            raise ValueError(
-                f"market threshold team_id mismatch: {game.game_id}"
-            )
-        selections[field] = team_id
-        if field.endswith("handicap"):
-            line = value.get("line")
-            if (
-                type(line) not in (int, float)
-                or type(line) is bool
-                or float(line) not in _SUPPORTED_HANDICAPS
-            ):
-                raise ValueError(
-                    "only exact -1.5 or +1.5 handicaps are supported"
-                )
-    if (
-        "side" in selections
-        and "full_game_handicap" in selections
-        and selections["side"] != selections["full_game_handicap"]
-    ):
-        raise ValueError(
-            "side and handicap priorities cannot select opposite teams"
-        )
 
 
 def _validate_finite_contract(value: Any, label: str) -> None:

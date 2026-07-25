@@ -1,21 +1,27 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime
+import fcntl
+import json
 import math
+import os
 from pathlib import Path
+import secrets
+import stat
 import time
 
 from analysis_tools.pregame_pipeline.prepared_cache import (
-    atomic_replace,
     canonical_json_bytes,
-    read_strict_json,
 )
 
 from .contracts import OperationState, StageCheckpoint
 
 
 _SCHEMA_VERSION = "pregame-operation.v1"
+_MAX_STATE_BYTES = 16 * 1024 * 1024
+_LOCK_NAME = ".operation.lock"
 _MILESTONE_FIELDS = {
     "lineup": "lineup_captured_at",
     "prepare": "prepare_ready_at",
@@ -25,6 +31,7 @@ _MILESTONE_FIELDS = {
 }
 _STATE_TIMESTAMP_FIELDS = (
     "request_received_at",
+    "final_request_received_at",
     "lineup_captured_at",
     "prepare_ready_at",
     "analysis_ready_at",
@@ -78,6 +85,8 @@ def _validate_checkpoint_timing(checkpoint: StageCheckpoint) -> None:
 
 
 def _validate_state(state: OperationState) -> None:
+    if type(state.generation) is not int or state.generation < 0:
+        raise ValueError("operation state generation must be a non-negative integer")
     for field in _STATE_TIMESTAMP_FIELDS:
         value = getattr(state, field)
         if value is not None:
@@ -119,6 +128,24 @@ def _latest_checkpoint(
     )
 
 
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _before_state_replace(
+    directory_fd,
+    temporary_name,
+    expected_parent_identity,
+    expected_temporary_identity,
+):
+    """Test seam immediately before state publication."""
+
+
 class OperationStore:
     def __init__(
         self,
@@ -128,8 +155,15 @@ class OperationStore:
         clock,
         monotonic_clock=time.perf_counter,
     ):
+        self.repository_root = Path(repository_root).absolute()
+        self._operation_parts = (
+            "cache",
+            "pregame",
+            game_date.isoformat(),
+            "operations",
+        )
         self.path = (
-            Path(repository_root)
+            self.repository_root
             / "cache"
             / "pregame"
             / game_date.isoformat()
@@ -147,51 +181,83 @@ class OperationStore:
         received = _aware_datetime(
             request_received_at, label="request_received_at"
         ).isoformat()
-        state = OperationState(
-            schema_version=_SCHEMA_VERSION,
-            game_date=self.path.parents[1].name,
-            request_received_at=received,
-            lineup_captured_at=None,
-            prepare_ready_at=None,
-            analysis_ready_at=None,
-            v1_received_at=None,
-            published_at=None,
-            resume_count=0,
-            source_retry_count=0,
-            checkpoints=(),
-        )
-        self.write(state)
-        return state
+        with self._locked_directory(create=True) as (
+            directory_fd,
+            parent_identity,
+        ):
+            existing = self._read_state(directory_fd, missing_ok=True)
+            if existing is not None:
+                return existing
+            state = OperationState(
+                schema_version=_SCHEMA_VERSION,
+                game_date=self.path.parents[1].name,
+                request_received_at=received,
+                lineup_captured_at=None,
+                prepare_ready_at=None,
+                analysis_ready_at=None,
+                v1_received_at=None,
+                published_at=None,
+                resume_count=0,
+                source_retry_count=0,
+                checkpoints=(),
+            )
+            return self._commit_state(
+                directory_fd,
+                parent_identity,
+                state,
+                current_generation=0,
+            )
+
+    def ensure_final_request(self, *, request_received_at) -> OperationState:
+        received = _aware_datetime(
+            request_received_at, label="final_request_received_at"
+        ).isoformat()
+
+        def update(state):
+            if state.final_request_received_at is not None:
+                return state
+            return replace(state, final_request_received_at=received)
+
+        return self._mutate(update)
 
     def begin(self, stage, *, input_hash) -> OperationState:
-        state = self.load()
-        reusable = next(
-            (
-                row
-                for row in reversed(state.checkpoints)
-                if row.stage == stage
-                and row.status == "complete"
-                and row.input_hash == input_hash
-                and row.output_hash
-            ),
-            None,
-        )
-        if reusable is not None:
-            return state
         started = self._now().isoformat()
-        self._active[stage] = (input_hash, started, self.monotonic_clock())
-        checkpoint = StageCheckpoint(
-            stage=stage,
-            status="running",
-            started_at=started,
-            ended_at=None,
-            input_hash=input_hash,
-            output_hash=None,
-            elapsed_seconds=0.0,
-        )
-        state = _with_checkpoint(state, checkpoint)
-        self.write(state)
-        return state
+        monotonic_started = self.monotonic_clock()
+
+        def update(state):
+            reusable = next(
+                (
+                    row
+                    for row in reversed(state.checkpoints)
+                    if row.stage == stage
+                    and row.status == "complete"
+                    and row.input_hash == input_hash
+                    and row.output_hash
+                ),
+                None,
+            )
+            if reusable is not None:
+                return state
+            checkpoint = StageCheckpoint(
+                stage=stage,
+                status="running",
+                started_at=started,
+                ended_at=None,
+                input_hash=input_hash,
+                output_hash=None,
+                elapsed_seconds=0.0,
+            )
+            return _with_checkpoint(state, checkpoint)
+
+        updated = self._mutate(update)
+        latest = _latest_checkpoint(updated, stage)
+        if latest is not None and latest.status == "running":
+            self._active[stage] = (
+                input_hash,
+                latest.started_at,
+                monotonic_started,
+            )
+        return updated
 
     def complete(
         self,
@@ -203,41 +269,51 @@ class OperationStore:
         operator_wait_seconds=0.0,
     ) -> OperationState:
         ended = self._now()
-        state = self.load()
-        existing = _latest_checkpoint(state, stage)
-        if (
-            existing is not None
-            and existing.status == "complete"
-            and existing.input_hash == input_hash
-            and existing.output_hash == output_hash
-        ):
-            return state
-        started_at, elapsed = self._stage_timing(
-            stage, input_hash=input_hash, ended=ended, existing=existing
+        external = _nonnegative_seconds(
+            external_wait_seconds, label="external_wait_seconds"
         )
-        checkpoint = StageCheckpoint(
-            stage=stage,
-            status="complete",
-            started_at=started_at,
-            ended_at=ended.isoformat(),
-            input_hash=input_hash,
-            output_hash=output_hash,
-            elapsed_seconds=elapsed,
-            external_wait_seconds=_nonnegative_seconds(
-                external_wait_seconds, label="external_wait_seconds"
-            ),
-            operator_wait_seconds=_nonnegative_seconds(
-                operator_wait_seconds, label="operator_wait_seconds"
-            ),
+        operator = _nonnegative_seconds(
+            operator_wait_seconds, label="operator_wait_seconds"
         )
-        _validate_checkpoint_timing(checkpoint)
-        state = _with_checkpoint(state, checkpoint)
-        milestone = _MILESTONE_FIELDS.get(stage)
-        if milestone is not None:
-            state = replace(state, **{milestone: ended.isoformat()})
+
+        def update(state):
+            existing = _latest_checkpoint(state, stage)
+            if (
+                existing is not None
+                and existing.status == "complete"
+                and existing.input_hash == input_hash
+                and existing.output_hash == output_hash
+            ):
+                return state
+            started_at, elapsed = self._stage_timing(
+                stage,
+                input_hash=input_hash,
+                ended=ended,
+                existing=existing,
+            )
+            checkpoint = StageCheckpoint(
+                stage=stage,
+                status="complete",
+                started_at=started_at,
+                ended_at=ended.isoformat(),
+                input_hash=input_hash,
+                output_hash=output_hash,
+                elapsed_seconds=elapsed,
+                external_wait_seconds=external,
+                operator_wait_seconds=operator,
+            )
+            _validate_checkpoint_timing(checkpoint)
+            updated = _with_checkpoint(state, checkpoint)
+            milestone = _MILESTONE_FIELDS.get(stage)
+            if milestone is not None:
+                updated = replace(
+                    updated, **{milestone: ended.isoformat()}
+                )
+            return updated
+
+        updated = self._mutate(update)
         self._active.pop(stage, None)
-        self.write(state)
-        return state
+        return updated
 
     def fail(
         self,
@@ -249,47 +325,93 @@ class OperationStore:
         source_retry=False,
     ) -> OperationState:
         ended = self._now()
-        state = self.load()
-        existing = _latest_checkpoint(state, stage)
-        if existing is not None and existing.status == "complete":
-            checkpoint_state = state
-        else:
-            started_at, elapsed = self._stage_timing(
-                stage, input_hash=input_hash, ended=ended, existing=existing
-            )
-            checkpoint = StageCheckpoint(
-                stage=stage,
-                status="failed",
-                started_at=started_at,
-                ended_at=ended.isoformat(),
-                input_hash=input_hash,
-                output_hash=None,
-                elapsed_seconds=elapsed,
-                external_wait_seconds=_nonnegative_seconds(
-                    external_wait_seconds, label="external_wait_seconds"
-                ),
-                operator_wait_seconds=_nonnegative_seconds(
-                    operator_wait_seconds, label="operator_wait_seconds"
-                ),
-            )
-            _validate_checkpoint_timing(checkpoint)
-            checkpoint_state = _with_checkpoint(state, checkpoint)
-        self._active.pop(stage, None)
-        updated = replace(
-            checkpoint_state,
-            source_retry_count=(
-                checkpoint_state.source_retry_count + int(bool(source_retry))
-            ),
+        external = _nonnegative_seconds(
+            external_wait_seconds, label="external_wait_seconds"
         )
-        self.write(updated)
+        operator = _nonnegative_seconds(
+            operator_wait_seconds, label="operator_wait_seconds"
+        )
+
+        def update(state):
+            existing = _latest_checkpoint(state, stage)
+            if existing is not None and existing.status == "complete":
+                checkpoint_state = state
+            else:
+                started_at, elapsed = self._stage_timing(
+                    stage,
+                    input_hash=input_hash,
+                    ended=ended,
+                    existing=existing,
+                )
+                checkpoint = StageCheckpoint(
+                    stage=stage,
+                    status="failed",
+                    started_at=started_at,
+                    ended_at=ended.isoformat(),
+                    input_hash=input_hash,
+                    output_hash=None,
+                    elapsed_seconds=elapsed,
+                    external_wait_seconds=external,
+                    operator_wait_seconds=operator,
+                )
+                _validate_checkpoint_timing(checkpoint)
+                checkpoint_state = _with_checkpoint(state, checkpoint)
+            return replace(
+                checkpoint_state,
+                source_retry_count=(
+                    checkpoint_state.source_retry_count
+                    + int(bool(source_retry))
+                ),
+            )
+
+        updated = self._mutate(update)
+        self._active.pop(stage, None)
         return updated
 
     def resume(self) -> OperationState:
         self._now()
-        state = self.load()
         self._active.clear()
-        updated = replace(state, resume_count=state.resume_count + 1)
-        self.write(updated)
+        return self._mutate(
+            lambda state: replace(
+                state, resume_count=state.resume_count + 1
+            )
+        )
+
+    def complete_operator_wait(
+        self,
+        stage,
+        *,
+        input_hash,
+        output_hash,
+    ) -> OperationState:
+        ended = self._now()
+
+        def update(state):
+            existing = _latest_checkpoint(state, stage)
+            if (
+                existing is None
+                or existing.status != "running"
+                or existing.input_hash != input_hash
+            ):
+                return state
+            started = _aware_datetime(
+                existing.started_at, label=f"{stage}.started_at"
+            )
+            elapsed = max(0.0, (ended - started).total_seconds())
+            checkpoint = StageCheckpoint(
+                stage=stage,
+                status="complete",
+                started_at=existing.started_at,
+                ended_at=ended.isoformat(),
+                input_hash=input_hash,
+                output_hash=output_hash,
+                elapsed_seconds=elapsed,
+                operator_wait_seconds=elapsed,
+            )
+            return _with_checkpoint(state, checkpoint)
+
+        updated = self._mutate(update)
+        self._active.pop(stage, None)
         return updated
 
     def _stage_timing(self, stage, *, input_hash, ended, existing):
@@ -323,26 +445,373 @@ class OperationStore:
         return row is not None
 
     def load(self) -> OperationState:
-        payload = read_strict_json(self.path, label="pregame operation state")
-        if payload.get("schema_version") != _SCHEMA_VERSION:
-            raise ValueError("pregame operation state schema mismatch")
-        checkpoints = tuple(
-            StageCheckpoint(**checkpoint)
-            for checkpoint in payload.pop("checkpoints")
-        )
-        state = OperationState(checkpoints=checkpoints, **payload)
-        _validate_state(state)
-        return state
+        with self._locked_directory(create=False, shared=True) as (
+            directory_fd,
+            _parent_identity,
+        ):
+            return self._read_state(directory_fd)
 
     def write(self, state):
         _validate_state(state)
-        atomic_replace(self.path, canonical_json_bytes(asdict(state)))
+        with self._locked_directory(create=True) as (
+            directory_fd,
+            parent_identity,
+        ):
+            current = self._read_state(directory_fd, missing_ok=True)
+            current_generation = current.generation if current is not None else 0
+            if state.generation != current_generation:
+                raise ValueError(
+                    "stale operation state generation: "
+                    f"expected {current_generation}, got {state.generation}"
+                )
+            return self._commit_state(
+                directory_fd,
+                parent_identity,
+                state,
+                current_generation=current_generation,
+            )
+
+    def _mutate(self, transform):
+        with self._locked_directory(create=False) as (
+            directory_fd,
+            parent_identity,
+        ):
+            state = self._read_state(directory_fd)
+            updated = transform(state)
+            if not isinstance(updated, OperationState):
+                raise TypeError("operation state mutation must return OperationState")
+            _validate_state(updated)
+            if updated.generation != state.generation:
+                raise ValueError(
+                    "operation state mutation cannot set generation"
+                )
+            if updated == state:
+                return state
+            return self._commit_state(
+                directory_fd,
+                parent_identity,
+                updated,
+                current_generation=state.generation,
+            )
+
+    @contextmanager
+    def _locked_directory(self, *, create, shared=False):
+        directory_fd = self._open_operation_directory(create=create)
+        lock_fd = -1
+        try:
+            parent_stat = os.fstat(directory_fd)
+            parent_identity = (parent_stat.st_dev, parent_stat.st_ino)
+            self._verify_operation_parent(directory_fd, parent_identity)
+            lock_fd = os.open(
+                _LOCK_NAME,
+                os.O_RDWR
+                | os.O_CREAT
+                | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=directory_fd,
+            )
+            lock_stat = os.fstat(lock_fd)
+            if not stat.S_ISREG(lock_stat.st_mode):
+                raise ValueError("operation state lock must be a regular file")
+            fcntl.flock(
+                lock_fd,
+                fcntl.LOCK_SH if shared else fcntl.LOCK_EX,
+            )
+            named_lock = os.stat(
+                _LOCK_NAME,
+                dir_fd=directory_fd,
+                follow_symlinks=False,
+            )
+            if (
+                not stat.S_ISREG(named_lock.st_mode)
+                or (named_lock.st_dev, named_lock.st_ino)
+                != (lock_stat.st_dev, lock_stat.st_ino)
+            ):
+                raise ValueError("operation state lock changed")
+            self._verify_operation_parent(directory_fd, parent_identity)
+            yield directory_fd, parent_identity
+        except OSError as error:
+            if error.errno in {
+                getattr(os, "ELOOP", 62),
+                getattr(os, "ENOTDIR", 20),
+            }:
+                raise ValueError(
+                    "operation state parent contains a symlink"
+                ) from error
+            raise
+        finally:
+            if lock_fd >= 0:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
+            os.close(directory_fd)
+
+    def _open_operation_directory(self, *, create):
+        try:
+            directory_fd = os.open(
+                self.repository_root,
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+            )
+            for part in self._operation_parts:
+                try:
+                    entry = os.stat(
+                        part,
+                        dir_fd=directory_fd,
+                        follow_symlinks=False,
+                    )
+                except FileNotFoundError:
+                    if not create:
+                        raise
+                    try:
+                        os.mkdir(part, 0o755, dir_fd=directory_fd)
+                    except FileExistsError:
+                        pass
+                    entry = os.stat(
+                        part,
+                        dir_fd=directory_fd,
+                        follow_symlinks=False,
+                    )
+                if stat.S_ISLNK(entry.st_mode):
+                    raise ValueError(
+                        "operation state parent contains a symlink"
+                    )
+                if not stat.S_ISDIR(entry.st_mode):
+                    raise ValueError(
+                        "operation state parent must be a directory"
+                    )
+                next_fd = os.open(
+                    part,
+                    os.O_RDONLY
+                    | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=directory_fd,
+                )
+                os.close(directory_fd)
+                directory_fd = next_fd
+            return directory_fd
+        except BaseException:
+            if "directory_fd" in locals() and directory_fd >= 0:
+                os.close(directory_fd)
+            raise
+
+    def _verify_operation_parent(self, directory_fd, expected_identity):
+        opened = os.fstat(directory_fd)
+        try:
+            lexical = os.stat(
+                self.path.parent,
+                follow_symlinks=False,
+            )
+        except FileNotFoundError as error:
+            raise ValueError(
+                "operation state parent directory changed"
+            ) from error
+        if stat.S_ISLNK(lexical.st_mode):
+            raise ValueError("operation state parent contains a symlink")
+        if (
+            not stat.S_ISDIR(opened.st_mode)
+            or not stat.S_ISDIR(lexical.st_mode)
+            or (opened.st_dev, opened.st_ino) != expected_identity
+            or (lexical.st_dev, lexical.st_ino) != expected_identity
+        ):
+            raise ValueError("operation state parent directory changed")
+
+    def _read_state(self, directory_fd, *, missing_ok=False):
+        try:
+            descriptor = os.open(
+                self.path.name,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=directory_fd,
+            )
+        except FileNotFoundError:
+            if missing_ok:
+                return None
+            raise
+        try:
+            before = os.fstat(descriptor)
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError("pregame operation state must be a regular file")
+            if before.st_size > _MAX_STATE_BYTES:
+                raise ValueError("pregame operation state exceeds size limit")
+            chunks = []
+            total = 0
+            while True:
+                chunk = os.read(descriptor, 1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_STATE_BYTES:
+                    raise ValueError(
+                        "pregame operation state exceeds size limit"
+                    )
+                chunks.append(chunk)
+            after = os.fstat(descriptor)
+            named = os.stat(
+                self.path.name,
+                dir_fd=directory_fd,
+                follow_symlinks=False,
+            )
+            identity = (before.st_dev, before.st_ino)
+            if (
+                not stat.S_ISREG(named.st_mode)
+                or identity != (after.st_dev, after.st_ino)
+                or identity != (named.st_dev, named.st_ino)
+                or before.st_size != after.st_size
+                or before.st_mtime_ns != after.st_mtime_ns
+                or before.st_ctime_ns != after.st_ctime_ns
+            ):
+                raise ValueError(
+                    "pregame operation state changed while being read"
+                )
+            try:
+                payload = json.loads(
+                    b"".join(chunks).decode("utf-8"),
+                    object_pairs_hook=_unique_object,
+                )
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise ValueError(
+                    "pregame operation state must be valid JSON"
+                ) from error
+        finally:
+            os.close(descriptor)
+        if not isinstance(payload, dict):
+            raise ValueError("pregame operation state root must be an object")
+        if payload.get("schema_version") != _SCHEMA_VERSION:
+            raise ValueError("pregame operation state schema mismatch")
+        body = dict(payload)
+        checkpoints = tuple(
+            StageCheckpoint(**checkpoint)
+            for checkpoint in body.pop("checkpoints")
+        )
+        body.setdefault("generation", 0)
+        state = OperationState(checkpoints=checkpoints, **body)
+        _validate_state(state)
+        return state
+
+    def _commit_state(
+        self,
+        directory_fd,
+        parent_identity,
+        state,
+        *,
+        current_generation,
+    ):
+        if state.generation != current_generation:
+            raise ValueError(
+                "stale operation state generation: "
+                f"expected {current_generation}, got {state.generation}"
+            )
+        committed = replace(state, generation=current_generation + 1)
+        _validate_state(committed)
+        data = canonical_json_bytes(asdict(committed))
+        temporary_name = f".state.json.{secrets.token_hex(16)}.tmp"
+        temporary_fd = -1
+        temporary_identity = None
+        try:
+            temporary_fd = os.open(
+                temporary_name,
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=directory_fd,
+            )
+            view = memoryview(data)
+            while view:
+                written = os.write(temporary_fd, view)
+                if written <= 0:
+                    raise OSError("operation state write made no progress")
+                view = view[written:]
+            os.fsync(temporary_fd)
+            written_stat = os.fstat(temporary_fd)
+            temporary_identity = (
+                written_stat.st_dev,
+                written_stat.st_ino,
+            )
+            _before_state_replace(
+                directory_fd,
+                temporary_name,
+                parent_identity,
+                temporary_identity,
+            )
+            self._verify_operation_parent(
+                directory_fd, parent_identity
+            )
+            named_temp = os.stat(
+                temporary_name,
+                dir_fd=directory_fd,
+                follow_symlinks=False,
+            )
+            if (
+                not stat.S_ISREG(named_temp.st_mode)
+                or (named_temp.st_dev, named_temp.st_ino)
+                != temporary_identity
+            ):
+                raise ValueError(
+                    "operation state temporary entry changed"
+                )
+            try:
+                current = os.stat(
+                    self.path.name,
+                    dir_fd=directory_fd,
+                    follow_symlinks=False,
+                )
+            except FileNotFoundError:
+                current = None
+            if current is not None and not stat.S_ISREG(current.st_mode):
+                raise ValueError(
+                    "pregame operation state must be a regular file"
+                )
+            os.replace(
+                temporary_name,
+                self.path.name,
+                src_dir_fd=directory_fd,
+                dst_dir_fd=directory_fd,
+            )
+            temporary_name = None
+            os.fsync(directory_fd)
+            self._verify_operation_parent(
+                directory_fd, parent_identity
+            )
+            return committed
+        finally:
+            if temporary_fd >= 0:
+                os.close(temporary_fd)
+            if (
+                temporary_name is not None
+                and temporary_identity is not None
+            ):
+                try:
+                    named = os.stat(
+                        temporary_name,
+                        dir_fd=directory_fd,
+                        follow_symlinks=False,
+                    )
+                except FileNotFoundError:
+                    named = None
+                if (
+                    named is not None
+                    and (named.st_dev, named.st_ino)
+                    == temporary_identity
+                ):
+                    os.unlink(temporary_name, dir_fd=directory_fd)
 
 
 def timing_summary(state: OperationState, now=None):
     _validate_state(state)
+    user_epoch = (
+        state.final_request_received_at or state.request_received_at
+    )
     started = _aware_datetime(
-        state.request_received_at, label="request_received_at"
+        user_epoch,
+        label=(
+            "final_request_received_at"
+            if state.final_request_received_at is not None
+            else "request_received_at"
+        ),
     )
     current = _aware_datetime(now, label="now") if now is not None else None
     if state.published_at is not None:
