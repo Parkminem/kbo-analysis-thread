@@ -1643,6 +1643,55 @@ class OperationRunnerTest(unittest.TestCase):
         self.assertEqual(provider.batches, [("H8", "H9"), ("H9",)])
         self.assertEqual(second.state.source_retry_count, 1)
 
+    def test_interrupted_source_attempt_keeps_original_ninety_second_window(self):
+        wall_clock = MutableClock(
+            datetime.fromisoformat("2026-07-24T17:00:00+09:00")
+        )
+
+        class InterruptedProvider:
+            def __init__(inner_self):
+                inner_self.timeouts = []
+
+            def fetch_many(inner_self, player_ids, *, timeout_seconds):
+                inner_self.timeouts.append(timeout_seconds)
+                if len(inner_self.timeouts) == 1:
+                    self.monotonic.advance(85.0)
+                    wall_clock.advance(85.0)
+                    raise KeyboardInterrupt("simulated process interruption")
+                self.monotonic.advance(6.0)
+                wall_clock.advance(6.0)
+                return {"H9": raw_profile("H9")}
+
+        provider = InterruptedProvider()
+        inputs = self.compile_inputs()
+        options = replace(
+            self.options(provider=provider, compile_inputs=inputs),
+            clock=wall_clock,
+        )
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+        ):
+            with self.assertRaisesRegex(
+                KeyboardInterrupt, "simulated process interruption"
+            ):
+                finalize_operation(options)
+            resumed = resume_operation(options)
+
+        self.assertEqual(provider.timeouts, [90.0, 5.0])
+        self.assertEqual(resumed.status, "blocked")
+
     def test_status_binds_current_snapshot_and_verified_publish_result(self):
         provider = CountingProvider({"H9": raw_profile("H9")})
         inputs = self.compile_inputs()
@@ -1869,6 +1918,61 @@ class OperationRunnerTest(unittest.TestCase):
         self.assertEqual(resumed.metrics["operator_wait_seconds"], 420.0)
         self.assertEqual(resumed.metrics["external_wait_seconds"], 0.0)
         self.assertEqual(resumed.metrics["compute_seconds"], 0.0)
+
+    def test_repeated_final_preserves_original_operator_wait_start(self):
+        provider = CountingProvider({"H9": raw_profile("H9")})
+        inputs = self.compile_inputs()
+        wall_clock = MutableClock(
+            datetime.fromisoformat("2026-07-24T17:00:00+09:00")
+        )
+        options = replace(
+            self.options(provider=provider, compile_inputs=inputs),
+            clock=wall_clock,
+        )
+        published = self.valid_published_run()
+        with (
+            patch(
+                "analysis_tools.pregame_operations.runner."
+                "compile_operation_sources",
+                return_value=self.compiled_sources(),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.prepare_day",
+                return_value=self.pipeline_run("prepared", v2_recomputes=0),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.finalize_day",
+                return_value=self.pipeline_run("v1_input_required"),
+            ),
+            patch(
+                "analysis_tools.pregame_operations.runner.publish_day",
+                return_value=published,
+            ),
+        ):
+            first = finalize_operation(options)
+            wall_clock.advance(120.0)
+            self.monotonic.advance(120.0)
+            repeated = finalize_operation(options)
+            wall_clock.advance(300.0)
+            self.monotonic.advance(300.0)
+            resumed = resume_operation(
+                replace(options, v1_capture_root=self.v1_root)
+            )
+
+        self.assertEqual(first.status, "awaiting_v1")
+        self.assertEqual(repeated.status, "awaiting_v1")
+        self.assertEqual(resumed.status, "complete")
+        self.assertEqual(resumed.metrics["operator_wait_seconds"], 420.0)
+        awaiting = [
+            row
+            for row in resumed.state.checkpoints
+            if row.stage == "awaiting_v1"
+        ]
+        self.assertEqual(len(awaiting), 1)
+        self.assertEqual(
+            awaiting[0].started_at,
+            "2026-07-24T17:00:00+09:00",
+        )
 
     def test_resume_after_original_absolute_deadline_cannot_publish(self):
         provider = CountingProvider({"H9": raw_profile("H9")})

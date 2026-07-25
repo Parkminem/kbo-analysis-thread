@@ -21,7 +21,6 @@ from .contracts import OperationState, StageCheckpoint
 
 _SCHEMA_VERSION = "pregame-operation.v1"
 _MAX_STATE_BYTES = 16 * 1024 * 1024
-_LOCK_NAME = ".operation.lock"
 _MILESTONE_FIELDS = {
     "lineup": "lineup_captured_at",
     "prepare": "prepare_ready_at",
@@ -146,6 +145,15 @@ def _before_state_replace(
     """Test seam immediately before state publication."""
 
 
+def _before_artifact_replace(
+    directory_fd,
+    temporary_name,
+    expected_parent_identity,
+    expected_temporary_identity,
+):
+    """Test seam immediately before operation artifact publication."""
+
+
 class OperationStore:
     def __init__(
         self,
@@ -223,8 +231,18 @@ class OperationStore:
     def begin(self, stage, *, input_hash) -> OperationState:
         started = self._now().isoformat()
         monotonic_started = self.monotonic_clock()
+        active = self._active.get(stage)
+        created = False
 
         def update(state):
+            nonlocal created
+            running = _latest_checkpoint(state, stage)
+            if (
+                running is not None
+                and running.status == "running"
+                and running.input_hash == input_hash
+            ):
+                return state
             reusable = next(
                 (
                     row
@@ -247,16 +265,26 @@ class OperationStore:
                 output_hash=None,
                 elapsed_seconds=0.0,
             )
+            created = True
             return _with_checkpoint(state, checkpoint)
 
         updated = self._mutate(update)
         latest = _latest_checkpoint(updated, stage)
         if latest is not None and latest.status == "running":
-            self._active[stage] = (
-                input_hash,
-                latest.started_at,
-                monotonic_started,
-            )
+            if created:
+                self._active[stage] = (
+                    input_hash,
+                    latest.started_at,
+                    monotonic_started,
+                )
+            elif (
+                active is not None
+                and (
+                    active[0] != input_hash
+                    or active[1] != latest.started_at
+                )
+            ):
+                self._active.pop(stage, None)
         return updated
 
     def complete(
@@ -471,6 +499,28 @@ class OperationStore:
                 current_generation=current_generation,
             )
 
+    def write_artifact(self, name, data):
+        if (
+            not isinstance(name, str)
+            or not name
+            or Path(name).name != name
+            or name in {".", "..", self.path.name}
+        ):
+            raise ValueError("operation artifact name must be a simple filename")
+        if not isinstance(data, bytes):
+            raise TypeError("operation artifact data must be bytes")
+        with self._locked_directory(create=True) as (
+            directory_fd,
+            parent_identity,
+        ):
+            self._replace_bytes(
+                directory_fd,
+                parent_identity,
+                target_name=name,
+                data=data,
+                before_replace=_before_artifact_replace,
+            )
+
     def _mutate(self, transform):
         with self._locked_directory(create=False) as (
             directory_fd,
@@ -497,37 +547,16 @@ class OperationStore:
     @contextmanager
     def _locked_directory(self, *, create, shared=False):
         directory_fd = self._open_operation_directory(create=create)
-        lock_fd = -1
+        locked = False
         try:
             parent_stat = os.fstat(directory_fd)
             parent_identity = (parent_stat.st_dev, parent_stat.st_ino)
             self._verify_operation_parent(directory_fd, parent_identity)
-            lock_fd = os.open(
-                _LOCK_NAME,
-                os.O_RDWR
-                | os.O_CREAT
-                | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-                dir_fd=directory_fd,
-            )
-            lock_stat = os.fstat(lock_fd)
-            if not stat.S_ISREG(lock_stat.st_mode):
-                raise ValueError("operation state lock must be a regular file")
             fcntl.flock(
-                lock_fd,
+                directory_fd,
                 fcntl.LOCK_SH if shared else fcntl.LOCK_EX,
             )
-            named_lock = os.stat(
-                _LOCK_NAME,
-                dir_fd=directory_fd,
-                follow_symlinks=False,
-            )
-            if (
-                not stat.S_ISREG(named_lock.st_mode)
-                or (named_lock.st_dev, named_lock.st_ino)
-                != (lock_stat.st_dev, lock_stat.st_ino)
-            ):
-                raise ValueError("operation state lock changed")
+            locked = True
             self._verify_operation_parent(directory_fd, parent_identity)
             yield directory_fd, parent_identity
         except OSError as error:
@@ -540,11 +569,8 @@ class OperationStore:
                 ) from error
             raise
         finally:
-            if lock_fd >= 0:
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                finally:
-                    os.close(lock_fd)
+            if locked:
+                fcntl.flock(directory_fd, fcntl.LOCK_UN)
             os.close(directory_fd)
 
     def _open_operation_directory(self, *, create):
@@ -706,7 +732,42 @@ class OperationStore:
         committed = replace(state, generation=current_generation + 1)
         _validate_state(committed)
         data = canonical_json_bytes(asdict(committed))
-        temporary_name = f".state.json.{secrets.token_hex(16)}.tmp"
+
+        def validate_current_generation():
+            current = self._read_state(directory_fd, missing_ok=True)
+            observed_generation = (
+                current.generation if current is not None else 0
+            )
+            if observed_generation != current_generation:
+                raise ValueError(
+                    "stale operation state generation: "
+                    f"expected {current_generation}, got "
+                    f"{observed_generation}"
+                )
+
+        self._replace_bytes(
+            directory_fd,
+            parent_identity,
+            target_name=self.path.name,
+            data=data,
+            before_replace=_before_state_replace,
+            validate_current=validate_current_generation,
+        )
+        return committed
+
+    def _replace_bytes(
+        self,
+        directory_fd,
+        parent_identity,
+        *,
+        target_name,
+        data,
+        before_replace,
+        validate_current=None,
+    ):
+        temporary_name = (
+            f".{target_name}.{secrets.token_hex(16)}.tmp"
+        )
         temporary_fd = -1
         temporary_identity = None
         try:
@@ -723,7 +784,7 @@ class OperationStore:
             while view:
                 written = os.write(temporary_fd, view)
                 if written <= 0:
-                    raise OSError("operation state write made no progress")
+                    raise OSError("operation write made no progress")
                 view = view[written:]
             os.fsync(temporary_fd)
             written_stat = os.fstat(temporary_fd)
@@ -731,7 +792,7 @@ class OperationStore:
                 written_stat.st_dev,
                 written_stat.st_ino,
             )
-            _before_state_replace(
+            before_replace(
                 directory_fd,
                 temporary_name,
                 parent_identity,
@@ -751,11 +812,13 @@ class OperationStore:
                 != temporary_identity
             ):
                 raise ValueError(
-                    "operation state temporary entry changed"
+                    "operation temporary entry changed"
                 )
+            if validate_current is not None:
+                validate_current()
             try:
                 current = os.stat(
-                    self.path.name,
+                    target_name,
                     dir_fd=directory_fd,
                     follow_symlinks=False,
                 )
@@ -763,11 +826,11 @@ class OperationStore:
                 current = None
             if current is not None and not stat.S_ISREG(current.st_mode):
                 raise ValueError(
-                    "pregame operation state must be a regular file"
+                    "operation target must be a regular file"
                 )
             os.replace(
                 temporary_name,
-                self.path.name,
+                target_name,
                 src_dir_fd=directory_fd,
                 dst_dir_fd=directory_fd,
             )
@@ -776,7 +839,6 @@ class OperationStore:
             self._verify_operation_parent(
                 directory_fd, parent_identity
             )
-            return committed
         finally:
             if temporary_fd >= 0:
                 os.close(temporary_fd)

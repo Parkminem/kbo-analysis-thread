@@ -124,13 +124,14 @@ Review base:
 
 ### 8. Race-Safe Operation State Persistence
 
-- Added an operation-scoped advisory lock and monotonic state generation.
+- Added an operation-scoped advisory lock on the pinned operation directory
+  inode and monotonic state generation.
 - Read-modify-write transitions execute while the operation directory is
   pinned by a no-follow descriptor.
-- State temporary files are created descriptor-relative with `O_EXCL` and
-  `O_NOFOLLOW`, fsynced, identity-checked, and atomically renamed relative to
-  the pinned directory.
-- Parent and lock inode identities are validated before linearization.
+- State and operation-artifact temporary files are created descriptor-relative
+  with `O_EXCL` and `O_NOFOLLOW`, fsynced, identity-checked, and atomically
+  renamed relative to the pinned directory.
+- Parent inode identity is validated before linearization.
 - Stale direct writes fail generation CAS.
 - Legacy generationless schema-v1 states load as generation zero and migrate
   on their next write.
@@ -138,20 +139,40 @@ Review base:
   parent, parent swap at commit, interrupted write cleanup, and legacy
   migration.
 
+## Residual Re-review Resolution
+
+The scoped re-review after commit `5a7936c` reported four additional Important
+findings. They are resolved as follows:
+
+1. Repeating `final` with the same input preserves the existing running
+   `awaiting_v1` checkpoint and its original operator-wait start.
+2. `visual-progress.json` persists `source_window_started_at`; process
+   interruption and resume receive only the remainder of the original
+   90-second source window. Legacy attempted progress without that epoch fails
+   closed.
+3. Raw-profile descriptors merge canonical candidate player-to-game
+   relationships before building an implicit Visual manifest.
+4. The operation directory inode is the commit lock, and all runner operation
+   artifacts use descriptor-relative, identity-checked atomic replacement.
+
+Regression tests cover repeated final calls, interrupted source-window resume,
+implicit candidate prefetch, named-lock substitution, and artifact parent
+replacement.
+
 ## Verification Evidence
 
 All commands used `.venv/bin/python -m unittest`; `pytest` was not used.
 
 - Focused operations:
-  `Ran 210 tests in 45.796s` - `OK`
+  `Ran 215 tests in 37.390s` - `OK`
 - Focused pipeline:
-  `Ran 213 tests in 72.784s` - `OK`
+  `Ran 213 tests in 53.490s` - `OK`
 - Golden and performance gates:
-  `Ran 20 tests in 49.740s` - `OK`
+  `Ran 11 tests in 30.196s` - `OK`
 - Full repository suite:
-  `Ran 1406 tests in 152.250s` - `OK`
+  `Ran 1411 tests in 121.269s` - `OK`
 - Protected compatibility regressions:
-  `Ran 2 tests in 0.644s` - `OK`
+  `Ran 11 tests in 0.511s` - `OK`
 - Focused bundle/publisher/authority:
   `Ran 79 tests in 21.739s` - `OK`
 - `py_compile`: 21 changed Python files - `OK`
@@ -168,34 +189,44 @@ deprecation warning; it did not affect test results.
 
 ## Changed Files
 
-The completed round contains 28 intended files: 10 production Python modules,
-14 test/support/fixture files, three documentation files, and this report. It
-adds no dependency.
+The completed branch contains 38 intended files: one frozen-model artifact,
+14 production/tool files, 19 test/support/fixture files, three documentation
+files, and this report. It adds no dependency.
 
 Production:
 
+- `analysis-model/versions/v1-frozen.json`
+- `analysis_tools/pregame_operations/__init__.py`
 - `analysis_tools/pregame_operations/cli.py`
 - `analysis_tools/pregame_operations/compiler.py`
 - `analysis_tools/pregame_operations/contracts.py`
+- `analysis_tools/pregame_operations/report.py`
 - `analysis_tools/pregame_operations/runner.py`
 - `analysis_tools/pregame_operations/state.py`
+- `analysis_tools/pregame_operations/v1_slate.py`
 - `analysis_tools/pregame_operations/visual.py`
 - `analysis_tools/pregame_pipeline/bundle.py`
 - `analysis_tools/pregame_pipeline/market_authority.py`
 - `analysis_tools/pregame_pipeline/orchestrator.py`
 - `analysis_tools/pregame_pipeline/publisher.py`
+- `tools/pregame_day.py`
 
 Tests and fixtures:
 
+- `tests/model_v2/test_rule_map.py`
+- `tests/pregame_operations/__init__.py`
 - `tests/pregame_operations/fixtures/2026-07-24/fixture-manifest.json`
 - `tests/pregame_operations/fixtures/2026-07-24/raw-visual-profiles.json`
+- `tests/pregame_operations/fixtures/2026-07-24/source-backed-values.json`
 - `tests/pregame_operations/july24_fixture.py`
 - `tests/pregame_operations/test_cli.py`
 - `tests/pregame_operations/test_compiler.py`
 - `tests/pregame_operations/test_golden_20260724.py`
 - `tests/pregame_operations/test_performance.py`
+- `tests/pregame_operations/test_report.py`
 - `tests/pregame_operations/test_runner.py`
 - `tests/pregame_operations/test_state.py`
+- `tests/pregame_operations/test_v1_slate.py`
 - `tests/pregame_operations/test_visual.py`
 - `tests/pregame_pipeline/fixtures/2026-07-23/thresholds.json`
 - `tests/pregame_pipeline/support.py`
@@ -208,10 +239,9 @@ Documentation:
 - `docs/superpowers/plans/2026-07-24-confirmed-lineup-operational-sla.md`
 - `docs/superpowers/specs/2026-07-24-confirmed-lineup-operational-sla-design.md`
 
-## Residual Issue
+## Approved Data Limitation
 
 Actual raw arrays remain unavailable for public players `52415` and `65898`.
 This is represented truthfully by the approved `weighted_only` contract.
 Consequently their two July 24 games remain intentionally blocked and the
-golden fixture does not produce a final publication. No unapproved
-implementation or verification issue remains.
+golden fixture does not produce a final publication.

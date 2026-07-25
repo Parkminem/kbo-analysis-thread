@@ -176,6 +176,90 @@ class OperationStateTest(unittest.TestCase):
         self.assertEqual(displaced_payload["generation"], started.generation)
         self.assertEqual(displaced_payload["resume_count"], 0)
 
+    def test_lock_name_substitution_cannot_create_a_second_commit_domain(self):
+        first = self.make_store()
+        first.start(request_received_at=self.clock())
+        second = self.make_store()
+        operation_root = first.path.parent
+        replacement_started = threading.Event()
+        replacement_errors = []
+        replacement_thread = None
+        substituted = False
+
+        def replace_named_lock(*_args):
+            nonlocal replacement_thread, substituted
+            if substituted:
+                return
+            substituted = True
+            lock_path = operation_root / ".operation.lock"
+            if lock_path.exists():
+                lock_path.unlink()
+            lock_path.write_bytes(b"replacement")
+
+            def resume_on_replacement():
+                replacement_started.set()
+                try:
+                    second.resume()
+                except BaseException as error:
+                    replacement_errors.append(error)
+
+            replacement_thread = threading.Thread(
+                target=resume_on_replacement
+            )
+            replacement_thread.start()
+            self.assertTrue(replacement_started.wait(timeout=1.0))
+            replacement_thread.join(timeout=0.2)
+            self.assertTrue(
+                replacement_thread.is_alive(),
+                "replacement lock created a concurrent commit domain",
+            )
+
+        with patch.object(
+            state_module,
+            "_before_state_replace",
+            side_effect=replace_named_lock,
+        ):
+            first.resume()
+
+        replacement_thread.join(timeout=5.0)
+        self.assertFalse(replacement_thread.is_alive())
+        self.assertFalse(replacement_errors)
+        state = self.make_store().load()
+        self.assertEqual(state.resume_count, 2)
+        self.assertEqual(state.generation, 3)
+
+    def test_artifact_parent_swap_is_rejected_before_publication(self):
+        store = self.make_store()
+        store.start(request_received_at=self.clock())
+        operations = store.path.parent
+        displaced = operations.with_name("artifact-owned-operations")
+        swapped = False
+
+        def swap_parent(*_args):
+            nonlocal swapped
+            if swapped:
+                return
+            swapped = True
+            operations.rename(displaced)
+            operations.mkdir()
+
+        with (
+            patch.object(
+                state_module,
+                "_before_artifact_replace",
+                side_effect=swap_parent,
+                create=True,
+            ),
+            self.assertRaisesRegex(
+                ValueError, "parent directory changed"
+            ),
+        ):
+            store.write_artifact("visual-progress.json", b'{"ok":true}\n')
+
+        self.assertTrue(swapped)
+        self.assertFalse((operations / "visual-progress.json").exists())
+        self.assertFalse((displaced / "visual-progress.json").exists())
+
     def test_interrupted_state_write_preserves_previous_generation(self):
         store = self.make_store()
         started = store.start(request_received_at=self.clock())

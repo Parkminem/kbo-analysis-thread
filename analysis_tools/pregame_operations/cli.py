@@ -161,9 +161,17 @@ class _DescriptorOperationFactory:
                 raise ValueError(
                     "operation inputs require Visual manifest or raw profiles"
                 )
+            player_game_ids = _player_game_ids(slate)
+            for player_id, game_ids in candidate_player_game_ids:
+                player_game_ids[player_id] = tuple(
+                    sorted(
+                        set(player_game_ids.get(player_id, ()))
+                        | set(game_ids)
+                    )
+                )
             manifest = build_visual_manifest(
                 profiles,
-                player_game_ids=_player_game_ids(slate),
+                player_game_ids=player_game_ids,
                 game_first_pitches=_game_first_pitches(slate),
                 approved_exclusions=_visual_exclusions(
                     descriptor["approved_exclusions"]

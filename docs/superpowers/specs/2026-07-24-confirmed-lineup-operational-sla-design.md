@@ -286,10 +286,11 @@ renderer는 publisher가 최종 체크섬을 계산하기 전에 실행한다. �
 10분을 넘기며 무한 재시도하지 않는다.
 
 동일한 `(source_kind, player_id, reason)` 실패는 한 번만 자동 재시도한다.
-최초 조회와 재시도는 별도의 창을 받지 않고 하나의 90초 monotonic
-deadline을 공유하며, 이 deadline은 전체 작업의 절대 상한보다 먼저
-끝난다. 재개해도 최초 확정 요청 epoch에서 계산한 절대 창을 다시 받지
-않는다.
+최초 조회와 재시도는 별도의 창을 받지 않고 하나의 90초 창을 공유한다.
+창의 최초 wall-clock 시작시각을 `visual-progress.json`에 기록하고,
+프로세스 안에서는 그 잔여 시간에 종속된 monotonic deadline을 사용한다.
+따라서 중단 후 재개해도 원래 시작시각에서 계산한 잔여 시간만 받으며,
+이 deadline은 전체 작업의 절대 상한보다 먼저 끝난다.
 두 번째 실패 시 상태를 고정하고 다음 단계로 진행한다. 완전한 경기만
 발행하며, 제한 경기는 숨기지 않고 `partial` 또는 `blocked`로 보고한다.
 
@@ -327,10 +328,12 @@ V1 판단 대기
 
 ## 12. 오류 처리와 재개
 
-- `state.json` 전이는 작업 디렉터리에 고정된 lock으로 직렬화하고
-  generation CAS로 오래된 쓰기를 거부한다.
-- 상태 임시 파일과 원자적 rename은 no-follow 디렉터리 descriptor에
-  상대적으로 수행하고 파일과 디렉터리를 fsync한다.
+- `state.json` 전이는 교체 가능한 이름 기반 lock 파일이 아니라 고정된
+  작업 디렉터리 inode 자체를 잠가 직렬화하고, generation CAS로 오래된
+  쓰기를 거부한다.
+- 상태와 모든 운영 산출물의 임시 파일 및 원자적 rename은 no-follow
+  디렉터리 descriptor에 상대적으로 수행하고 파일과 디렉터리를
+  fsync한다.
 - 기존 generation 없는 v1 상태는 generation 0으로 읽고 다음 쓰기에서
   이관한다.
 - 각 단계는 입력 hash와 출력 hash를 기록한다.

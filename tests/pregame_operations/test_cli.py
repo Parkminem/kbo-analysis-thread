@@ -664,6 +664,42 @@ class PregameDayCliTest(unittest.TestCase):
                 context, phase="prepare"
             )
 
+    def test_raw_profile_descriptor_prefetches_candidate_without_manifest(self):
+        payload = json.loads(self.inputs.read_text(encoding="utf-8"))
+        payload.pop("visual_manifest")
+        payload["raw_visual_profiles"]["C1"] = _raw_profile("C1")
+        body = {
+            "schema_version": "pregame-candidate-roster.v1",
+            "game_date": GAME_DATE.isoformat(),
+            "players": [{"player_id": "C1", "game_ids": ["G1"]}],
+        }
+        payload["candidate_roster"] = {
+            **body,
+            "roster_hash": canonical_json_hash(body),
+        }
+        self.inputs.write_bytes(canonical_json_bytes(payload))
+        context = _persist_context(
+            self.root,
+            GAME_DATE,
+            expected_lineups=self.expected,
+            confirmed_lineups=None,
+            inputs_path=self.inputs,
+        )
+
+        options = _DescriptorOperationFactory(
+            clock=lambda: NOW
+        ).build(context, phase="prepare")
+
+        candidate = options.compile_inputs.visual_manifest["players"]["C1"]
+        self.assertEqual(candidate["status"], "raw_ready")
+        self.assertEqual(candidate["game_ids"], ["G1"])
+        self.assertEqual(
+            options.visual_provider.fetch_many(
+                ("C1",), timeout_seconds=1.0
+            )["C1"]["player_id"],
+            "C1",
+        )
+
     def test_descriptor_factory_rechecks_context_hash_at_point_of_read(self):
         context = _persist_context(
             self.root,

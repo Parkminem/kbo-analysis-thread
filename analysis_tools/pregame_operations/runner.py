@@ -44,7 +44,6 @@ from analysis_tools.pregame_pipeline.orchestrator import (
 )
 from analysis_tools.pregame_pipeline.contracts import PipelineIssue
 from analysis_tools.pregame_pipeline.prepared_cache import (
-    atomic_replace,
     canonical_json_bytes,
     read_strict_json,
 )
@@ -580,7 +579,7 @@ def _finalize_operation(options, *, resumed):
         compiled_raw_hash=compiled.content_hash,
         compiled_package_hash=compiled.package_hash,
     )
-    output_hash = _write_result(analysis_path, payload)
+    output_hash = _write_result(store, analysis_path, payload)
     if budget.remaining() <= 0:
         return _budget_result(
             options, store, budget, stage="analysis"
@@ -767,7 +766,7 @@ def _publish(
         )
     if budget.remaining() <= 0:
         return _budget_result(options, store, budget, stage="publish")
-    output_hash = _write_result(publish_path, payload)
+    output_hash = _write_result(store, publish_path, payload)
     if budget.remaining() <= 0:
         return _budget_result(options, store, budget, stage="publish")
     state = store.complete(
@@ -845,7 +844,7 @@ def _prepare_stage(
         "prepare_lineage_hash": prepare_hash,
         "expected_lineup_hash": expected_lineup_hash,
     }
-    output_hash = _write_result(result_path, payload)
+    output_hash = _write_result(store, result_path, payload)
     if budget.remaining() <= 0:
         return None, False
     if run.status == "prepared":
@@ -1047,13 +1046,19 @@ def _source_manifest(
             "target_ids": list(target_ids),
         }
     )
-    current, player_progress, unexpected_provider_keys = _load_visual_progress(
+    (
+        current,
+        player_progress,
+        unexpected_provider_keys,
+        source_window_started_at,
+    ) = _load_visual_progress(
         store,
         stage_hash=stage_hash,
         base=base,
         target_ids=target_ids,
         player_game_ids=relationships,
         retry_limit=options.budget.source_retry_limit,
+        source_window_started_at=options.clock().isoformat(),
     )
     if not target_ids:
         store.begin("source_delta", input_hash=stage_hash)
@@ -1072,7 +1077,7 @@ def _source_manifest(
         return current, None
 
     source_deadline = float(options.monotonic_clock()) + min(
-        options.budget.targeted_source_seconds,
+        _source_window_remaining(options, source_window_started_at),
         budget.remaining(),
     )
     max_attempts = options.budget.source_retry_limit + 1
@@ -1132,6 +1137,7 @@ def _source_manifest(
             manifest=current,
             players=player_progress,
             unexpected_provider_keys=unexpected_provider_keys,
+            source_window_started_at=source_window_started_at,
         )
         started = options.monotonic_clock()
         fetched = None
@@ -1167,6 +1173,7 @@ def _source_manifest(
             manifest=current,
             players=player_progress,
             unexpected_provider_keys=unexpected_provider_keys,
+            source_window_started_at=source_window_started_at,
         )
         for player_id in remaining:
             try:
@@ -1202,6 +1209,7 @@ def _source_manifest(
                 manifest=current,
                 players=player_progress,
                 unexpected_provider_keys=unexpected_provider_keys,
+                source_window_started_at=source_window_started_at,
             )
         elapsed = max(
             0.0,
@@ -1673,15 +1681,18 @@ def _pipeline_payload(
     }
 
 
-def _write_result(path, payload):
+def _write_result(store, path, payload):
     serialized = _json_value(payload)
-    atomic_replace(Path(path), canonical_json_bytes(serialized))
+    store.write_artifact(
+        Path(path).name,
+        canonical_json_bytes(serialized),
+    )
     return canonical_json_hash(serialized)
 
 
 def _write_manifest(store, manifest):
-    atomic_replace(
-        store.path.parent / "visual-manifest.json",
+    store.write_artifact(
+        "visual-manifest.json",
         canonical_json_bytes(manifest),
     )
 
@@ -1695,8 +1706,8 @@ def _write_candidate_roster(options, store):
             for player_id, game_ids in options.candidate_player_game_ids
         ],
     }
-    atomic_replace(
-        store.path.parent / "candidate-roster.json",
+    store.write_artifact(
+        "candidate-roster.json",
         canonical_json_bytes(
             {**body, "roster_hash": canonical_json_hash(body)}
         ),
@@ -1724,8 +1735,8 @@ def _write_source_readiness(
         "missing_ids": list(readiness.missing_ids),
         "ready": readiness.ready,
     }
-    atomic_replace(
-        store.path.parent / "source-readiness.json",
+    store.write_artifact(
+        "source-readiness.json",
         canonical_json_bytes(
             {**body, "readiness_hash": canonical_json_hash(body)}
         ),
@@ -1744,6 +1755,7 @@ def _load_visual_progress(
     target_ids,
     player_game_ids,
     retry_limit,
+    source_window_started_at,
 ):
     path = _visual_progress_path(store)
     if path.is_file():
@@ -1794,10 +1806,23 @@ def _load_visual_progress(
                     raise ValueError(
                         "Visual progress success is not raw-ready"
                     )
+            persisted_started_at = payload.get(
+                "source_window_started_at"
+            )
+            if persisted_started_at is None:
+                if any(
+                    row["attempt_count"] > 0
+                    for row in players.values()
+                ):
+                    source_window_started_at = None
+            else:
+                _source_window_timestamp(persisted_started_at)
+                source_window_started_at = persisted_started_at
             return (
                 manifest,
                 deepcopy(players),
                 list(unexpected_provider_keys),
+                source_window_started_at,
             )
     manifest = _rebuild_manifest(
         base,
@@ -1824,8 +1849,9 @@ def _load_visual_progress(
         manifest=manifest,
         players=players,
         unexpected_provider_keys=[],
+        source_window_started_at=source_window_started_at,
     )
-    return manifest, players, []
+    return manifest, players, [], source_window_started_at
 
 
 def _write_visual_progress(
@@ -1835,13 +1861,15 @@ def _write_visual_progress(
     manifest,
     players,
     unexpected_provider_keys,
+    source_window_started_at,
 ):
-    atomic_replace(
-        _visual_progress_path(store),
+    store.write_artifact(
+        _visual_progress_path(store).name,
         canonical_json_bytes(
             {
                 "schema_version": _VISUAL_PROGRESS_SCHEMA,
                 "input_hash": stage_hash,
+                "source_window_started_at": source_window_started_at,
                 "manifest": manifest,
                 "players": players,
                 "unexpected_provider_keys": sorted(
@@ -1849,6 +1877,38 @@ def _write_visual_progress(
                 ),
             }
         ),
+    )
+
+
+def _source_window_timestamp(value):
+    if not isinstance(value, str):
+        raise ValueError("Visual progress source window timestamp is invalid")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise ValueError(
+            "Visual progress source window timestamp is invalid"
+        ) from error
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(
+            "Visual progress source window timestamp must be aware"
+        )
+    return parsed
+
+
+def _source_window_remaining(options, started_at):
+    if started_at is None:
+        return 0.0
+    started = _source_window_timestamp(started_at)
+    now = options.clock()
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("operation clock must return an aware datetime")
+    if now < started:
+        return 0.0
+    elapsed = (now - started).total_seconds()
+    return max(
+        0.0,
+        options.budget.targeted_source_seconds - elapsed,
     )
 
 
