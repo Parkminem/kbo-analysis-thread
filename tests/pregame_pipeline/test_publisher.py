@@ -1432,7 +1432,7 @@ class PublisherTest(unittest.TestCase):
                 "def helper(value: Path) -> dict[str, Path | None]:\n"
                 "    return {'value': value}\n"
                 "def render(*_args) -> Path | None:\n"
-                "    return helper(Path('.'))['value']\n",
+                "    return helper(None)['value']\n",
                 "<runtime-typed-renderer>",
                 "exec",
             ),
@@ -1458,6 +1458,93 @@ class PublisherTest(unittest.TestCase):
         )
 
         self.assertNotEqual(baseline, changed)
+
+    def test_executable_class_global_requires_explicit_authority(self):
+        options, source = self._publish_options_fixture(self.root)
+        module = types.ModuleType("runtime_class_global_renderer")
+        exec(
+            compile(
+                "class Strategy:\n"
+                "    label = 'first'\n"
+                "def render(*_args):\n"
+                "    return Strategy.label\n",
+                "<runtime-class-global-renderer>",
+                "exec",
+            ),
+            module.__dict__,
+        )
+        renderer = module.render
+        renderer.publication_identity = "tests.runtime-class-global.v1"
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+
+        with self.assertRaisesRegex(ValueError, "publication revision"):
+            publisher_module._build_input_contract(
+                options=replace(options, report_renderer=renderer),
+                **arguments,
+            )
+
+        renderer.publication_revision = "runtime-class-global-v1"
+        renderer.publication_config = {"strategy_label": "first"}
+        first = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        renderer.publication_config = {"strategy_label": "second"}
+        second = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+
+        self.assertNotEqual(first, second)
+
+    def test_executable_module_global_requires_explicit_authority(self):
+        options, source = self._publish_options_fixture(self.root)
+        module = types.ModuleType("runtime_module_global_renderer")
+        strategy_module = types.ModuleType("runtime_strategy_module")
+        strategy_module.label = "first"
+        module.__dict__["STRATEGY"] = strategy_module
+        exec(
+            compile(
+                "def render(*_args):\n"
+                "    return STRATEGY.label\n",
+                "<runtime-module-global-renderer>",
+                "exec",
+            ),
+            module.__dict__,
+        )
+        renderer = module.render
+        renderer.publication_identity = "tests.runtime-module-global.v1"
+        arguments = {
+            "source": source,
+            "frozen_input_hash": "sha256:" + "a" * 64,
+            "game_ids": ("20260723-NC-LG",),
+            "v1_root": options.v1_root,
+        }
+
+        with self.assertRaisesRegex(ValueError, "publication revision"):
+            publisher_module._build_input_contract(
+                options=replace(options, report_renderer=renderer),
+                **arguments,
+            )
+
+        renderer.publication_revision = "runtime-module-global-v1"
+        renderer.publication_config = {"strategy_label": "first"}
+        first = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+        renderer.publication_config = {"strategy_label": "second"}
+        second = publisher_module._build_input_contract(
+            options=replace(options, report_renderer=renderer),
+            **arguments,
+        )
+
+        self.assertNotEqual(first, second)
 
     def test_explicit_authority_preserves_unsupported_nested_defaults(self):
         options, source = self._publish_options_fixture(self.root)

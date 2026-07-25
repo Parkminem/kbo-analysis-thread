@@ -1554,7 +1554,7 @@ def _python_function_graph(function, *, allow_unsupported):
                 candidate.__dict__,
                 allow_unsupported=allow_unsupported,
             ),
-            "annotations": _runtime_metadata_snapshot(
+            "annotations": _runtime_annotation_snapshot(
                 candidate.__annotations__,
                 allow_unsupported=allow_unsupported,
             ),
@@ -1615,11 +1615,25 @@ def _runtime_default_snapshot(value, *, allow_unsupported):
     )
 
 
-def _runtime_metadata_snapshot(value, *, allow_unsupported):
+def _runtime_annotation_snapshot(value, *, allow_unsupported):
+    return _runtime_metadata_snapshot(
+        value,
+        allow_unsupported=allow_unsupported,
+        allow_type_identity=True,
+    )
+
+
+def _runtime_metadata_snapshot(
+    value,
+    *,
+    allow_unsupported,
+    allow_type_identity=False,
+):
     try:
         return _runtime_state_snapshot(
             value,
             allow_unsupported=allow_unsupported,
+            _allow_type_identity=allow_type_identity,
         )
     except _UnsupportedRuntimeState:
         if not allow_unsupported:
@@ -1634,6 +1648,7 @@ def _runtime_state_snapshot(
     *,
     allow_unsupported,
     _active=None,
+    _allow_type_identity=False,
 ):
     if _active is None:
         _active = set()
@@ -1645,35 +1660,78 @@ def _runtime_state_snapshot(
         return value
     if type(value) is bytes:
         return {"bytes": value.hex()}
-    if isinstance(value, type):
+    if isinstance(value, type) and _allow_type_identity:
         return {"runtime_type": _runtime_object_identity(value)}
+    if isinstance(value, type):
+        if allow_unsupported:
+            return {
+                "authorized_reference": _stable_runtime_reference(value),
+            }
+        raise _UnsupportedRuntimeState(
+            "executable runtime type state cannot be snapshotted"
+        )
+    if isinstance(value, types.ModuleType):
+        if allow_unsupported:
+            return {
+                "authorized_reference": _stable_runtime_reference(value),
+            }
+        raise _UnsupportedRuntimeState(
+            "executable runtime module state cannot be snapshotted"
+        )
     if isinstance(value, types.GenericAlias):
+        if not _allow_type_identity:
+            if allow_unsupported:
+                return {
+                    "authorized_reference": _stable_runtime_reference(value),
+                }
+            raise _UnsupportedRuntimeState(
+                "executable generic type state cannot be snapshotted"
+            )
         return {
             "generic_alias": {
                 "origin": _runtime_state_snapshot(
                     value.__origin__,
                     allow_unsupported=allow_unsupported,
                     _active=_active,
+                    _allow_type_identity=True,
                 ),
                 "arguments": _runtime_state_snapshot(
                     value.__args__,
                     allow_unsupported=allow_unsupported,
                     _active=_active,
+                    _allow_type_identity=True,
                 ),
             }
         }
     if isinstance(value, types.UnionType):
+        if not _allow_type_identity:
+            if allow_unsupported:
+                return {
+                    "authorized_reference": _stable_runtime_reference(value),
+                }
+            raise _UnsupportedRuntimeState(
+                "executable union type state cannot be snapshotted"
+            )
         return {
             "union_type": _runtime_state_snapshot(
                 value.__args__,
                 allow_unsupported=allow_unsupported,
                 _active=_active,
+                _allow_type_identity=True,
             )
         }
     if (
         getattr(value, "__module__", None) == "typing"
         and isinstance(getattr(value, "__qualname__", None), str)
     ):
+        if not _allow_type_identity:
+            if allow_unsupported:
+                return {
+                    "authorized_reference": _stable_runtime_reference(value),
+                }
+            raise _UnsupportedRuntimeState(
+                "executable typing state cannot be snapshotted"
+            )
         arguments = getattr(value, "__args__", ())
         snapshot = {
             "identity": _runtime_object_identity(value),
@@ -1683,6 +1741,7 @@ def _runtime_state_snapshot(
                 arguments,
                 allow_unsupported=allow_unsupported,
                 _active=_active,
+                _allow_type_identity=True,
             )
         return {"typing_object": snapshot}
     value_type = type(value)
@@ -1701,6 +1760,7 @@ def _runtime_state_snapshot(
                             item,
                             allow_unsupported=allow_unsupported,
                             _active=_active,
+                            _allow_type_identity=_allow_type_identity,
                         )
                         for item in value
                     ]
@@ -1712,6 +1772,7 @@ def _runtime_state_snapshot(
                             item,
                             allow_unsupported=allow_unsupported,
                             _active=_active,
+                            _allow_type_identity=_allow_type_identity,
                         )
                         for item in value
                     ]
@@ -1728,6 +1789,7 @@ def _runtime_state_snapshot(
                             value[key],
                             allow_unsupported=allow_unsupported,
                             _active=_active,
+                            _allow_type_identity=_allow_type_identity,
                         )
                         for key in sorted(keys)
                     }
@@ -1737,6 +1799,7 @@ def _runtime_state_snapshot(
                     item,
                     allow_unsupported=allow_unsupported,
                     _active=_active,
+                    _allow_type_identity=_allow_type_identity,
                 )
                 for item in value
             ]
