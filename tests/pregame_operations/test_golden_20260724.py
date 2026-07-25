@@ -1,12 +1,181 @@
 from pathlib import Path
 import unittest
 
+from analysis_tools.model_v2.sources import canonical_json_hash
 from analysis_tools.pregame_pipeline.publisher import verify_checksums
 from tests.pregame_operations.july24_fixture import (
     EXPECTED_FINAL_TREE,
     July24Fixture,
     load_fixture_manifest,
+    load_source_values,
 )
+
+EXPECTED_OPERATIONAL_VALUE_HASHES = {
+    "starters": (
+        "sha256:a428d95412700ada2f806ff1b0a6984393ed338ff27ab55e3c00b85d45594cd7"
+    ),
+    "bullpens": (
+        "sha256:fa707b34428047ad786e02af30fb3ff16b41f4685a3ed400f7d99101069dc669"
+    ),
+    "cycles": (
+        "sha256:e14e920a1be37bdcaf5dbad4af43156a0e0f9bd3f4e0df3d18b15a4c51038164"
+    ),
+    "markets": (
+        "sha256:33706fd11d20b316d8ff66a17a581fd900c3d79a0bdf8a6e8cccfd4cf6bf5cb8"
+    ),
+    "contexts": (
+        "sha256:b79ee50816486063fbf588209812589a3289bfbe4d40691f1c732a248eac026a"
+    ),
+}
+
+
+def _rate_values(row):
+    return [
+        row["traffic"]["rate"],
+        row["traffic"]["opportunities"],
+        row["damage"]["rate"],
+        row["damage"]["opportunities"],
+    ]
+
+
+def _generated_operational_values(descriptor):
+    baseball_sides = [
+        game[side]
+        for game in descriptor["baseball_evidence"]["games"]
+        for side in ("away", "home")
+    ]
+    starters = []
+    bullpens = []
+    cycles = []
+    for side in baseball_sides:
+        starter = side["starter"]["profile"]
+        starters.append(
+            [
+                starter["team_id"],
+                starter["handedness"],
+                starter["role"],
+                starter["appearances"],
+                starter["outs"],
+                starter["batters_faced"],
+                starter["hits"],
+                starter["walks_hbp"],
+                starter["home_runs"],
+                starter["strikeouts"],
+                starter["runs"],
+                starter["pitch_mix_opportunities"],
+                starter["source_as_of"],
+                [
+                    [row["pitch_type"], row["usage"]]
+                    for row in starter["full_pitch_mix"]
+                ],
+                [
+                    [
+                        row["pitch_type"],
+                        row["usage"],
+                        row["velocity_kph"],
+                    ]
+                    for row in starter["top3_velocity_mix"]
+                ],
+            ]
+        )
+        bullpen = side["bullpen"]
+        bullpens.append(
+            [
+                bullpen["team_id"],
+                bullpen["effective_date"],
+                bullpen["roster_size"],
+                bullpen["season_profile_coverage"],
+                [
+                    [
+                        reliever["role_tier"],
+                        reliever["source_tier"],
+                        reliever["component_quality"],
+                        reliever["appearances"],
+                        reliever["high_leverage_appearances"],
+                        reliever["save_opportunities"],
+                        reliever["season_era"],
+                        reliever["season_source_date"],
+                        [
+                            [
+                                appearance["days_ago"],
+                                appearance["pitches"],
+                                appearance["runs"],
+                            ]
+                            for appearance in reliever[
+                                "recent_appearances"
+                            ]
+                        ],
+                    ]
+                    for reliever in bullpen["relievers"]
+                ],
+            ]
+        )
+        cycle = side["batting_cycle"]
+        cycles.append(
+            [
+                cycle["team_id"],
+                cycle["source_as_of"],
+                *_rate_values(cycle["overall"]["season"]),
+                *_rate_values(cycle["overall"]["windows"]["30day"]),
+                *_rate_values(cycle["overall"]["windows"]["7day"]),
+                *_rate_values(cycle["overall"]["windows"]["3day"]),
+                *_rate_values(cycle["opposing_hand"]["season"]),
+                *_rate_values(
+                    cycle["opposing_hand"]["windows"]["30day"]
+                ),
+                *_rate_values(
+                    cycle["opposing_hand"]["windows"]["7day"]
+                ),
+            ]
+        )
+
+    markets = []
+    for game in descriptor["market_thresholds"]["games"]:
+        thresholds = game["thresholds"]
+        provenance = game["provenance"]
+        favorite_side = (
+            "away"
+            if thresholds["side"]["team_id"] == game["away_team_id"]
+            else "home"
+        )
+        markets.append(
+            [
+                game["game_id"],
+                thresholds["full_game_total"],
+                thresholds["first_five_total"],
+                favorite_side,
+                thresholds["full_game_handicap"]["line"],
+                provenance["fetched_at"],
+                provenance["sources"]["betman"]["fetched_at"],
+                provenance["sources"]["oddsportal"]["fetched_at"],
+            ]
+        )
+
+    contexts = []
+    for game in descriptor["game_context"]["games"]:
+        context = game["context"]
+        park = context["park_factor"]
+        contexts.append(
+            [
+                game["game_id"],
+                context["roof_state"],
+                context["first_pitch"],
+                park["version"],
+                park["effective_at"],
+                park["traffic_multiplier"],
+                park["xbh_multiplier"],
+                park["hr_multiplier"],
+                context["source_timestamps"]["park_factor"],
+                context["source_hashes"],
+            ]
+        )
+    return {
+        "starters": starters,
+        "bullpens": bullpens,
+        "cycles": cycles,
+        "markets": markets,
+        "contexts": contexts,
+    }
 
 
 class July24FixtureContractTest(unittest.TestCase):
@@ -103,6 +272,129 @@ class July24FixtureContractTest(unittest.TestCase):
             self.assertFalse(fixture.forbidden_fixture_keys)
             self.assertFalse(fixture.contains_mutable_cache_paths)
             self.assertFalse(fixture.contains_postgame_outcomes)
+
+    def test_operational_values_are_source_backed_and_immutable(self):
+        manifest = load_fixture_manifest()
+        source_values = load_source_values()
+        artifacts = {
+            row["source_id"]: row["sha256"]
+            for row in manifest["source_snapshot"]["artifacts"]
+        }
+
+        self.assertEqual(
+            source_values["schema_version"],
+            "pregame-operation-source-values.v1",
+        )
+        self.assertEqual(source_values["game_date"], "2026-07-24")
+        self.assertEqual(
+            set(source_values["lanes"]),
+            set(EXPECTED_OPERATIONAL_VALUE_HASHES),
+        )
+        for lane_name, expected_hash in (
+            EXPECTED_OPERATIONAL_VALUE_HASHES.items()
+        ):
+            lane = source_values["lanes"][lane_name]
+            self.assertEqual(
+                lane["source_sha256"],
+                artifacts[lane["source_id"]],
+            )
+            self.assertEqual(lane["values_sha256"], expected_hash)
+            self.assertEqual(
+                canonical_json_hash(lane["values"]),
+                expected_hash,
+            )
+
+        with July24Fixture.from_manifest(manifest) as fixture:
+            baseball_games = fixture.descriptor["baseball_evidence"]["games"]
+            baseball_sides = [
+                game[side]
+                for game in baseball_games
+                for side in ("away", "home")
+            ]
+            market_games = fixture.descriptor["market_thresholds"]["games"]
+            context_games = fixture.descriptor["game_context"]["games"]
+            generated_values = _generated_operational_values(
+                fixture.descriptor
+            )
+            self.assertEqual(
+                {
+                    lane_name: canonical_json_hash(values)
+                    for lane_name, values in generated_values.items()
+                },
+                EXPECTED_OPERATIONAL_VALUE_HASHES,
+            )
+
+            self.assertEqual(
+                [
+                    side["starter"]["profile"]["appearances"]
+                    for side in baseball_sides
+                ],
+                [5, 17, 18, 29, 17, 6, 1, 17, 14, 19],
+            )
+            self.assertEqual(
+                [
+                    side["bullpen"]["roster_size"]
+                    for side in baseball_sides
+                ],
+                [7, 8, 7, 9, 4, 8, 8, 5, 9, 10],
+            )
+            self.assertEqual(
+                [
+                    side["batting_cycle"]["overall"]["season"][
+                        "traffic"
+                    ]["rate"]
+                    for side in baseball_sides
+                ],
+                [
+                    0.364,
+                    0.322,
+                    0.355,
+                    0.354,
+                    0.358,
+                    0.339,
+                    0.371,
+                    0.344,
+                    0.317,
+                    0.344,
+                ],
+            )
+            self.assertEqual(
+                [
+                    (
+                        game["thresholds"]["full_game_total"],
+                        game["thresholds"]["first_five_total"],
+                        (
+                            "away"
+                            if game["thresholds"]["side"]["team_id"]
+                            == game["away_team_id"]
+                            else "home"
+                        ),
+                    )
+                    for game in market_games
+                ],
+                [
+                    (9.5, 5.5, "away"),
+                    (10.5, 5.5, "away"),
+                    (9.5, 5.5, "away"),
+                    (8.5, 4.5, "away"),
+                    (8.5, 4.5, "home"),
+                ],
+            )
+            self.assertEqual(
+                [
+                    game["context"]["park_factor"][
+                        "traffic_multiplier"
+                    ]
+                    for game in context_games
+                ],
+                [
+                    1.0544886348460163,
+                    0.9989315953951762,
+                    0.9773498223777345,
+                    0.9913479385586719,
+                    1.0121798124949921,
+                ],
+            )
 
 
 class July24GoldenTest(unittest.TestCase):

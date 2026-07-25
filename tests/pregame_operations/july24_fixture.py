@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import hashlib
 import io
 import json
@@ -25,8 +25,6 @@ from analysis_tools.pregame_operations.cli import (
 from analysis_tools.pregame_operations.visual import build_visual_manifest
 from analysis_tools.pregame_pipeline.prepared_cache import canonical_json_bytes
 from tests.model_v2.live_test_support import (
-    batting_cycle,
-    bullpen_profile,
     fitted_artifact,
     hitter_profiles,
     write_artifact,
@@ -36,10 +34,11 @@ from tests.model_v2.live_test_support import (
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_ROOT = Path(__file__).with_name("fixtures") / "2026-07-24"
 MANIFEST_PATH = FIXTURE_ROOT / "fixture-manifest.json"
+SOURCE_VALUES_PATH = FIXTURE_ROOT / "source-backed-values.json"
 GAME_DATE = date(2026, 7, 24)
 OBSERVED_AT = "2026-07-24T16:00:00+09:00"
 CAPTURED_AT = "2026-07-24T17:30:00+09:00"
-OPERATION_AT = "2026-07-24T17:40:00+09:00"
+OPERATION_AT = "2026-07-24T18:10:00+09:00"
 FIRST_PITCH = "2026-07-24T18:30:00+09:00"
 STATISTICS_THROUGH = "2026-07-23"
 FORBIDDEN_FIXTURE_KEYS = frozenset(
@@ -99,6 +98,10 @@ def load_fixture_manifest() -> dict:
     return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
 
 
+def load_source_values() -> dict:
+    return json.loads(SOURCE_VALUES_PATH.read_text(encoding="utf-8"))
+
+
 EXPECTED_FINAL_TREE = _expected_final_tree(
     tuple(load_fixture_manifest()["game_ids"])
 )
@@ -121,20 +124,10 @@ def _visual_profile_vectors(manifest: dict) -> dict[str, tuple]:
     return rows
 
 
-def _source_artifact_hash(manifest: dict, source_id: str) -> str:
-    matches = [
-        row["sha256"]
-        for row in manifest["source_snapshot"]["artifacts"]
-        if row["source_id"] == source_id
-    ]
-    if len(matches) != 1:
-        raise ValueError(f"fixture source identity is invalid: {source_id}")
-    return matches[0]
-
-
 def _raw_profile(
     player_id: str,
     vectors: dict[str, tuple],
+    source_values: dict,
 ) -> dict:
     source_player_id = player_id.removeprefix("EXPECTED-")
     try:
@@ -148,6 +141,16 @@ def _raw_profile(
         raise ValueError(
             f"sanitized Visual vector unavailable: {source_player_id}"
         ) from error
+    team_id = source_player_id.split("-H", 1)[0]
+    team_number = int(team_id.removeprefix("T"))
+    opponent_number = (
+        team_number + 1 if team_number % 2 else team_number - 1
+    )
+    opponent_id = f"T{opponent_number:02d}"
+    opponent_starter = _lane_rows(source_values, "starters")[
+        opponent_id
+    ]
+    opposing_pitch_type = opponent_starter[13][0][0]
     return {
         "player_id": player_id,
         "name": f"Sanitized {player_id}",
@@ -155,7 +158,7 @@ def _raw_profile(
         "observed_at": OBSERVED_AT,
         "stuffStats": [
             {
-                "stuff": "fastball",
+                "stuff": opposing_pitch_type,
                 "total": pitch_opportunities,
                 "avg": pitch_avg,
             },
@@ -170,15 +173,43 @@ def _raw_profile(
             },
             {"label": "150+", "abs": 0, "avg": velocity_avg},
         ],
+        "opportunity_metadata": {
+            "pitch_opportunities": pitch_opportunities,
+            "velocity_opportunities": velocity_opportunities,
+        },
     }
 
 
-def _starter_profile(team_id: str, game_id: str, hand: str) -> dict:
-    full_mix = [
-        {"pitch_type": "fastball", "usage": 0.52, "velocity_kph": 148.0},
-        {"pitch_type": "slider", "usage": 0.28, "velocity_kph": 137.0},
-        {"pitch_type": "forkball", "usage": 0.20, "velocity_kph": 134.0},
-    ]
+def _lane_rows(source_values: dict, lane_name: str) -> dict:
+    return {
+        row[0]: row
+        for row in source_values["lanes"][lane_name]["values"]
+    }
+
+
+def _starter_profile(
+    team_id: str,
+    game_id: str,
+    source_values: dict,
+) -> dict:
+    row = _lane_rows(source_values, "starters")[team_id]
+    (
+        _team_id,
+        hand,
+        role,
+        appearances,
+        outs,
+        batters_faced,
+        hits,
+        walks_hbp,
+        home_runs,
+        strikeouts,
+        runs,
+        pitch_mix_opportunities,
+        source_as_of,
+        full_mix,
+        velocity_mix,
+    ) = row
     return {
         "starter_id": f"{team_id}-SP",
         "player_id": f"{team_id}-SP",
@@ -186,37 +217,51 @@ def _starter_profile(team_id: str, game_id: str, hand: str) -> dict:
         "name": f"{team_id} Starter",
         "handedness": hand,
         "game_id": game_id,
-        "observed_at": OBSERVED_AT,
-        "role": "established_starter",
-        "appearances": 12,
-        "outs": 198,
-        "batters_faced": 274,
-        "hits": 61,
-        "walks_hbp": 21,
-        "home_runs": 7,
-        "strikeouts": 72,
-        "runs": 25,
-        "pitch_mix_opportunities": 960,
-        "full_pitch_mix": deepcopy(full_mix),
-        "top_three_velocity_mix": deepcopy(full_mix),
+        "observed_at": source_values["lanes"]["starters"][
+            "observed_at"
+        ],
+        "role": role,
+        "appearances": appearances,
+        "outs": outs,
+        "batters_faced": batters_faced,
+        "hits": hits,
+        "walks_hbp": walks_hbp,
+        "home_runs": home_runs,
+        "strikeouts": strikeouts,
+        "runs": runs,
+        "pitch_mix_opportunities": pitch_mix_opportunities,
+        "source_as_of": source_as_of,
+        "full_pitch_mix": [
+            {"pitch_type": pitch_type, "usage": usage}
+            for pitch_type, usage in full_mix
+        ],
+        "top3_velocity_mix": [
+            {
+                "pitch_type": pitch_type,
+                "usage": usage,
+                "velocity_kph": velocity_kph,
+            }
+            for pitch_type, usage, velocity_kph in velocity_mix
+        ],
     }
 
 
 def _source_provenance(
     source_kind: str,
     *,
-    content_hash: str,
+    lane: dict,
 ) -> dict:
     return {
         "selected_sources": [
             {
                 "source_kind": source_kind,
                 "path": (
-                    f"sanitized/{GAME_DATE.isoformat()}/{source_kind}.json"
+                    "sanitized/"
+                    f"{GAME_DATE.isoformat()}/{lane['source_id']}.json"
                 ),
-                "observed_at": OBSERVED_AT,
+                "observed_at": lane["observed_at"],
                 "statistics_through": STATISTICS_THROUGH,
-                "content_hash": content_hash,
+                "content_hash": lane["source_sha256"],
                 "freshness_status": "fresh",
             }
         ]
@@ -235,11 +280,13 @@ def _lineup_player(team_id: str, slot: int, *, expected: bool) -> dict:
 
 def _lineup_document(
     manifest: dict,
+    source_values: dict,
     *,
     phase: str,
     changed_ids: frozenset[str],
 ) -> dict:
     expected = phase == "EXPECTED"
+    starter_rows = _lane_rows(source_values, "starters")
     reordered_ids = frozenset(
         manifest["delta"]["reordered_only_player_ids"]
     )
@@ -285,12 +332,12 @@ def _lineup_document(
                 "away_starter": {
                     "player_id": f"{away}-SP",
                     "name": f"{away} Starter",
-                    "hand": "L",
+                    "hand": starter_rows[away][1],
                 },
                 "home_starter": {
                     "player_id": f"{home}-SP",
                     "name": f"{home} Starter",
-                    "hand": "R",
+                    "hand": starter_rows[home][1],
                 },
                 "scheduled_first_pitch": FIRST_PITCH,
                 "venue": f"SANITIZED-PARK-{index + 1}",
@@ -314,6 +361,7 @@ def _baseball_side(
     game_id: str,
     hand: str,
     changed_ids: set[str],
+    source_values: dict,
 ) -> dict:
     profiles = deepcopy(hitter_profiles(team_id=team_id))
     expected_rows = []
@@ -324,18 +372,6 @@ def _baseball_side(
             expected_rows.append(expected)
     profiles["players"].extend(expected_rows)
     profiles["generated_at"] = OBSERVED_AT
-    bullpen = deepcopy(bullpen_profile(team_id))
-    bullpen["effective_date"] = OBSERVED_AT
-    for reliever in bullpen["relievers"]:
-        reliever["recent_appearances"] = [
-            {
-                "game_date": f"2026-07-{23 - index:02d}",
-                "pitches": pitches,
-                "runs": reliever["recent_runs"][index],
-            }
-            for index, pitches in enumerate(reliever["recent_pitches"])
-        ]
-    cycle = deepcopy(batting_cycle(team_id))
     return {
         "hitters": profiles,
         "starter": {
@@ -345,14 +381,111 @@ def _baseball_side(
                 "name": f"{team_id} Starter",
                 "handedness": hand,
             },
-            "profile": _starter_profile(team_id, game_id, hand),
+            "profile": _starter_profile(
+                team_id,
+                game_id,
+                source_values,
+            ),
         },
-        "bullpen": bullpen,
-        "batting_cycle": cycle,
+        "bullpen": _bullpen_profile(team_id, source_values),
+        "batting_cycle": _batting_cycle(team_id, source_values),
     }
 
 
-def _baseball_game(game: dict, changed_ids: set[str]) -> dict:
+def _bullpen_profile(team_id: str, source_values: dict) -> dict:
+    row = _lane_rows(source_values, "bullpens")[team_id]
+    (
+        _team_id,
+        effective_date,
+        roster_size,
+        season_profile_coverage,
+        relievers,
+    ) = row
+    return {
+        "team_id": team_id,
+        "effective_date": effective_date,
+        "roster_size": roster_size,
+        "season_profile_coverage": season_profile_coverage,
+        "relievers": [
+            {
+                "player_id": f"{team_id}-RP{index:02d}",
+                "name": f"{team_id} Reliever {index}",
+                "role_tier": role_tier,
+                "source_tier": source_tier,
+                "component_quality": component_quality,
+                "appearances": appearances,
+                "high_leverage_appearances": high_leverage,
+                "save_opportunities": save_opportunities,
+                "season_era": season_era,
+                "season_source_date": season_source_date,
+                "recent_appearances": [
+                    {
+                        "days_ago": days_ago,
+                        "game_date": (
+                            GAME_DATE - timedelta(days=days_ago)
+                        ).isoformat(),
+                        "pitches": pitches,
+                        "runs": runs,
+                    }
+                    for days_ago, pitches, runs in recent
+                ],
+            }
+            for index, (
+                role_tier,
+                source_tier,
+                component_quality,
+                appearances,
+                high_leverage,
+                save_opportunities,
+                season_era,
+                season_source_date,
+                recent,
+            ) in enumerate(relievers, start=1)
+        ],
+    }
+
+
+def _cycle_rates(row, offset):
+    return {
+        "traffic": {
+            "rate": row[offset],
+            "opportunities": row[offset + 1],
+        },
+        "damage": {
+            "rate": row[offset + 2],
+            "opportunities": row[offset + 3],
+        },
+    }
+
+
+def _batting_cycle(team_id: str, source_values: dict) -> dict:
+    row = _lane_rows(source_values, "cycles")[team_id]
+    return {
+        "team_id": team_id,
+        "source_as_of": row[1],
+        "overall": {
+            "season": _cycle_rates(row, 2),
+            "windows": {
+                "30day": _cycle_rates(row, 6),
+                "7day": _cycle_rates(row, 10),
+                "3day": _cycle_rates(row, 14),
+            },
+        },
+        "opposing_hand": {
+            "season": _cycle_rates(row, 18),
+            "windows": {
+                "30day": _cycle_rates(row, 22),
+                "7day": _cycle_rates(row, 26),
+            },
+        },
+    }
+
+
+def _baseball_game(
+    game: dict,
+    changed_ids: set[str],
+    source_values: dict,
+) -> dict:
     return {
         "schema_version": "baseball-evidence.v1",
         "game_id": game["game_id"],
@@ -364,6 +497,7 @@ def _baseball_game(game: dict, changed_ids: set[str]) -> dict:
             game["game_id"],
             game["away_starter"]["hand"],
             changed_ids,
+            source_values,
         ),
         "home": _baseball_side(
             game["home"],
@@ -371,36 +505,64 @@ def _baseball_game(game: dict, changed_ids: set[str]) -> dict:
             game["game_id"],
             game["home_starter"]["hand"],
             changed_ids,
+            source_values,
         ),
     }
 
 
-def _market_game(game: dict) -> dict:
+def _market_game(game: dict, source_values: dict) -> dict:
+    row = _lane_rows(source_values, "markets")[game["game_id"]]
+    (
+        _game_id,
+        full_game_total,
+        first_five_total,
+        favorite_side,
+        handicap,
+        fetched_at,
+        betman_fetched_at,
+        oddsportal_fetched_at,
+    ) = row
+    favorite_team = game[favorite_side]
     return {
         "schema_version": "market-thresholds.v1",
         "game_id": game["game_id"],
         "away_team_id": game["away"],
         "home_team_id": game["home"],
         "thresholds": {
-            "full_game_total": 8.5,
-            "first_five_total": 4.5,
+            "full_game_total": full_game_total,
+            "first_five_total": first_five_total,
             "full_game_handicap": {
-                "team_id": game["home"],
-                "line": -1.5,
+                "team_id": favorite_team,
+                "line": handicap,
             },
-            "side": {"team_id": game["home"]},
+            "side": {"team_id": favorite_team},
         },
         "provenance": {
-            "fetched_at": OBSERVED_AT,
+            "fetched_at": fetched_at,
             "sources": {
-                "betman": {"fetched_at": OBSERVED_AT},
-                "oddsportal": {"fetched_at": OBSERVED_AT},
+                "betman": {"fetched_at": betman_fetched_at},
+                "oddsportal": {
+                    "fetched_at": oddsportal_fetched_at
+                },
             },
         },
     }
 
 
-def _context_game(game: dict, *, source_hash: str) -> dict:
+def _context_game(game: dict, source_values: dict) -> dict:
+    row = _lane_rows(source_values, "contexts")[game["game_id"]]
+    (
+        _game_id,
+        roof_state,
+        first_pitch,
+        park_version,
+        park_effective_at,
+        traffic_multiplier,
+        xbh_multiplier,
+        hr_multiplier,
+        park_timestamp,
+        source_hashes,
+    ) = row
     return {
         "schema_version": "game-context.v1",
         "game_id": game["game_id"],
@@ -408,23 +570,19 @@ def _context_game(game: dict, *, source_hash: str) -> dict:
         "home_team_id": game["home"],
         "context": {
             "venue_id": game["venue"],
-            "roof_state": "open",
-            "first_pitch": FIRST_PITCH,
+            "roof_state": roof_state,
+            "first_pitch": first_pitch,
             "park_factor": {
-                "version": "park-factor.v1",
-                "effective_at": OBSERVED_AT,
-                "traffic_multiplier": 1.0,
-                "xbh_multiplier": 1.0,
-                "hr_multiplier": 1.0,
-            },
-            "weather": {
-                "temperature_c": 27.0,
+                "version": park_version,
+                "effective_at": park_effective_at,
+                "traffic_multiplier": traffic_multiplier,
+                "xbh_multiplier": xbh_multiplier,
+                "hr_multiplier": hr_multiplier,
             },
             "source_timestamps": {
-                "park_factor": OBSERVED_AT,
-                "weather": OBSERVED_AT,
+                "park_factor": park_timestamp,
             },
-            "source_hashes": [source_hash],
+            "source_hashes": deepcopy(source_hashes),
         },
     }
 
@@ -451,6 +609,7 @@ def _player_game_ids(final_document: dict) -> dict[str, tuple[str, ...]]:
 
 def _operation_descriptor(
     manifest: dict,
+    source_values: dict,
     expected_document: dict,
     final_document: dict,
 ) -> tuple[dict, dict]:
@@ -465,7 +624,11 @@ def _operation_descriptor(
         for player in game[side]
     )
     raw_profiles = {
-        player_id: _raw_profile(player_id, profile_vectors)
+        player_id: _raw_profile(
+            player_id,
+            profile_vectors,
+            source_values,
+        )
         for player_id in all_player_ids
         if player_id not in excluded_ids
     }
@@ -480,6 +643,7 @@ def _operation_descriptor(
         initially_ready[expected_player_id] = _raw_profile(
             expected_player_id,
             profile_vectors,
+            source_values,
         )
     player_game_ids = _player_game_ids(final_document)
     player_game_ids.update(expected_game_ids)
@@ -496,7 +660,7 @@ def _operation_descriptor(
         starter["player_id"]: _starter_profile(
             team_id,
             game["game_id"],
-            starter["hand"],
+            source_values,
         )
         for game in final_document["games"]
         for team_id, starter in (
@@ -514,50 +678,46 @@ def _operation_descriptor(
         "baseball_evidence": {
             "schema_version": "baseball-evidence-bundle.v1",
             "game_date": GAME_DATE.isoformat(),
-            "observed_at": OBSERVED_AT,
+            "observed_at": source_values["lanes"]["starters"][
+                "observed_at"
+            ],
             "games": [
-                _baseball_game(game, changed_ids)
+                _baseball_game(game, changed_ids, source_values)
                 for game in final_document["games"]
             ],
             "source_provenance": _source_provenance(
-                "statiz",
-                content_hash=_source_artifact_hash(
-                    manifest, "baseball_evidence_frozen_source"
-                ),
+                "baseball_evidence",
+                lane=source_values["lanes"]["starters"],
             ),
         },
         "market_thresholds": {
             "schema_version": "market-thresholds-bundle.v1",
             "game_date": GAME_DATE.isoformat(),
-            "observed_at": OBSERVED_AT,
+            "observed_at": source_values["lanes"]["markets"][
+                "observed_at"
+            ],
             "games": [
-                _market_game(game) for game in final_document["games"]
+                _market_game(game, source_values)
+                for game in final_document["games"]
             ],
             "source_provenance": _source_provenance(
-                "market",
-                content_hash=_source_artifact_hash(
-                    manifest, "market_frozen_source"
-                ),
+                "market_thresholds",
+                lane=source_values["lanes"]["markets"],
             ),
         },
         "game_context": {
             "schema_version": "game-context-bundle.v1",
             "game_date": GAME_DATE.isoformat(),
-            "observed_at": OBSERVED_AT,
+            "observed_at": source_values["lanes"]["contexts"][
+                "observed_at"
+            ],
             "games": [
-                _context_game(
-                    game,
-                    source_hash=_source_artifact_hash(
-                        manifest, "game_context_frozen_source"
-                    ),
-                )
+                _context_game(game, source_values)
                 for game in final_document["games"]
             ],
             "source_provenance": _source_provenance(
-                "park_weather",
-                content_hash=_source_artifact_hash(
-                    manifest, "game_context_frozen_source"
-                ),
+                "game_context",
+                lane=source_values["lanes"]["contexts"],
             ),
         },
         "approved_exclusions": exclusions,
@@ -645,6 +805,7 @@ class _FixtureFactory:
 class July24Fixture:
     def __init__(self, manifest, temporary):
         self.manifest = deepcopy(manifest)
+        self.source_values = load_source_values()
         self._temporary = temporary
         self.root = Path(temporary.name)
         self.expected_path = self.root / "inputs" / "expected-lineups.json"
@@ -661,16 +822,19 @@ class July24Fixture:
         )
         self.expected_document = _lineup_document(
             self.manifest,
+            self.source_values,
             phase="EXPECTED",
             changed_ids=changed,
         )
         self.final_document = _lineup_document(
             self.manifest,
+            self.source_values,
             phase="FINAL",
             changed_ids=changed,
         )
         self.descriptor, self.raw_profiles = _operation_descriptor(
             self.manifest,
+            self.source_values,
             self.expected_document,
             self.final_document,
         )
@@ -725,7 +889,8 @@ class July24Fixture:
     def forbidden_fixture_keys(self):
         return tuple(
             key
-            for key, _value in _walk(self.manifest)
+            for document in (self.manifest, self.source_values)
+            for key, _value in _walk(document)
             if key in FORBIDDEN_FIXTURE_KEYS
         )
 
@@ -737,12 +902,17 @@ class July24Fixture:
                 value.startswith("cache/")
                 or "/cache/" in value
             )
-            for _key, value in _walk(self.manifest)
+            for document in (self.manifest, self.source_values)
+            for _key, value in _walk(document)
         )
 
     @property
     def contains_postgame_outcomes(self):
-        return any(key in POSTGAME_KEYS for key, _value in _walk(self.manifest))
+        return any(
+            key in POSTGAME_KEYS
+            for document in (self.manifest, self.source_values)
+            for key, _value in _walk(document)
+        )
 
     def prepare_warm_sources(self):
         return self._run_cli(

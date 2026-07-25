@@ -1,10 +1,12 @@
 from copy import deepcopy
 import math
+import threading
 import time
 import unittest
 
 from analysis_tools.pregame_operations.runner import (
     VISUAL_REFRESH_MAX_WORKERS,
+    _fetch_visual_profiles,
 )
 from tests.pregame_operations.july24_fixture import (
     DelayedProvider,
@@ -13,7 +15,54 @@ from tests.pregame_operations.july24_fixture import (
 )
 
 
+class SharedDeadlineProvider:
+    def __init__(self, *, delay):
+        self.delay = float(delay)
+        self.completed = 0
+        self.timeouts = []
+        self._lock = threading.Lock()
+
+    def fetch_one(self, player_id, *, timeout_seconds):
+        timeout = max(0.0, float(timeout_seconds))
+        with self._lock:
+            self.timeouts.append(timeout)
+        time.sleep(self.delay)
+        if timeout < self.delay:
+            raise TimeoutError(player_id)
+        with self._lock:
+            self.completed += 1
+        return {"player_id": player_id}
+
+    def fetch_many(self, player_ids, *, timeout_seconds):
+        return {
+            player_id: self.fetch_one(
+                player_id,
+                timeout_seconds=timeout_seconds,
+            )
+            for player_id in player_ids
+        }
+
+
 class PregameOperationsPerformanceTest(unittest.TestCase):
+    def test_multi_wave_refresh_uses_one_shared_deadline(self):
+        player_ids = tuple(f"P{index:02d}" for index in range(11))
+        provider = SharedDeadlineProvider(delay=0.20)
+        started = time.perf_counter()
+
+        fetched = _fetch_visual_profiles(
+            provider,
+            player_ids,
+            timeout_seconds=0.25,
+        )
+        elapsed = time.perf_counter() - started
+
+        self.assertLess(elapsed, 0.33)
+        self.assertEqual(len(fetched), VISUAL_REFRESH_MAX_WORKERS)
+        self.assertEqual(provider.completed, VISUAL_REFRESH_MAX_WORKERS)
+        self.assertLess(len(provider.timeouts), len(player_ids))
+        self.assertLess(min(provider.timeouts), 0.10)
+        self.assertLessEqual(max(provider.timeouts), 0.25)
+
     def test_twenty_parallel_one_second_fetches_finish_under_thirty_seconds(self):
         manifest = deepcopy(load_fixture_manifest())
         manifest["delta"]["changed_final_player_ids"].extend(

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from copy import deepcopy
 from dataclasses import asdict, dataclass, is_dataclass, replace
 from datetime import date, datetime
@@ -74,6 +74,7 @@ def _fetch_visual_profiles(
     player_ids,
     *,
     timeout_seconds,
+    monotonic_clock=time.monotonic,
 ):
     player_ids = tuple(player_ids)
     fetch_one = getattr(provider, "fetch_one", None)
@@ -84,24 +85,50 @@ def _fetch_visual_profiles(
         )
 
     fetched = {}
+    deadline = float(monotonic_clock()) + max(
+        0.0, float(timeout_seconds)
+    )
     worker_count = min(VISUAL_REFRESH_MAX_WORKERS, len(player_ids))
-    with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        futures = {
-            executor.submit(
-                fetch_one,
-                player_id,
-                timeout_seconds=timeout_seconds,
-            ): player_id
-            for player_id in player_ids
-        }
-        for future in as_completed(futures):
-            player_id = futures[future]
-            try:
-                profile = future.result()
-            except Exception:
-                continue
-            if profile is not None:
-                fetched[player_id] = profile
+    executor = ThreadPoolExecutor(max_workers=worker_count)
+
+    def fetch_before_deadline(player_id):
+        remaining = deadline - float(monotonic_clock())
+        if remaining <= 0:
+            raise TimeoutError("Visual refresh deadline exhausted")
+        return fetch_one(
+            player_id,
+            timeout_seconds=remaining,
+        )
+
+    futures = {
+        executor.submit(fetch_before_deadline, player_id): player_id
+        for player_id in player_ids
+    }
+    pending = set(futures)
+    try:
+        while pending:
+            remaining = deadline - float(monotonic_clock())
+            if remaining <= 0:
+                break
+            done, pending = wait(
+                pending,
+                timeout=remaining,
+                return_when=FIRST_COMPLETED,
+            )
+            if not done:
+                break
+            for future in done:
+                player_id = futures[future]
+                try:
+                    profile = future.result()
+                except Exception:
+                    continue
+                if profile is not None:
+                    fetched[player_id] = profile
+    finally:
+        for future in pending:
+            future.cancel()
+        executor.shutdown(wait=False, cancel_futures=True)
     return fetched
 
 
@@ -1019,6 +1046,7 @@ def _source_manifest(
                 options.visual_provider,
                 remaining,
                 timeout_seconds=budget.timeout(),
+                monotonic_clock=options.monotonic_clock,
             )
             if not isinstance(response, Mapping):
                 raise TypeError("Visual provider result must be a mapping")
