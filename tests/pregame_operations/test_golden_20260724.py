@@ -1,3 +1,5 @@
+from datetime import datetime
+import json
 from pathlib import Path
 import unittest
 
@@ -398,6 +400,59 @@ class July24FixtureContractTest(unittest.TestCase):
 
 
 class July24GoldenTest(unittest.TestCase):
+    def test_v1_timestamp_follows_sources_and_analysis(self):
+        with July24Fixture.create() as fixture:
+            prepared = fixture.run_until_awaiting_v1()
+            v1_path = fixture._write_v1_slate(
+                prepared,
+                name="temporal-v1-slate.json",
+            )
+            v1_slate = json.loads(v1_path.read_text(encoding="utf-8"))
+            pipeline_run = json.loads(
+                (
+                    Path(prepared.staging_root) / "pipeline-run.json"
+                ).read_text(encoding="utf-8")
+            )
+
+            source_times = [
+                datetime.fromisoformat(lane["observed_at"])
+                for lane in fixture.source_values["lanes"].values()
+            ]
+            source_times.extend(
+                datetime.fromisoformat(profile["observed_at"])
+                for profile in fixture.raw_profiles.values()
+            )
+            source_times.append(
+                datetime.fromisoformat(
+                    fixture.final_document["captured_at"]
+                )
+            )
+            analysis_at = datetime.fromisoformat(
+                pipeline_run["generated_at"]
+            )
+            v1_generated_at = datetime.fromisoformat(
+                v1_slate["generated_at"]
+            )
+            first_pitch = min(
+                datetime.fromisoformat(game["scheduled_first_pitch"])
+                for game in fixture.final_document["games"]
+            )
+
+            self.assertTrue(
+                all(
+                    value.utcoffset() is not None
+                    for value in (
+                        *source_times,
+                        analysis_at,
+                        v1_generated_at,
+                        first_pitch,
+                    )
+                )
+            )
+            self.assertLessEqual(max(source_times), analysis_at)
+            self.assertLessEqual(analysis_at, v1_generated_at)
+            self.assertLess(v1_generated_at, first_pitch)
+
     def test_confirmed_operation_publishes_all_five_games(self):
         with July24Fixture.create() as fixture:
             result = fixture.run_confirmed_operation()

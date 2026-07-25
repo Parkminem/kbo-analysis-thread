@@ -1009,7 +1009,7 @@ class July24Fixture:
                     "schema_version": "v1-pregame-slate.v1",
                     "game_date": GAME_DATE.isoformat(),
                     "frozen_input_hash": frozen_hash,
-                    "generated_at": "2026-07-24T17:35:00+09:00",
+                    "generated_at": OPERATION_AT,
                     "games": games,
                 }
             )
