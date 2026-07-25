@@ -273,6 +273,117 @@ class PublisherTest(unittest.TestCase):
                 config_path=options.config_path,
             )
 
+    def test_precomputed_v2_authority_pins_one_staging_root_inode(self):
+        fixture, game_id, options, result_path = self.precomputed_fixture()
+        staging = result_path.parents[2]
+        moved = staging.with_name(staging.name + "-opened")
+
+        def replace_staging(_root_fd, _identity):
+            staging.rename(moved)
+            shutil.copytree(moved, staging)
+            pipeline_path = staging / "pipeline-run.json"
+            pipeline = json.loads(pipeline_path.read_text(encoding="utf-8"))
+            pipeline["run_id"] = "replacement-run"
+            pipeline_path.write_bytes(
+                publisher_module.canonical_json_bytes(pipeline)
+            )
+
+        with patch.object(
+            publisher_module,
+            "_after_authority_staging_open",
+            side_effect=replace_staging,
+            create=True,
+        ) as seam:
+            authority = validate_precomputed_v2_authority(
+                repository_root=options.repository_root,
+                staging_root=staging,
+                game_date=options.game_date,
+                run_id=options.run_id,
+                fitted_path=options.fitted_path,
+                config_path=options.config_path,
+            )
+
+        seam.assert_called_once()
+        self.assertEqual(authority.pipeline_run["run_id"], options.run_id)
+        self.assertEqual(set(authority.artifacts), {game_id})
+
+    def test_precomputed_v2_authority_binds_packet_to_final_snapshot(self):
+        mutations = {
+            "team": lambda row: row.__setitem__("away_team_id", "KT"),
+            "player": lambda row: row["away_lineup"][0].__setitem__(
+                "name", "Tampered Player"
+            ),
+            "starter": lambda row: row["away_starter"].__setitem__(
+                "player_id", "tampered-starter"
+            ),
+            "venue": lambda row: row.__setitem__("venue", "Tampered Park"),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(label=label):
+                fixture, game_id, options, result_path = (
+                    self.precomputed_fixture()
+                )
+                packet_path = result_path.parents[2] / "analysis-packet.json"
+                packet = json.loads(packet_path.read_text(encoding="utf-8"))
+                mutate(packet["confirmed_lineups"][game_id])
+                packet_path.write_bytes(
+                    publisher_module.canonical_json_bytes(packet)
+                )
+
+                with self.assertRaisesRegex(
+                    ValueError, "confirmed lineups"
+                ):
+                    validate_precomputed_v2_authority(
+                        repository_root=options.repository_root,
+                        staging_root=result_path.parents[2],
+                        game_date=options.game_date,
+                        run_id=options.run_id,
+                        fitted_path=options.fitted_path,
+                        config_path=options.config_path,
+                    )
+
+    def test_precomputed_v2_count_contract_requires_market_partial(self):
+        fixture, _game_id, options, result_path = self.precomputed_fixture()
+        slate = json.loads(result_path.read_text(encoding="utf-8"))
+        del slate["market_partial"]
+        del slate["counts"]["market_partial"]
+        slate["slate_hash"] = publisher_module._hash_json(
+            {
+                key: value
+                for key, value in slate.items()
+                if key != "slate_hash"
+            }
+        )
+        result_path.write_bytes(publisher_module.canonical_json_bytes(slate))
+
+        with self.assertRaisesRegex(ValueError, "count contract"):
+            validate_precomputed_v2_authority(
+                repository_root=options.repository_root,
+                staging_root=result_path.parents[2],
+                game_date=options.game_date,
+                run_id=options.run_id,
+                fitted_path=options.fitted_path,
+                config_path=options.config_path,
+            )
+        with self.assertRaisesRegex(ValueError, "count contract"):
+            publish_day(options)
+
+    def test_precomputed_v2_authority_rejects_unexpected_snapshot_paths(self):
+        fixture, _game_id, options, result_path = self.precomputed_fixture()
+        (result_path.parent / "unexpected.json").write_text(
+            "{}", encoding="utf-8"
+        )
+
+        with self.assertRaisesRegex(ValueError, "unexpected paths"):
+            validate_precomputed_v2_authority(
+                repository_root=options.repository_root,
+                staging_root=result_path.parents[2],
+                game_date=options.game_date,
+                run_id=options.run_id,
+                fitted_path=options.fitted_path,
+                config_path=options.config_path,
+            )
+
     def test_existing_identical_output_is_idempotent(self):
         first = publish_run(self.fixture_run(), repository_root=self.root)
         second = publish_run(

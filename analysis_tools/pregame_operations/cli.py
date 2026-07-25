@@ -73,6 +73,11 @@ _INPUT_OPTIONAL_FIELDS = frozenset(
 _V1_FREEZE_METADATA_FIELDS = frozenset(
     {"schema_version", "source_commit", "sha256", "byte_length"}
 )
+_CONTEXT_RECORD = re.compile(
+    r"^(?P<generation>[0-9]{20})-"
+    r"(?P<stage>prepare|final|complete)\.json$"
+)
+_CONTEXT_STAGE_RANK = {"prepare": 0, "final": 1, "complete": 2}
 
 
 class _ArgumentParser(argparse.ArgumentParser):
@@ -439,7 +444,7 @@ def _context_path(root, game_date):
         / "cache"
         / "pregame"
         / game_date.isoformat()
-        / "operation-context.json"
+        / "operation-context"
     )
 
 
@@ -504,23 +509,39 @@ def _build_context(
 
 
 def _write_context(root, game_date, payload):
-    path = _context_path(root, game_date)
-    _atomic_context_replace(
+    directory = _context_path(root, game_date)
+    _publish_context_record(
         root,
-        path,
+        directory,
         canonical_json_bytes(payload),
         label="operation context",
     )
 
 
 def _before_context_replace(parent_fd, target, expected_identity):
-    """Test seam immediately before the descriptor-relative rename."""
+    """Test seam immediately before descriptor-relative publication."""
 
 
-def _atomic_context_replace(root, path, data, *, label):
+def _before_context_temp_commit(
+    parent_fd, temporary_name, target, expected_identity
+):
+    """Test seam before the pinned temporary inode is committed."""
+
+
+def _context_stage(payload):
+    if payload.get("v1_capture_root") is not None:
+        return "complete"
+    if payload.get("confirmed_lineups") is not None:
+        return "final"
+    return "prepare"
+
+
+def _publish_context_record(root, path, data, *, label):
     target, relative = _repository_path(root, path, label=label)
     if not relative.parts:
-        raise ValueError(f"{label} must name a file")
+        raise ValueError(f"{label} must name a directory")
+    payload = _strict_json_object_bytes(data, label=label)
+    stage = _context_stage(payload)
     root_fd = os.open(
         Path(root).resolve(strict=True),
         os.O_RDONLY
@@ -531,8 +552,9 @@ def _atomic_context_replace(root, path, data, *, label):
     opened = []
     temporary_name = None
     temporary_fd = -1
+    temporary_identity = None
     try:
-        for part in relative.parts[:-1]:
+        for part in relative.parts:
             try:
                 entry = os.stat(
                     part, dir_fd=parent_fd, follow_symlinks=False
@@ -557,19 +579,16 @@ def _atomic_context_replace(root, path, data, *, label):
             parent_fd = next_fd
         parent_stat = os.fstat(parent_fd)
         parent_identity = (parent_stat.st_dev, parent_stat.st_ino)
-        _verify_context_parent(parent_fd, target.parent, parent_identity)
-        leaf = relative.parts[-1]
-        try:
-            existing = os.stat(
-                leaf, dir_fd=parent_fd, follow_symlinks=False
-            )
-        except FileNotFoundError:
-            existing = None
-        if existing is not None and not stat.S_ISREG(existing.st_mode):
-            if stat.S_ISLNK(existing.st_mode):
-                raise ValueError(f"{label} contains a symlink")
-            raise ValueError(f"{label} destination must be a regular file")
-        temporary_name = f".{leaf}.{secrets.token_hex(16)}.tmp"
+        _verify_context_parent(parent_fd, target, parent_identity)
+        records = _read_context_records(
+            parent_fd, verify_records=False
+        )
+        if any(raw == data for _generation, _stage, _payload, raw in records):
+            return
+        generation = max(
+            (row[0] for row in records), default=0
+        ) + 1
+        temporary_name = f".context.{secrets.token_hex(16)}.tmp"
         temporary_fd = os.open(
             temporary_name,
             os.O_WRONLY
@@ -585,24 +604,69 @@ def _atomic_context_replace(root, path, data, *, label):
             view = view[written:]
         os.fsync(temporary_fd)
         written_stat = os.fstat(temporary_fd)
-        written_identity = (written_stat.st_dev, written_stat.st_ino)
-        _before_context_replace(parent_fd, target, parent_identity)
-        _verify_context_parent(parent_fd, target.parent, parent_identity)
-        os.rename(
-            temporary_name,
-            leaf,
-            src_dir_fd=parent_fd,
-            dst_dir_fd=parent_fd,
+        temporary_identity = (
+            written_stat.st_dev, written_stat.st_ino
         )
-        temporary_name = None
-        os.fsync(parent_fd)
-        current = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
-        if (
-            not stat.S_ISREG(current.st_mode)
-            or (current.st_dev, current.st_ino) != written_identity
-        ):
-            raise ValueError(f"{label} changed during publication")
-        _verify_context_parent(parent_fd, target.parent, parent_identity)
+        while True:
+            leaf = f"{generation:020d}-{stage}.json"
+            record_path = target / leaf
+            _before_context_temp_commit(
+                parent_fd,
+                temporary_name,
+                record_path,
+                temporary_identity,
+            )
+            current_temp = os.stat(
+                temporary_name,
+                dir_fd=parent_fd,
+                follow_symlinks=False,
+            )
+            if (
+                not stat.S_ISREG(current_temp.st_mode)
+                or (current_temp.st_dev, current_temp.st_ino)
+                != temporary_identity
+            ):
+                raise ValueError(
+                    f"{label} temporary entry changed"
+                )
+            _before_context_replace(
+                parent_fd, record_path, parent_identity
+            )
+            _verify_context_parent(parent_fd, target, parent_identity)
+            try:
+                os.link(
+                    temporary_name,
+                    leaf,
+                    src_dir_fd=parent_fd,
+                    dst_dir_fd=parent_fd,
+                    follow_symlinks=False,
+                )
+            except FileExistsError:
+                existing = _read_pinned_entry(
+                    parent_fd,
+                    leaf,
+                    label=f"{label} record",
+                )
+                if existing == data:
+                    break
+                generation += 1
+                continue
+            published = os.stat(
+                leaf, dir_fd=parent_fd, follow_symlinks=False
+            )
+            if (
+                not stat.S_ISREG(published.st_mode)
+                or (published.st_dev, published.st_ino)
+                != temporary_identity
+            ):
+                raise ValueError(
+                    f"{label} changed during publication"
+                )
+            os.fsync(parent_fd)
+            _verify_context_parent(
+                parent_fd, target, parent_identity
+            )
+            break
     except OSError as error:
         if error.errno in {
             getattr(os, "ELOOP", 62),
@@ -615,9 +679,20 @@ def _atomic_context_replace(root, path, data, *, label):
             os.close(temporary_fd)
         if temporary_name is not None:
             try:
-                os.unlink(temporary_name, dir_fd=parent_fd)
+                named = os.stat(
+                    temporary_name,
+                    dir_fd=parent_fd,
+                    follow_symlinks=False,
+                )
             except FileNotFoundError:
-                pass
+                named = None
+            if (
+                named is not None
+                and temporary_identity is not None
+                and (named.st_dev, named.st_ino)
+                == temporary_identity
+            ):
+                os.unlink(temporary_name, dir_fd=parent_fd)
         for descriptor in reversed(opened):
             os.close(descriptor)
         os.close(root_fd)
@@ -638,6 +713,47 @@ def _verify_context_parent(parent_fd, parent, expected_identity):
         or (lexical.st_dev, lexical.st_ino) != expected_identity
     ):
         raise ValueError("operation context parent directory changed")
+
+
+def _read_context_records(parent_fd, *, verify_records):
+    records = []
+    errors = []
+    for name in sorted(os.listdir(parent_fd)):
+        match = _CONTEXT_RECORD.fullmatch(name)
+        if match is None:
+            if name.startswith(".context.") and name.endswith(".tmp"):
+                continue
+            raise ValueError(
+                "operation context directory contains an unexpected entry"
+            )
+        raw = _read_pinned_entry(
+            parent_fd, name, label="operation context record"
+        )
+        try:
+            payload = _strict_json_object_bytes(
+                raw, label="operation CLI context"
+            )
+            _validate_context_payload(
+                payload, verify_records=verify_records
+            )
+            if _context_stage(payload) != match.group("stage"):
+                raise ValueError(
+                    "operation context stage mismatch"
+                )
+        except ValueError as error:
+            errors.append(error)
+            continue
+        records.append(
+            (
+                int(match.group("generation")),
+                match.group("stage"),
+                payload,
+                raw,
+            )
+        )
+    if not records and errors:
+        raise errors[0]
+    return records
 
 
 def _bound_context_inputs(context):
@@ -671,7 +787,13 @@ def _context_with_v1(root, context, v1_root):
 
 def _load_optional_context(root, game_date, *, verify_records=True):
     path = _context_path(root, game_date)
-    if not path.exists() and not path.is_symlink():
+    legacy = path.with_name("operation-context.json")
+    if (
+        not path.exists()
+        and not path.is_symlink()
+        and not legacy.exists()
+        and not legacy.is_symlink()
+    ):
         return None
     return _load_context(root, game_date, verify_records=verify_records)
 
@@ -679,9 +801,55 @@ def _load_optional_context(root, game_date, *, verify_records=True):
 def _load_context(root, game_date, *, verify_records=True):
     root = Path(root).resolve(strict=True)
     path = _context_path(root, game_date)
-    payload = _read_secure_json(
-        root, path, label="operation CLI context"
+    legacy = path.with_name("operation-context.json")
+    if legacy.exists() or legacy.is_symlink():
+        if path.exists() or path.is_symlink():
+            raise ValueError(
+                "operation context has conflicting storage formats"
+            )
+        payload = _read_secure_json(
+            root, legacy, label="operation CLI context"
+        )
+    else:
+        directory = _secure_directory(
+            root, path, label="operation context directory"
+        )
+        descriptor = os.open(
+            directory,
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+        )
+        try:
+            records = _read_context_records(
+                descriptor, verify_records=verify_records
+            )
+        finally:
+            os.close(descriptor)
+        if not records:
+            raise ValueError("operation context has no valid records")
+        payload = max(
+            records,
+            key=lambda row: (
+                row[0], _CONTEXT_STAGE_RANK[row[1]]
+            ),
+        )[2]
+    _validate_context_payload(
+        payload,
+        root=root,
+        game_date=game_date,
+        verify_records=verify_records,
     )
+    return payload
+
+
+def _validate_context_payload(
+    payload,
+    *,
+    root=None,
+    game_date=None,
+    verify_records=False,
+):
     _validate_finite_json(payload, "operation CLI context")
     expected_fields = {
         "schema_version",
@@ -695,6 +863,19 @@ def _load_context(root, game_date, *, verify_records=True):
     }
     if set(payload) != expected_fields:
         raise ValueError("operation CLI context fields are invalid")
+    if root is None:
+        root = Path(payload.get("repository_root", ""))
+    else:
+        root = Path(root)
+    if game_date is None:
+        try:
+            game_date = date.fromisoformat(
+                str(payload.get("game_date"))
+            )
+        except ValueError as error:
+            raise ValueError(
+                "operation CLI context identity mismatch"
+            ) from error
     if (
         payload["schema_version"] != _CONTEXT_SCHEMA
         or payload["game_date"] != game_date.isoformat()
@@ -713,7 +894,7 @@ def _load_context(root, game_date, *, verify_records=True):
             )
         if payload["v1_capture_root"] is not None:
             _verify_directory_record(root, payload["v1_capture_root"])
-    return payload
+    return None
 
 
 def _file_record(root, path, label):
@@ -1215,10 +1396,14 @@ def _v1_binding_from_staging(
     )
     if frozen_hash != frozen_bundle_hash:
         raise ValueError("analysis packet frozen input hash mismatch")
-    snapshot = _read_secure_json(
-        repository_root,
-        staging / "v2-input/final-snapshot.json",
-        label="final snapshot",
+    snapshot = (
+        authority.final_snapshot
+        if authority is not None
+        else _read_secure_json(
+            repository_root,
+            staging / "v2-input/final-snapshot.json",
+            label="final snapshot",
+        )
     )
     packet_games = packet.get("confirmed_lineups")
     if not isinstance(packet_games, Mapping) or not packet_games:

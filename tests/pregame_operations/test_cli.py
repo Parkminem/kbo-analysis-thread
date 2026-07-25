@@ -5,6 +5,7 @@ from datetime import date, datetime
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -36,6 +37,7 @@ from analysis_tools.pregame_operations.v1_slate import (
     V1_ARTIFACT_STORE_REVISION,
 )
 from analysis_tools.pregame_operations.visual import build_visual_manifest
+from analysis_tools.pregame_operations import cli as cli_module
 from analysis_tools.pregame_pipeline.orchestrator import PipelineRun
 from analysis_tools.pregame_pipeline import publisher as publisher_module
 from analysis_tools.pregame_pipeline.prepared_cache import canonical_json_bytes
@@ -671,6 +673,37 @@ class PregameDayCliTest(unittest.TestCase):
             V1_ARTIFACT_STORE_REVISION,
         )
 
+    def test_resume_never_rereads_original_final_snapshot_after_validation(self):
+        staging, frozen_hash, _artifact = self.write_actual_v2_staging()
+        v1_path, _v1_payload = self.write_v1_slate(frozen_hash)
+        original = cli_module._read_secure_json
+
+        def reject_final_snapshot_reread(root, path, *, label):
+            if label == "final snapshot":
+                raise AssertionError("original final snapshot was reread")
+            return original(root, path, label=label)
+
+        with patch.object(
+            cli_module,
+            "_read_secure_json",
+            side_effect=reject_final_snapshot_reread,
+        ):
+            capture_root = _materialize_resume_v1(
+                self.root,
+                GAME_DATE,
+                v1_path,
+                OperationResult(
+                    status="awaiting_v1",
+                    state=_state(),
+                    metrics={},
+                    run_id="run-1",
+                    staging_root=staging,
+                ),
+                clock=lambda: NOW,
+            )
+
+        self.assertTrue((capture_root / "G1.json").is_file())
+
     def test_frozen_bundle_replacement_during_hash_is_rejected(self):
         staging, _frozen_hash, _artifact = self.write_actual_v2_staging()
         bundle = staging / "v2-input"
@@ -1016,11 +1049,11 @@ class PregameDayCliTest(unittest.TestCase):
             / "cache"
             / "pregame"
             / GAME_DATE.isoformat()
-            / "operation-context.json"
+            / "operation-context"
         )
-        real = context_path.with_name("real-context.json")
+        real = context_path.with_name("real-context")
         context_path.rename(real)
-        context_path.symlink_to(real)
+        context_path.symlink_to(real, target_is_directory=True)
 
         with self.assertRaisesRegex(ValueError, "symlink"):
             _load_context(self.root, GAME_DATE)
@@ -1031,12 +1064,12 @@ class PregameDayCliTest(unittest.TestCase):
             / "cache"
             / "pregame"
             / GAME_DATE.isoformat()
-            / "operation-context.json"
+            / "operation-context"
         )
         context_path.parent.mkdir(parents=True)
-        target = self.root / "outside-context.json"
-        target.write_text("{}", encoding="utf-8")
-        context_path.symlink_to(target)
+        target = self.root / "outside-context"
+        target.mkdir()
+        context_path.symlink_to(target, target_is_directory=True)
 
         with self.assertRaisesRegex(ValueError, "symlink"):
             _persist_context(
@@ -1075,6 +1108,83 @@ class PregameDayCliTest(unittest.TestCase):
             )
 
         self.assertFalse((day_root / "operation-context.json").exists())
+
+    def test_context_writer_does_not_overwrite_destination_created_at_commit(self):
+        created = {}
+
+        def create_destination(_parent_fd, target, _identity):
+            if created:
+                return
+            target.write_bytes(b'{"attacker":true}')
+            created["path"] = target
+
+        with patch(
+            "analysis_tools.pregame_operations.cli."
+            "_before_context_replace",
+            side_effect=create_destination,
+            create=True,
+        ):
+            expected = _persist_context(
+                self.root,
+                GAME_DATE,
+                expected_lineups=self.expected,
+                confirmed_lineups=self.final,
+                inputs_path=self.inputs,
+            )
+
+        self.assertEqual(created["path"].read_bytes(), b'{"attacker":true}')
+        self.assertEqual(_load_context(self.root, GAME_DATE), expected)
+
+    def test_context_writer_never_unlinks_substituted_temp_entry(self):
+        substituted = {}
+
+        def substitute_temp(parent_fd, temporary_name, _target, _identity):
+            os.unlink(temporary_name, dir_fd=parent_fd)
+            descriptor = os.open(
+                temporary_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+                dir_fd=parent_fd,
+            )
+            try:
+                os.write(descriptor, b"substitute")
+            finally:
+                os.close(descriptor)
+            substituted["name"] = temporary_name
+            substituted["parent_fd"] = os.dup(parent_fd)
+
+        self.addCleanup(
+            lambda: (
+                os.close(substituted["parent_fd"])
+                if "parent_fd" in substituted
+                else None
+            )
+        )
+        with (
+            patch(
+                "analysis_tools.pregame_operations.cli."
+                "_before_context_temp_commit",
+                side_effect=substitute_temp,
+                create=True,
+            ),
+            self.assertRaisesRegex(ValueError, "temporary.*changed"),
+        ):
+            _persist_context(
+                self.root,
+                GAME_DATE,
+                expected_lineups=self.expected,
+                confirmed_lineups=self.final,
+                inputs_path=self.inputs,
+            )
+
+        self.assertEqual(
+            os.stat(
+                substituted["name"],
+                dir_fd=substituted["parent_fd"],
+                follow_symlinks=False,
+            ).st_size,
+            len(b"substitute"),
+        )
 
     def test_input_parent_symlink_is_rejected(self):
         outside = self.root / "outside"

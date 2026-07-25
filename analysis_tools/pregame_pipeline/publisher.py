@@ -42,6 +42,8 @@ _PUBLICATION_MARKERS = frozenset({"FINALIZED", "SHA256SUMS"})
 _BUILD_MARKER = "PUBLICATION-BUILD.json"
 _BUILD_SCHEMA_VERSION = "pregame-publication-build.v1"
 _MAX_PINNED_BYTES = 16 * 1024 * 1024
+_MAX_AUTHORITY_FILES = 64
+_MAX_AUTHORITY_BYTES = 128 * 1024 * 1024
 KST = timezone(timedelta(hours=9))
 
 
@@ -56,6 +58,7 @@ class PublishedRun:
 class ValidatedV2Authority:
     pipeline_run: dict[str, Any]
     analysis_packet: dict[str, Any]
+    final_snapshot: dict[str, Any]
     slate: dict[str, Any]
     artifacts: dict[str, dict[str, Any]]
     artifact_bytes: dict[str, bytes]
@@ -734,12 +737,12 @@ def validate_precomputed_v2_authority(
     fitted_path,
     config_path,
 ):
-    """Validate the current run's prospective V2 artifacts without copying."""
+    """Validate one immutable snapshot of the current prospective V2 run."""
 
     root = _repository_root(repository_root)
     _validate_date(game_date)
     _validate_run_id(run_id)
-    staging = Path(staging_root).resolve(strict=True)
+    declared_staging_path = Path(staging_root).absolute()
     expected_staging = (
         root
         / "cache"
@@ -748,97 +751,346 @@ def validate_precomputed_v2_authority(
         / "staging"
         / run_id
     )
+    staging = Path(staging_root).resolve(strict=True)
     expected_staging = expected_staging.resolve(strict=True)
     if staging != expected_staging:
         raise ValueError("precomputed V2 staging identity is invalid")
+    declared_staging_aliases = {
+        declared_staging_path,
+        staging.absolute(),
+    }
     _reject_symlinks(staging)
-    pipeline_bytes, pipeline = _read_pinned_json(
-        staging / "pipeline-run.json", label="pipeline run"
-    )
-    packet_bytes, packet = _read_pinned_json(
-        staging / "analysis-packet.json", label="analysis packet"
-    )
-    if (
-        canonical_json_bytes(pipeline) != pipeline_bytes
-        or canonical_json_bytes(packet) != packet_bytes
-    ):
-        raise ValueError("precomputed V2 authority must be canonical JSON")
-    identity = _RunIdentity(game_date=game_date, run_id=run_id)
-    _validate_run_payload(pipeline, identity)
-    declared_staging = Path(
-        str(pipeline.get("staging_root"))
-    ).resolve(strict=True)
-    if declared_staging != expected_staging:
-        raise ValueError("pipeline run staging identity is invalid")
-    if (
-        packet.get("schema_version") != "pregame-analysis-packet.v1"
-        or packet.get("game_date") != game_date.isoformat()
-    ):
-        raise ValueError("analysis packet identity is invalid")
-    game_ids = tuple(sorted(_packet_game_ids(packet)))
-    if not game_ids:
-        raise ValueError("analysis packet contains no confirmed games")
-    with tempfile.TemporaryDirectory(
-        prefix=".v2-authority.", dir=staging.parent
-    ) as temporary:
-        bundle_snapshot = Path(temporary) / "v2-input"
-        _snapshot_v2_bundle_pinned(
-            staging / "v2-input", bundle_snapshot
+    with tempfile.TemporaryDirectory(prefix=".v2-authority.") as temporary:
+        snapshot_root = Path(temporary) / "staging"
+        _snapshot_authority_staging(
+            staging,
+            snapshot_root,
+            game_date=game_date,
         )
+        pipeline_bytes, pipeline = _read_pinned_json(
+            snapshot_root / "pipeline-run.json", label="pipeline run"
+        )
+        packet_bytes, packet = _read_pinned_json(
+            snapshot_root / "analysis-packet.json",
+            label="analysis packet",
+        )
+        if (
+            canonical_json_bytes(pipeline) != pipeline_bytes
+            or canonical_json_bytes(packet) != packet_bytes
+        ):
+            raise ValueError(
+                "precomputed V2 authority must be canonical JSON"
+            )
+        identity = _RunIdentity(game_date=game_date, run_id=run_id)
+        _validate_run_payload(pipeline, identity)
+        declared_staging = Path(
+            str(pipeline.get("staging_root"))
+        ).absolute()
+        if (
+            declared_staging not in declared_staging_aliases
+            and declared_staging.resolve(strict=False) != staging
+        ):
+            raise ValueError("pipeline run staging identity is invalid")
+        declared_staging_aliases.add(declared_staging)
+        if (
+            packet.get("schema_version")
+            != "pregame-analysis-packet.v1"
+            or packet.get("game_date") != game_date.isoformat()
+        ):
+            raise ValueError("analysis packet identity is invalid")
+        game_ids = tuple(sorted(_packet_game_ids(packet)))
+        if not game_ids:
+            raise ValueError(
+                "analysis packet contains no confirmed games"
+            )
         _validate_nested_bundle_checksum(
-            Path(temporary), required=True
+            snapshot_root, required=True
         )
+        bundle_snapshot = snapshot_root / "v2-input"
         frozen_hash = _frozen_bundle_hash(bundle_snapshot)
         if packet.get("frozen_input_hash") != frozen_hash:
             raise ValueError("analysis packet frozen input hash is invalid")
+        final_snapshot = _validated_final_snapshot_binding(
+            bundle_snapshot / "final-snapshot.json",
+            packet=packet,
+            game_date=game_date,
+        )
+        _validate_packet_market_thresholds(
+            packet,
+            bundle_snapshot / "thresholds.json",
+            game_ids=game_ids,
+            game_date=game_date,
+        )
         slate, artifacts, artifact_bytes = _validate_precomputed_v2_result(
-            staging
+            snapshot_root
             / "v2-output"
             / game_date.isoformat()
             / "slate.json",
+            declared_result_path=tuple(
+                alias
+                / "v2-output"
+                / game_date.isoformat()
+                / "slate.json"
+                for alias in declared_staging_aliases
+            ),
             bundle_root=bundle_snapshot,
             fitted_path=fitted_path,
             config_path=config_path,
             game_date=game_date,
             game_ids=game_ids,
         )
-    expected_v2_counts = {
-        key: slate["counts"][key]
-        for key in ("projected", "blocked", "market_partial")
-    }
-    if pipeline.get("v2_counts") != expected_v2_counts:
-        raise ValueError("V2 count authority mismatch")
-    packet_thresholds = packet.get("market_thresholds")
-    run_thresholds = pipeline.get("threshold_hashes")
-    if (
-        not isinstance(packet_thresholds, dict)
-        or set(packet_thresholds) != set(game_ids)
-        or not isinstance(run_thresholds, dict)
-        or set(run_thresholds) != set(game_ids)
-    ):
-        raise ValueError("V2 threshold authority game set is invalid")
-    for game_id in game_ids:
-        expected_hash = threshold_snapshot_hash(
-            packet_thresholds[game_id]
+        expected_v2_counts = _validate_v2_count_contract(
+            slate, game_ids=game_ids
         )
-        artifact_hash = threshold_snapshot_hash(
-            artifacts[game_id]["market_evaluation"][
-                "threshold_snapshot"
-            ]
-        )
+        if pipeline.get("v2_counts") != expected_v2_counts:
+            raise ValueError("V2 count authority mismatch")
+        packet_thresholds = packet.get("market_thresholds")
+        run_thresholds = pipeline.get("threshold_hashes")
         if (
-            run_thresholds[game_id] != expected_hash
-            or artifact_hash != expected_hash
+            not isinstance(packet_thresholds, dict)
+            or set(packet_thresholds) != set(game_ids)
+            or not isinstance(run_thresholds, dict)
+            or set(run_thresholds) != set(game_ids)
         ):
-            raise ValueError("V2 threshold authority mismatch")
+            raise ValueError(
+                "V2 threshold authority game set is invalid"
+            )
+        for game_id in game_ids:
+            expected_hash = threshold_snapshot_hash(
+                packet_thresholds[game_id]
+            )
+            artifact_hash = threshold_snapshot_hash(
+                artifacts[game_id]["market_evaluation"][
+                    "threshold_snapshot"
+                ]
+            )
+            if (
+                run_thresholds[game_id] != expected_hash
+                or artifact_hash != expected_hash
+            ):
+                raise ValueError("V2 threshold authority mismatch")
     return ValidatedV2Authority(
         pipeline_run=pipeline,
         analysis_packet=packet,
+        final_snapshot=final_snapshot,
         slate=slate,
         artifacts=artifacts,
         artifact_bytes=artifact_bytes,
         frozen_input_hash=frozen_hash,
     )
+
+
+def _after_authority_staging_open(root_fd, expected_identity):
+    """Test seam after the source staging root is pinned."""
+
+
+def _snapshot_authority_staging(source, destination, *, game_date):
+    source = Path(source)
+    root_fd = os.open(
+        source,
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0),
+    )
+    opened = []
+    try:
+        root_stat = os.fstat(root_fd)
+        if not stat.S_ISDIR(root_stat.st_mode):
+            raise ValueError("authority staging root must be a directory")
+        root_identity = (root_stat.st_dev, root_stat.st_ino)
+        _after_authority_staging_open(root_fd, root_identity)
+        destination.mkdir(parents=True)
+        total_bytes = 0
+        file_count = 0
+        pipeline_bytes = _snapshot_file_from_fd(
+            root_fd, "pipeline-run.json", destination
+        )
+        packet_bytes = _snapshot_file_from_fd(
+            root_fd, "analysis-packet.json", destination
+        )
+        total_bytes += len(pipeline_bytes) + len(packet_bytes)
+        file_count += 2
+        packet = _json_object_bytes(
+            packet_bytes, label="analysis packet"
+        )
+        packet_game_ids = tuple(sorted(_packet_game_ids(packet)))
+        if not packet_game_ids:
+            raise ValueError(
+                "analysis packet contains no confirmed games"
+            )
+        bundle_fd = _open_directory_at(
+            root_fd, "v2-input", label="frozen V2 bundle"
+        )
+        opened.append(bundle_fd)
+        bundle_stat = os.fstat(bundle_fd)
+        bundle_identity = (bundle_stat.st_dev, bundle_stat.st_ino)
+        bundle_destination = destination / "v2-input"
+        bundle_destination.mkdir()
+        bundle_names = tuple(sorted(os.listdir(bundle_fd)))
+        if (
+            not bundle_names
+            or len(bundle_names) + file_count > _MAX_AUTHORITY_FILES
+            or any(
+                name != "SHA256SUMS"
+                and re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json",
+                    name,
+                )
+                is None
+                for name in bundle_names
+            )
+        ):
+            raise ValueError("frozen bundle contains an invalid entry")
+        for name in bundle_names:
+            data = _snapshot_file_from_fd(
+                bundle_fd, name, bundle_destination
+            )
+            total_bytes += len(data)
+            file_count += 1
+            if total_bytes > _MAX_AUTHORITY_BYTES:
+                raise ValueError(
+                    "authority staging snapshot exceeds size limits"
+                )
+        _before_v2_bundle_final_check(bundle_fd, bundle_identity)
+        current_bundle = os.stat(
+            "v2-input", dir_fd=root_fd, follow_symlinks=False
+        )
+        if (
+            not stat.S_ISDIR(current_bundle.st_mode)
+            or (current_bundle.st_dev, current_bundle.st_ino)
+            != bundle_identity
+        ):
+            raise ValueError(
+                "frozen bundle changed during validation"
+            )
+        output_fd = _open_directory_at(
+            root_fd, "v2-output", label="V2 output root"
+        )
+        opened.append(output_fd)
+        output_names = tuple(sorted(os.listdir(output_fd)))
+        date_name = game_date.isoformat()
+        if output_names != (date_name,):
+            raise ValueError("V2 output root contains unexpected paths")
+        date_fd = _open_directory_at(
+            output_fd, date_name, label="V2 slate directory"
+        )
+        opened.append(date_fd)
+        date_destination = destination / "v2-output" / date_name
+        date_destination.mkdir(parents=True)
+        result_names = tuple(sorted(os.listdir(date_fd)))
+        expected_result_names = {
+            "slate.json",
+            *(f"{game_id}.json" for game_id in packet_game_ids),
+        }
+        if (
+            set(result_names) != expected_result_names
+            or len(result_names) + file_count > _MAX_AUTHORITY_FILES
+            or any(
+                re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json",
+                    name,
+                )
+                is None
+                for name in result_names
+            )
+        ):
+            raise ValueError("V2 slate contains unexpected paths")
+        for name in result_names:
+            data = _snapshot_file_from_fd(
+                date_fd, name, date_destination
+            )
+            total_bytes += len(data)
+            file_count += 1
+            if total_bytes > _MAX_AUTHORITY_BYTES:
+                raise ValueError(
+                    "authority staging snapshot exceeds size limits"
+                )
+        if (
+            file_count > _MAX_AUTHORITY_FILES
+            or total_bytes > _MAX_AUTHORITY_BYTES
+        ):
+            raise ValueError(
+                "authority staging snapshot exceeds size limits"
+            )
+        _fsync_tree(destination)
+    finally:
+        for descriptor in reversed(opened):
+            os.close(descriptor)
+        os.close(root_fd)
+
+
+def _open_directory_at(parent_fd, name, *, label):
+    try:
+        entry = os.stat(
+            name, dir_fd=parent_fd, follow_symlinks=False
+        )
+    except FileNotFoundError as error:
+        raise ValueError(f"{label} is missing") from error
+    if not stat.S_ISDIR(entry.st_mode):
+        raise ValueError(f"{label} must be a directory")
+    descriptor = os.open(
+        name,
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0),
+        dir_fd=parent_fd,
+    )
+    opened = os.fstat(descriptor)
+    if (
+        not stat.S_ISDIR(opened.st_mode)
+        or (opened.st_dev, opened.st_ino)
+        != (entry.st_dev, entry.st_ino)
+    ):
+        os.close(descriptor)
+        raise ValueError(f"{label} changed while being opened")
+    return descriptor
+
+
+def _snapshot_file_from_fd(parent_fd, name, destination):
+    data = _read_pinned_file_at(
+        parent_fd, name, label=f"authority staging entry {name}"
+    )
+    destination = Path(destination)
+    descriptor = os.open(
+        destination,
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+    )
+    try:
+        output = os.open(
+            name,
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+            dir_fd=descriptor,
+        )
+        try:
+            view = memoryview(data)
+            while view:
+                written = os.write(output, view)
+                view = view[written:]
+            os.fsync(output)
+        finally:
+            os.close(output)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    return data
+
+
+def _json_object_bytes(data, *, label):
+    try:
+        payload = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+        raise ValueError(f"{label} is invalid JSON") from error
+    if not isinstance(payload, dict):
+        raise ValueError(f"{label} root must be an object")
+    return payload
 
 
 def _before_v2_bundle_final_check(bundle_fd, expected_identity):
@@ -953,6 +1205,7 @@ def _frozen_bundle_hash(bundle_root):
 def _validate_precomputed_v2_result(
     result_path,
     *,
+    declared_result_path=None,
     bundle_root,
     fitted_path,
     config_path,
@@ -960,6 +1213,19 @@ def _validate_precomputed_v2_result(
     game_ids,
 ):
     result_path = Path(result_path).resolve(strict=True)
+    validate_declared_path = declared_result_path is not None
+    if validate_declared_path:
+        if isinstance(declared_result_path, (tuple, list, set)):
+            declared_result_paths = {
+                Path(path).absolute()
+                for path in declared_result_path
+            }
+        else:
+            declared_result_paths = {
+                Path(declared_result_path).absolute()
+            }
+    else:
+        declared_result_paths = {result_path}
     result_bytes, payload = _read_pinned_json(
         result_path, label="precomputed V2 result"
     )
@@ -968,19 +1234,14 @@ def _validate_precomputed_v2_result(
     hash_input = dict(payload)
     hash_input.pop("slate_hash", None)
     hash_input.pop("slate_path", None)
-    counts = payload.get("counts")
     if (
         payload.get("schema_version") != "v2-live-slate.v1"
         or payload.get("game_date") != game_date.isoformat()
         or payload.get("mode") != "prospective"
-        or payload.get("blocked") != 0
-        or payload.get("projected") != len(game_ids)
-        or not isinstance(counts, dict)
-        or counts.get("projected") != len(game_ids)
-        or counts.get("blocked") != 0
         or payload.get("slate_hash") != _hash_json(hash_input)
     ):
         raise ValueError("precomputed V2 result contract is invalid")
+    _validate_v2_count_contract(payload, game_ids=game_ids)
     games = payload.get("games")
     if not isinstance(games, dict) or set(games) != set(game_ids):
         raise ValueError("precomputed V2 result game set is invalid")
@@ -1001,15 +1262,23 @@ def _validate_precomputed_v2_result(
             or row.get("status") != "projected"
         ):
             raise ValueError("precomputed V2 result game is invalid")
-        artifact_path = Path(str(row.get("artifact_path"))).resolve(
-            strict=True
+        artifact_path = Path(str(row.get("artifact_path")))
+        artifact_path = (
+            artifact_path.absolute()
+            if validate_declared_path
+            else artifact_path.resolve(strict=True)
         )
-        if artifact_path != result_path.parent / f"{game_id}.json":
+        expected_declared = {
+            path.parent / f"{game_id}.json"
+            for path in declared_result_paths
+        }
+        if artifact_path not in expected_declared:
             raise ValueError(
                 "precomputed V2 result artifact path is invalid"
             )
+        snapshot_artifact_path = result_path.parent / f"{game_id}.json"
         data, artifact = _read_pinned_json(
-            artifact_path, label="precomputed V2 artifact"
+            snapshot_artifact_path, label="precomputed V2 artifact"
         )
         if canonical_json_bytes(artifact) != data:
             raise ValueError(
@@ -1042,6 +1311,207 @@ def _validate_precomputed_v2_result(
         artifacts[game_id] = artifact
         bytes_by_game[game_id] = data
     return payload, artifacts, bytes_by_game
+
+
+def _validate_v2_count_contract(payload, *, game_ids):
+    counts = payload.get("counts")
+    count_fields = ("projected", "blocked", "market_partial")
+    if (
+        not isinstance(counts, dict)
+        or set(counts) != set(count_fields)
+        or any(
+            isinstance(payload.get(key), bool)
+            or not isinstance(payload.get(key), int)
+            or payload[key] < 0
+            for key in count_fields
+        )
+        or any(
+            isinstance(counts.get(key), bool)
+            or not isinstance(counts.get(key), int)
+            or counts[key] < 0
+            for key in count_fields
+        )
+        or any(payload[key] != counts[key] for key in count_fields)
+        or payload["projected"] + payload["blocked"] != len(game_ids)
+        or payload["blocked"] != 0
+        or payload["projected"] != len(game_ids)
+        or payload["market_partial"] > payload["projected"]
+    ):
+        raise ValueError("precomputed V2 count contract is invalid")
+    return {key: counts[key] for key in count_fields}
+
+
+def _validated_final_snapshot_binding(
+    snapshot_path, *, packet, game_date
+):
+    _bytes, snapshot = _read_pinned_json(
+        snapshot_path, label="final snapshot"
+    )
+    games = snapshot.get("games")
+    try:
+        generated_at = datetime.fromisoformat(
+            str(snapshot.get("generated_at"))
+        )
+    except ValueError as error:
+        raise ValueError("final snapshot identity is invalid") from error
+    if (
+        snapshot.get("schema_version")
+        != "kbo-pregame-snapshot.v1"
+        or snapshot.get("game_date") != game_date.isoformat()
+        or snapshot.get("phase") != "FINAL"
+        or generated_at.utcoffset() is None
+        or not isinstance(games, list)
+        or not games
+    ):
+        raise ValueError("final snapshot identity is invalid")
+    canonical = {}
+    for raw in games:
+        if not isinstance(raw, Mapping):
+            raise ValueError("final snapshot game is invalid")
+        game_id = raw.get("game_id")
+        if type(game_id) is not str or game_id in canonical:
+            raise ValueError("final snapshot game identity is invalid")
+        if raw.get("game_date") != game_date.isoformat():
+            raise ValueError("final snapshot game date is invalid")
+        source_captured_at = raw.get("source_captured_at")
+        scheduled_first_pitch = raw.get("scheduled_first_pitch")
+        try:
+            captured = datetime.fromisoformat(str(source_captured_at))
+            first_pitch = datetime.fromisoformat(
+                str(scheduled_first_pitch)
+            )
+        except ValueError as error:
+            raise ValueError(
+                "final snapshot timing identity is invalid"
+            ) from error
+        if captured.utcoffset() is None or first_pitch.utcoffset() is None:
+            raise ValueError(
+                "final snapshot timing identity is invalid"
+            )
+        away_team = _required_text(
+            raw.get("away_team_id"), "away team ID"
+        )
+        home_team = _required_text(
+            raw.get("home_team_id"), "home team ID"
+        )
+        canonical[game_id] = {
+            "game_id": game_id,
+            "away_team_id": away_team,
+            "home_team_id": home_team,
+            "away_starter": _packet_starter_from_snapshot(
+                raw.get("away_starter"), away_team
+            ),
+            "home_starter": _packet_starter_from_snapshot(
+                raw.get("home_starter"), home_team
+            ),
+            "away_lineup": _packet_lineup_from_snapshot(
+                raw.get("away_lineup"), away_team
+            ),
+            "home_lineup": _packet_lineup_from_snapshot(
+                raw.get("home_lineup"), home_team
+            ),
+            "scheduled_first_pitch": first_pitch.isoformat(),
+            "venue": _required_text(
+                raw.get("venue_id"), "venue identity"
+            ),
+        }
+    if packet.get("confirmed_lineups") != canonical:
+        raise ValueError(
+            "analysis packet confirmed lineups do not match final snapshot"
+        )
+    return snapshot
+
+
+def _packet_starter_from_snapshot(raw, team_id):
+    if not isinstance(raw, Mapping) or raw.get("team_id") != team_id:
+        raise ValueError("final snapshot starter identity is invalid")
+    return {
+        "player_id": _required_text(
+            raw.get("player_id"), "starter player ID"
+        ),
+        "name": _required_text(raw.get("name"), "starter name"),
+        "hand": _required_text(
+            raw.get("handedness"), "starter handedness"
+        ),
+    }
+
+
+def _packet_lineup_from_snapshot(raw, team_id):
+    if (
+        not isinstance(raw, Mapping)
+        or raw.get("team_id") != team_id
+        or raw.get("status") != "final"
+        or raw.get("final_lineup") is not True
+    ):
+        raise ValueError("final snapshot lineup identity is invalid")
+    players = raw.get("players")
+    if not isinstance(players, list) or len(players) != 9:
+        raise ValueError("final snapshot lineup identity is invalid")
+    result = []
+    for expected_slot, player in enumerate(players, start=1):
+        if (
+            not isinstance(player, Mapping)
+            or player.get("team_id") != team_id
+            or player.get("slot") != expected_slot
+        ):
+            raise ValueError("final snapshot lineup order is invalid")
+        result.append(
+            {
+                "slot": expected_slot,
+                "player_id": _required_text(
+                    player.get("player_id"), "lineup player ID"
+                ),
+                "name": _required_text(
+                    player.get("name"), "lineup player name"
+                ),
+                "position": _required_text(
+                    player.get("position"), "lineup position"
+                ),
+                "bats": player.get("bats"),
+            }
+        )
+    return result
+
+
+def _validate_packet_market_thresholds(
+    packet, threshold_path, *, game_ids, game_date
+):
+    _bytes, payload = _read_pinned_json(
+        threshold_path, label="market thresholds bundle"
+    )
+    rows = payload.get("games")
+    if (
+        payload.get("schema_version")
+        != "market-thresholds-bundle.v1"
+        or payload.get("game_date") != game_date.isoformat()
+        or not isinstance(rows, list)
+    ):
+        raise ValueError("market threshold bundle identity is invalid")
+    thresholds = {}
+    for raw in rows:
+        if not isinstance(raw, Mapping):
+            raise ValueError("market threshold row is invalid")
+        game_id = raw.get("game_id")
+        if (
+            type(game_id) is not str
+            or game_id in thresholds
+            or raw.get("schema_version") != "market-thresholds.v1"
+        ):
+            raise ValueError("market threshold row identity is invalid")
+        thresholds[game_id] = raw.get("thresholds")
+    if (
+        set(thresholds) != set(game_ids)
+        or packet.get("market_thresholds") != thresholds
+    ):
+        raise ValueError(
+            "analysis packet market thresholds do not match frozen bundle"
+        )
+
+
+def _required_text(value, label):
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{label} is invalid")
+    return value
 
 
 def _expected_precomputed_provenance(
