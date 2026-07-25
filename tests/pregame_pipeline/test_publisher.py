@@ -368,6 +368,31 @@ class PublisherTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "count contract"):
             publish_day(options)
 
+    def test_precomputed_v2_count_contract_recomputes_games(self):
+        fixture, game_id, options, result_path = self.precomputed_fixture()
+        slate = json.loads(result_path.read_text(encoding="utf-8"))
+        self.assertEqual(slate["market_partial"], 0)
+        self.assertEqual(slate["counts"]["market_partial"], 0)
+        slate["games"][game_id]["market_status"] = "not_evaluated"
+        slate["slate_hash"] = publisher_module._hash_json(
+            {
+                key: value
+                for key, value in slate.items()
+                if key != "slate_hash"
+            }
+        )
+        result_path.write_bytes(publisher_module.canonical_json_bytes(slate))
+
+        with self.assertRaisesRegex(ValueError, "count contract"):
+            validate_precomputed_v2_authority(
+                repository_root=options.repository_root,
+                staging_root=result_path.parents[2],
+                game_date=options.game_date,
+                run_id=options.run_id,
+                fitted_path=options.fitted_path,
+                config_path=options.config_path,
+            )
+
     def test_precomputed_v2_authority_rejects_unexpected_snapshot_paths(self):
         fixture, _game_id, options, result_path = self.precomputed_fixture()
         (result_path.parent / "unexpected.json").write_text(

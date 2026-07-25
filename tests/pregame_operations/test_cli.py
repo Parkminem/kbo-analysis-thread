@@ -23,6 +23,7 @@ from analysis_tools.model_v2.v1_shadow import (
 from analysis_tools.pregame_operations.cli import (
     _DescriptorOperationFactory,
     _approved_v1_freeze_hash,
+    _build_context,
     _load_context,
     _materialize_resume_v1,
     _persist_context,
@@ -488,6 +489,73 @@ class PregameDayCliTest(unittest.TestCase):
         context = _load_context(self.root, GAME_DATE)
         self.assertEqual(Path(context["inputs"]["path"]), default.resolve())
         self.assertEqual(factory.calls[0][1], "prepare")
+
+    def test_legacy_context_can_coexist_with_compatible_new_stage_records(self):
+        legacy = _build_context(
+            self.root,
+            GAME_DATE,
+            expected_lineups=self.expected,
+            confirmed_lineups=None,
+            inputs_path=self.inputs,
+        )
+        legacy_path = (
+            self.root
+            / "cache"
+            / "pregame"
+            / GAME_DATE.isoformat()
+            / "operation-context.json"
+        )
+        legacy_path.parent.mkdir(parents=True)
+        legacy_path.write_bytes(canonical_json_bytes(legacy))
+
+        self.assertEqual(_load_context(self.root, GAME_DATE), legacy)
+
+        current = _persist_context(
+            self.root,
+            GAME_DATE,
+            expected_lineups=self.expected,
+            confirmed_lineups=self.final,
+            inputs_path=self.inputs,
+        )
+
+        self.assertEqual(_load_context(self.root, GAME_DATE), current)
+        self.assertEqual(
+            json.loads(legacy_path.read_text(encoding="utf-8")),
+            legacy,
+        )
+
+    def test_legacy_context_rejects_incompatible_new_stage_fork(self):
+        legacy = _build_context(
+            self.root,
+            GAME_DATE,
+            expected_lineups=self.expected,
+            confirmed_lineups=self.final,
+            inputs_path=self.inputs,
+        )
+        legacy_path = (
+            self.root
+            / "cache"
+            / "pregame"
+            / GAME_DATE.isoformat()
+            / "operation-context.json"
+        )
+        legacy_path.parent.mkdir(parents=True)
+        legacy_path.write_bytes(canonical_json_bytes(legacy))
+
+        alternate_final = self.root / "alternate-final.json"
+        alternate = _lineup_document(phase="FINAL")
+        alternate["games"][0]["home_lineup"][0]["player_id"] = "ALT1"
+        alternate_final.write_bytes(canonical_json_bytes(alternate))
+        _persist_context(
+            self.root,
+            GAME_DATE,
+            expected_lineups=self.expected,
+            confirmed_lineups=alternate_final,
+            inputs_path=self.inputs,
+        )
+
+        with self.assertRaisesRegex(ValueError, "operation context fork"):
+            _load_context(self.root, GAME_DATE)
 
     def test_context_rejects_tampered_bound_file(self):
         _persist_context(

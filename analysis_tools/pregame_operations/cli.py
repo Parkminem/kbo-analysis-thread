@@ -43,6 +43,7 @@ from analysis_tools.pregame_pipeline.prepared_cache import (
     read_strict_json,
 )
 from analysis_tools.pregame_pipeline.publisher import (
+    validate_v2_count_contract,
     validate_precomputed_v2_authority,
 )
 from analysis_tools.pregame_pipeline.v1_adapter import validate_v1_binding
@@ -803,37 +804,33 @@ def _load_context(root, game_date, *, verify_records=True):
     path = _context_path(root, game_date)
     legacy = path.with_name("operation-context.json")
     if legacy.exists() or legacy.is_symlink():
-        if path.exists() or path.is_symlink():
-            raise ValueError(
-                "operation context has conflicting storage formats"
-            )
-        payload = _read_secure_json(
+        legacy_payload = _read_secure_json(
             root, legacy, label="operation CLI context"
         )
-    else:
-        directory = _secure_directory(
-            root, path, label="operation context directory"
+        _validate_context_payload(
+            legacy_payload,
+            root=root,
+            game_date=game_date,
+            verify_records=verify_records,
         )
-        descriptor = os.open(
-            directory,
-            os.O_RDONLY
-            | getattr(os, "O_DIRECTORY", 0)
-            | getattr(os, "O_NOFOLLOW", 0),
-        )
-        try:
-            records = _read_context_records(
-                descriptor, verify_records=verify_records
+        if path.exists() or path.is_symlink():
+            records = _load_context_records(
+                root, path, verify_records=verify_records
             )
-        finally:
-            os.close(descriptor)
+            if not records:
+                payload = legacy_payload
+            else:
+                _validate_context_lineage(legacy_payload, records)
+                payload = _select_context_record(records)
+        else:
+            payload = legacy_payload
+    else:
+        records = _load_context_records(
+            root, path, verify_records=verify_records
+        )
         if not records:
             raise ValueError("operation context has no valid records")
-        payload = max(
-            records,
-            key=lambda row: (
-                row[0], _CONTEXT_STAGE_RANK[row[1]]
-            ),
-        )[2]
+        payload = _select_context_record(records)
     _validate_context_payload(
         payload,
         root=root,
@@ -841,6 +838,65 @@ def _load_context(root, game_date, *, verify_records=True):
         verify_records=verify_records,
     )
     return payload
+
+
+def _load_context_records(root, path, *, verify_records):
+    directory = _secure_directory(
+        root, path, label="operation context directory"
+    )
+    descriptor = os.open(
+        directory,
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0),
+    )
+    try:
+        return _read_context_records(
+            descriptor, verify_records=verify_records
+        )
+    finally:
+        os.close(descriptor)
+
+
+def _select_context_record(records):
+    return max(
+        records,
+        key=lambda row: (
+            row[0], _CONTEXT_STAGE_RANK[row[1]]
+        ),
+    )[2]
+
+
+def _validate_context_lineage(legacy, records):
+    ordered = [legacy] + [
+        row[2]
+        for row in sorted(
+            records,
+            key=lambda row: (
+                row[0], _CONTEXT_STAGE_RANK[row[1]]
+            ),
+        )
+    ]
+    for previous, current in zip(ordered, ordered[1:]):
+        if not _context_is_compatible_descendant(previous, current):
+            raise ValueError("operation context fork is incompatible")
+
+
+def _context_is_compatible_descendant(previous, current):
+    if (
+        previous.get("schema_version") != current.get("schema_version")
+        or previous.get("game_date") != current.get("game_date")
+        or previous.get("repository_root") != current.get("repository_root")
+    ):
+        return False
+    for label in ("expected_lineups", "inputs"):
+        if previous.get(label) != current.get(label):
+            return False
+    for label in ("confirmed_lineups", "v1_capture_root"):
+        previous_record = previous.get(label)
+        if previous_record is not None and current.get(label) != previous_record:
+            return False
+    return True
 
 
 def _validate_context_payload(
@@ -1447,6 +1503,7 @@ def _v1_binding_from_staging(
     v2_games = v2_slate.get("games")
     if not isinstance(v2_games, Mapping) or set(v2_games) != set(identities):
         raise ValueError("V2 slate game set mismatch")
+    validate_v2_count_contract(v2_slate, game_ids=identities)
     date_root = staging / "v2-output" / game_date.isoformat()
     for game_id in sorted(identities):
         v2_row = _mapping(v2_games[game_id], f"V2 slate game {game_id}")

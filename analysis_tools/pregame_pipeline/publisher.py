@@ -839,7 +839,7 @@ def validate_precomputed_v2_authority(
             game_date=game_date,
             game_ids=game_ids,
         )
-        expected_v2_counts = _validate_v2_count_contract(
+        expected_v2_counts = validate_v2_count_contract(
             slate, game_ids=game_ids
         )
         if pipeline.get("v2_counts") != expected_v2_counts:
@@ -1241,7 +1241,7 @@ def _validate_precomputed_v2_result(
         or payload.get("slate_hash") != _hash_json(hash_input)
     ):
         raise ValueError("precomputed V2 result contract is invalid")
-    _validate_v2_count_contract(payload, game_ids=game_ids)
+    validate_v2_count_contract(payload, game_ids=game_ids)
     games = payload.get("games")
     if not isinstance(games, dict) or set(games) != set(game_ids):
         raise ValueError("precomputed V2 result game set is invalid")
@@ -1313,9 +1313,37 @@ def _validate_precomputed_v2_result(
     return payload, artifacts, bytes_by_game
 
 
-def _validate_v2_count_contract(payload, *, game_ids):
+def validate_v2_count_contract(payload, *, game_ids=None):
+    """Recompute V2 slate counts from game rows and verify declarations."""
+
     counts = payload.get("counts")
     count_fields = ("projected", "blocked", "market_partial")
+    games = payload.get("games")
+    if not isinstance(games, Mapping):
+        raise ValueError("precomputed V2 count contract is invalid")
+    if game_ids is None:
+        expected_game_ids = set(games)
+    else:
+        expected_game_ids = set(game_ids)
+        if set(games) != expected_game_ids:
+            raise ValueError("precomputed V2 count contract is invalid")
+    recomputed = {key: 0 for key in count_fields}
+    for game_id in sorted(expected_game_ids):
+        row = games.get(game_id)
+        if not isinstance(row, Mapping):
+            raise ValueError("precomputed V2 count contract is invalid")
+        status = row.get("status")
+        if status == "projected":
+            market_status = row.get("market_status")
+            if not isinstance(market_status, str):
+                raise ValueError("precomputed V2 count contract is invalid")
+            recomputed["projected"] += 1
+            if market_status != "available":
+                recomputed["market_partial"] += 1
+        elif status == "blocked":
+            recomputed["blocked"] += 1
+        else:
+            raise ValueError("precomputed V2 count contract is invalid")
     if (
         not isinstance(counts, dict)
         or set(counts) != set(count_fields)
@@ -1332,13 +1360,14 @@ def _validate_v2_count_contract(payload, *, game_ids):
             for key in count_fields
         )
         or any(payload[key] != counts[key] for key in count_fields)
-        or payload["projected"] + payload["blocked"] != len(game_ids)
-        or payload["blocked"] != 0
-        or payload["projected"] != len(game_ids)
-        or payload["market_partial"] > payload["projected"]
+        or any(payload[key] != recomputed[key] for key in count_fields)
     ):
         raise ValueError("precomputed V2 count contract is invalid")
-    return {key: counts[key] for key in count_fields}
+    return {key: recomputed[key] for key in count_fields}
+
+
+def _validate_v2_count_contract(payload, *, game_ids):
+    return validate_v2_count_contract(payload, game_ids=game_ids)
 
 
 def _validated_final_snapshot_binding(
