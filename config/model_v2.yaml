@@ -27,6 +27,11 @@ market:
     minimum_no_tie_probability: null
     minimum_win_probability_gap: null
     require_v1_v2_direction_agreement: true
+  priority_guardrails:
+    minimum_bullpen_confidence: 0.20
+    weak_under_edge_ceiling: 0.05
+    newcomer_max_outs: 45
+    newcomer_max_pitch_mix_opportunities: 200
 training:
   audit_window:
     start: 2026-06-19

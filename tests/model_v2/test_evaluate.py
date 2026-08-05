@@ -65,6 +65,31 @@ class EvaluationContractTest(unittest.TestCase):
         self.assertIn("correct_total_wrong_source", report["metrics"])
         self.assertIn("first_five_full_game_transfer_mae", report["metrics"])
 
+    def test_v1_first_five_under_stays_in_monitoring_until_thirty_results(self):
+        rows = [
+            {
+                "game_id": f"monitor-{index}",
+                "status": "scored",
+                "actual": {},
+                "v2": {},
+                "v1": {"totals": {"first_five": "under"}},
+                "market": {"first_five_total_hit": index % 2 == 0},
+            }
+            for index in range(30)
+        ]
+
+        provisional = evaluate_games(rows[:29])["market_results"][
+            "v1_first_five_under"
+        ]
+        ready = evaluate_games(rows)["market_results"][
+            "v1_first_five_under"
+        ]
+
+        self.assertEqual(provisional["sample_status"], "monitoring")
+        self.assertEqual(provisional["minimum_sample_size"], 30)
+        self.assertEqual(ready["sample_status"], "review_ready")
+        self.assertEqual(ready["eligible_n"], 30)
+
     def test_fit_and_evaluate_commands_are_registered(self):
         fit_args = build_parser().parse_args([
             "fit",

@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import unittest
 
+from analysis_tools.model_v2 import market as market_module
 from analysis_tools.model_v2.market import (
     MarketThresholdError,
     run_projection,
@@ -220,6 +221,179 @@ class MarketTranslationTest(unittest.TestCase):
                 "kind": "total",
                 "segment": "first_five",
                 "reason": "first_five_side_under_collapse_conflict",
+            },
+            result["priority_blocks"],
+        )
+
+    def test_weak_full_game_under_is_blocked_when_either_bullpen_confidence_is_low(self):
+        result = translate_thresholds(
+            self.simulation,
+            {"full_game_total": 6.5},
+            priority_context={
+                "priority_guardrails": {
+                    "minimum_bullpen_confidence": 0.20,
+                    "weak_under_edge_ceiling": 0.05,
+                    "newcomer_max_outs": 45,
+                    "newcomer_max_pitch_mix_opportunities": 200,
+                },
+                "bullpen_confidence": {"home": 0.15, "away": 0.25},
+            },
+        )
+
+        product = result["products"]["full_game_total"]
+        self.assertGreater(product["probabilities"]["under"], 0.50)
+        self.assertLessEqual(product["probabilities"]["under"] - 0.50, 0.05)
+        self.assertIn(
+            {
+                "kind": "total",
+                "segment": "full_game",
+                "direction": "under",
+                "line": 6.5,
+                "reason": "weak_under_low_bullpen_confidence",
+            },
+            result["priority_blocks"],
+        )
+
+    def test_weak_under_gate_includes_exact_five_point_edge(self):
+        products = {
+            "full_game_total": {
+                "line": 8.5,
+                "probabilities": {"under": 0.55, "over": 0.45, "push": 0.0}
+            }
+        }
+        policy = {
+            "minimum_bullpen_confidence": 0.20,
+            "weak_under_edge_ceiling": 0.05,
+            "newcomer_max_outs": 45,
+            "newcomer_max_pitch_mix_opportunities": 200,
+        }
+
+        block = market_module._weak_under_bullpen_conflict(
+            products,
+            policy,
+            {"home": 0.19, "away": 0.30},
+        )
+
+        self.assertEqual(block["direction"], "under")
+        self.assertEqual(block["line"], 8.5)
+
+    def test_newcomer_sample_blocks_selected_side_and_under_priorities(self):
+        result = translate_thresholds(
+            self.simulation,
+            {
+                "side": {"team_id": "LG"},
+                "full_game_handicap": {"team_id": "LG", "line": -1.5},
+                "full_game_total": 8.5,
+                "first_five_total": 5.5,
+            },
+            priority_context={
+                "priority_guardrails": {
+                    "minimum_bullpen_confidence": 0.20,
+                    "weak_under_edge_ceiling": 0.05,
+                    "newcomer_max_outs": 45,
+                    "newcomer_max_pitch_mix_opportunities": 200,
+                },
+                "starter_sample": {
+                    "home": {"outs": 18, "pitch_mix_opportunities": 80},
+                    "away": {"outs": 180, "pitch_mix_opportunities": 900},
+                },
+            },
+        )
+
+        newcomer_blocks = {
+            (block["kind"], block.get("segment"), block["reason"])
+            for block in result["priority_blocks"]
+            if block["reason"] == "newcomer_starter_sample_gate"
+        }
+        self.assertEqual(
+            newcomer_blocks,
+            {
+                ("side", "full_game", "newcomer_starter_sample_gate"),
+                ("side", "first_five", "newcomer_starter_sample_gate"),
+                ("total", "full_game", "newcomer_starter_sample_gate"),
+                ("total", "first_five", "newcomer_starter_sample_gate"),
+            },
+        )
+
+    def test_newcomer_handicap_gate_uses_displayed_selection_after_probability_flip(self):
+        flipped_away = self.simulation.to_dict()
+        flipped_away["draws"] = [
+            {"full_home": 2, "full_away": 5, "first_home": 1, "first_away": 2}
+            for _ in range(100)
+        ]
+        flipped_home = self.simulation.to_dict()
+        flipped_home["draws"] = [
+            {"full_home": 5, "full_away": 2, "first_home": 2, "first_away": 1}
+            for _ in range(100)
+        ]
+        context = {
+            "priority_guardrails": {
+                "minimum_bullpen_confidence": 0.20,
+                "weak_under_edge_ceiling": 0.05,
+                "newcomer_max_outs": 45,
+                "newcomer_max_pitch_mix_opportunities": 200,
+            },
+            "starter_sample": {
+                "home": {"outs": 18, "pitch_mix_opportunities": 80},
+                "away": {"outs": 180, "pitch_mix_opportunities": 900},
+            },
+        }
+
+        raw_home_loses = translate_thresholds(
+            flipped_away,
+            {"full_game_handicap": {"team_id": "LG", "line": -1.5}},
+            priority_context=context,
+        )
+        raw_away_loses = translate_thresholds(
+            flipped_home,
+            {"full_game_handicap": {"team_id": "DOO", "line": -1.5}},
+            priority_context=context,
+        )
+
+        self.assertNotIn(
+            "newcomer_starter_sample_gate",
+            {
+                row["reason"]
+                for row in raw_home_loses["priority_blocks"]
+                if row["kind"] == "handicap"
+            },
+        )
+        self.assertIn(
+            {
+                "kind": "handicap",
+                "segment": "full_game",
+                "team_id": "LG",
+                "line": 1.5,
+                "reason": "newcomer_starter_sample_gate",
+            },
+            raw_away_loses["priority_blocks"],
+        )
+
+    def test_newcomer_gate_blocks_simulated_full_game_side_without_market_side_product(self):
+        result = translate_thresholds(
+            self.simulation,
+            {"full_game_total": 8.5},
+            priority_context={
+                "priority_guardrails": {
+                    "minimum_bullpen_confidence": 0.20,
+                    "weak_under_edge_ceiling": 0.05,
+                    "newcomer_max_outs": 45,
+                    "newcomer_max_pitch_mix_opportunities": 200,
+                },
+                "starter_sample": {
+                    "home": {"outs": 18, "pitch_mix_opportunities": 80},
+                    "away": {"outs": 180, "pitch_mix_opportunities": 900},
+                },
+            },
+        )
+
+        self.assertNotIn("full_game_side", result["products"])
+        self.assertIn(
+            {
+                "kind": "side",
+                "segment": "full_game",
+                "team_id": "LG",
+                "reason": "newcomer_starter_sample_gate",
             },
             result["priority_blocks"],
         )

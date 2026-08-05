@@ -18,6 +18,7 @@ class MarketThresholdError(ValueError):
 
 
 _SUPPORTED_HANDICAP = {-1.5, 1.5}
+_PROBABILITY_EPSILON = 1e-12
 _BASEBALL_KEYS = (
     "home_team",
     "away_team",
@@ -572,7 +573,250 @@ def _approved_guardrail_blocks(products, simulation, context):
         conflict = _first_five_under_conflict(products, simulation, collapse)
         if conflict is not None:
             blocks.append(conflict)
+    policy = _priority_guardrail_context(context)
+    if policy is not None:
+        bullpen_confidence = _bullpen_confidence_context(context)
+        if bullpen_confidence is not None:
+            conflict = _weak_under_bullpen_conflict(
+                products, policy, bullpen_confidence
+            )
+            if conflict is not None:
+                blocks.append(conflict)
+        starter_sample = _starter_sample_context(context)
+        if starter_sample is not None:
+            blocks.extend(
+                _newcomer_sample_blocks(
+                    products, simulation, policy, starter_sample
+                )
+            )
     return blocks
+
+
+def _priority_guardrail_context(context):
+    if "priority_guardrails" not in context:
+        return None
+    raw = context["priority_guardrails"]
+    required = {
+        "minimum_bullpen_confidence",
+        "weak_under_edge_ceiling",
+        "newcomer_max_outs",
+        "newcomer_max_pitch_mix_opportunities",
+    }
+    if not isinstance(raw, Mapping) or set(raw) != required:
+        raise MarketThresholdError(
+            "priority guardrail policy fields do not match the approved contract"
+        )
+    bullpen = _strict_probability(raw["minimum_bullpen_confidence"])
+    edge = _strict_probability(raw["weak_under_edge_ceiling"])
+    outs = _strict_nonnegative_integer(raw["newcomer_max_outs"])
+    pitches = _strict_nonnegative_integer(
+        raw["newcomer_max_pitch_mix_opportunities"]
+    )
+    if bullpen is None or edge is None or not 0.0 < edge <= 0.25:
+        raise MarketThresholdError("priority guardrail probability values are invalid")
+    return {
+        "minimum_bullpen_confidence": bullpen,
+        "weak_under_edge_ceiling": edge,
+        "newcomer_max_outs": outs,
+        "newcomer_max_pitch_mix_opportunities": pitches,
+    }
+
+
+def _bullpen_confidence_context(context):
+    if "bullpen_confidence" not in context:
+        return None
+    raw = context["bullpen_confidence"]
+    if not isinstance(raw, Mapping) or set(raw) != {"home", "away"}:
+        raise MarketThresholdError(
+            "bullpen confidence must contain exact home and away entries"
+        )
+    result = {side: _strict_probability(raw[side]) for side in ("home", "away")}
+    if any(value is None for value in result.values()):
+        raise MarketThresholdError("bullpen confidence must be between zero and one")
+    return result
+
+
+def _starter_sample_context(context):
+    if "starter_sample" not in context:
+        return None
+    raw = context["starter_sample"]
+    if not isinstance(raw, Mapping) or set(raw) != {"home", "away"}:
+        raise MarketThresholdError(
+            "starter sample must contain exact home and away entries"
+        )
+    result = {}
+    for side in ("home", "away"):
+        row = raw[side]
+        if not isinstance(row, Mapping) or set(row) != {
+            "outs",
+            "pitch_mix_opportunities",
+        }:
+            raise MarketThresholdError(
+                "starter sample fields do not match the approved contract"
+            )
+        outs = _strict_nonnegative_number(row["outs"], "starter sample outs")
+        pitches = _strict_nonnegative_integer(row["pitch_mix_opportunities"])
+        result[side] = {"outs": outs, "pitch_mix_opportunities": pitches}
+    return result
+
+
+def _weak_under_bullpen_conflict(products, policy, confidence):
+    total = products.get("full_game_total")
+    if total is None:
+        return None
+    probabilities = total["probabilities"]
+    under = probabilities["under"]
+    if under <= probabilities["over"]:
+        return None
+    if (
+        under
+        > 0.5 + policy["weak_under_edge_ceiling"] + _PROBABILITY_EPSILON
+    ):
+        return None
+    if min(confidence.values()) >= policy["minimum_bullpen_confidence"]:
+        return None
+    return {
+        "kind": "total",
+        "segment": "full_game",
+        "direction": "under",
+        "line": float(total["line"]),
+        "reason": "weak_under_low_bullpen_confidence",
+    }
+
+
+def _newcomer_sample_blocks(products, simulation, policy, samples):
+    small = {
+        side
+        for side, row in samples.items()
+        if row["outs"] <= policy["newcomer_max_outs"]
+        and row["pitch_mix_opportunities"]
+        <= policy["newcomer_max_pitch_mix_opportunities"]
+    }
+    if not small:
+        return []
+    blocks = []
+    full = _mapping(simulation.get("full_game"))
+    side = products.get("full_game_side")
+    side_probabilities = side["probabilities"] if side is not None else full
+    selected_full_side = _selected_probability_side(side_probabilities)
+    if full and selected_full_side in small:
+        blocks.append(
+            _newcomer_block(
+                "side",
+                "full_game",
+                team_id=_segment_team_id(full, selected_full_side),
+            )
+        )
+    handicap = products.get("full_game_handicap")
+    if handicap is not None:
+        selected_handicap = _displayed_handicap_selection(handicap, full)
+        handicap_side = selected_handicap["side"]
+        if handicap_side in small:
+            blocks.append(
+                _newcomer_block(
+                    "handicap",
+                    "full_game",
+                    team_id=selected_handicap["team_id"],
+                    line=selected_handicap["line"],
+                )
+            )
+    first = _mapping(simulation.get("first_five"))
+    selected_first_side = _selected_probability_side(first)
+    if first and selected_first_side in small:
+        blocks.append(
+            _newcomer_block(
+                "side",
+                "first_five",
+                team_id=_segment_team_id(first, selected_first_side),
+            )
+        )
+    for product_name, segment in (
+        ("full_game_total", "full_game"),
+        ("first_five_total", "first_five"),
+    ):
+        total = products.get(product_name)
+        if total is not None and (
+            total["probabilities"]["under"]
+            > total["probabilities"]["over"]
+        ):
+            blocks.append(
+                _newcomer_block(
+                    "total",
+                    segment,
+                    direction="under",
+                    line=total["line"],
+                )
+            )
+    return blocks
+
+
+def _selected_probability_side(probabilities):
+    home = probabilities.get("home_win_probability")
+    away = probabilities.get("away_win_probability")
+    if home is None or away is None:
+        home = probabilities.get("home", 0.0)
+        away = probabilities.get("away", 0.0)
+    return (
+        "home"
+        if float(home) >= float(away)
+        else "away"
+    )
+
+
+def _segment_team_id(segment, side):
+    return str(segment.get(f"{side}_team", side.upper()))
+
+
+def _displayed_handicap_selection(product, segment):
+    home_team = str(segment.get("home_team", "HOME"))
+    away_team = str(segment.get("away_team", "AWAY"))
+    stated_team = str(product["team_id"])
+    stated_line = float(product["line"])
+    cover = float(product["probabilities"]["cover"])
+    no_cover = float(product["probabilities"]["no_cover"])
+    if cover >= no_cover:
+        selected_team = stated_team
+        selected_line = stated_line
+    else:
+        selected_team = away_team if stated_team == home_team else home_team
+        selected_line = -stated_line
+    return {
+        "side": "home" if selected_team == home_team else "away",
+        "team_id": selected_team,
+        "line": selected_line,
+    }
+
+
+def _newcomer_block(kind, segment, *, direction=None, team_id=None, line=None):
+    block = {
+        "kind": kind,
+        "segment": segment,
+        "reason": "newcomer_starter_sample_gate",
+    }
+    if direction is not None:
+        block["direction"] = direction
+    if team_id is not None:
+        block["team_id"] = str(team_id)
+    if line is not None:
+        block["line"] = float(line)
+    return block
+
+
+def _strict_nonnegative_number(value, label):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise MarketThresholdError(f"{label} must be numeric")
+    result = float(value)
+    if not math.isfinite(result) or result < 0.0:
+        raise MarketThresholdError(f"{label} must be finite and nonnegative")
+    return result
+
+
+def _strict_nonnegative_integer(value):
+    if type(value) is not int or value < 0:
+        raise MarketThresholdError(
+            "priority guardrail sample thresholds must be nonnegative integers"
+        )
+    return value
 
 
 def _conversion_gate_context(context):

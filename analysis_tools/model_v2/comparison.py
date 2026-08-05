@@ -74,7 +74,54 @@ def compare_v1_v2(v1: Mapping | None, v2: Mapping) -> dict:
         "agreements": agreements,
         "v1_final_priority": v1_priorities,
         "v2_diagnostic_priority": diagnostic,
+        "integrated_priority_blocks": _integrated_priority_blocks(
+            agreements, v1_directions, v2_directions
+        ),
+        "monitoring": _monitoring_rows(v1_directions),
     }
+
+
+def _integrated_priority_blocks(agreements, v1_directions, v2_directions):
+    v1_handicap = v1_directions.get("full_game_handicap")
+    v2_handicap = v2_directions.get("full_game_handicap")
+    if not (
+        agreements.get("full_game_side") == "agree"
+        and agreements.get("full_game_handicap") == "disagree"
+        and _handicap_teams_conflict(v1_handicap, v2_handicap)
+    ):
+        return []
+    return [
+        {
+            "product": product,
+            "reason": "side_handicap_family_conflict",
+        }
+        for product in ("full_game_side", "full_game_handicap")
+    ]
+
+
+def _handicap_teams_conflict(v1_direction, v2_direction):
+    return (
+        isinstance(v1_direction, tuple)
+        and isinstance(v2_direction, tuple)
+        and len(v1_direction) >= 2
+        and len(v2_direction) >= 2
+        and v1_direction[0] == "handicap"
+        and v2_direction[0] == "handicap"
+        and v1_direction[1] != v2_direction[1]
+    )
+
+
+def _monitoring_rows(v1_directions):
+    if v1_directions.get("first_five_total") != ("total", "under"):
+        return []
+    return [
+        {
+            "model": "V1",
+            "product": "first_five_total",
+            "selection": "under",
+            "reason": "v1_first_five_under_bias_monitor",
+        }
+    ]
 
 
 def _v2_sections(v2: Mapping) -> tuple[Mapping, Mapping]:
@@ -554,6 +601,8 @@ def _apply_market_limitations(products: dict[str, dict[str, Any]], market: Mappi
                 f"priority_blocks[{index}] does not identify a supported product"
             )
         for product_name in blocked_products:
+            if not _block_matches_product(block, products[product_name]):
+                continue
             products[product_name]["limitations"].append(reason)
             products[product_name]["_diagnostic_blocked"] = True
 
@@ -608,6 +657,31 @@ def _block_products(block: Mapping) -> list[str]:
     if segment is not None and segment != expected_segment:
         raise ComparisonError("priority block segment contradicts its product")
     return [target]
+
+
+def _block_matches_product(block: Mapping, product: Mapping) -> bool:
+    team_id = block.get("team_id")
+    if team_id is not None and str(product.get("team_id", "")).casefold() != str(
+        team_id
+    ).casefold():
+        return False
+    line = block.get("line")
+    if line is not None:
+        product_line = product.get("line")
+        if not isinstance(product_line, (int, float)) or isinstance(
+            product_line, bool
+        ):
+            return False
+        if float(product_line) != float(line):
+            return False
+    direction = block.get("direction")
+    if direction is not None:
+        selection = str(product.get("selection", "")).casefold()
+        if direction == "under" and not selection.endswith(("언더", "under")):
+            return False
+        if direction == "over" and not selection.endswith(("오버", "over")):
+            return False
+    return True
 
 
 def _diagnostic_priority(products: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:

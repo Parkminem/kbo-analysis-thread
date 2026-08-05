@@ -1,49 +1,18 @@
 #!/usr/bin/env python3
-"""Compatibility imports for the retired daily V2 replay bundle builder."""
+"""Build a strict V2 replay bundle from a frozen daily review snapshot."""
 
 from __future__ import annotations
 
 import argparse
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
-import sys
-
-REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-if str(REPOSITORY_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPOSITORY_ROOT))
-
-from analysis_tools.pregame_pipeline.bundle import (
-    PARKS,
-    PITCH_TYPES,
-    FrozenBundleInputs,
-    _bullpen_role_history,
-    _cycle_scope,
-    _hitter_profile,
-    normalize_starter_profile,
-    build_frozen_bundle,
-    build_bullpen_profile,
-    build_game_context_bundle,
-    choose_statiz_row,
-    excluded_visual_names,
-    index_naver_pitcher_history,
-    innings_to_outs,
-    stabilize_rate,
-)
-from analysis_tools.pregame_pipeline.bullpen import build_bullpen_ledger
-from analysis_tools.pregame_pipeline.contracts import (
-    CanonicalGame,
-    CanonicalPlayer,
-    CanonicalSlate,
-    CanonicalStarter,
-    CanonicalTeamLineup,
-    SourceRecord,
-)
-from analysis_tools.pregame_pipeline.prepared_cache import read_strict_json
-from analysis_tools.pregame_pipeline.response import PlayerResponse
+from typing import Any
 
 
+KST = timezone(timedelta(hours=9))
 TEAM_IDS = {
     "한화": "HH",
     "KIA": "KIA",
@@ -53,9 +22,12 @@ TEAM_IDS = {
     "롯데": "LT",
     "삼성": "SS",
     "키움": "WO",
-    "두산": "OB",
-    "KT": "KT",
-    "kt": "KT",
+}
+PARKS = {
+    "광주 KIA 챔피언스필드": {"venue_id": "GWANGJU", "roof_state": "open"},
+    "서울 잠실야구장": {"venue_id": "JAMSIL", "roof_state": "open"},
+    "부산 사직야구장": {"venue_id": "SAJIK", "roof_state": "open"},
+    "서울 고척스카이돔": {"venue_id": "GOCHEOK", "roof_state": "closed"},
 }
 POSITION_IDS = {
     "지명타자": "DH",
@@ -68,424 +40,493 @@ POSITION_IDS = {
     "중견수": "CF",
     "우익수": "RF",
 }
+PITCH_TYPES = {
+    "FAST": "포심",
+    "TWOS": "투심",
+    "SINK": "싱커",
+    "SLID": "슬라이더",
+    "SWEE": "스위퍼",
+    "CUTT": "커터",
+    "CHUP": "체인지업",
+    "FORK": "포크",
+    "CURV": "커브",
+}
+PITCH_NAMES = {
+    "포심": "fastball",
+    "투심": "two_seam",
+    "싱커": "sinker",
+    "슬라이더": "slider",
+    "스위퍼": "sweeper",
+    "커터": "cutter",
+    "체인지업": "changeup",
+    "포크": "forkball",
+    "커브": "curveball",
+}
+EXPECTED_PA = (4.73, 4.56, 4.39, 4.22, 4.05, 3.88, 3.71, 3.54, 3.37)
+LEAGUE = {
+    "obp": 0.330,
+    "bb_rate": 0.085,
+    "contact_rate": 0.740,
+    "slg": 0.410,
+    "iso": 0.160,
+    "xbh_rate": 0.075,
+    "hr_rate": 0.030,
+    "speed": 0.500,
+    "gdp_rate": 0.045,
+    "cs_rate": 0.055,
+    "runner_out_rate": 0.020,
+}
 
 
-def build_bundle(repo: Path, date_root: Path, output: Path, fitted: Path) -> dict:
-    """Build through the generic frozen-bundle API from legacy daily inputs."""
-
-    inputs = select_legacy_bundle_inputs(repo, date_root, fitted)
-    result = build_frozen_bundle(inputs, output)
-    manifest = read_strict_json(
-        result.manifest_path, label="frozen bundle manifest"
-    )
-    return {
-        "manifest": str(result.manifest_path),
-        "games": result.game_count,
-        "generated_at": str(manifest["generated_at"]),
-    }
+def innings_to_outs(value: str | float | int) -> int:
+    text = str(value)
+    whole, dot, fraction = text.partition(".")
+    partial = int(fraction or "0") if dot else 0
+    if partial not in (0, 1, 2):
+        raise ValueError(f"invalid baseball innings: {value}")
+    return int(whole) * 3 + partial
 
 
-def select_legacy_bundle_inputs(
-    repo: Path, date_root: Path, fitted: Path
-) -> FrozenBundleInputs:
-    repo = Path(repo).resolve()
-    date_root = Path(date_root).resolve()
-    legacy_path = date_root / "final-snapshot.json"
-    legacy = read_strict_json(legacy_path, label="legacy final snapshot")
-    game_date = date.fromisoformat(str(legacy["game_date"]))
-    captured_at = _aware_datetime(
-        legacy.get("generated_at", legacy.get("captured_at")),
-        "legacy final snapshot capture",
-    )
-
-    statiz_path, statiz = _select_source(
-        date_root.glob("sources/statiz-batters*.json"),
-        target_date=game_date,
-        label="Statiz batter source",
-    )
-    cycle_path, cycles = _select_source(
-        (repo / "cache").glob("team_batting_cycle_*_pregame.json"),
-        target_date=game_date,
-        label="batting-cycle source",
-        strictly_before=True,
-    )
-    market_path = date_root / "sources" / "market-lines.json"
-    market = read_strict_json(market_path, label="market source")
-    park_path, park_factors = _select_source(
-        (repo / "data" / "fitted").glob("park-factors*.json"),
-        target_date=game_date,
-        label="park-factor source",
-    )
-    visual_path = date_root / "derived" / "confirmed-visual-response.json"
-    visual_policy = read_strict_json(visual_path, label="visual-response source")
-    visual_data_path, visual_data, savant_by_code = _visual_sources(
-        repo, game_date
-    )
-    role_path, bullpen_roles_payload = _select_source(
-        (repo / "cache").glob("team_bullpen_*_pregame.json"),
-        target_date=game_date,
-        label="bullpen-role source",
-        strictly_before=True,
-    )
-    record_paths = sorted(
-        (repo / "cache").glob("**/record.json"), key=lambda path: str(path)
-    )
-    bullpen_ledger = build_bullpen_ledger(
-        record_paths, season=game_date.year, cutoff=game_date
-    )
-    bullpen_roles = _bullpen_role_history(bullpen_roles_payload)
-
-    canonical_games = []
-    previews = {}
-    legacy_games = {}
-    for legacy_game in legacy["games"]:
-        game_id = str(legacy_game["game_id"])
-        preview_path = _single_path(
-            date_root.glob(f"sources/**/{game_id}/preview.json"),
-            f"Naver preview for {game_id}",
-        )
-        preview = read_strict_json(
-            preview_path, label=f"Naver preview for {game_id}"
-        )["payload"]["result"]["previewData"]
-        previews[game_id] = preview
-        legacy_games[game_id] = legacy_game
-        away_name = str(preview["gameInfo"]["aName"])
-        home_name = str(preview["gameInfo"]["hName"])
-        away_id = _team_id(away_name)
-        home_id = _team_id(home_name)
-        first_pitch = _aware_datetime(
-            f"{game_date.isoformat()}T"
-            f"{preview['gameInfo'].get('gtime', '18:30')}:00+09:00",
-            f"{game_id} first pitch",
-        )
-        park = _park_context(legacy_game, park_factors)
-        canonical_games.append(
-            CanonicalGame(
-                game_id=game_id,
-                away=_canonical_lineup(
-                    preview["awayTeamLineUp"], away_id, away_name
-                ),
-                home=_canonical_lineup(
-                    preview["homeTeamLineUp"], home_id, home_name
-                ),
-                away_starter=_canonical_starter(preview["awayStarter"]),
-                home_starter=_canonical_starter(preview["homeStarter"]),
-                scheduled_first_pitch=first_pitch,
-                venue=park["venue_id"],
-            )
-        )
-    slate = CanonicalSlate(
-        game_date=game_date,
-        phase="FINAL",
-        captured_at=captured_at,
-        games=tuple(canonical_games),
-    )
-
-    hitter_profiles = {}
-    starter_profiles = {}
-    bullpen_profiles = {}
-    batting_cycles = {}
-    contexts = {}
-    thresholds = {}
-    visual_responses = {}
-    statiz_through = _statistics_through(statiz)
-    hitter_source = str(statiz.get("source_url", statiz_path))
-    if statiz_through is not None:
-        hitter_source += f" through {statiz_through.isoformat()}"
-    for game in slate.games:
-        preview = previews[game.game_id]
-        legacy_game = legacy_games[game.game_id]
-        for side, team, starter, preview_starter, preview_lineup in (
-            (
-                "away",
-                game.away,
-                game.away_starter,
-                preview["awayStarter"],
-                preview["awayTeamLineUp"],
-            ),
-            (
-                "home",
-                game.home,
-                game.home_starter,
-                preview["homeStarter"],
-                preview["homeTeamLineUp"],
-            ),
-        ):
-            del side
-            for player in team.players:
-                lineup_row = {
-                    "team_id": team.team_id,
-                    "player_id": player.player_id,
-                    "name": player.name,
-                    "position": player.position,
-                    "slot": player.slot,
-                }
-                hitter_profiles[player.player_id] = _hitter_profile(
-                    choose_statiz_row(
-                        statiz["rows"],
-                        player.name,
-                        team.team_id,
-                        player.position,
-                    ),
-                    lineup_row,
-                    source=hitter_source,
-                )
-            identity = {
-                "player_id": starter.player_id,
-                "team_id": team.team_id,
-                "name": starter.name,
-                "handedness": starter.hand,
-            }
-            starter_profiles[starter.player_id] = normalize_starter_profile(
-                preview_starter, identity
-            )
-            team_context = legacy.get("team_context", {}).get(
-                team.team_name,
-                {"bullpen": {"status": "source_backed"}},
-            )
-            bullpen_profiles[team.team_id] = build_bullpen_profile(
-                team.team_name,
-                team.team_id,
-                team_context,
-                preview_lineup,
-                bullpen_ledger,
-                bullpen_roles.get(team.team_name, {}),
-                game_date.isoformat(),
-            )
-            cycle_key = (
-                team.team_name
-                if team.team_name in cycles["teams"]
-                else team.team_id
-            )
-            batting_cycles[team.team_id] = _cycle_scope(
-                cycles["teams"][cycle_key], team.team_id
-            )
-        excluded_names = excluded_visual_names(visual_policy)
-        for team, opposing_starter in (
-            (game.away, preview["homeStarter"]),
-            (game.home, preview["awayStarter"]),
-        ):
-            for player in team.players:
-                if player.name in excluded_names:
-                    continue
-                response = _visual_player_response(
-                    player.player_id, opposing_starter, savant_by_code
-                )
-                if response is not None:
-                    visual_responses[player.player_id] = response
-        park = _park_context(legacy_game, park_factors)
-        contexts[game.game_id] = {
-            "venue_id": park["venue_id"],
-            "roof_state": park["roof_state"],
-            "first_pitch": game.scheduled_first_pitch.isoformat(),
-            "park_factor": park["park_factor"],
-            "source_timestamps": {
-                "park_factor": park["park_factor"]["effective_at"]
-            },
-            "source_hashes": [park_factors["content_hash"]],
-        }
-        for key in (
-            "weather",
-            "defense",
-            "catcher",
-            "defense_estimate",
-            "catcher_control_estimate",
-        ):
-            if key in legacy_game:
-                contexts[game.game_id][key] = legacy_game[key]
-        raw_market = market["games"][game.game_id]
-        favorite = _team_id(str(raw_market["market_favorite"]))
-        thresholds[game.game_id] = {
-            "full_game_total": float(raw_market["full_game_total"]),
-            "first_five_total": float(raw_market["first_five_total"]),
-            "full_game_handicap": {"team_id": favorite, "line": -1.5},
-            "side": {"team_id": favorite},
-        }
-
-    source_records = (
-        _source_record(
-            "final",
-            legacy_path,
-            legacy,
-            fallback_observed_at=captured_at,
-            fallback_statistics_through=game_date,
-        ),
-        _source_record(
-            "baseball-evidence",
-            statiz_path,
-            statiz,
-            fallback_observed_at=captured_at,
-            fallback_statistics_through=statiz_through,
-        ),
-        _source_record(
-            "visual-response",
-            visual_data_path,
-            visual_data,
-            fallback_observed_at=captured_at,
-        ),
-        _source_record(
-            "game-context",
-            park_path,
-            park_factors,
-            fallback_observed_at=captured_at,
-            fallback_statistics_through=_effective_date(park_factors),
-        ),
-        _source_record(
-            "market-thresholds",
-            market_path,
-            market,
-            fallback_observed_at=captured_at,
-            fallback_statistics_through=game_date,
-        ),
-    )
-    return FrozenBundleInputs(
-        final_slate=slate,
-        hitter_profiles=hitter_profiles,
-        starter_profiles=starter_profiles,
-        bullpen_profiles=bullpen_profiles,
-        batting_cycles=batting_cycles,
-        visual_responses=visual_responses,
-        contexts=contexts,
-        thresholds=thresholds,
-        source_records=source_records,
-        fitted_path=Path(fitted),
-    )
+def stabilize_rate(observed: float, opportunities: int, prior: float, strength: int = 40) -> float:
+    if opportunities < 0 or strength <= 0:
+        raise ValueError("opportunities and strength are invalid")
+    value = (float(observed) * opportunities + prior * strength) / (opportunities + strength)
+    return max(0.0, min(1.0, value))
 
 
-def _canonical_lineup(raw, team_id, team_name):
-    players = tuple(
-        CanonicalPlayer(
-            slot=int(row["batorder"]),
-            player_id=str(row["playerCode"]),
-            name=str(row["playerName"]),
-            position=POSITION_IDS.get(
-                row.get("positionName"),
-                str(row.get("positionName", "UNK")),
-            ),
-        )
-        for row in raw["fullLineUp"]
-        if "batorder" in row
-    )
-    players = tuple(sorted(players, key=lambda player: player.slot))
-    if tuple(player.slot for player in players) != tuple(range(1, 10)):
-        raise ValueError(f"incomplete final lineup: {team_id}")
-    return CanonicalTeamLineup(team_id, team_name, True, players)
+def choose_statiz_row(rows: list[dict[str, Any]], name: str, team_id: str, position: str) -> dict[str, Any]:
+    matches = [row for row in rows if row.get("name") == name]
+    if not matches:
+        raise KeyError(f"Statiz row unavailable: {team_id} {name}")
+    if len(matches) == 1:
+        return matches[0]
+    if name == "박건우" and team_id == "NC":
+        return next(row for row in matches if row.get("position") != "C")
+    if name == "박건우" and team_id == "LT":
+        return next(row for row in matches if row.get("position") == "C")
+    exact = [row for row in matches if row.get("position") == position]
+    if len(exact) == 1:
+        return exact[0]
+    return max(matches, key=lambda row: int(row.get("PA", 0)))
 
 
-def _canonical_starter(raw):
-    info = raw["playerInfo"]
-    return CanonicalStarter(
-        str(info["pCode"]),
-        str(info["name"]),
-        "L" if str(info.get("hitType", "")).startswith("좌") else "R",
-    )
+def _load(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _team_id(name):
+def _dump(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+
+def _sha256(path: Path) -> str:
+    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _team_id(name: str) -> str:
     try:
         return TEAM_IDS[name]
     except KeyError as error:
         raise ValueError(f"unknown KBO team: {name}") from error
 
 
-def _park_context(legacy_game, factors):
-    park_name = str(legacy_game["park"])
-    try:
-        park = PARKS[park_name]
-        factor = factors["venues"][park["venue_id"]]
-    except KeyError as error:
-        raise ValueError(f"park factor unavailable: {park_name}") from error
-    effective_at = str(factors["effective_at"])
+def _handedness(raw: str) -> str:
+    return "L" if str(raw).startswith("좌") else "R"
+
+
+def _preview(date_root: Path, game_id: str) -> dict[str, Any]:
+    path = date_root / "sources" / "naver-public-1741" / game_id / "preview.json"
+    return _load(path)["payload"]["result"]["previewData"]
+
+
+def _lineup(raw: dict[str, Any], team_id: str) -> dict[str, Any]:
+    players = []
+    for row in raw["fullLineUp"]:
+        if "batorder" not in row:
+            continue
+        players.append(
+            {
+                "slot": int(row["batorder"]),
+                "player_id": str(row["playerCode"]),
+                "name": row["playerName"],
+                "position": POSITION_IDS.get(row.get("positionName"), row.get("positionName", "UNK")),
+                "team_id": team_id,
+            }
+        )
+    players.sort(key=lambda row: row["slot"])
+    if [row["slot"] for row in players] != list(range(1, 10)):
+        raise ValueError(f"incomplete final lineup: {team_id}")
+    return {"team_id": team_id, "status": "final", "final_lineup": True, "players": players}
+
+
+def _starter_identity(raw: dict[str, Any], team_id: str) -> dict[str, Any]:
+    info = raw["playerInfo"]
     return {
-        "venue_id": park["venue_id"],
-        "roof_state": park["roof_state"],
-        "park_factor": {
-            "version": str(factors.get("version", "park-factor")),
-            "effective_at": effective_at,
-            "traffic_multiplier": float(factor["traffic_multiplier"]),
-            "xbh_multiplier": float(factor["xbh_multiplier"]),
-            "hr_multiplier": float(factor["hr_multiplier"]),
+        "team_id": team_id,
+        "player_id": str(info["pCode"]),
+        "name": info["name"],
+        "handedness": _handedness(info.get("hitType", "")),
+    }
+
+
+def _strict_snapshot(legacy: dict[str, Any], date_root: Path, generated_at: str) -> dict[str, Any]:
+    games = []
+    for game in legacy["games"]:
+        preview = _preview(date_root, game["game_id"])
+        away_id = _team_id(game["away"])
+        home_id = _team_id(game["home"])
+        game_time = preview["gameInfo"].get("gtime", "18:30")
+        games.append(
+            {
+                "game_id": game["game_id"],
+                "game_date": legacy["game_date"],
+                "scheduled_first_pitch": f"{legacy['game_date']}T{game_time}:00+09:00",
+                "source_captured_at": legacy["generated_at"],
+                "away_team_id": away_id,
+                "home_team_id": home_id,
+                "away_starter": _starter_identity(preview["awayStarter"], away_id),
+                "home_starter": _starter_identity(preview["homeStarter"], home_id),
+                "away_lineup": _lineup(preview["awayTeamLineUp"], away_id),
+                "home_lineup": _lineup(preview["homeTeamLineUp"], home_id),
+                "referenced_source_ids": [
+                    "baseball-evidence",
+                    "visual-response",
+                    "game-context",
+                    "market-thresholds",
+                ],
+            }
+        )
+    return {
+        "schema_version": "kbo-pregame-snapshot.v1",
+        "game_date": legacy["game_date"],
+        "phase": "FINAL",
+        "generated_at": generated_at,
+        "adapted_from_snapshot_id": legacy["snapshot_id"],
+        "games": games,
+    }
+
+
+def _raw_rate(numerator: float, denominator: float, default: float) -> float:
+    return default if denominator <= 0 else max(0.0, min(1.0, numerator / denominator))
+
+
+def _hitter_profile(row: dict[str, Any], lineup_row: dict[str, Any]) -> dict[str, Any]:
+    pa = int(row["PA"])
+    attempts = int(row["SB"]) + int(row["CS"])
+    observed = {
+        "obp": float(row["OBP"]),
+        "bb_rate": _raw_rate(row["BB"], pa, LEAGUE["bb_rate"]),
+        "contact_rate": 1.0 - _raw_rate(row["SO"], pa, 1.0 - LEAGUE["contact_rate"]),
+        "slg": float(row["SLG"]),
+        "iso": max(0.0, float(row["SLG"]) - float(row["AVG"])),
+        "xbh_rate": _raw_rate(row["2B"] + row["3B"] + row["HR"], pa, LEAGUE["xbh_rate"]),
+        "hr_rate": _raw_rate(row["HR"], pa, LEAGUE["hr_rate"]),
+        "speed": max(0.0, min(1.0, 0.5 + 4.0 * (row["SB"] - row["CS"]) / max(1, pa))),
+        "gdp_rate": _raw_rate(row["GDP"], pa, LEAGUE["gdp_rate"]),
+        "cs_rate": _raw_rate(row["CS"], attempts, LEAGUE["cs_rate"]),
+        "runner_out_rate": _raw_rate(row["CS"], pa, LEAGUE["runner_out_rate"]),
+    }
+    stabilized = {
+        field: stabilize_rate(value, pa if field != "cs_rate" else attempts, LEAGUE[field])
+        for field, value in observed.items()
+    }
+    return {
+        "team_id": lineup_row["team_id"],
+        "player_id": lineup_row["player_id"],
+        "name": lineup_row["name"],
+        "slot": lineup_row["slot"],
+        "expected_pa": EXPECTED_PA[lineup_row["slot"] - 1],
+        "observed_pa": pa,
+        "source": "Statiz 2026 batting through 2026-07-21",
+        "stabilization": {"method": "beta-style league mean shrinkage", "prior_opportunities": 40},
+        **stabilized,
+    }
+
+
+def _starter_profile(raw: dict[str, Any], identity: dict[str, Any]) -> dict[str, Any]:
+    stats = raw["currentSeasonStats"]
+    outs = innings_to_outs(stats["inn"])
+    walks_hbp = int(stats["bb"]) + int(stats.get("hp", 0))
+    batters_faced = outs + int(stats["hit"]) + walks_hbp
+    mix = [
+        {
+            "pitch_type": PITCH_NAMES.get(PITCH_TYPES.get(item["type"], item["type"]), item["type"]),
+            "usage": float(item["pit_rt"]) / 100.0,
+            "velocity_kph": float(item["speed"]),
+        }
+        for item in raw.get("currentPitKindStats", [])
+    ]
+    appearances = int(stats["gameCount"])
+    return {
+        "starter_id": identity["player_id"],
+        "team_id": identity["team_id"],
+        "name": identity["name"],
+        "handedness": identity["handedness"],
+        "role": "established_starter" if appearances >= 4 else "unknown_starter",
+        "appearances": appearances,
+        "outs": outs,
+        "batters_faced": batters_faced,
+        "hits": int(stats["hit"]),
+        "walks_hbp": walks_hbp,
+        "home_runs": int(stats["hr"]),
+        "strikeouts": int(stats["kk"]),
+        "runs": int(stats["r"]),
+        "pitch_mix": mix,
+        "pitch_mix_opportunities": batters_faced,
+        "source_as_of": str(stats.get("gday", "20260721")),
+        "batters_faced_derivation": "outs + hits + walks + hit_by_pitch; ROE and interference unavailable",
+    }
+
+
+def _cycle_scope(cycle: dict[str, Any], team_id: str) -> dict[str, Any]:
+    windows = {"30d": "30day", "1w": "7day", "3d": "3day"}
+
+    def values(raw: dict[str, Any]) -> dict[str, Any]:
+        counts = raw["raw"]
+        pa = int(counts["AB"] + counts["BB"] + counts["HBP"] + counts["SF"])
+        return {
+            "traffic": {"rate": float(raw["OBP"]), "opportunities": pa},
+            "damage": {"rate": float(raw["SLG"]), "opportunities": pa},
+        }
+
+    return {
+        "team_id": team_id,
+        "overall": {
+            "season": values(cycle["season"]),
+            "windows": {target: values(cycle[source]) for source, target in windows.items()},
         },
+        "source_as_of": "2026-07-20 final",
     }
 
 
-def _visual_sources(repo, target_date):
-    candidates = []
-    for path in sorted(
-        (repo / "cache" / "visualbaseball").glob("**/*.json"),
-        key=lambda item: str(item),
-    ):
+def index_naver_pitcher_history(paths: list[Path], target_date: str) -> dict[str, dict[str, Any]]:
+    cutoff = date.fromisoformat(target_date)
+    games_seen: set[str] = set()
+    history: dict[str, dict[str, Any]] = {}
+    for path in sorted(paths, key=lambda item: str(item)):
+        game_id = path.parent.name
         try:
-            payload = read_strict_json(path, label="visual batter source")
-        except (OSError, UnicodeError, ValueError):
+            game_day = datetime.strptime(game_id[:8], "%Y%m%d").date()
+        except ValueError:
             continue
-        batters = payload.get("batters")
-        if not isinstance(batters, dict):
+        if game_day.year != cutoff.year or game_day >= cutoff or game_id in games_seen:
             continue
-        through = _statistics_through(payload)
-        if through is None or through > target_date:
+        games_seen.add(game_id)
+        payload = _load(path)
+        record = payload.get("payload", payload).get("result", {}).get("recordData", {})
+        boxes = record.get("pitchersBoxscore", {})
+        for side in ("away", "home"):
+            for row in boxes.get(side, []):
+                player_id = str(row.get("pcode", "")).strip()
+                if not player_id:
+                    continue
+                item = history.setdefault(
+                    player_id,
+                    {
+                        "name": row.get("name", player_id),
+                        "appearances": 0,
+                        "save_opportunities": 0,
+                        "era": None,
+                        "source_date": None,
+                        "recent_appearances": [],
+                    },
+                )
+                if item["source_date"] is None or game_day.isoformat() > item["source_date"]:
+                    item.update(
+                        {
+                            "name": row.get("name", item["name"]),
+                            "appearances": max(0, int(row.get("gameCount", 0))),
+                            "save_opportunities": max(0, int(row.get("s", 0))),
+                            "era": float(row["era"]) if row.get("era") not in (None, "") else None,
+                            "source_date": game_day.isoformat(),
+                        }
+                    )
+                days_ago = (cutoff - game_day).days
+                if 1 <= days_ago <= 7:
+                    item["recent_appearances"].append(
+                        {
+                            "days_ago": days_ago,
+                            "pitches": max(0, int(row.get("bf", 0))),
+                            "runs": max(0, int(row.get("r", 0))),
+                        }
+                    )
+    for item in history.values():
+        item["recent_appearances"].sort(key=lambda row: row["days_ago"])
+    return history
+
+
+def _tier_code(value: Any) -> str:
+    text = str(value or "").strip()
+    if text.startswith("S"):
+        return "S"
+    if text.startswith("A"):
+        return "A"
+    if text.startswith("B"):
+        return "B"
+    return "non_core"
+
+
+def build_bullpen_profile(
+    team_name: str,
+    team_id: str,
+    context: dict[str, Any],
+    preview_team: dict[str, Any],
+    history: dict[str, dict[str, Any]],
+    role_history: dict[str, dict[str, Any]],
+    target_date: str,
+) -> dict[str, Any]:
+    latest_roles = {
+        row["name"]: _tier_code(row.get("tier"))
+        for row in context["bullpen"].get("latest_usage", [])
+    }
+    relievers = []
+    for roster_row in preview_team.get("pitcherBullpen", []):
+        name = roster_row["playerName"]
+        player_id = str(roster_row["playerCode"])
+        sample = history.get(player_id)
+        role_sample = role_history.get(name, {})
+        source_tier = latest_roles.get(name) or _tier_code(role_sample.get("tier"))
+        if source_tier == "non_core" and sample and sample.get("save_opportunities", 0) >= 10:
+            source_tier = "S"
+        role_tier = "core" if source_tier in {"S", "A"} else "bridge" if source_tier == "B" else "middle"
+        holds = max(0, int(role_sample.get("holds", role_sample.get("hld", 0))))
+        reliever = {
+            "player_id": player_id,
+            "name": name,
+            "role_tier": role_tier,
+            "source_tier": source_tier,
+            "holds": holds,
+            "component_quality": 0.8 if role_tier == "core" else 0.7 if role_tier == "bridge" else 0.5,
+        }
+        if sample is not None:
+            appearances = max(0, int(sample["appearances"]))
+            saves = max(0, int(sample.get("save_opportunities", 0)))
+            reliever.update(
+                {
+                    "appearances": appearances,
+                    "high_leverage_appearances": min(appearances, saves + holds),
+                    "save_opportunities": saves,
+                    "recent_appearances": list(sample.get("recent_appearances", [])),
+                    "season_era": sample.get("era"),
+                    "season_source_date": sample.get("source_date"),
+                }
+            )
+        relievers.append(reliever)
+    if not relievers:
+        raise ValueError(f"bullpen evidence unavailable: {team_name}")
+    return {
+        "team_id": team_id,
+        "source_status": context["bullpen"]["status"],
+        "effective_date": datetime.combine(
+            date.fromisoformat(target_date) - timedelta(days=1),
+            datetime.max.time().replace(microsecond=0),
+            tzinfo=KST,
+        ).isoformat(),
+        "season_profile_coverage": sum("appearances" in row for row in relievers),
+        "roster_size": len(relievers),
+        "relievers": relievers,
+    }
+
+
+def _bullpen_role_history(payload: dict[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
+    result: dict[str, dict[str, dict[str, Any]]] = {}
+    for team_name, team in payload.get("teams", {}).items():
+        roles: dict[str, dict[str, Any]] = {}
+        for key in sorted(team):
+            if not key.startswith("usage_"):
+                continue
+            for row in team[key]:
+                roles[row["name"]] = {
+                    "tier": row.get("tier"),
+                    "holds": int(row.get("hld", 0)),
+                }
+        result[team_name] = roles
+    return result
+
+
+def _naver_record_paths(repo: Path) -> list[Path]:
+    paths = list((repo / "cache/model-v2-sources/naver").glob("2026-*/*/record.json"))
+    paths.extend((repo / "cache").glob("model-v2-live-*/naver/**/record.json"))
+    return sorted(set(paths), key=lambda item: str(item))
+
+
+def _latest_bullpen_cache(repo: Path, target_date: str) -> Path:
+    cutoff = date.fromisoformat(target_date)
+    candidates = []
+    for path in (repo / "cache").glob("team_bullpen_*_pregame.json"):
+        stamp = path.name.removeprefix("team_bullpen_").removesuffix("_pregame.json")
+        try:
+            observed = date.fromisoformat(stamp)
+        except ValueError:
             continue
-        candidates.append(
-            (through, _observed_at(payload), path, payload)
-        )
+        if observed < cutoff:
+            candidates.append((observed, path))
     if not candidates:
-        raise ValueError(
-            f"visual batter source unavailable for {target_date.isoformat()}"
+        raise ValueError(f"bullpen role cache unavailable before {target_date}")
+    return max(candidates, key=lambda item: item[0])[1]
+
+
+def build_game_context_bundle(
+    strict: dict[str, Any],
+    legacy: dict[str, Any],
+    factors: dict[str, Any],
+) -> dict[str, Any]:
+    legacy_games = {row["game_id"]: row for row in legacy["games"]}
+    games = []
+    for game in strict["games"]:
+        park_name = legacy_games[game["game_id"]]["park"]
+        try:
+            park = PARKS[park_name]
+            factor = factors["venues"][park["venue_id"]]
+        except KeyError as error:
+            raise ValueError(f"park factor unavailable: {park_name}") from error
+        games.append(
+            {
+                "schema_version": "game-context.v1",
+                "game_id": game["game_id"],
+                "away_team_id": game["away_team_id"],
+                "home_team_id": game["home_team_id"],
+                "context": {
+                    "venue_id": park["venue_id"],
+                    "roof_state": park["roof_state"],
+                    "first_pitch": game["scheduled_first_pitch"],
+                    "park_factor": {
+                        "version": "kbo-park-2024-2025-v1",
+                        "effective_at": factors["effective_at"],
+                        "traffic_multiplier": factor["traffic_multiplier"],
+                        "xbh_multiplier": factor["xbh_multiplier"],
+                        "hr_multiplier": factor["hr_multiplier"],
+                    },
+                    "source_timestamps": {"park_factor": factors["effective_at"]},
+                    "source_hashes": [factors["content_hash"]],
+                },
+            }
         )
-    candidates.sort(key=lambda item: (item[0], item[1], str(item[2])))
-    savant_by_code = {}
-    for _through, _observed, _path, payload in candidates:
-        for rows in payload["batters"].values():
-            for row in rows:
-                if row.get("savant"):
-                    savant_by_code[str(row["code"])] = row["savant"]
-    _through, _observed, path, payload = candidates[-1]
-    return path, payload, savant_by_code
-
-
-def _visual_player_response(player_id, opposing_starter, savant_by_code):
-    savant = savant_by_code.get(player_id, {})
-    stuff = {
-        str(row["stuff"]): (float(row["avg"]), int(row["total"]))
-        for row in savant.get("stuffStats", ())
+    return {
+        "schema_version": "game-context-bundle.v1",
+        "method": "2024-2025 regular-season venue rates shrunk toward league average",
+        "games": games,
     }
-    velocity = {
-        str(row["label"]): (float(row["avg"]), int(row["abs"]))
-        for row in savant.get("velocityAvg", ())
-    }
-    pitch_sum = pitch_weight = velocity_sum = velocity_weight = 0.0
-    used_pitch = set()
-    used_velocity = set()
-    for item in opposing_starter.get("currentPitKindStats", ()):
-        weight = float(item["pit_rt"])
-        pitch_type = PITCH_TYPES.get(item["type"], item["type"])
-        velocity_band = _velocity_band(float(item["speed"]))
-        if pitch_type in stuff:
-            pitch_sum += weight * stuff[pitch_type][0]
-            pitch_weight += weight
-            used_pitch.add(pitch_type)
-        if velocity_band in velocity:
-            velocity_sum += weight * velocity[velocity_band][0]
-            velocity_weight += weight
-            used_velocity.add(velocity_band)
-    if pitch_weight <= 0 or velocity_weight <= 0:
-        return None
-    pitch_opportunities = sum(stuff[key][1] for key in used_pitch)
-    velocity_opportunities = sum(velocity[key][1] for key in used_velocity)
-    if pitch_opportunities <= 0 or velocity_opportunities <= 0:
-        return None
-    return PlayerResponse(
-        player_id=player_id,
-        pitch_avg=pitch_sum / pitch_weight,
-        velocity_avg=velocity_sum / velocity_weight,
-        pitch_opportunities=pitch_opportunities,
-        velocity_opportunities=velocity_opportunities,
-        pitch_types=tuple(sorted(used_pitch)),
-        velocity_bands=tuple(sorted(used_velocity)),
-    )
 
 
-def _velocity_band(speed):
+def _savant_sources(repo: Path, date_root: Path) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    by_code: dict[str, dict[str, Any]] = {}
+    base = _load(repo / "cache/visualbaseball/2026-07-18/prelineup/raw/visual_api_raw.json")
+    for rows in base["batters"].values():
+        for row in rows:
+            if row.get("savant"):
+                by_code[str(row["code"])] = row["savant"]
+    addendum = _load(repo / "cache/visualbaseball/2026-07-21/prelineup/raw/expected_lineup_batter_addendum.json")
+    for row in addendum.values():
+        if row and row.get("savant"):
+            by_code[str(row["code"])] = row["savant"]
+    for code, savant in _load(repo / "cache/visualbaseball/2026-07-09/confirmed/raw/batter_savant_local_confirmed.json").items():
+        by_code.setdefault(str(code), savant)
+    add22 = _load(date_root / "sources/visual-confirmed-addendum-1745.json")["players"]
+    return by_code, {str(row["player_code"]): row for row in add22.values()}
+
+
+def _velocity_band(speed: float) -> str:
     if speed < 120:
         return "~120"
     if speed < 135:
@@ -495,90 +536,274 @@ def _velocity_band(speed):
     return "150+"
 
 
-def _select_source(paths, *, target_date, label, strictly_before=False):
-    candidates = []
-    for path in sorted(set(paths), key=lambda item: str(item)):
-        payload = read_strict_json(path, label=label)
-        through = _statistics_through(payload) or _effective_date(payload)
-        if through is None:
-            continue
-        if through < target_date or not strictly_before and through == target_date:
-            candidates.append((through, _observed_at(payload), path, payload))
-    if not candidates:
-        raise ValueError(f"{label} unavailable for {target_date.isoformat()}")
-    _through, _observed, path, payload = max(
-        candidates, key=lambda item: (item[0], item[1], str(item[2]))
+def _visual_player(player: dict[str, Any], opposing_starter: dict[str, Any], savant_by_code: dict[str, Any], add22_by_code: dict[str, Any]) -> dict[str, Any] | None:
+    code = player["player_id"]
+    savant = savant_by_code.get(code, {})
+    stuff = {row["stuff"]: [float(row["avg"]), int(row["total"])] for row in savant.get("stuffStats", [])}
+    velocity = {row["label"]: [float(row["avg"]), int(row["abs"])] for row in savant.get("velocityAvg", [])}
+    addendum = add22_by_code.get(code)
+    if addendum:
+        fallback_pitch_n = max(1, int(addendum.get("velocity_sample_sum", 0)) // max(1, len(addendum["pitch_avg_by_type"])))
+        for label, avg in addendum["pitch_avg_by_type"].items():
+            stuff[label] = [float(avg), stuff.get(label, [0.0, fallback_pitch_n])[1]]
+        label_map = {"120미만": "~120", "120-135": "120~135", "135-150": "135~150", "150이상": "150+"}
+        fallback_velocity_n = max(1, int(addendum.get("velocity_sample_sum", 0)) // 4)
+        for label, avg in addendum["velocity_avg_by_band"].items():
+            canonical = label_map[label]
+            velocity[canonical] = [float(avg), velocity.get(canonical, [0.0, fallback_velocity_n])[1]]
+    pitch_sum = pitch_weight = velocity_sum = velocity_weight = 0.0
+    used_pitch_samples: set[str] = set()
+    used_velocity_samples: set[str] = set()
+    for item in opposing_starter.get("currentPitKindStats", []):
+        weight = float(item["pit_rt"])
+        pitch = PITCH_TYPES.get(item["type"], item["type"])
+        if pitch in stuff:
+            pitch_sum += weight * stuff[pitch][0]
+            pitch_weight += weight
+            used_pitch_samples.add(pitch)
+        band = _velocity_band(float(item["speed"]))
+        if band in velocity:
+            velocity_sum += weight * velocity[band][0]
+            velocity_weight += weight
+            used_velocity_samples.add(band)
+    if pitch_weight <= 0 or velocity_weight <= 0:
+        return None
+    pitch_n = sum(stuff[label][1] for label in used_pitch_samples)
+    velocity_n = sum(velocity[label][1] for label in used_velocity_samples)
+    if pitch_n <= 0 or velocity_n <= 0:
+        return None
+    return {
+        "player_id": code,
+        "source_player_code": code,
+        "pitch_avg": pitch_sum / pitch_weight,
+        "pitch_opportunities": pitch_n,
+        "velocity_avg": velocity_sum / velocity_weight,
+        "velocity_opportunities": velocity_n,
+    }
+
+
+def excluded_visual_names(payload: dict[str, Any]) -> set[str]:
+    return {
+        row["name"]
+        for team in payload.get("teams", {}).values()
+        for row in team.get("excluded_samples", [])
+        if row.get("name")
+    }
+
+
+def _visual_bundle(strict: dict[str, Any], date_root: Path, repo: Path) -> dict[str, Any]:
+    savant, add22 = _savant_sources(repo, date_root)
+    sample_policy = _load(date_root / "derived/confirmed-visual-response.json")
+    excluded_names = excluded_visual_names(sample_policy)
+    games = []
+    for game in strict["games"]:
+        preview = _preview(date_root, game["game_id"])
+        away_players = [
+            value for row in game["away_lineup"]["players"]
+            if row["name"] not in excluded_names
+            if (value := _visual_player(row, preview["homeStarter"], savant, add22)) is not None
+        ]
+        home_players = [
+            value for row in game["home_lineup"]["players"]
+            if row["name"] not in excluded_names
+            if (value := _visual_player(row, preview["awayStarter"], savant, add22)) is not None
+        ]
+        games.append(
+            {
+                "schema_version": "visual-response.v1",
+                "game_id": game["game_id"],
+                "away_team_id": game["away_team_id"],
+                "home_team_id": game["home_team_id"],
+                "away": {"team_id": game["away_team_id"], "players": away_players},
+                "home": {"team_id": game["home_team_id"], "players": home_players},
+            }
+        )
+    return {
+        "schema_version": "visual-response-bundle.v1",
+        "method": "Visual Baseball batter response weighted by opposing starter pitch usage and velocity bands",
+        "sample_policy": {
+            "source": "derived/confirmed-visual-response.json",
+            "excluded_players": sorted(excluded_names),
+        },
+        "games": games,
+    }
+
+
+def _baseball_evidence(
+    strict: dict[str, Any],
+    legacy: dict[str, Any],
+    statiz: dict[str, Any],
+    cycles: dict[str, Any],
+    date_root: Path,
+    bullpen_history: dict[str, dict[str, Any]],
+    bullpen_roles: dict[str, dict[str, dict[str, Any]]],
+) -> dict[str, Any]:
+    games = []
+    rows = statiz["rows"]
+    for game in strict["games"]:
+        preview = _preview(date_root, game["game_id"])
+        teams = []
+        for side, team_name, team_id, starter_key, lineup_key in (
+            ("away", preview["gameInfo"]["aName"], game["away_team_id"], "awayStarter", "away_lineup"),
+            ("home", preview["gameInfo"]["hName"], game["home_team_id"], "homeStarter", "home_lineup"),
+        ):
+            lineup = game[lineup_key]["players"]
+            profiles = [
+                _hitter_profile(choose_statiz_row(rows, player["name"], team_id, player["position"]), player)
+                for player in lineup
+            ]
+            preview_team = preview["awayTeamLineUp" if side == "away" else "homeTeamLineUp"]
+            identity = game[f"{side}_starter"]
+            context = legacy["team_context"][team_name]
+            cycle_name = team_name if team_name in cycles["teams"] else team_id
+            teams.append(
+                (
+                    side,
+                    {
+                        "hitters": {"team_id": team_id, "players": profiles},
+                        "starter": {"identity": identity, "profile": _starter_profile(preview[starter_key], identity)},
+                        "bullpen": build_bullpen_profile(
+                            team_name,
+                            team_id,
+                            context,
+                            preview_team,
+                            bullpen_history,
+                            bullpen_roles.get(team_name, {}),
+                            legacy["game_date"],
+                        ),
+                        "batting_cycle": _cycle_scope(cycles["teams"][cycle_name], team_id),
+                    },
+                )
+            )
+        games.append(
+            {
+                "schema_version": "baseball-evidence.v1",
+                "game_id": game["game_id"],
+                "away_team_id": game["away_team_id"],
+                "home_team_id": game["home_team_id"],
+                **dict(teams),
+            }
+        )
+    return {
+        "schema_version": "baseball-evidence-bundle.v1",
+        "provenance": {
+            "classification": "source-backed",
+            "hitter_source": statiz["source_url"],
+            "hitter_statistics_through": statiz["statistics_through"],
+            "starter_source": "Naver preview currentSeasonStats through 2026-07-21",
+            "bullpen_source": "Naver season pitcher rows plus frozen role tiers and recent usage",
+            "cycle_source": "cache/team_batting_cycle_2026-07-21_pregame.json",
+        },
+        "games": games,
+    }
+
+
+def _thresholds(strict: dict[str, Any], market: dict[str, Any]) -> dict[str, Any]:
+    games = []
+    for game in strict["games"]:
+        raw = market["games"][game["game_id"]]
+        favorite = _team_id(raw["market_favorite"])
+        games.append(
+            {
+                "schema_version": "market-thresholds.v1",
+                "game_id": game["game_id"],
+                "away_team_id": game["away_team_id"],
+                "home_team_id": game["home_team_id"],
+                "thresholds": {
+                    "full_game_total": float(raw["full_game_total"]),
+                    "first_five_total": float(raw["first_five_total"]),
+                    "full_game_handicap": {"team_id": favorite, "line": -1.5},
+                    "side": {"team_id": favorite},
+                },
+                "provenance": {
+                    "totals_source": "Betman",
+                    "side_and_runline_source": "OddsPortal",
+                    "prices_excluded_from_model": True,
+                    "runline_policy": "fixed +/-1.5 only",
+                },
+            }
+        )
+    return {"schema_version": "market-thresholds-bundle.v1", "games": games}
+
+
+def _fitted_contract(path: Path) -> dict[str, str]:
+    payload = _load(path)
+    return {
+        "feature_schema_hash": payload["feature_schema_hash"],
+        "parameter_hash": payload["parameter_hash"],
+        "fitted_artifact_hash": _sha256(path),
+    }
+
+
+def build_bundle(repo: Path, date_root: Path, output: Path, fitted: Path) -> dict[str, Any]:
+    generated_at = datetime.now(KST).replace(microsecond=0).isoformat()
+    legacy = _load(date_root / "final-snapshot.json")
+    statiz = _load(date_root / "sources/statiz-batters-through-2026-07-21.json")
+    cycles = _load(repo / "cache/team_batting_cycle_2026-07-21_pregame.json")
+    market = _load(date_root / "sources/market-lines.json")
+    park_factors = _load(repo / "data/fitted/park-factors-2024-2025.json")
+    bullpen_history = index_naver_pitcher_history(
+        _naver_record_paths(repo), legacy["game_date"]
     )
-    return path, payload
-
-
-def _single_path(paths, label):
-    candidates = tuple(sorted(set(paths), key=lambda item: str(item)))
-    if len(candidates) != 1:
-        raise ValueError(f"{label} must have exactly one source")
-    return candidates[0]
-
-
-def _source_record(
-    source_kind,
-    path,
-    payload,
-    *,
-    fallback_observed_at,
-    fallback_statistics_through=None,
-):
-    raw = Path(path).read_bytes()
-    return SourceRecord(
-        source_kind=source_kind,
-        path=Path(path),
-        observed_at=_observed_at(payload, fallback=fallback_observed_at),
-        statistics_through=(
-            _statistics_through(payload) or fallback_statistics_through
+    bullpen_roles = _bullpen_role_history(
+        _load(_latest_bullpen_cache(repo, legacy["game_date"]))
+    )
+    strict = _strict_snapshot(legacy, date_root, generated_at)
+    payloads = {
+        "final-snapshot.json": strict,
+        "baseball-evidence.json": _baseball_evidence(
+            strict,
+            legacy,
+            statiz,
+            cycles,
+            date_root,
+            bullpen_history,
+            bullpen_roles,
         ),
-        content_hash="sha256:" + hashlib.sha256(raw).hexdigest(),
-        freshness_status="fresh",
-    )
-
-
-def _statistics_through(payload):
-    value = payload.get(
-        "statistics_through", payload.get("through_date")
-    )
-    return _date_value(value) if value not in (None, "") else None
-
-
-def _effective_date(payload):
-    value = payload.get("effective_at", payload.get("effective_date"))
-    return _date_value(value) if value not in (None, "") else None
-
-
-def _date_value(value):
-    text = str(value)
-    if len(text) >= 8 and text[:8].isdigit():
-        text = f"{text[:4]}-{text[4:6]}-{text[6:8]}{text[8:]}"
-    return date.fromisoformat(text[:10])
-
-
-def _observed_at(payload, fallback=None):
-    for key in (
-        "observed_at",
-        "captured_at",
-        "generated_at",
-        "fetched_at",
-        "effective_at",
-    ):
-        if payload.get(key):
-            return _aware_datetime(payload[key], key)
-    if fallback is not None:
-        return fallback
-    raise ValueError("source observed_at metadata is required")
-
-
-def _aware_datetime(value, label):
-    parsed = datetime.fromisoformat(str(value))
-    if parsed.tzinfo is None:
-        raise ValueError(f"{label} must be timezone-aware")
-    return parsed
+        "visual-response.json": _visual_bundle(strict, date_root, repo),
+        "game-context.json": build_game_context_bundle(strict, legacy, park_factors),
+        "thresholds.json": _thresholds(strict, market),
+    }
+    output.mkdir(parents=True, exist_ok=True)
+    for filename, payload in payloads.items():
+        _dump(output / filename, payload)
+    captures = {
+        "final-snapshot.json": generated_at,
+        "baseball-evidence.json": generated_at,
+        "visual-response.json": legacy["source_observations"]["visual_response"]["observed_at"],
+        "game-context.json": generated_at,
+        "thresholds.json": market["observed_at"],
+    }
+    kinds = {
+        "final-snapshot.json": ("final", "final_snapshot"),
+        "baseball-evidence.json": ("baseball-evidence", "baseball_evidence"),
+        "visual-response.json": ("visual-response", "visual_response"),
+        "game-context.json": ("game-context", "game_context"),
+        "thresholds.json": ("market-thresholds", "market_thresholds"),
+    }
+    manifest = {
+        "schema_version": "live-source-manifest.v1",
+        "game_date": legacy["game_date"],
+        "phase": "FINAL",
+        "generated_at": generated_at,
+        "final_snapshot_source_id": "final",
+        "fitted_contract": _fitted_contract(fitted),
+        "sources": [
+            {
+                "source_id": kinds[name][0],
+                "kind": kinds[name][1],
+                "path": name,
+                "game_id": None,
+                "captured_at": captures[name],
+                "sha256": _sha256(output / name),
+            }
+            for name in payloads
+        ],
+    }
+    _dump(output / "manifest.json", manifest)
+    checksums = "".join(f"{_sha256(output / name).removeprefix('sha256:')}  {name}\n" for name in (*payloads, "manifest.json"))
+    (output / "SHA256SUMS").write_text(checksums, encoding="ascii")
+    return {"manifest": str(output / "manifest.json"), "games": len(strict["games"]), "generated_at": generated_at}
 
 
 def main() -> int:
@@ -588,13 +813,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--fitted", type=Path, default=Path("data/fitted/v2-initial.json"))
     args = parser.parse_args()
-    print(
-        "Deprecated: use tools/pregame_pipeline.py finalize",
-        file=sys.stderr,
-    )
-    result = build_bundle(
-        args.repo.resolve(), args.date_root.resolve(), args.output.resolve(), args.fitted.resolve()
-    )
+    result = build_bundle(args.repo.resolve(), args.date_root.resolve(), args.output.resolve(), args.fitted.resolve())
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return 0
 

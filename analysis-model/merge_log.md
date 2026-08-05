@@ -1,5 +1,39 @@
 # Merge Log
 
+## 2026-08-03 August 2 Repeated-Error Guardrails
+
+Integrated into the existing market-translation, starter uncertainty, bullpen
+confidence, audit, and integrated-priority owners without adding a scoring
+layer:
+
+- A full-game under with no more than a 5-point edge above 50% is blocked from
+  priority when either bullpen confidence is below 0.20.
+- A starter with at most 45 recorded outs and at most 200 pitch-mix
+  opportunities triggers a newcomer-sample gate for own-team side/handicap and
+  first-five/full-game under priorities.
+- V1 first-five unders are tracked as a separate audit sample. No directional
+  adjustment is allowed before 30 eligible official results; only selections
+  carried from the immutable V1 comparison into official audit evidence count.
+- Moneyline agreement plus opposite exact +/-1.5 preference blocks both
+  full-game side-family products from the integrated ranking while preserving
+  their raw V1/V2 outputs.
+- Integrated filtering matches direction, team, and exact market line, so a
+  V2 under cannot remove another total and a team-specific block cannot remove
+  the opposite V1 exposure.
+- Newcomer handicap gating follows the final displayed cover team and sign,
+  never the raw threshold team when cover probability flips the selection.
+
+Reason:
+
+- The 2026-08-02 한화-KT and 삼성-롯데 reviews showed that weak or
+  sample-sensitive under reads were promoted despite unresolved bullpen and
+  newcomer tails.
+- The same slate showed that moneyline agreement alone did not make the
+  integrated side family stable when the preferred +/-1.5 team disagreed.
+- V1 first-five totals went 1/3, but one slate is not enough to justify a new
+  directional penalty, so the response is monitoring rather than immediate
+  recalibration.
+
 ## 2026-07-18 Repeated-Error Gate Consolidation
 
 Integrated into existing V2 owners without adding a scoring layer. The frozen V1 baseline remains unchanged for shadow comparison:

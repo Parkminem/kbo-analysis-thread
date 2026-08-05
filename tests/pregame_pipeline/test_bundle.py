@@ -17,11 +17,22 @@ from tests.model_v2.live_test_support import repository_config
 from tests.pregame_pipeline.support import make_minimal_bundle_inputs
 
 
+FROZEN_AT = datetime.fromisoformat("2026-08-01T17:10:00+09:00")
+
+
+def _build_before_first_pitch(inputs, output_root):
+    return build_frozen_bundle(
+        inputs,
+        output_root,
+        clock=lambda: FROZEN_AT,
+    )
+
+
 class FrozenBundleTest(unittest.TestCase):
     def test_builds_from_supplied_sources_without_20260721_paths(self):
         with TemporaryDirectory() as raw:
             root = Path(raw)
-            result = build_frozen_bundle(
+            result = _build_before_first_pitch(
                 inputs=make_minimal_bundle_inputs("2026-08-01", root),
                 output_root=root / "bundle",
             )
@@ -33,7 +44,7 @@ class FrozenBundleTest(unittest.TestCase):
     def test_hash_excludes_manifest_and_checksum_files(self):
         with TemporaryDirectory() as raw:
             root = Path(raw)
-            result = build_frozen_bundle(
+            result = _build_before_first_pitch(
                 make_minimal_bundle_inputs("2026-08-01", root), root / "bundle"
             )
             self.assertTrue(result.frozen_input_hash.startswith("sha256:"))
@@ -41,7 +52,7 @@ class FrozenBundleTest(unittest.TestCase):
     def test_manifest_is_accepted_by_live_source_loader(self):
         with TemporaryDirectory() as raw:
             root = Path(raw)
-            result = build_frozen_bundle(
+            result = _build_before_first_pitch(
                 make_minimal_bundle_inputs("2026-08-01", root), root / "bundle"
             )
             loaded = load_live_source_manifest(result.manifest_path, result.root)
@@ -67,7 +78,7 @@ class FrozenBundleTest(unittest.TestCase):
                     "source": "supplied-catcher",
                 },
             })
-            result = build_frozen_bundle(inputs, root / "bundle")
+            result = _build_before_first_pitch(inputs, root / "bundle")
             context = json.loads((root / "bundle" / "game-context.json").read_text(encoding="utf-8"))
             row = context["games"][0]
             self.assertEqual(row["context"]["park_factor"]["traffic_multiplier"], 1.01)
@@ -114,7 +125,7 @@ class FrozenBundleTest(unittest.TestCase):
             )
             inputs = replace(inputs, source_records=records)
 
-            result = build_frozen_bundle(inputs, root / "bundle")
+            result = _build_before_first_pitch(inputs, root / "bundle")
 
             manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
             for source in manifest["sources"]:
@@ -194,7 +205,7 @@ class FrozenBundleTest(unittest.TestCase):
                 root / "data" / "pregame" / "2026-08-01" / "v2-input"
             )
 
-            build_frozen_bundle(inputs, output_root)
+            _build_before_first_pitch(inputs, output_root)
             discovered = discover_sources_with_issues(
                 root,
                 date(2026, 8, 1),

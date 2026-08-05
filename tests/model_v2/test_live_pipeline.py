@@ -805,7 +805,13 @@ class LivePipelineTest(unittest.TestCase):
 
         self.assertEqual(
             set(artifact["priority_context"]),
-            {"run_conversion_gate", "starter_collapse"},
+            {
+                "priority_guardrails",
+                "run_conversion_gate",
+                "bullpen_confidence",
+                "starter_sample",
+                "starter_collapse",
+            },
         )
         self.assertEqual(
             set(artifact["priority_context"]["run_conversion_gate"]),

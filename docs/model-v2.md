@@ -228,6 +228,8 @@ Attach only an official result for the locked game, then grade the immutable pai
   --output data/postgame-attached/2026-07-17/20260717-LG-DOO.json
 .venv/bin/python tools/model_v2.py grade \
   --pregame data/pregame/2026-07-17/20260717-LG-DOO.json \
+  --v1-capture data/model-v2-live/v1/2026-07-17/20260717-LG-DOO.json \
+  --v2-projection data/model-v2-live/v2/2026-07-17/20260717-LG-DOO.json \
   --postgame data/postgame-attached/2026-07-17/20260717-LG-DOO.json \
   --reference-stats data/fitted/reference-stats-v1.json \
   --config config/model_v2.yaml \
@@ -235,6 +237,11 @@ Attach only an official result for the locked game, then grade the immutable pai
 .venv/bin/python tools/model_v2.py report-audit \
   --summary reports/model_v2/backfill-summary.json --output-root reports/model_v2
 ```
+
+Pass `--v1-capture` and `--v2-projection` together when market-result auditing
+is required. The grader binds the immutable V1 total direction to the exact V2
+threshold snapshot and records `source_model: V1`; an unattributed total result
+does not enter the V1 first-five-under monitor.
 
 Candidate, scored, excluded, and A/B/C counts remain separate. Missing pregame evidence is excluded or unscorable; it is never reconstructed from the result. A single postgame result can create a review tag but cannot change production weights, thresholds, or promotion gates.
 

@@ -686,9 +686,18 @@ def _compile_live_game(
         "context": context.simulation,
     }
     priority_context = {
+        "priority_guardrails": _priority_guardrail_policy(config),
         "run_conversion_gate": {
             "home": _run_conversion_gate(home_offense),
             "away": _run_conversion_gate(away_offense),
+        },
+        "bullpen_confidence": {
+            "home": home_bullpen.confidence,
+            "away": away_bullpen.confidence,
+        },
+        "starter_sample": {
+            "home": _starter_sample_evidence(home_starter_profile),
+            "away": _starter_sample_evidence(away_starter_profile),
         },
         "starter_collapse": {
             "home": home_starter.collapse_probability,
@@ -1804,6 +1813,26 @@ def _live_config(config: Any) -> Any:
     return config
 
 
+def _priority_guardrail_policy(config: Any) -> dict[str, Any]:
+    market = config.get("market") if isinstance(config, Mapping) else getattr(
+        config, "market", None
+    )
+    if market is None:
+        raise LiveInputError("model config must provide market priority guardrails")
+    policy = (
+        market.get("priority_guardrails")
+        if isinstance(market, Mapping)
+        else getattr(market, "priority_guardrails", None)
+    )
+    if policy is None:
+        raise LiveInputError("model config must provide market priority guardrails")
+    if hasattr(policy, "model_dump"):
+        policy = policy.model_dump(mode="python")
+    if not isinstance(policy, Mapping):
+        raise LiveInputError("market priority guardrails must be a mapping")
+    return dict(policy)
+
+
 def _kst_datetime(value: Any, label: str) -> datetime:
     if isinstance(value, str):
         try:
@@ -2098,6 +2127,21 @@ def _run_conversion_gate(offense: CompiledComponent) -> dict[str, Any]:
         "traffic_lift": traffic_lift,
         "damage_lift": damage_lift,
         "conversion_lift": conversion_lift,
+    }
+
+
+def _starter_sample_evidence(profile: Mapping[str, Any]) -> dict[str, Any]:
+    outs = _finite_number(profile.get("outs"), "starter profile outs")
+    pitch_mix = profile.get("pitch_mix_opportunities", 0)
+    if outs < 0:
+        raise LiveInputError("starter profile outs must be nonnegative")
+    if type(pitch_mix) is not int or pitch_mix < 0:
+        raise LiveInputError(
+            "starter profile pitch_mix_opportunities must be nonnegative"
+        )
+    return {
+        "outs": outs,
+        "pitch_mix_opportunities": pitch_mix,
     }
 
 

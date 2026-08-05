@@ -83,6 +83,120 @@ class ReportTest(unittest.TestCase):
             self.assertIn("game_id", paths.games_csv.read_text(encoding="utf-8").splitlines()[0])
             self.assertIn("primary_cause", paths.causes_csv.read_text(encoding="utf-8").splitlines()[0])
 
+    def test_reports_monitor_v1_first_five_under_from_audit_artifacts(self):
+        reference = validate_reference_statistics(REFERENCE)
+        config = load_config(CONFIG)
+        claims = json.loads((FIXTURES / "audit_cases.json").read_text())["wrong_starter_market_win"]["claims"]
+        actual = {
+            "home_runs_by_inning": [0] * 9,
+            "away_runs_by_inning": [0] * 9,
+            "home_team": {"hits": 4, "walks": 1, "hit_by_pitch": 0, "runs": 0},
+            "away_team": {"hits": 3, "walks": 1, "hit_by_pitch": 0, "runs": 0},
+            "home_starter": {"outs": 18, "runs": 0},
+            "away_starter": {"outs": 18, "runs": 0},
+            "home_reliever": {"entry_inning": 7, "outs": 9, "runs": 0},
+            "away_reliever": {"entry_inning": 7, "outs": 9, "runs": 0},
+            "home_base_runs": 0.5,
+            "away_base_runs": 0.4,
+            "home_re24": 0.0,
+            "away_re24": 0.0,
+        }
+        audit = grade_game(
+            _pregame(claims),
+            _postgame(actual, reference.content_hash),
+            reference,
+            config,
+        ).model_copy(
+            update={
+                "market_results": ({
+                    "market_id": "first-five-total-under",
+                    "threshold": 4.5,
+                    "result": "WIN",
+                    "evidence": {"source_model": "V1"},
+                },)
+            }
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audit_path = root / "audit.json"
+            audit_path.write_text(audit.model_dump_json(), encoding="utf-8")
+            summary = {
+                "schema_version": 1,
+                "candidate_games": 1,
+                "scored_games": 1,
+                "excluded_games": 0,
+                "grade_counts": {audit.script_grade.value: 1},
+                "unscorable_components": {},
+                "games": [{
+                    "game_id": audit.game_id,
+                    "status": "SCORED",
+                    "script_grade": audit.script_grade.value,
+                    "script_score": audit.script_score,
+                    "primary_cause": audit.primary_cause.value,
+                    "secondary_tags": list(audit.secondary_tags),
+                    "exclusion_reasons": [],
+                    "artifact_paths": {"audit": str(audit_path)},
+                }],
+            }
+
+            paths = write_audit_reports(summary, root / "report")
+            rendered = json.loads(paths.summary_json.read_text(encoding="utf-8"))
+            monitor = rendered["v1_first_five_under_monitor"]
+
+            self.assertEqual(monitor["eligible_n"], 1)
+            self.assertEqual(monitor["hit"], 1)
+            self.assertEqual(monitor["sample_status"], "monitoring")
+            self.assertEqual(
+                monitor["games"],
+                [{"game_id": audit.game_id, "result": "WIN"}],
+            )
+            self.assertIn(
+                "V1 first-five under monitor: 1/30 eligible",
+                paths.summary_markdown.read_text(encoding="utf-8"),
+            )
+
+    def test_reports_do_not_label_unattributed_first_five_under_as_v1(self):
+        reference = validate_reference_statistics(REFERENCE)
+        config = load_config(CONFIG)
+        case = json.loads((FIXTURES / "audit_cases.json").read_text())["wrong_starter_market_win"]
+        audit = grade_game(
+            _pregame(case["claims"]),
+            _postgame(case["actual"], reference.content_hash),
+            reference,
+            config,
+        ).model_copy(
+            update={
+                "market_results": ({
+                    "market_id": "first-five-total-under",
+                    "threshold": 4.5,
+                    "result": "WIN",
+                    "evidence": {},
+                },)
+            }
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audit_path = root / "audit.json"
+            audit_path.write_text(audit.model_dump_json(), encoding="utf-8")
+            paths = write_audit_reports(
+                {
+                    "games": [{
+                        "game_id": audit.game_id,
+                        "status": "SCORED",
+                        "artifact_paths": {"audit": str(audit_path)},
+                    }]
+                },
+                root / "report",
+            )
+            rendered = json.loads(paths.summary_json.read_text(encoding="utf-8"))
+
+            self.assertEqual(
+                rendered["v1_first_five_under_monitor"]["eligible_n"],
+                0,
+            )
+
     def test_consistency_pass_reports_differences_without_quality_waiver(self):
         reference = validate_reference_statistics(REFERENCE)
         config = load_config(CONFIG)

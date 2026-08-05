@@ -15,6 +15,7 @@ from analysis_tools.model_v2.sources import canonical_json_hash
 
 
 CALIBRATION_EDGES = tuple(index / 10 for index in range(11))
+V1_FIRST_FIVE_UNDER_MINIMUM_SAMPLE_SIZE = 30
 
 
 def mean_absolute_error(predicted: Sequence[float], actual: Sequence[float]) -> float:
@@ -54,6 +55,36 @@ def metric_result(
         "excluded_n": int(excluded_n),
         "reasons": normalized,
     }
+
+
+def v1_first_five_under_monitor(outcomes: Iterable[bool | int]) -> dict[str, Any]:
+    """Summarize official V1 first-five under outcomes without recalibration."""
+
+    values = []
+    for outcome in outcomes:
+        if isinstance(outcome, bool):
+            values.append(int(outcome))
+        elif type(outcome) is int and outcome in (0, 1):
+            values.append(outcome)
+        else:
+            raise ValueError("V1 first-five under outcomes must be binary")
+    result = metric_result(
+        (sum(values) / len(values)) if values else None,
+        eligible_n=len(values),
+        excluded_n=0,
+    )
+    result.update(
+        {
+            "hit": sum(values),
+            "minimum_sample_size": V1_FIRST_FIVE_UNDER_MINIMUM_SAMPLE_SIZE,
+            "sample_status": (
+                "review_ready"
+                if len(values) >= V1_FIRST_FIVE_UNDER_MINIMUM_SAMPLE_SIZE
+                else "monitoring"
+            ),
+        }
+    )
+    return result
 
 
 def calibration_buckets(
@@ -508,6 +539,30 @@ def _market_results(games: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, A
         reasons=reasons,
     )
     results["total"]["hit"] = sum(values)
+    first_five_under = []
+    first_five_reasons: Counter[str] = Counter()
+    for game in games:
+        v1 = game.get("v1", {})
+        market = game.get("market", {})
+        totals = v1.get("totals", {}) if isinstance(v1, Mapping) else {}
+        direction = (
+            totals.get("first_five")
+            if isinstance(totals, Mapping)
+            else None
+        )
+        outcome = (
+            market.get("first_five_total_hit")
+            if isinstance(market, Mapping)
+            else None
+        )
+        if direction != "under" or not isinstance(outcome, bool):
+            first_five_reasons[_reason(game)] += 1
+            continue
+        first_five_under.append(int(outcome))
+    monitor = v1_first_five_under_monitor(first_five_under)
+    monitor["excluded_n"] = len(games) - len(first_five_under)
+    monitor["reasons"] = dict(sorted(first_five_reasons.items()))
+    results["v1_first_five_under"] = monitor
     return results
 
 
@@ -1220,6 +1275,7 @@ __all__ = [
     "mean_absolute_error",
     "mae",
     "metric_result",
+    "v1_first_five_under_monitor",
     "segment_transfer_error",
     "GateResult",
     "build_shadow_blocks",

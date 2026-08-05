@@ -66,6 +66,15 @@ class ModelConfigTest(unittest.TestCase):
                 "require_v1_v2_direction_agreement": True,
             },
         )
+        self.assertEqual(
+            config.market.priority_guardrails.model_dump(),
+            {
+                "minimum_bullpen_confidence": 0.20,
+                "weak_under_edge_ceiling": 0.05,
+                "newcomer_max_outs": 45,
+                "newcomer_max_pitch_mix_opportunities": 200,
+            },
+        )
         self.assertEqual(config.training.audit_window.start.isoformat(), "2026-06-19")
         self.assertEqual(config.training.audit_window.end.isoformat(), "2026-07-09")
         self.assertEqual(
@@ -207,6 +216,26 @@ class ModelConfigTest(unittest.TestCase):
                     "market",
                     "side_priority",
                     "require_v1_v2_direction_agreement",
+                ),
+            ),
+            (
+                "priority guardrail bullpen confidence",
+                ("market", "priority_guardrails", "minimum_bullpen_confidence"),
+            ),
+            (
+                "priority guardrail under edge",
+                ("market", "priority_guardrails", "weak_under_edge_ceiling"),
+            ),
+            (
+                "priority guardrail starter outs",
+                ("market", "priority_guardrails", "newcomer_max_outs"),
+            ),
+            (
+                "priority guardrail pitch sample",
+                (
+                    "market",
+                    "priority_guardrails",
+                    "newcomer_max_pitch_mix_opportunities",
                 ),
             ),
             ("training audit start", ("training", "audit_window", "start")),

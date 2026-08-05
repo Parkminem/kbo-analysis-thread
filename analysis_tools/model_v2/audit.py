@@ -1129,6 +1129,12 @@ def _market_results(pregame, postgame) -> tuple[dict[str, Any], ...]:
     home_id, away_id = pregame.home_team.team_id, pregame.away_team.team_id
     final_home, final_away = postgame.final_score.home, postgame.final_score.away
     first_home, first_away = postgame.first_five_score.home, postgame.first_five_score.away
+    source_model = pregame.features.get("selection_source_model")
+    source_evidence = (
+        {"source_model": source_model}
+        if source_model in {"V1", "V2"}
+        else {}
+    )
     grouped: dict[str, dict[tuple[Any, ...], Any]] = {}
     for selection in pregame.market_selections:
         if selection.kind == "handicap" and Decimal(str(selection.value)) not in (
@@ -1189,6 +1195,7 @@ def _market_results(pregame, postgame) -> tuple[dict[str, Any], ...]:
                         "kind": kind,
                         "selected_team_id": team_id,
                         "actual_winner": actual_winner,
+                        **source_evidence,
                     },
                 }
             )
@@ -1211,6 +1218,7 @@ def _market_results(pregame, postgame) -> tuple[dict[str, Any], ...]:
         evidence: dict[str, Any] = {
             "kind": kind,
             "available_threshold": available_threshold,
+            **source_evidence,
         }
         if kind in ("full_total", "first_five_total"):
             total = final_home + final_away if kind == "full_total" else first_home + first_away

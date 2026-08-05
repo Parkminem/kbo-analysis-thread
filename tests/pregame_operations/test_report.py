@@ -246,6 +246,26 @@ class ConfirmedReportTest(unittest.TestCase):
         self.assertIn("| 이용 불가 | 61.2% (무승부 제외) |", product_table)
         self.assertIn("| 이용 불가 | 57.9% |", product_table)
 
+    def test_report_rejects_directional_only_v2_game(self):
+        v2 = deepcopy(self.v2)
+        v2["games"][self.early_game]["status"] = "directional_only"
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "source-backed projected V2 game",
+        ):
+            render_confirmed_report(self.packet, self.v1, v2)
+
+    def test_report_requires_executed_priority_guardrail_contract(self):
+        v2 = deepcopy(self.v2)
+        del v2["games"][self.early_game]["priority_context"]
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "priority guardrail contract",
+        ):
+            render_confirmed_report(self.packet, self.v1, v2)
+
     def test_report_never_infers_priority_from_narrative(self):
         v1 = deepcopy(self.v1)
         v1[self.late_game]["categorical"]["priority_scores"] = []
@@ -338,6 +358,155 @@ class ConfirmedReportTest(unittest.TestCase):
             "경기 단일 승리 방향과 충돌한 우선순위 제외",
             limitations,
         )
+
+    def test_integrated_side_family_conflict_removes_side_and_handicap_only(self):
+        v2 = deepcopy(self.v2)
+        comparison = v2["games"][self.early_game]["comparison"]
+        comparison["integrated_priority_blocks"] = [
+            {
+                "product": "full_game_side",
+                "reason": "side_handicap_family_conflict",
+            },
+            {
+                "product": "full_game_handicap",
+                "reason": "side_handicap_family_conflict",
+            },
+        ]
+
+        text = render_confirmed_report(self.packet, self.v1, v2)
+        priority = text.split("## 통합 우선순위", 1)[1].split(
+            "## 제한 사항", 1
+        )[0]
+        limitations = text.split("## 제한 사항", 1)[1]
+
+        self.assertNotIn("NC 승", priority)
+        self.assertNotIn("NC -1.5", priority)
+        self.assertIn("8.5 언더", priority)
+        self.assertIn("승패와 1.5 핸디캡 방향 충돌", limitations)
+
+    def test_v2_guardrail_block_removes_matching_v1_integrated_priority(self):
+        v2 = deepcopy(self.v2)
+        v2["games"][self.early_game]["market_evaluation"] = {
+            "priority_blocks": [
+                {
+                    "kind": "total",
+                    "segment": "full_game",
+                    "direction": "under",
+                    "line": 8.5,
+                    "reason": "weak_under_low_bullpen_confidence",
+                }
+            ]
+        }
+
+        text = render_confirmed_report(self.packet, self.v1, v2)
+        priority = text.split("## 통합 우선순위", 1)[1].split(
+            "## 제한 사항", 1
+        )[0]
+        limitations = text.split("## 제한 사항", 1)[1]
+
+        self.assertNotIn("8.5 언더", priority)
+        self.assertIn("낮은 불펜 신뢰도와 근소한 언더", limitations)
+
+    def test_v2_under_guard_does_not_remove_v1_over(self):
+        v1 = deepcopy(self.v1)
+        categorical = v1[self.early_game]["categorical"]
+        categorical["totals"]["full_game"] = "over"
+        categorical["priority_scores"][0]["selection"] = "8.5 오버"
+        v2 = deepcopy(self.v2)
+        v2["games"][self.early_game]["market_evaluation"] = {
+            "priority_blocks": [{
+                "kind": "total",
+                "segment": "full_game",
+                "direction": "under",
+                "line": 8.5,
+                "reason": "weak_under_low_bullpen_confidence",
+            }]
+        }
+
+        text = render_confirmed_report(self.packet, v1, v2)
+        priority = text.split("## 통합 우선순위", 1)[1].split(
+            "## 제한 사항", 1
+        )[0]
+
+        self.assertIn("8.5 오버", priority)
+
+    def test_v2_total_guard_does_not_remove_v1_under_at_different_line(self):
+        v1 = deepcopy(self.v1)
+        v1[self.early_game]["categorical"]["priority_scores"][0][
+            "selection"
+        ] = "9.5 언더"
+        v2 = deepcopy(self.v2)
+        v2["games"][self.early_game]["market_evaluation"] = {
+            "priority_blocks": [{
+                "kind": "total",
+                "segment": "full_game",
+                "direction": "under",
+                "line": 8.5,
+                "reason": "weak_under_low_bullpen_confidence",
+            }]
+        }
+
+        text = render_confirmed_report(self.packet, v1, v2)
+        priority = text.split("## 통합 우선순위", 1)[1].split(
+            "## 제한 사항", 1
+        )[0]
+
+        self.assertIn("9.5 언더", priority)
+
+    def test_v2_newcomer_side_guard_does_not_remove_opposite_v1_team(self):
+        v1 = deepcopy(self.v1)
+        categorical = v1[self.early_game]["categorical"]
+        categorical["side"] = "SSG"
+        categorical["run_line"] = {"team_id": "SSG", "line": 1.5}
+        categorical["first_five"] = "SSG"
+        categorical["priority_scores"] = [{
+            "product": "full_game_side",
+            "selection": "SSG 승",
+            "score": 88,
+        }]
+        v2 = deepcopy(self.v2)
+        v2["games"][self.early_game]["market_evaluation"] = {
+            "priority_blocks": [{
+                "kind": "side",
+                "segment": "full_game",
+                "team_id": "NC",
+                "reason": "newcomer_starter_sample_gate",
+            }]
+        }
+
+        text = render_confirmed_report(self.packet, v1, v2)
+        priority = text.split("## 통합 우선순위", 1)[1].split(
+            "## 제한 사항", 1
+        )[0]
+
+        self.assertIn("SSG 승", priority)
+
+    def test_overlapping_guardrails_preserve_every_reason(self):
+        v2 = deepcopy(self.v2)
+        v2["games"][self.early_game]["market_evaluation"] = {
+            "priority_blocks": [
+                {
+                    "kind": "total",
+                    "segment": "full_game",
+                    "direction": "under",
+                    "line": 8.5,
+                    "reason": "weak_under_low_bullpen_confidence",
+                },
+                {
+                    "kind": "total",
+                    "segment": "full_game",
+                    "direction": "under",
+                    "line": 8.5,
+                    "reason": "newcomer_starter_sample_gate",
+                },
+            ]
+        }
+
+        text = render_confirmed_report(self.packet, self.v1, v2)
+        limitations = text.split("## 제한 사항", 1)[1]
+
+        self.assertIn("낮은 불펜 신뢰도와 근소한 언더", limitations)
+        self.assertIn("소표본 선발의 이닝·구종 표본", limitations)
 
     def test_bullpen_only_labels_consecutive_use_through_previous_day(self):
         packet = deepcopy(self.packet)
@@ -447,6 +616,18 @@ class ConfirmedReportTest(unittest.TestCase):
             "game_id": game_id,
             "status": "projected",
             "market_status": "available",
+            "priority_context": {
+                "priority_guardrails": {
+                    "minimum_bullpen_confidence": 0.20,
+                    "weak_under_edge_ceiling": 0.05,
+                    "newcomer_max_outs": 45,
+                    "newcomer_max_pitch_mix_opportunities": 200,
+                }
+            },
+            "market_evaluation": {
+                "status": "available",
+                "priority_blocks": [],
+            },
             "comparison": {
                 "products": {
                     "full_game_side": {

@@ -227,6 +227,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     grade = commands.add_parser("grade", help="grade one immutable pregame/postgame pair")
     grade.add_argument("--pregame", type=Path, required=True)
+    grade.add_argument("--v1-capture", type=Path)
+    grade.add_argument("--v2-projection", type=Path)
     grade.add_argument("--postgame", type=Path, required=True)
     grade.add_argument("--reference-stats", type=Path, required=True)
     grade.add_argument("--config", type=Path, required=True)
@@ -672,13 +674,23 @@ def _load_context(pregame: dict[str, Any], path: Path | None) -> dict[str, Any]:
     return {"projection": projection.to_dict()}
 
 
-def _pregame_for_grading(value: dict[str, Any]) -> PregameArtifact:
+def _pregame_for_grading(
+    value: dict[str, Any],
+    v1_capture: dict[str, Any] | None = None,
+    v2_projection: dict[str, Any] | None = None,
+) -> PregameArtifact:
     lock = value.get("identity_lock") or {}
     first_pitch = datetime.fromisoformat(value["scheduled_first_pitch"])
     generated_at = datetime.fromisoformat(value["generated_at"])
     home_id = str(lock["home_team_id"])
     away_id = str(lock["away_team_id"])
     claims = value.get("features", {}).get("audit_claims", {})
+    market_thresholds, market_selections = _grading_market_contract(
+        v1_capture or {}, v2_projection or {}
+    )
+    features = dict(claims) if isinstance(claims, dict) else {}
+    if market_selections:
+        features["selection_source_model"] = "V1"
     return PregameArtifact.model_validate({
         "schema_version": "2.0",
         "model_version": value["model_version"],
@@ -694,14 +706,14 @@ def _pregame_for_grading(value: dict[str, Any]) -> PregameArtifact:
         "lineups": value.get("lineups", {}),
         "bullpen": value.get("bullpen", {}),
         "park_weather": value.get("park_weather", {}),
-        "market_thresholds": None,
-        "market_selections": [],
+        "market_thresholds": market_thresholds or None,
+        "market_selections": market_selections,
         "source_snapshots": [{
             "source_name": "pregame-local",
             "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "captured_at": generated_at,
         }],
-        "features": claims,
+        "features": features,
         "prediction_intervals": {
             "home_runs": {"lower": 0.0, "median": 3.0, "upper": 8.0, "coverage": 0.7},
             "away_runs": {"lower": 0.0, "median": 2.0, "upper": 8.0, "coverage": 0.7},
@@ -714,6 +726,39 @@ def _pregame_for_grading(value: dict[str, Any]) -> PregameArtifact:
         "data_quality_flags": [],
         "baseball_input_hash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     })
+
+
+def _grading_market_contract(
+    v1_capture: dict[str, Any], v2_projection: dict[str, Any]
+):
+    categorical = v1_capture.get("categorical", {})
+    market = v2_projection.get("market_evaluation", {})
+    if not isinstance(categorical, dict) or not isinstance(market, dict):
+        return {}, []
+    snapshot = market.get("threshold_snapshot", {})
+    totals = categorical.get("totals", {})
+    if not isinstance(snapshot, dict) or not isinstance(totals, dict):
+        return {}, []
+
+    thresholds = {}
+    selections = []
+    products = {
+        "full_game": ("full_game_total", "full_total"),
+        "first_five": ("first_five_total", "first_five_total"),
+    }
+    for segment, (product, kind) in products.items():
+        line = snapshot.get(product)
+        direction = totals.get(segment)
+        if (
+            type(line) not in (int, float)
+            or direction not in {"under", "over"}
+        ):
+            continue
+        thresholds[product] = line
+        selections.append(
+            {"kind": kind, "value": line, "direction": direction}
+        )
+    return thresholds, selections
 
 
 def _write_immutable_json(path: Path, value: Any) -> None:
@@ -736,7 +781,35 @@ def _attach_postgame(args: argparse.Namespace) -> int:
 
 
 def _grade(args: argparse.Namespace) -> int:
-    pregame = _pregame_for_grading(_read_json_object(args.pregame, "pregame artifact"))
+    if (args.v1_capture is None) != (args.v2_projection is None):
+        raise ShadowValidationError(
+            "grade requires both --v1-capture and --v2-projection"
+        )
+    raw_pregame = _read_json_object(args.pregame, "pregame artifact")
+    v1_capture = (
+        _read_json_object(args.v1_capture, "V1 capture")
+        if args.v1_capture is not None
+        else None
+    )
+    v2_projection = (
+        _read_json_object(args.v2_projection, "V2 projection")
+        if args.v2_projection is not None
+        else None
+    )
+    game_id = raw_pregame.get("game_id")
+    for label, artifact in (
+        ("V1 capture", v1_capture),
+        ("V2 projection", v2_projection),
+    ):
+        if artifact is not None and artifact.get("game_id") != game_id:
+            raise IdentityError(
+                f"game {game_id}: {label} game_id does not match"
+            )
+    pregame = _pregame_for_grading(
+        raw_pregame,
+        v1_capture=v1_capture,
+        v2_projection=v2_projection,
+    )
     postgame = _load_postgame_artifact(args.postgame)
     reference = validate_reference_statistics(args.reference_stats)
     config = load_config(args.config)

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from analysis_tools.model_v2.backfill import BackfillError, BackfillSummary, load_manifest
+from analysis_tools.model_v2.evaluate import v1_first_five_under_monitor
 from analysis_tools.model_v2.schemas import AuditArtifact, PostgameArtifact, PregameArtifact
 from analysis_tools.model_v2.sources import canonical_json_hash
 
@@ -30,6 +31,7 @@ def write_audit_reports(
     """Write all four Task 11 reports from hash/path-only backfill data."""
 
     data = summary.to_dict() if isinstance(summary, BackfillSummary) else dict(summary)
+    data["v1_first_five_under_monitor"] = _v1_first_five_under_monitor(data)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     summary_json = output_dir / "audit-summary.json"
@@ -167,6 +169,7 @@ def _audit_field(audit: AuditArtifact, field: str) -> Any:
 def _markdown(data: Mapping[str, Any]) -> str:
     grades = data.get("grade_counts", {})
     unscorable = data.get("unscorable_components", {})
+    monitor = data.get("v1_first_five_under_monitor", {})
     lines = [
         "# KBO Model V2 Audit Summary",
         "",
@@ -176,6 +179,11 @@ def _markdown(data: Mapping[str, Any]) -> str:
         f"A games: {grades.get('A', 0)}",
         f"B games: {grades.get('B', 0)}",
         f"C games: {grades.get('C', 0)}",
+        (
+            "V1 first-five under monitor: "
+            f"{monitor.get('eligible_n', 0)}/"
+            f"{monitor.get('minimum_sample_size', 30)} eligible"
+        ),
         "",
         "## Unscorable Components",
         "",
@@ -189,6 +197,43 @@ def _markdown(data: Mapping[str, Any]) -> str:
             f"| {', '.join(game.get('exclusion_reasons', ())) or '-'} |"
         )
     return "\n".join(lines) + "\n"
+
+
+def _v1_first_five_under_monitor(data: Mapping[str, Any]) -> dict[str, Any]:
+    records = []
+    unavailable_audits = 0
+    for game in data.get("games", ()):
+        paths = game.get("artifact_paths", {}) if isinstance(game, Mapping) else {}
+        audit_path = paths.get("audit") if isinstance(paths, Mapping) else None
+        if not isinstance(audit_path, str) or not audit_path:
+            unavailable_audits += 1
+            continue
+        try:
+            audit = AuditArtifact.model_validate_json(
+                Path(audit_path).read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            unavailable_audits += 1
+            continue
+        for result in audit.market_results:
+            if result.market_id != "first-five-total-under":
+                continue
+            if result.evidence.get("source_model") != "V1":
+                continue
+            if result.result in {"WIN", "LOSS"}:
+                records.append(
+                    {
+                        "game_id": audit.game_id,
+                        "result": result.result,
+                    }
+                )
+
+    monitor = v1_first_five_under_monitor(
+        record["result"] == "WIN" for record in records
+    )
+    monitor["games"] = records
+    monitor["unavailable_audits"] = unavailable_audits
+    return monitor
 
 
 def _games_rows(data: Mapping[str, Any]) -> list[dict[str, Any]]:

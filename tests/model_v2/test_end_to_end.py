@@ -6,7 +6,7 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 
-from analysis_tools.model_v2.cli import build_parser, main
+from analysis_tools.model_v2.cli import _grading_market_contract, build_parser, main
 
 
 ROOT = Path(__file__).parents[2]
@@ -28,6 +28,30 @@ class ModelV2EndToEndTest(unittest.TestCase):
 
     def load_fixture(self, name):
         return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+
+    def test_grading_market_contract_uses_v1_selection_and_exact_snapshot_line(self):
+        thresholds, selections = _grading_market_contract(
+            {
+                "categorical": {
+                    "totals": {"first_five": "under"},
+                }
+            },
+            {
+                "market_evaluation": {
+                "threshold_snapshot": {"first_five_total": 4.5},
+                },
+            },
+        )
+
+        self.assertEqual(thresholds, {"first_five_total": 4.5})
+        self.assertEqual(
+            selections,
+            [{
+                "kind": "first_five_total",
+                "value": 4.5,
+                "direction": "under",
+            }],
+        )
 
     def test_local_snapshot_workflow_is_deterministic_and_auditable(self):
         required = {
@@ -179,6 +203,57 @@ class ModelV2EndToEndTest(unittest.TestCase):
                 0,
             )
             self.assertIn("script_grade", json.loads(graded.read_text(encoding="utf-8")))
+
+            v1_path = root / "v1-capture.json"
+            v1_path.write_text(
+                json.dumps({
+                    "game_id": pregame["game_id"],
+                    "categorical": {
+                        "totals": {"first_five": "under"},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            v2_path = root / "v2-projection.json"
+            v2_path.write_text(
+                json.dumps({
+                    "game_id": pregame["game_id"],
+                    "market_evaluation": {
+                        "threshold_snapshot": {"first_five_total": 4.5},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            graded_market = root / "grade-market.json"
+            self.assertEqual(
+                self.run_command(
+                    "grade",
+                    "--pregame",
+                    str(pregame_path),
+                    "--v1-capture",
+                    str(v1_path),
+                    "--v2-projection",
+                    str(v2_path),
+                    "--postgame",
+                    str(attached),
+                    "--reference-stats",
+                    str(REFERENCE),
+                    "--config",
+                    str(CONFIG),
+                    "--output",
+                    str(graded_market),
+                )[0],
+                0,
+            )
+            market_results = json.loads(
+                graded_market.read_text(encoding="utf-8")
+            )["market_results"]
+            first_five = next(
+                row
+                for row in market_results
+                if row["market_id"] == "first-five-total-under"
+            )
+            self.assertEqual(first_five["evidence"]["source_model"], "V1")
 
             markdown = (root / "analysis.md").read_text(encoding="utf-8")
             for heading in (

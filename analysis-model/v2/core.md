@@ -2,7 +2,7 @@
 
 Status: live pregame scoring and gates only.
 Version: 2.0
-Revision: 2026-07-22 approved repeated-error enforcement
+Revision: 2026-08-03 approved repeated-error guardrails
 
 ## Scope and Ownership
 
@@ -29,6 +29,10 @@ Before scoring, require:
 - A fixed full-game +/-1.5 handicap. Full-game +/-2.5 is discarded.
 - A separate first-five threshold and a full-game threshold when both products
   are evaluated.
+- An integrated FINAL priority report requires a source-backed projected V2
+  artifact that records the approved priority-guardrail contract and its
+  market evaluation. A directional-only diagnostic may remain visible, but it
+  cannot authorize integrated priority publication.
 
 If an input fails a gate, produce a capped or pass result with the reason. Do
 not silently remove the affected input or upgrade another module to compensate.
@@ -50,6 +54,27 @@ Before step 5 ranks products, enforce the shared run-conversion gate and the
 first-five side/under consistency gate. These gates preserve raw probabilities
 and emit machine-readable priority-block reasons; they do not add scoring
 weights.
+
+Also enforce the approved priority-only guardrails:
+
+- Block a full-game under when either bullpen confidence is below 0.20 and the
+  under probability is no more than 5 percentage points above 50%.
+- Treat a starter with at most 45 recorded outs and at most 200 pitch-mix
+  opportunities as a newcomer sample. Block priorities that rely on that
+  starter's own side/cover or on first-five/full-game under survival.
+- Apply a V2 block to an integrated V1 product only when its direction, team,
+  and exact market line match; an under block cannot remove an over or an under
+  at another total, and a team-specific block cannot remove the opponent.
+  Handicap matching uses the final displayed team and sign after the
+  cover-probability flip.
+- When V1/V2 agree on moneyline but prefer opposite exact +/-1.5 teams, remove
+  the full-game moneyline and handicap from integrated priority only.
+- Monitor source-marked V1 first-five under results without changing
+  predictions until 30 eligible official outcomes make the sample ready for
+  review.
+
+These checks act after simulation. They never alter expected runs, raw product
+probabilities, bullpen quality, or starter collapse scores.
 
 ## Starter Stability and Collapse
 

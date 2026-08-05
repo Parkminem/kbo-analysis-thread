@@ -1799,3 +1799,25 @@ Apply the approved checks in this order before integrated priority ranking:
    the selected first-five side retains a realistic 4+ run path through the
    opposing starter's collapse tail, block that game's first-five under from
    integrated priority while preserving both raw product probabilities.
+5. `BLOCK_WEAK_UNDER_WITH_LOW_BULLPEN_CONFIDENCE`: preserve the full-game total
+   projection, but block an under from integrated priority when its edge above
+   50% is no more than 5 percentage points and either bullpen confidence is
+   below 0.20. This is a priority gate, not another bullpen or total penalty.
+6. `BLOCK_NEWCOMER_SAMPLE_DEPENDENCY`: when a starter has at most 45 recorded
+   outs and at most 200 pitch-mix opportunities, block priorities that depend
+   on that starter's team winning or covering and block first-five/full-game
+   unders that depend on the starter surviving. Preserve the displayed product
+   probabilities and widen no additional scoring component. When a V2 block
+   is applied to the integrated V1 ranking, require the blocked direction,
+   team, and exact market line to match the V1 selection. For handicap
+   products, derive that identity from the final displayed cover selection
+   after any probability-based team/line flip, not from the raw market team.
+7. `MONITOR_V1_F5_UNDER_BIAS`: record every V1 first-five under and its official
+   result in the audit summary only when the immutable audit evidence carries
+   a V1 source marker. Do not calibrate or suppress the product until at least
+   30 eligible results exist; at 30, mark the sample `review_ready` for a
+   separately approved adjustment.
+8. `BLOCK_INTEGRATED_SIDE_FAMILY_CONFLICT`: if V1 and V2 agree on the full-game
+   moneyline team but prefer opposite teams at exact +/-1.5, remove both
+   full-game side-family products from integrated priority. Keep each model's
+   raw selections visible and leave first-five products unchanged.

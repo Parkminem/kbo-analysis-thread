@@ -1390,7 +1390,10 @@ class GradeGameTest(unittest.TestCase):
         case = self.cases["traffic_sequence"]
         base = _pregame(case["claims"])
         payload = base.model_dump(mode="python")
-        payload["features"] = {"audit_claims": case["claims"]}
+        payload["features"] = {
+            "audit_claims": case["claims"],
+            "selection_source_model": "V1",
+        }
         payload["market_selections"] = [
             {"kind": "full_total", "direction": "over", "value": 8.5}
         ]
@@ -1401,6 +1404,10 @@ class GradeGameTest(unittest.TestCase):
 
         self.assertEqual(len(matched.market_results), 1)
         self.assertEqual(matched.market_results[0].threshold, 8.5)
+        self.assertEqual(
+            matched.market_results[0].evidence["source_model"],
+            "V1",
+        )
 
         missing = deepcopy(payload)
         missing["market_thresholds"].pop("full_game_total")

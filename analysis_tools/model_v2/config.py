@@ -112,10 +112,18 @@ class SidePriorityConfig(StrictModel):
         return self
 
 
+class PriorityGuardrailsConfig(StrictModel):
+    minimum_bullpen_confidence: float = Field(ge=0.0, le=1.0)
+    weak_under_edge_ceiling: float = Field(gt=0.0, le=0.25)
+    newcomer_max_outs: int = Field(ge=0, le=81)
+    newcomer_max_pitch_mix_opportunities: int = Field(ge=0)
+
+
 class MarketConfig(StrictModel):
     full_game_handicap: Literal[1.5]
     allow_odds_as_features: StrictBool
     side_priority: SidePriorityConfig
+    priority_guardrails: PriorityGuardrailsConfig
 
     @model_validator(mode="after")
     def preserves_odds_feature_isolation(self):

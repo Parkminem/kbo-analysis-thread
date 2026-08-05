@@ -805,6 +805,106 @@ class ComparisonTest(unittest.TestCase):
         self.assertEqual(compared["agreements"]["full_game_total"], "agree")
         self.assertEqual(compared["agreements"]["full_game_side"], "disagree")
 
+    def test_integrated_side_family_is_blocked_when_moneyline_agrees_but_handicap_team_differs(self):
+        v1 = {
+            "categorical": {
+                "side": "HOME",
+                "run_line": {"team_id": "HOME", "line": -1.5},
+            }
+        }
+        projection = full_projection()
+        projection["products"]["handicap"] = {
+            "selection": "AWAY",
+            "line": 1.5,
+            "probability": 0.64,
+        }
+
+        compared = compare_v1_v2(v1, projection)
+
+        self.assertEqual(compared["agreements"]["full_game_side"], "agree")
+        self.assertEqual(compared["agreements"]["full_game_handicap"], "disagree")
+        self.assertEqual(
+            compared["integrated_priority_blocks"],
+            [
+                {
+                    "product": "full_game_side",
+                    "reason": "side_handicap_family_conflict",
+                },
+                {
+                    "product": "full_game_handicap",
+                    "reason": "side_handicap_family_conflict",
+                },
+            ],
+        )
+
+    def test_same_handicap_team_with_different_line_does_not_create_family_conflict(self):
+        v1 = {
+            "categorical": {
+                "side": "HOME",
+                "run_line": {"team_id": "HOME", "line": 1.5},
+            }
+        }
+        projection = full_projection()
+        projection["products"]["handicap"] = {
+            "selection": "HOME",
+            "line": -1.5,
+            "probability": 0.64,
+        }
+
+        compared = compare_v1_v2(v1, projection)
+
+        self.assertEqual(compared["agreements"]["full_game_side"], "agree")
+        self.assertEqual(compared["agreements"]["full_game_handicap"], "disagree")
+        self.assertEqual(compared["integrated_priority_blocks"], [])
+
+    def test_v1_first_five_under_is_recorded_for_shadow_monitoring_only(self):
+        compared = compare_v1_v2(
+            {"categorical": {"totals": {"first_five": "under"}}},
+            full_projection(),
+        )
+
+        self.assertEqual(
+            compared["monitoring"],
+            [
+                {
+                    "model": "V1",
+                    "product": "first_five_total",
+                    "selection": "under",
+                    "reason": "v1_first_five_under_bias_monitor",
+                }
+            ],
+        )
+        self.assertIn(
+            "first_five_total",
+            {row["product"] for row in compared["v1_final_priority"]},
+        )
+
+    def test_team_specific_market_block_does_not_hide_opposite_displayed_handicap(self):
+        projection = full_projection()
+        projection["market_evaluation"] = {
+            "priority_blocks": [{
+                "kind": "handicap",
+                "segment": "full_game",
+                "team_id": "AWAY",
+                "line": 1.5,
+                "reason": "newcomer_starter_sample_gate",
+            }]
+        }
+
+        compared = compare_v1_v2(None, projection)
+
+        handicap = compared["products"]["full_game_handicap"]
+        self.assertEqual(handicap["team_id"], "HOME")
+        self.assertTrue(handicap["available"])
+        self.assertNotIn(
+            "newcomer_starter_sample_gate",
+            handicap["limitations"],
+        )
+        self.assertIn(
+            "full_game_handicap",
+            {row["product"] for row in compared["v2_diagnostic_priority"]},
+        )
+
     def test_missing_products_are_explicitly_unavailable(self):
         compared = compare_v1_v2(None, v2_projection())
 

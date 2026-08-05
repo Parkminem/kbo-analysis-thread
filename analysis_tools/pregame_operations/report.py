@@ -39,6 +39,22 @@ _PRODUCT_ALIASES = {
 }
 _SIDE_PRODUCTS = frozenset({"full_game_side", "first_five_side"})
 _TIER_LABELS = {"core": "핵심", "bridge": "연결"}
+_INTEGRATED_GUARDRAIL_REASONS = {
+    "weak_under_low_bullpen_confidence",
+    "newcomer_starter_sample_gate",
+}
+_PRIORITY_GUARDRAIL_FIELDS = {
+    "minimum_bullpen_confidence",
+    "weak_under_edge_ceiling",
+    "newcomer_max_outs",
+    "newcomer_max_pitch_mix_opportunities",
+}
+_FILTERED_REASON_LABELS = {
+    "winning_side_conflict": "경기 단일 승리 방향과 충돌한 우선순위 제외",
+    "side_handicap_family_conflict": "승패와 1.5 핸디캡 방향 충돌로 사이드 계열 우선순위 제외",
+    "weak_under_low_bullpen_confidence": "낮은 불펜 신뢰도와 근소한 언더가 겹쳐 우선순위 제외",
+    "newcomer_starter_sample_gate": "소표본 선발의 이닝·구종 표본이 모두 작아 우선순위 제외",
+}
 
 
 def render_confirmed_report(
@@ -63,7 +79,7 @@ def render_confirmed_report(
     game_ids = tuple(game_id for game_id, _game in games)
     captures = _load_v1_captures(v1_captures, game_ids)
     v2_games = _load_v2_games(v2_result, game_ids)
-    priority_rows, filtered = _priority_rows(games, captures)
+    priority_rows, filtered = _priority_rows(games, captures, v2_games)
 
     lines = [
         "# KBO 확정 라인업 정밀분석",
@@ -393,9 +409,16 @@ def _limitations_section(games, captures, v2_games, packet, filtered):
                 limitations.append(
                     f"{game_id} {_PRODUCT_LABELS[product]}: V1·V2 방향 불일치"
                 )
+        comparison = _mapping_or_empty(v2_game.get("comparison"))
+        for row in _mapping_rows(comparison.get("monitoring")):
+            if row.get("reason") == "v1_first_five_under_bias_monitor":
+                limitations.append(
+                    f"{game_id}: V1 5이닝 언더 편향 감사 표본 수집 중(우선순위 비차단)"
+                )
     limitations.extend(
-        f"{game_id} {product}: 경기 단일 승리 방향과 충돌한 우선순위 제외"
-        for game_id, product in filtered
+        f"{game_id} {product}: "
+        f"{_FILTERED_REASON_LABELS.get(reason, reason)}"
+        for game_id, product, reason in filtered
     )
     lines = ["", "## 제한 사항", ""]
     if not limitations:
@@ -479,8 +502,39 @@ def _load_v2_games(value, game_ids):
             game = row
         if game.get("game_id", game_id) != game_id:
             raise ValueError("V2 game ID mismatch")
+        _validate_confirmed_v2_game(game, game_id)
         result[game_id] = game
     return result
+
+
+def _validate_confirmed_v2_game(game, game_id):
+    data_quality = game.get("data_quality")
+    if (
+        game.get("status") != "projected"
+        or not isinstance(data_quality, Mapping)
+        or data_quality.get("classification") != "source-backed"
+    ):
+        raise ValueError(
+            f"confirmed report requires a source-backed projected V2 game: {game_id}"
+        )
+
+    priority_context = game.get("priority_context")
+    policy = (
+        priority_context.get("priority_guardrails")
+        if isinstance(priority_context, Mapping)
+        else None
+    )
+    market = game.get("market_evaluation")
+    blocks = market.get("priority_blocks") if isinstance(market, Mapping) else None
+    if (
+        not isinstance(policy, Mapping)
+        or set(policy) != _PRIORITY_GUARDRAIL_FIELDS
+        or not isinstance(blocks, Sequence)
+        or isinstance(blocks, (str, bytes, bytearray))
+    ):
+        raise ValueError(
+            f"confirmed report requires an executed priority guardrail contract: {game_id}"
+        )
 
 
 def _v1_products(capture, packet, game_id):
@@ -528,15 +582,30 @@ def _v1_products(capture, packet, game_id):
     return products
 
 
-def _priority_rows(games, captures):
+def _priority_rows(games, captures, v2_games):
     game_order = {game_id: index for index, (game_id, _game) in enumerate(games)}
     rows = []
     filtered = []
     for game_id, _game in games:
         valid, rejected = _capture_priorities(captures[game_id])
+        blocks = _integrated_priority_blocks(v2_games[game_id])
         for row in valid:
-            rows.append({**row, "game_id": game_id})
-        filtered.extend((game_id, product) for product in rejected)
+            matching = [
+                block
+                for block in blocks.get(row["product"], ())
+                if _priority_block_matches(row, block)
+            ]
+            if not matching:
+                rows.append({**row, "game_id": game_id})
+            else:
+                filtered.extend(
+                    (game_id, row["product"], block["reason"])
+                    for block in matching
+                )
+        filtered.extend(
+            (game_id, product, "winning_side_conflict")
+            for product in rejected
+        )
     product_order = {
         product: index for index, product in enumerate(_PRODUCT_ORDER)
     }
@@ -549,6 +618,68 @@ def _priority_rows(games, captures):
         )
     )
     return rows, tuple(filtered)
+
+
+def _integrated_priority_blocks(v2_game):
+    blocked = {}
+    comparison = _mapping_or_empty(v2_game.get("comparison"))
+    for row in _mapping_rows(comparison.get("integrated_priority_blocks")):
+        product = row.get("product")
+        reason = row.get("reason")
+        if product in _PRODUCT_ORDER and isinstance(reason, str) and reason:
+            blocked.setdefault(product, []).append(dict(row))
+
+    market = _mapping_or_empty(v2_game.get("market_evaluation"))
+    for row in _mapping_rows(market.get("priority_blocks")):
+        reason = row.get("reason")
+        if reason not in _INTEGRATED_GUARDRAIL_REASONS:
+            continue
+        product = _priority_block_product(row)
+        if product is not None:
+            blocked.setdefault(product, []).append(dict(row))
+    return blocked
+
+
+def _priority_block_matches(priority, block):
+    direction = block.get("direction")
+    if direction is not None and _total_direction(priority["selection"]) != direction:
+        return False
+    team_id = block.get("team_id")
+    if team_id is not None:
+        selected_team = _winning_selection_team(
+            priority["product"], priority["selection"]
+        )
+        if (
+            not isinstance(selected_team, str)
+            or selected_team.casefold() != str(team_id).casefold()
+        ):
+            return False
+    line = block.get("line")
+    if line is not None:
+        pattern = (
+            r".+?\s+([+-]1\.5)"
+            if priority["product"] == "full_game_handicap"
+            else r"([0-9]+(?:\.[0-9]+)?)\s+.+"
+        )
+        match = re.fullmatch(pattern, priority["selection"].strip())
+        if match is None or float(match.group(1)) != float(line):
+            return False
+    return True
+
+
+def _priority_block_product(row):
+    product = row.get("product")
+    if product in _PRODUCT_ORDER:
+        return product
+    kind = row.get("kind")
+    segment = row.get("segment", "full_game")
+    return {
+        ("side", "full_game"): "full_game_side",
+        ("side", "first_five"): "first_five_side",
+        ("handicap", "full_game"): "full_game_handicap",
+        ("total", "full_game"): "full_game_total",
+        ("total", "first_five"): "first_five_total",
+    }.get((kind, segment))
 
 
 def _capture_priorities(capture):

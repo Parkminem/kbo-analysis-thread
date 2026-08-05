@@ -1547,6 +1547,19 @@ class CompiledLiveGameTest(unittest.TestCase):
                     "collapse_probability"
                 ],
             )
+        self.assertEqual(
+            dict(result.priority_context["priority_guardrails"]),
+            repository_config().market.priority_guardrails.model_dump(),
+        )
+        self.assertEqual(
+            set(result.priority_context["bullpen_confidence"]),
+            {"home", "away"},
+        )
+        for side in ("home", "away"):
+            self.assertEqual(
+                set(result.priority_context["starter_sample"][side]),
+                {"outs", "pitch_mix_opportunities"},
+            )
 
     def test_synthetic_evidence_classification_is_preserved(self):
         def mark_synthetic(evidence):
