@@ -359,10 +359,8 @@ class ConfirmedReportTest(unittest.TestCase):
             limitations,
         )
 
-    def test_integrated_side_family_conflict_removes_side_and_handicap_only(self):
-        v2 = deepcopy(self.v2)
-        comparison = v2["games"][self.early_game]["comparison"]
-        comparison["integrated_priority_blocks"] = [
+    def test_complete_integrated_side_family_pair_removes_both_in_any_order(self):
+        pair = [
             {
                 "product": "full_game_side",
                 "reason": "side_handicap_family_conflict",
@@ -372,17 +370,73 @@ class ConfirmedReportTest(unittest.TestCase):
                 "reason": "side_handicap_family_conflict",
             },
         ]
+        for rows in (pair, list(reversed(pair))):
+            with self.subTest(products=[row["product"] for row in rows]):
+                v2 = deepcopy(self.v2)
+                comparison = v2["games"][self.early_game]["comparison"]
+                comparison["integrated_priority_blocks"] = rows
 
-        text = render_confirmed_report(self.packet, self.v1, v2)
-        priority = text.split("## 통합 우선순위", 1)[1].split(
+                text = render_confirmed_report(self.packet, self.v1, v2)
+                priority = text.split("## 통합 우선순위", 1)[1].split(
+                    "## 제한 사항", 1
+                )[0]
+                limitations = text.split("## 제한 사항", 1)[1]
+
+                self.assertNotIn("NC 승", priority)
+                self.assertNotIn("NC -1.5", priority)
+                self.assertIn("8.5 언더", priority)
+                self.assertIn(
+                    "승패와 1.5 핸디캡 방향 충돌", limitations
+                )
+
+    def test_impossible_approved_comparison_collections_preserve_v1_bytes(self):
+        baseline = render_confirmed_report(self.packet, self.v1, self.v2)
+        baseline_priority = baseline.split("## 통합 우선순위", 1)[1].split(
             "## 제한 사항", 1
-        )[0]
-        limitations = text.split("## 제한 사항", 1)[1]
+        )[0].encode("utf-8")
+        side = {
+            "product": "full_game_side",
+            "reason": "side_handicap_family_conflict",
+        }
+        handicap = {
+            "product": "full_game_handicap",
+            "reason": "side_handicap_family_conflict",
+        }
+        invalid_collections = (
+            ("side only", [side]),
+            ("handicap only", [handicap]),
+            ("duplicate side", [side, side]),
+            ("duplicate pair", [side, handicap, side, handicap]),
+            (
+                "extra wrong product",
+                [
+                    side,
+                    handicap,
+                    {
+                        "product": "full_game_total",
+                        "reason": "side_handicap_family_conflict",
+                    },
+                ],
+            ),
+            (
+                "malformed approved extra",
+                [side, handicap, {**side, "team_id": "NC"}],
+            ),
+        )
 
-        self.assertNotIn("NC 승", priority)
-        self.assertNotIn("NC -1.5", priority)
-        self.assertIn("8.5 언더", priority)
-        self.assertIn("승패와 1.5 핸디캡 방향 충돌", limitations)
+        for label, rows in invalid_collections:
+            with self.subTest(case=label):
+                v2 = deepcopy(self.v2)
+                v2["games"][self.early_game]["comparison"][
+                    "integrated_priority_blocks"
+                ] = rows
+
+                rendered = render_confirmed_report(self.packet, self.v1, v2)
+                priority = rendered.split("## 통합 우선순위", 1)[1].split(
+                    "## 제한 사항", 1
+                )[0].encode("utf-8")
+
+                self.assertEqual(priority, baseline_priority)
 
     def test_unapproved_comparison_blocks_preserve_exact_v1_priority_bytes(self):
         baseline = render_confirmed_report(self.packet, self.v1, self.v2)
