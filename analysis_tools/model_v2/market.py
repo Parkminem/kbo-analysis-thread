@@ -32,6 +32,14 @@ _CURRENT_PRIORITY_GUARDRAIL_FIELDS = _LEGACY_PRIORITY_GUARDRAIL_FIELDS | {
     "full_game_bullpen_tail_advantage",
     "late_bullpen_tail_risk_threshold",
 }
+_POLICY_GUARDRAIL_EVIDENCE_FIELDS = frozenset(
+    {
+        "bullpen_confidence",
+        "bullpen_tail_risk",
+        "starter_sample",
+        "starter_survival",
+    }
+)
 _DECISION_PROBABILITIES_KEY = "_decision_probabilities"
 _DECISION_PROBABILITY_TOLERANCE = 1e-12
 _HANDICAP_PROBABILITY_FIELDS = frozenset({"cover", "no_cover"})
@@ -191,7 +199,7 @@ def translate_thresholds(
     if not isinstance(simulation, Mapping):
         simulation = simulation.to_dict()
     snapshot = normalize_thresholds(thresholds)
-    _validate_snapshot(snapshot)
+    _validate_snapshot(snapshot, simulation)
     guardrail_context = _validated_guardrail_context(priority_context)
     products: dict[str, Any] = {}
     full_game = _mapping(simulation.get("full_game"))
@@ -416,15 +424,28 @@ def _validate_optional_feature_schema(pregame, fitted_model):
         raise MarketThresholdError("fitted feature-schema hash does not match pregame")
 
 
-def _validate_snapshot(snapshot: ThresholdSnapshot) -> None:
-    for handicap in (snapshot.full_game_handicap, snapshot.first_five_handicap):
+def _validate_snapshot(snapshot: ThresholdSnapshot, simulation: Mapping[str, Any]) -> None:
+    for handicap, segment_name in (
+        (snapshot.full_game_handicap, "full_game"),
+        (snapshot.first_five_handicap, "first_five"),
+    ):
         if handicap is None:
             continue
         line = _number_or_none(handicap.get("line"))
         if line not in _SUPPORTED_HANDICAP:
             raise MarketThresholdError("only exact -1.5 or +1.5 handicaps are supported")
-        if not _text(handicap.get("team_id")):
+        team_id = _text(handicap.get("team_id"))
+        if not team_id:
             raise MarketThresholdError("handicap threshold requires team_id")
+        segment = _mapping(simulation.get(segment_name))
+        teams = {
+            str(segment.get("home_team", "HOME")),
+            str(segment.get("away_team", "AWAY")),
+        }
+        if team_id not in teams:
+            raise MarketThresholdError(
+                "handicap threshold team must match the segment home or away team"
+            )
     side = _text((snapshot.provenance or {}).get("side_team_id"))
     handicap_team = _text((snapshot.full_game_handicap or {}).get("team_id"))
     if side and handicap_team and side != handicap_team:
@@ -702,6 +723,13 @@ def _consistent_priorities(
 def _validated_guardrail_context(context):
     if not isinstance(context, Mapping):
         return None
+    if (
+        "priority_guardrails" not in context
+        and _POLICY_GUARDRAIL_EVIDENCE_FIELDS.intersection(context)
+    ):
+        raise MarketThresholdError(
+            "guardrail evidence requires priority_guardrails policy"
+        )
     conversion = _conversion_gate_context(context)
     collapse = _starter_collapse_context(context)
     starter_survival = _starter_survival_context(context)
@@ -805,7 +833,12 @@ def _priority_guardrail_context(context):
     pitches = _strict_nonnegative_integer(
         raw["newcomer_max_pitch_mix_opportunities"]
     )
-    if bullpen is None or edge is None or not 0.0 < edge <= 0.25:
+    if (
+        bullpen is None
+        or not 0.0 <= bullpen <= 1.0
+        or edge is None
+        or not 0.0 < edge <= 0.25
+    ):
         raise MarketThresholdError("priority guardrail probability values are invalid")
     result = {
         "minimum_bullpen_confidence": bullpen,
@@ -857,7 +890,7 @@ def _bullpen_confidence_context(context):
             "bullpen confidence must contain exact home and away entries"
         )
     result = {side: _strict_probability(raw[side]) for side in ("home", "away")}
-    if any(value is None for value in result.values()):
+    if any(value is None or not 0.0 <= value <= 1.0 for value in result.values()):
         raise MarketThresholdError("bullpen confidence must be between zero and one")
     return result
 

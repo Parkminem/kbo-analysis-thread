@@ -1363,6 +1363,77 @@ class MarketTranslationTest(unittest.TestCase):
                         priority_context=context,
                     )
 
+    def test_guardrail_evidence_without_policy_fails_closed_on_every_public_path(self):
+        current = starter_guardrail_context()
+        evidence_rows = {
+            "starter_survival": current["starter_survival"],
+            "bullpen_tail_risk": current["bullpen_tail_risk"],
+            "bullpen_confidence": current["bullpen_confidence"],
+            "starter_sample": {
+                "home": {"outs": 18, "pitch_mix_opportunities": 80},
+                "away": {"outs": 180, "pitch_mix_opportunities": 900},
+            },
+        }
+        paths = (
+            (
+                "product",
+                lambda context: translate_thresholds(
+                    self.simulation,
+                    {"full_game_total": 8.5},
+                    priority_context=context,
+                ),
+            ),
+            (
+                "no product",
+                lambda context: translate_thresholds(
+                    self.simulation,
+                    {},
+                    priority_context=context,
+                ),
+            ),
+            (
+                "no thresholds",
+                lambda context: run_projection(
+                    self.pregame,
+                    self.fitted,
+                    None,
+                    priority_context=context,
+                ),
+            ),
+        )
+
+        for evidence_key, evidence in evidence_rows.items():
+            for path, invoke in paths:
+                with self.subTest(evidence_key=evidence_key, path=path):
+                    with self.assertRaisesRegex(
+                        MarketThresholdError, "requires priority_guardrails"
+                    ):
+                        invoke({evidence_key: copy.deepcopy(evidence)})
+
+    def test_absent_guardrail_fields_remain_neutral_on_every_public_path(self):
+        neutral_context = {"v1_v2_direction_agreement": True}
+
+        product = translate_thresholds(
+            self.simulation,
+            {"full_game_total": 8.5},
+            priority_context=neutral_context,
+        )
+        no_product = translate_thresholds(
+            self.simulation,
+            {},
+            priority_context=neutral_context,
+        )
+        no_threshold = run_projection(
+            self.pregame,
+            self.fitted,
+            None,
+            priority_context=neutral_context,
+        )
+
+        self.assertIn("full_game_total", product["products"])
+        self.assertEqual(no_product["status"], "unavailable")
+        self.assertEqual(no_threshold.market_evaluation["status"], "unavailable")
+
     def test_no_product_translation_rejects_invalid_priority_context_contracts(self):
         current = starter_guardrail_context()
         mismatched_tail = copy.deepcopy(current)
@@ -1553,6 +1624,60 @@ class MarketTranslationTest(unittest.TestCase):
                 with self.assertRaises(MarketThresholdError):
                     market_module._priority_guardrail_context(
                         {"priority_guardrails": policy}
+                    )
+
+    def test_priority_guardrail_policy_and_confidence_values_are_strict(self):
+        policy_cases = (
+            ("minimum_bullpen_confidence", True),
+            ("minimum_bullpen_confidence", "0.2"),
+            ("minimum_bullpen_confidence", -0.01),
+            ("minimum_bullpen_confidence", 1.01),
+            ("weak_under_edge_ceiling", 0.0),
+            ("weak_under_edge_ceiling", 0.251),
+            ("newcomer_max_outs", 45.0),
+            ("newcomer_max_pitch_mix_opportunities", -1),
+            ("starter_survival_minimum_edge", float("nan")),
+            ("starter_uncertainty_threshold", 4.01),
+            ("full_game_bullpen_tail_advantage", "0.1"),
+            ("late_bullpen_tail_risk_threshold", 1.01),
+        )
+        for field, value in policy_cases:
+            with self.subTest(field=field, value=value):
+                context = starter_guardrail_context()
+                context["priority_guardrails"][field] = value
+                with self.assertRaises(MarketThresholdError):
+                    translate_thresholds(
+                        self.simulation,
+                        {"full_game_total": 8.5},
+                        priority_context=context,
+                    )
+
+        for side, value in (
+            ("home", True),
+            ("home", "0.5"),
+            ("home", float("inf")),
+            ("away", -0.01),
+            ("away", 1.01),
+        ):
+            with self.subTest(side=side, value=value):
+                context = starter_guardrail_context()
+                context["bullpen_confidence"][side] = value
+                with self.assertRaises(MarketThresholdError):
+                    translate_thresholds(
+                        self.simulation,
+                        {"full_game_total": 8.5},
+                        priority_context=context,
+                    )
+
+    def test_handicap_threshold_team_must_be_home_or_away_for_each_segment(self):
+        for product in ("full_game_handicap", "first_five_handicap"):
+            with self.subTest(product=product):
+                with self.assertRaisesRegex(
+                    MarketThresholdError, "handicap threshold team"
+                ):
+                    translate_thresholds(
+                        self.simulation,
+                        {product: {"team_id": "THIRD", "line": -1.5}},
                     )
 
     def test_newcomer_sample_blocks_selected_side_and_under_priorities(self):

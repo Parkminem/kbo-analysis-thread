@@ -384,6 +384,33 @@ class ConfirmedReportTest(unittest.TestCase):
         self.assertIn("8.5 언더", priority)
         self.assertIn("승패와 1.5 핸디캡 방향 충돌", limitations)
 
+    def test_unapproved_comparison_blocks_preserve_exact_v1_priority_bytes(self):
+        baseline = render_confirmed_report(self.packet, self.v1, self.v2)
+        baseline_priority = baseline.split("## 통합 우선순위", 1)[1].split(
+            "## 제한 사항", 1
+        )[0].encode("utf-8")
+
+        for reason in (
+            "starter_survival_uncertainty_gate",
+            "weak_under_late_bullpen_tail_risk",
+            "unknown_comparison_reason",
+        ):
+            with self.subTest(reason=reason):
+                v2 = deepcopy(self.v2)
+                v2["games"][self.early_game]["comparison"][
+                    "integrated_priority_blocks"
+                ] = [
+                    {"product": "full_game_total", "reason": reason},
+                    {"product": "full_game_side", "reason": reason},
+                ]
+
+                rendered = render_confirmed_report(self.packet, self.v1, v2)
+                priority = rendered.split("## 통합 우선순위", 1)[1].split(
+                    "## 제한 사항", 1
+                )[0].encode("utf-8")
+
+                self.assertEqual(priority, baseline_priority)
+
     def test_v2_guardrail_block_removes_matching_v1_integrated_priority(self):
         v2 = deepcopy(self.v2)
         v2["games"][self.early_game]["market_evaluation"] = {
@@ -580,6 +607,96 @@ class ConfirmedReportTest(unittest.TestCase):
             rendered = render_confirmed_report(self.packet, self.v1, v2)
 
         self.assertNotIn(remote_url, rendered)
+
+    def test_shadow_diagnostic_team_id_accepts_canonical_colon(self):
+        v2 = self._v2_with_shadow_block(
+            "starter_survival_uncertainty_gate",
+            {
+                "kind": "side",
+                "segment": "full_game",
+                "team_id": "KBO:NC",
+            },
+            evidence_key="starter_survival",
+            evidence=self._starter_survival_evidence(),
+        )
+        game = v2["games"][self.early_game]
+        game["baseball_projection"]["full_game"]["away_team"] = "KBO:NC"
+        product = game["comparison"]["products"]["full_game_side"]
+        product["selection"] = "KBO:NC 승"
+        product["team_id"] = "KBO:NC"
+
+        try:
+            text = render_confirmed_report(self.packet, self.v1, v2)
+        except ValueError as error:
+            self.fail(f"canonical StableId with colon was rejected: {error}")
+
+        self.assertIn("팀 KBO:NC", text)
+
+    def test_shadow_diagnostic_blocks_bind_to_available_displayed_products(self):
+        reason = "starter_survival_uncertainty_gate"
+        base = self._v2_with_shadow_block(
+            reason,
+            {
+                "kind": "handicap",
+                "segment": "full_game",
+                "team_id": "NC",
+                "line": -1.5,
+            },
+            evidence_key="starter_survival",
+            evidence=self._starter_survival_evidence(),
+        )
+        cases = []
+
+        missing_product = deepcopy(base)
+        del missing_product["games"][self.early_game]["comparison"]["products"][
+            "full_game_handicap"
+        ]
+        cases.append(("missing product", missing_product))
+
+        unavailable_product = deepcopy(base)
+        unavailable_product["games"][self.early_game]["comparison"]["products"][
+            "full_game_handicap"
+        ]["available"] = False
+        cases.append(("unavailable product", unavailable_product))
+
+        missing_limitation = deepcopy(base)
+        missing_limitation["games"][self.early_game]["comparison"]["products"][
+            "full_game_handicap"
+        ]["limitations"] = []
+        cases.append(("missing limitation", missing_limitation))
+
+        wrong_team = deepcopy(base)
+        wrong_team["games"][self.early_game]["comparison"]["products"][
+            "full_game_handicap"
+        ].update(selection="SSG +1.5", team_id="SSG", line=1.5)
+        cases.append(("wrong displayed team", wrong_team))
+
+        wrong_line = deepcopy(base)
+        wrong_line["games"][self.early_game]["comparison"]["products"][
+            "full_game_handicap"
+        ].update(selection="NC -1.5", team_id="NC", line=1.5)
+        cases.append(("wrong authoritative line", wrong_line))
+
+        for label, v2 in cases:
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(ValueError, "diagnostic block"):
+                    render_confirmed_report(self.packet, self.v1, v2)
+
+    def test_shadow_total_block_rejects_mismatched_displayed_line(self):
+        v2 = self._v2_with_shadow_block(
+            "weak_under_late_bullpen_tail_risk",
+            {
+                "kind": "total",
+                "segment": "full_game",
+                "direction": "under",
+                "line": 9.5,
+            },
+            evidence_key="bullpen_tail_risk",
+            evidence=self._bullpen_tail_risk_evidence(),
+        )
+
+        with self.assertRaisesRegex(ValueError, "diagnostic block"):
+            render_confirmed_report(self.packet, self.v1, v2)
 
     def test_shadow_diagnostic_blocks_require_exact_approved_shapes(self):
         valid_cases = (
@@ -1008,7 +1125,6 @@ class ConfirmedReportTest(unittest.TestCase):
             "line": -1.5,
             "reason": reason,
         }
-        opposite_handicap_line = {**handicap, "line": 1.5}
         v2 = deepcopy(self.v2)
         game = v2["games"][self.early_game]
         game["market_evaluation"]["priority_blocks"] = [
@@ -1016,8 +1132,8 @@ class ConfirmedReportTest(unittest.TestCase):
             deepcopy(first_five),
             full_game,
             handicap,
-            opposite_handicap_line,
         ]
+        self._bind_shadow_products(game, game["market_evaluation"]["priority_blocks"])
         game["priority_context"]["starter_survival"] = (
             self._starter_survival_evidence()
         )
@@ -1029,18 +1145,79 @@ class ConfirmedReportTest(unittest.TestCase):
         limitations = text.split("## 제한 사항", 1)[1]
 
         self.assertEqual(priority, baseline_priority)
-        self.assertEqual(limitations.count(label), 4)
+        self.assertEqual(limitations.count(label), 3)
         self.assertIn(f"5이닝 승패 · 팀 SSG: {label}", limitations)
         self.assertIn(f"풀게임 승패 · 팀 NC: {label}", limitations)
         self.assertIn(
             f"풀게임 1.5 핸디캡 · 팀 NC · 기준선 -1.5: {label}",
             limitations,
         )
-        self.assertIn(
-            f"풀게임 1.5 핸디캡 · 팀 NC · 기준선 1.5: {label}",
-            limitations,
-        )
         self.assertNotIn(reason, text)
+
+    def test_shadow_diagnostics_reject_both_handicap_sides_simultaneously(self):
+        reason = "starter_survival_uncertainty_gate"
+        v2 = self._v2_with_shadow_block(
+            reason,
+            {
+                "kind": "handicap",
+                "segment": "full_game",
+                "team_id": "NC",
+                "line": -1.5,
+            },
+            evidence_key="starter_survival",
+            evidence=self._starter_survival_evidence(),
+        )
+        v2["games"][self.early_game]["market_evaluation"]["priority_blocks"].append(
+            {
+                "kind": "handicap",
+                "segment": "full_game",
+                "team_id": "SSG",
+                "line": 1.5,
+                "reason": reason,
+            }
+        )
+
+        with self.assertRaisesRegex(ValueError, "diagnostic block"):
+            render_confirmed_report(self.packet, self.v1, v2)
+
+    def test_report_rejects_invalid_guardrail_policy_and_confidence_values(self):
+        policy_cases = (
+            ("minimum_bullpen_confidence", True),
+            ("minimum_bullpen_confidence", "0.2"),
+            ("minimum_bullpen_confidence", -0.01),
+            ("minimum_bullpen_confidence", 1.01),
+            ("weak_under_edge_ceiling", 0.0),
+            ("weak_under_edge_ceiling", 0.251),
+            ("newcomer_max_outs", 45.0),
+            ("newcomer_max_pitch_mix_opportunities", -1),
+            ("starter_survival_minimum_edge", float("nan")),
+            ("starter_uncertainty_threshold", 4.01),
+            ("full_game_bullpen_tail_advantage", "0.1"),
+            ("late_bullpen_tail_risk_threshold", 1.01),
+        )
+        for field, value in policy_cases:
+            with self.subTest(field=field, value=value):
+                v2 = deepcopy(self.v2)
+                v2["games"][self.early_game]["priority_context"][
+                    "priority_guardrails"
+                ][field] = value
+                with self.assertRaisesRegex(ValueError, "guardrail contract"):
+                    render_confirmed_report(self.packet, self.v1, v2)
+
+        for side, value in (
+            ("home", True),
+            ("home", "0.5"),
+            ("home", float("inf")),
+            ("away", -0.01),
+            ("away", 1.01),
+        ):
+            with self.subTest(side=side, value=value):
+                v2 = deepcopy(self.v2)
+                v2["games"][self.early_game]["priority_context"][
+                    "bullpen_confidence"
+                ][side] = value
+                with self.assertRaisesRegex(ValueError, "bullpen confidence"):
+                    render_confirmed_report(self.packet, self.v1, v2)
 
     def test_bullpen_only_labels_consecutive_use_through_previous_day(self):
         packet = deepcopy(self.packet)
@@ -1106,11 +1283,58 @@ class ConfirmedReportTest(unittest.TestCase):
             game["market_evaluation"]["priority_blocks"].append(
                 deepcopy(guarded)
             )
+        self._bind_shadow_products(game, game["market_evaluation"]["priority_blocks"])
         if evidence is not None:
             game["priority_context"][evidence_key] = deepcopy(evidence)
         else:
             game["priority_context"].pop(evidence_key, None)
         return v2
+
+    @staticmethod
+    def _bind_shadow_products(game, blocks):
+        products = game["comparison"]["products"]
+        for block in blocks:
+            reason = block["reason"]
+            product_name = {
+                ("side", "full_game"): "full_game_side",
+                ("side", "first_five"): "first_five_side",
+                ("handicap", "full_game"): "full_game_handicap",
+                ("total", "full_game"): "full_game_total",
+            }.get((block.get("kind"), block.get("segment")))
+            if product_name is None:
+                continue
+            if block["kind"] == "side":
+                if "team_id" not in block:
+                    continue
+                product = products.setdefault(
+                    product_name,
+                    {
+                        "available": True,
+                        "selection": (
+                            f"{block['team_id']} 5이닝 승"
+                            if block["segment"] == "first_five"
+                            else f"{block['team_id']} 승"
+                        ),
+                        "team_id": block["team_id"],
+                        "limitations": [],
+                    },
+                )
+            elif block["kind"] == "handicap":
+                if "team_id" not in block or "line" not in block:
+                    continue
+                product = products.setdefault(
+                    product_name,
+                    {
+                        "available": True,
+                        "selection": f"{block['team_id']} {block['line']:+g}",
+                        "team_id": block["team_id"],
+                        "line": block["line"],
+                        "limitations": [],
+                    },
+                )
+            else:
+                product = products[product_name]
+            product.setdefault("limitations", []).append(reason)
 
     @staticmethod
     def _starter_survival_evidence():
@@ -1216,6 +1440,7 @@ class ConfirmedReportTest(unittest.TestCase):
                 },
                 "starter_survival": ConfirmedReportTest._starter_survival_evidence(),
                 "bullpen_tail_risk": ConfirmedReportTest._bullpen_tail_risk_evidence(),
+                "bullpen_confidence": {"home": 0.72, "away": 0.68},
             },
             "market_evaluation": {
                 "status": "available",
@@ -1226,6 +1451,7 @@ class ConfirmedReportTest(unittest.TestCase):
                     "full_game_side": {
                         "available": True,
                         "selection": f"{away} 승",
+                        "team_id": away,
                         "selection_probability": side_probability,
                         "probability_basis": "무승부 제외 표시 선택지 적중확률",
                         "limitations": [],
@@ -1233,6 +1459,7 @@ class ConfirmedReportTest(unittest.TestCase):
                     "full_game_total": {
                         "available": True,
                         "selection": "8.5 언더",
+                        "line": 8.5,
                         "selection_probability": 0.57891,
                         "probability_basis": "표시 선택지 적중확률",
                         "limitations": [],
