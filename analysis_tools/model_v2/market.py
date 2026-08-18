@@ -157,6 +157,7 @@ def run_projection(
     simulation = simulate_game(payload)
     snapshot = normalize_thresholds(thresholds) if thresholds is not None else None
     if snapshot is None or not _has_threshold_values(snapshot):
+        _validated_guardrail_context(priority_context)
         evaluation = unavailable_market(
             "thresholds_unavailable",
             _unavailable_products(snapshot or ThresholdSnapshot()),
