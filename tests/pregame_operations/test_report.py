@@ -411,6 +411,45 @@ class ConfirmedReportTest(unittest.TestCase):
 
                 self.assertEqual(priority, baseline_priority)
 
+    def test_malformed_approved_comparison_blocks_preserve_exact_v1_priority_bytes(self):
+        baseline = render_confirmed_report(self.packet, self.v1, self.v2)
+        baseline_priority = baseline.split("## 통합 우선순위", 1)[1].split(
+            "## 제한 사항", 1
+        )[0].encode("utf-8")
+        invalid_rows = (
+            {
+                "product": "full_game_total",
+                "reason": "side_handicap_family_conflict",
+            },
+            {
+                "product": "full_game_side",
+                "reason": "side_handicap_family_conflict",
+                "team_id": "NC",
+            },
+            {
+                "product": ["full_game_side"],
+                "reason": "side_handicap_family_conflict",
+            },
+            {
+                "product": "full_game_side",
+                "reason": ["side_handicap_family_conflict"],
+            },
+        )
+
+        for row in invalid_rows:
+            with self.subTest(row=row):
+                v2 = deepcopy(self.v2)
+                v2["games"][self.early_game]["comparison"][
+                    "integrated_priority_blocks"
+                ] = [row]
+
+                rendered = render_confirmed_report(self.packet, self.v1, v2)
+                priority = rendered.split("## 통합 우선순위", 1)[1].split(
+                    "## 제한 사항", 1
+                )[0].encode("utf-8")
+
+                self.assertEqual(priority, baseline_priority)
+
     def test_v2_guardrail_block_removes_matching_v1_integrated_priority(self):
         v2 = deepcopy(self.v2)
         v2["games"][self.early_game]["market_evaluation"] = {

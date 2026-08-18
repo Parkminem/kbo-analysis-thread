@@ -48,7 +48,12 @@ _INTEGRATED_GUARDRAIL_REASONS = {
     "weak_under_low_bullpen_confidence",
     "newcomer_starter_sample_gate",
 }
-_INTEGRATED_COMPARISON_REASONS = {"side_handicap_family_conflict"}
+_INTEGRATED_COMPARISON_PRODUCTS = {
+    "side_handicap_family_conflict": frozenset(
+        {"full_game_side", "full_game_handicap"}
+    ),
+}
+_INTEGRATED_COMPARISON_BLOCK_FIELDS = frozenset({"product", "reason"})
 _LEGACY_PRIORITY_GUARDRAIL_FIELDS = {
     "minimum_bullpen_confidence",
     "weak_under_edge_ceiling",
@@ -902,7 +907,14 @@ def _integrated_priority_blocks(v2_game):
     for row in _mapping_rows(comparison.get("integrated_priority_blocks")):
         product = row.get("product")
         reason = row.get("reason")
-        if product in _PRODUCT_ORDER and reason in _INTEGRATED_COMPARISON_REASONS:
+        if (
+            set(row) != _INTEGRATED_COMPARISON_BLOCK_FIELDS
+            or type(product) is not str
+            or type(reason) is not str
+        ):
+            continue
+        allowed_products = _INTEGRATED_COMPARISON_PRODUCTS.get(reason)
+        if allowed_products is not None and product in allowed_products:
             blocked.setdefault(product, []).append(dict(row))
 
     market = _mapping_or_empty(v2_game.get("market_evaluation"))

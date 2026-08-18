@@ -1690,6 +1690,47 @@ class MarketTranslationTest(unittest.TestCase):
                         {product: {"team_id": "THIRD", "line": -1.5}},
                     )
 
+    def test_handicap_requires_canonical_team_and_real_segment_participants(self):
+        cases = (
+            ("threshold whitespace", "threshold_whitespace", "LG"),
+            ("missing segment", "missing_segment", "HOME"),
+            ("empty segment", "empty_segment", "HOME"),
+            ("missing home participant", "missing_home", "DOO"),
+            ("missing away participant", "missing_away", "LG"),
+            ("empty home participant", "empty_home", "DOO"),
+            ("empty away participant", "empty_away", "LG"),
+            ("duplicate participants", "duplicate", "LG"),
+        )
+        for product, segment_name in (
+            ("full_game_handicap", "full_game"),
+            ("first_five_handicap", "first_five"),
+        ):
+            for label, mutation, team_id in cases:
+                with self.subTest(product=product, case=label):
+                    simulation = self.simulation.to_dict()
+                    if mutation == "threshold_whitespace":
+                        team_id = f" {team_id} "
+                    elif mutation == "missing_segment":
+                        del simulation[segment_name]
+                    elif mutation == "empty_segment":
+                        simulation[segment_name] = {}
+                    elif mutation == "missing_home":
+                        del simulation[segment_name]["home_team"]
+                    elif mutation == "missing_away":
+                        del simulation[segment_name]["away_team"]
+                    elif mutation == "empty_home":
+                        simulation[segment_name]["home_team"] = ""
+                    elif mutation == "empty_away":
+                        simulation[segment_name]["away_team"] = ""
+                    elif mutation == "duplicate":
+                        simulation[segment_name]["away_team"] = "LG"
+
+                    with self.assertRaisesRegex(MarketThresholdError, "handicap"):
+                        translate_thresholds(
+                            simulation,
+                            {product: {"team_id": team_id, "line": -1.5}},
+                        )
+
     def test_newcomer_sample_blocks_selected_side_and_under_priorities(self):
         result = translate_thresholds(
             self.simulation,

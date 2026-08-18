@@ -436,15 +436,19 @@ def _validate_snapshot(snapshot: ThresholdSnapshot, simulation: Mapping[str, Any
         line = _number_or_none(handicap.get("line"))
         if line not in _SUPPORTED_HANDICAP:
             raise MarketThresholdError("only exact -1.5 or +1.5 handicaps are supported")
-        team_id = _text(handicap.get("team_id"))
-        if not team_id:
-            raise MarketThresholdError("handicap threshold requires team_id")
-        segment = _mapping(simulation.get(segment_name))
-        teams = {
-            str(segment.get("home_team", "HOME")),
-            str(segment.get("away_team", "AWAY")),
-        }
-        if team_id not in teams:
+        team_id = handicap.get("team_id")
+        if (
+            type(team_id) is not str
+            or not team_id
+            or team_id != team_id.strip()
+        ):
+            raise MarketThresholdError(
+                "handicap threshold requires canonical non-empty team_id"
+            )
+        home_team, away_team = _handicap_segment_participants(
+            simulation, segment_name
+        )
+        if team_id not in {home_team, away_team}:
             raise MarketThresholdError(
                 "handicap threshold team must match the segment home or away team"
             )
@@ -487,10 +491,32 @@ def _side_product(simulation, segment):
     }
 
 
+def _handicap_segment_participants(simulation, segment_name):
+    segment = simulation.get(segment_name)
+    if not isinstance(segment, Mapping):
+        raise MarketThresholdError(
+            f"handicap requires a {segment_name} segment mapping"
+        )
+    home_team = segment.get("home_team")
+    away_team = segment.get("away_team")
+    if any(
+        type(team) is not str or not team or team != team.strip()
+        for team in (home_team, away_team)
+    ):
+        raise MarketThresholdError(
+            f"handicap {segment_name} participants must be canonical non-empty text"
+        )
+    if home_team == away_team:
+        raise MarketThresholdError(
+            f"handicap {segment_name} participants must be distinct"
+        )
+    return home_team, away_team
+
+
 def _handicap_product(simulation, handicap, segment, segment_name):
     line = _float(handicap["line"])
-    team_id = str(handicap["team_id"])
-    home_id = str(_mapping(simulation.get(segment_name, {})).get("home_team", "HOME"))
+    team_id = handicap["team_id"]
+    home_id = segment["home_team"]
     margin = _mapping(simulation.get("margin_summary"))
     if segment_name == "first_five":
         first = _mapping(simulation.get("first_five"))
@@ -1267,9 +1293,9 @@ def _displayed_handicap_selection(product, segment):
 
 
 def _computed_handicap_selection(product, segment):
-    home_team = str(segment.get("home_team", "HOME"))
-    away_team = str(segment.get("away_team", "AWAY"))
-    stated_team = str(product["team_id"])
+    home_team = segment["home_team"]
+    away_team = segment["away_team"]
+    stated_team = product["team_id"]
     stated_line = float(product["line"])
     probabilities = _decision_probabilities(
         product, _HANDICAP_PROBABILITY_FIELDS
