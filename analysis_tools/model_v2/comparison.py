@@ -33,6 +33,9 @@ _MARKET_STATUSES = {"available", "partial", "unavailable"}
 _PRODUCT_STATUSES = {"available", "unavailable"}
 _SUPPORTED_SEGMENTS = {"full_game", "first_five"}
 _UNAVAILABLE_REASON_KEY = "_comparison_unavailable_reason"
+_DISPLAYED_HANDICAP_FIELDS = frozenset(
+    {"team_id", "line", "selection_probability"}
+)
 
 
 def compare_v1_v2(v1: Mapping | None, v2: Mapping) -> dict:
@@ -454,6 +457,7 @@ def _handicap_product(source: Mapping | None, home_team: str, away_team: str):
     if line not in {-1.5, 1.5}:
         raise ComparisonError("full_game_handicap supports only exact +/-1.5 lines")
     raw = source.get("probabilities")
+    no_cover = None
     if raw is not None:
         raw = _mapping(raw, "full_game_handicap.probabilities")
         cover = _probability(raw.get("cover"), "full_game_handicap.probabilities.cover")
@@ -468,7 +472,24 @@ def _handicap_product(source: Mapping | None, home_team: str, away_team: str):
         cover = _probability(
             source.get("probability"), "full_game_handicap.probability"
         )
-    if cover >= 0.5:
+    displayed = source.get("displayed_selection")
+    if displayed is not None:
+        if no_cover is None:
+            raise ComparisonError(
+                "full_game_handicap displayed selection requires cover and no_cover"
+            )
+        selected_team, selected_line, selection_probability = (
+            _explicit_handicap_selection(
+                displayed,
+                stated_team,
+                line,
+                cover,
+                no_cover,
+                home_team,
+                away_team,
+            )
+        )
+    elif cover >= 0.5:
         selected_team = stated_team
         selected_line = line
         selection_probability = cover
@@ -488,6 +509,66 @@ def _handicap_product(source: Mapping | None, home_team: str, away_team: str):
         "raw_cover_probability": cover,
         "limitations": [],
     }, ("handicap", _team_key(selected_team, home_team, away_team), selected_line)
+
+
+def _explicit_handicap_selection(
+    value,
+    stated_team,
+    stated_line,
+    cover,
+    no_cover,
+    home_team,
+    away_team,
+):
+    displayed = _mapping(value, "full_game_handicap.displayed_selection")
+    if set(displayed) != _DISPLAYED_HANDICAP_FIELDS:
+        raise ComparisonError(
+            "full_game_handicap.displayed_selection fields do not match contract"
+        )
+    selected_text = _first_text(displayed["team_id"])
+    selected_team = _canonical_team(selected_text, home_team, away_team)
+    selected_line = _number(
+        displayed["line"], "full_game_handicap.displayed_selection.line"
+    )
+    selection_probability = _probability(
+        displayed["selection_probability"],
+        "full_game_handicap.displayed_selection.selection_probability",
+    )
+    if selection_probability < 0.5:
+        raise ComparisonError(
+            "full_game_handicap displayed probability must be at least 0.5"
+        )
+
+    if selected_team == stated_team:
+        expected_line = stated_line
+        selected_field = "cover"
+    else:
+        expected_line = -stated_line
+        selected_field = "no_cover"
+    if selected_line != expected_line:
+        raise ComparisonError(
+            "full_game_handicap displayed line contradicts displayed team"
+        )
+    if selection_probability == 0.5 and selected_team != stated_team:
+        raise ComparisonError(
+            "full_game_handicap displayed selection contradicts tie-break"
+        )
+
+    expected_public = {
+        selected_field: selection_probability,
+        "no_cover" if selected_field == "cover" else "cover": (
+            1.0 - selection_probability
+        ),
+    }
+    public = {"cover": cover, "no_cover": no_cover}
+    if any(
+        round(expected_public[field], 6) != public[field]
+        for field in ("cover", "no_cover")
+    ):
+        raise ComparisonError(
+            "full_game_handicap displayed probability contradicts public probabilities"
+        )
+    return selected_team, selected_line, selection_probability
 
 
 def _find_product(direct: Mapping, market: Mapping, *names: str):

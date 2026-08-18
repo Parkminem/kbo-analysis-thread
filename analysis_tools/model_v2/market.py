@@ -33,8 +33,12 @@ _CURRENT_PRIORITY_GUARDRAIL_FIELDS = _LEGACY_PRIORITY_GUARDRAIL_FIELDS | {
     "late_bullpen_tail_risk_threshold",
 }
 _DECISION_PROBABILITIES_KEY = "_decision_probabilities"
+_DECISION_PROBABILITY_TOLERANCE = 1e-12
 _HANDICAP_PROBABILITY_FIELDS = frozenset({"cover", "no_cover"})
 _TOTAL_PROBABILITY_FIELDS = frozenset({"under", "over", "push"})
+_DISPLAYED_HANDICAP_FIELDS = frozenset(
+    {"team_id", "line", "selection_probability"}
+)
 _BASEBALL_KEYS = (
     "home_team",
     "away_team",
@@ -483,7 +487,7 @@ def _handicap_product(simulation, handicap, segment, segment_name):
         ) / len(scores)
     else:
         probability = _normal_tail(mean * direction, stddev, -line)
-    return _with_decision_probabilities(
+    product = _with_decision_probabilities(
         {
             "available": True,
             "team_id": team_id,
@@ -500,6 +504,13 @@ def _handicap_product(simulation, handicap, segment, segment_name):
         },
         _HANDICAP_PROBABILITY_FIELDS,
     )
+    displayed = _computed_handicap_selection(product, segment)
+    product["displayed_selection"] = {
+        "team_id": displayed["team_id"],
+        "line": displayed["line"],
+        "selection_probability": displayed["selection_probability"],
+    }
+    return product
 
 
 def _total_product(summary, line, values=None):
@@ -563,6 +574,7 @@ def _with_decision_probabilities(product, probabilities, expected_fields):
 
 def _decision_probabilities(product, expected_fields):
     public = product.get("probabilities")
+    has_decision_metadata = _DECISION_PROBABILITIES_KEY in product
     decision = product.get(_DECISION_PROBABILITIES_KEY, public)
     for label, probabilities in (
         ("public product probabilities", public),
@@ -578,10 +590,25 @@ def _decision_probabilities(product, expected_fields):
             _strict_contract_probability(
                 probabilities[field], f"{label} {field}"
             )
-    return {
+    result = {
         field: float(decision[field])
         for field in expected_fields
     }
+    if has_decision_metadata:
+        if not _within_decision_tolerance(sum(result.values()), 1.0):
+            raise MarketThresholdError(
+                "decision probabilities must sum to one"
+            )
+        for field in expected_fields:
+            if float(public[field]) != _round(result[field]):
+                raise MarketThresholdError(
+                    "public probabilities must match rounded decision probabilities"
+                )
+    return result
+
+
+def _within_decision_tolerance(left, right):
+    return abs(float(left) - float(right)) <= _DECISION_PROBABILITY_TOLERANCE
 
 
 def _public_product(product):
@@ -1093,6 +1120,44 @@ def _segment_team_id(segment, side):
 
 
 def _displayed_handicap_selection(product, segment):
+    expected = _computed_handicap_selection(product, segment)
+    if "displayed_selection" not in product:
+        return expected
+    raw = product["displayed_selection"]
+    if not isinstance(raw, Mapping) or set(raw) != _DISPLAYED_HANDICAP_FIELDS:
+        raise MarketThresholdError(
+            "displayed handicap selection fields do not match the approved contract"
+        )
+    team_id = raw["team_id"]
+    if type(team_id) is not str or not team_id.strip():
+        raise MarketThresholdError(
+            "displayed handicap selection team_id must be non-empty text"
+        )
+    line = _strict_finite_number(
+        raw["line"], "displayed handicap selection line"
+    )
+    selection_probability = _strict_contract_probability(
+        raw["selection_probability"],
+        "displayed handicap selection probability",
+    )
+    if selection_probability < 0.5:
+        raise MarketThresholdError(
+            "displayed handicap selection probability must be at least one half"
+        )
+    if (
+        team_id.strip() != expected["team_id"]
+        or line != expected["line"]
+        or not _within_decision_tolerance(
+            selection_probability, expected["selection_probability"]
+        )
+    ):
+        raise MarketThresholdError(
+            "displayed handicap selection contradicts decision probabilities"
+        )
+    return expected
+
+
+def _computed_handicap_selection(product, segment):
     home_team = str(segment.get("home_team", "HOME"))
     away_team = str(segment.get("away_team", "AWAY"))
     stated_team = str(product["team_id"])
@@ -1112,6 +1177,7 @@ def _displayed_handicap_selection(product, segment):
         "side": "home" if selected_team == home_team else "away",
         "team_id": selected_team,
         "line": selected_line,
+        "selection_probability": max(cover, no_cover),
     }
 
 
@@ -1136,6 +1202,15 @@ def _strict_nonnegative_number(value, label):
     result = float(value)
     if not math.isfinite(result) or result < 0.0:
         raise MarketThresholdError(f"{label} must be finite and nonnegative")
+    return result
+
+
+def _strict_finite_number(value, label):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise MarketThresholdError(f"{label} must be numeric")
+    result = float(value)
+    if not math.isfinite(result):
+        raise MarketThresholdError(f"{label} must be finite")
     return result
 
 

@@ -504,6 +504,14 @@ class MarketTranslationTest(unittest.TestCase):
             result["products"]["full_game_handicap"]["probabilities"],
             {"cover": 0.5, "no_cover": 0.5},
         )
+        self.assertEqual(
+            result["products"]["full_game_handicap"]["displayed_selection"],
+            {
+                "team_id": "DOO",
+                "line": 1.5,
+                "selection_probability": 0.5000004,
+            },
+        )
         self.assertIn(
             {
                 "kind": "handicap",
@@ -542,6 +550,104 @@ class MarketTranslationTest(unittest.TestCase):
                 with self.assertRaises(MarketThresholdError):
                     market_module._displayed_handicap_selection(
                         product,
+                        {"home_team": "LG", "away_team": "DOO"},
+                    )
+
+    def test_decision_metadata_requires_unit_sum_and_public_rounding_coherence(self):
+        invalid_cases = (
+            (
+                {
+                    "probabilities": {"cover": 0.4, "no_cover": 0.4},
+                    "_decision_probabilities": {
+                        "cover": 0.4,
+                        "no_cover": 0.4,
+                    },
+                },
+                {"cover", "no_cover"},
+            ),
+            (
+                {
+                    "probabilities": {"cover": 0.6, "no_cover": 0.4},
+                    "_decision_probabilities": {
+                        "cover": 0.4999996,
+                        "no_cover": 0.5000004,
+                    },
+                },
+                {"cover", "no_cover"},
+            ),
+            (
+                {
+                    "probabilities": {
+                        "under": 0.4,
+                        "over": 0.4,
+                        "push": 0.0,
+                    },
+                    "_decision_probabilities": {
+                        "under": 0.4,
+                        "over": 0.4,
+                        "push": 0.0,
+                    },
+                },
+                {"under", "over", "push"},
+            ),
+            (
+                {
+                    "probabilities": {
+                        "under": 0.56,
+                        "over": 0.44,
+                        "push": 0.0,
+                    },
+                    "_decision_probabilities": {
+                        "under": 0.5500004,
+                        "over": 0.4499996,
+                        "push": 0.0,
+                    },
+                },
+                {"under", "over", "push"},
+            ),
+        )
+
+        for product, fields in invalid_cases:
+            with self.subTest(product=product):
+                with self.assertRaises(MarketThresholdError):
+                    market_module._decision_probabilities(product, fields)
+
+    def test_handicap_display_contract_must_match_unrounded_decision(self):
+        valid_product = {
+            "team_id": "LG",
+            "line": -1.5,
+            "probabilities": {"cover": 0.5, "no_cover": 0.5},
+            "_decision_probabilities": {
+                "cover": 0.4999996,
+                "no_cover": 0.5000004,
+            },
+        }
+        invalid_selections = (
+            {
+                "team_id": "LG",
+                "line": -1.5,
+                "selection_probability": 0.5000004,
+            },
+            {
+                "team_id": "DOO",
+                "line": -1.5,
+                "selection_probability": 0.5000004,
+            },
+            {
+                "team_id": "DOO",
+                "line": 1.5,
+                "selection_probability": 0.5,
+            },
+        )
+
+        for displayed_selection in invalid_selections:
+            with self.subTest(displayed_selection=displayed_selection):
+                with self.assertRaises(MarketThresholdError):
+                    market_module._displayed_handicap_selection(
+                        {
+                            **valid_product,
+                            "displayed_selection": displayed_selection,
+                        },
                         {"home_team": "LG", "away_team": "DOO"},
                     )
 

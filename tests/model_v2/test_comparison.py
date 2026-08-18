@@ -1,11 +1,14 @@
 import copy
 from collections.abc import Mapping
 import json
+import math
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from analysis_tools.model_v2.comparison import ComparisonError, compare_v1_v2
-from analysis_tools.model_v2.market import run_projection
+from analysis_tools.model_v2.market import run_projection, translate_thresholds
+from analysis_tools.model_v2.simulation import simulate_game
 from tests.model_v2.live_test_support import v1_pick, v2_projection
 
 
@@ -178,6 +181,188 @@ class ComparisonTest(unittest.TestCase):
                 "first_five": {"home": 2.6, "away": 2.1},
             },
         )
+
+    def test_unrounded_handicap_display_and_block_stay_aligned_end_to_end(self):
+        pregame = json.loads(SIMULATION_FIXTURE.read_text(encoding="utf-8"))
+        simulation = simulate_game(pregame).to_dict()
+        priority_context = {
+            "priority_guardrails": {
+                "minimum_bullpen_confidence": 0.20,
+                "weak_under_edge_ceiling": 0.05,
+                "newcomer_max_outs": 45,
+                "newcomer_max_pitch_mix_opportunities": 200,
+                "starter_survival_minimum_edge": 0.08,
+                "starter_uncertainty_threshold": 0.35,
+                "full_game_bullpen_tail_advantage": 0.10,
+                "late_bullpen_tail_risk_threshold": 0.35,
+            },
+            "starter_survival": {
+                "home": {
+                    "expected_outs": 15.0,
+                    "exit_before_5": 0.20,
+                    "uncertainty": 0.50,
+                },
+                "away": {
+                    "expected_outs": 15.0,
+                    "exit_before_5": 0.40,
+                    "uncertainty": 0.10,
+                },
+            },
+            "bullpen_tail_risk": {
+                "home": {
+                    "risk": 0.30,
+                    "variance_weight": 0.45,
+                    "effective_sigma": 0.135,
+                },
+                "away": {
+                    "risk": 0.30,
+                    "variance_weight": 0.45,
+                    "effective_sigma": 0.135,
+                },
+            },
+            "bullpen_confidence": {"home": 0.50, "away": 0.50},
+        }
+
+        with patch(
+            "analysis_tools.model_v2.market._normal_tail",
+            return_value=0.4999996,
+        ):
+            market = translate_thresholds(
+                simulation,
+                {"full_game_handicap": {"team_id": "LG", "line": -1.5}},
+                priority_context=priority_context,
+            )
+        compared = compare_v1_v2(
+            None,
+            {
+                "baseball_projection": simulation,
+                "market_evaluation": market,
+            },
+        )
+
+        market_handicap = market["products"]["full_game_handicap"]
+        self.assertEqual(
+            market_handicap["displayed_selection"],
+            {
+                "team_id": "DOO",
+                "line": 1.5,
+                "selection_probability": 0.5000004,
+            },
+        )
+        self.assertIn(
+            {
+                "kind": "handicap",
+                "segment": "full_game",
+                "team_id": "DOO",
+                "line": 1.5,
+                "reason": "starter_survival_uncertainty_gate",
+            },
+            market["priority_blocks"],
+        )
+        self.assertNotIn("_decision_probabilities", json.dumps(market))
+        handicap = compared["products"]["full_game_handicap"]
+        self.assertEqual(handicap["selection"], "DOO +1.5")
+        self.assertEqual(handicap["team_id"], "DOO")
+        self.assertEqual(handicap["line"], 1.5)
+        self.assertEqual(handicap["selection_probability"], 0.5000004)
+        self.assertIn(
+            "starter_survival_uncertainty_gate",
+            handicap["limitations"],
+        )
+
+    def test_explicit_handicap_display_contract_is_strict_and_coherent(self):
+        valid = {
+            "selection": "HOME",
+            "line": -1.5,
+            "probabilities": {"cover": 0.6, "no_cover": 0.4},
+            "displayed_selection": {
+                "team_id": "HOME",
+                "line": -1.5,
+                "selection_probability": 0.6,
+            },
+        }
+        invalid_selections = (
+            {"team_id": "HOME", "line": -1.5},
+            {
+                "team_id": "HOME",
+                "line": -1.5,
+                "selection_probability": 0.6,
+                "extra": 1,
+            },
+            {
+                "team_id": "THIRD",
+                "line": -1.5,
+                "selection_probability": 0.6,
+            },
+            {
+                "team_id": "AWAY",
+                "line": -1.5,
+                "selection_probability": 0.6,
+            },
+            {
+                "team_id": "HOME",
+                "line": 1.5,
+                "selection_probability": 0.6,
+            },
+            {
+                "team_id": "HOME",
+                "line": -1.5,
+                "selection_probability": 0.49,
+            },
+            {
+                "team_id": "HOME",
+                "line": -1.5,
+                "selection_probability": math.nan,
+            },
+            {
+                "team_id": "HOME",
+                "line": -1.5,
+                "selection_probability": True,
+            },
+            {
+                "team_id": "HOME",
+                "line": -1.5,
+                "selection_probability": 0.59,
+            },
+            {
+                "team_id": "AWAY",
+                "line": 1.5,
+                "selection_probability": 0.6,
+            },
+        )
+
+        for displayed_selection in invalid_selections:
+            with self.subTest(displayed_selection=displayed_selection):
+                projection = full_projection()
+                projection["products"]["handicap"] = {
+                    **valid,
+                    "displayed_selection": displayed_selection,
+                }
+                with self.assertRaises(ComparisonError):
+                    compare_v1_v2(None, projection)
+
+        projection = full_projection()
+        projection["products"]["handicap"] = {
+            **valid,
+            "probabilities": {"cover": 0.6, "no_cover": 0.400001},
+        }
+        with self.assertRaises(ComparisonError):
+            compare_v1_v2(None, projection)
+
+    def test_legacy_handicap_without_display_contract_uses_probabilities(self):
+        projection = full_projection()
+        projection["products"]["handicap"] = {
+            "selection": "HOME",
+            "line": -1.5,
+            "probabilities": {"cover": 0.4, "no_cover": 0.6},
+        }
+
+        handicap = compare_v1_v2(None, projection)["products"][
+            "full_game_handicap"
+        ]
+
+        self.assertEqual(handicap["selection"], "AWAY +1.5")
+        self.assertEqual(handicap["selection_probability"], 0.6)
 
     def test_projection_result_shape_and_priority_blocks_are_visible(self):
         projection = {
