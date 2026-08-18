@@ -811,6 +811,7 @@ class LivePipelineTest(unittest.TestCase):
                 "run_conversion_gate",
                 "bullpen_tail_risk",
                 "bullpen_confidence",
+                "starter_survival",
                 "starter_sample",
                 "starter_collapse",
             },
@@ -836,6 +837,27 @@ class LivePipelineTest(unittest.TestCase):
                 evidence["effective_sigma"],
                 evidence["variance_weight"] * evidence["risk"],
             )
+        starter_survival = artifact["priority_context"]["starter_survival"]
+        self.assertEqual(set(starter_survival), {"home", "away"})
+        for side in ("home", "away"):
+            evidence = starter_survival[side]
+            self.assertEqual(
+                set(evidence),
+                {"expected_outs", "exit_before_5", "uncertainty"},
+            )
+            self.assertTrue(
+                all(
+                    isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and math.isfinite(value)
+                    for value in evidence.values()
+                )
+            )
+            self.assertGreaterEqual(evidence["expected_outs"], 0.0)
+            self.assertLessEqual(evidence["expected_outs"], 27.0)
+            self.assertGreaterEqual(evidence["exit_before_5"], 0.0)
+            self.assertLessEqual(evidence["exit_before_5"], 1.0)
+            self.assertGreaterEqual(evidence["uncertainty"], 0.0)
 
     def test_replay_never_writes_shadow_enrollment(self):
         fixture = _SlateFixture(mode="replay", with_shadow_start=True)

@@ -2,7 +2,9 @@ import copy
 import json
 import math
 from pathlib import Path
+from statistics import NormalDist
 import unittest
+from unittest.mock import patch
 
 from analysis_tools.model_v2 import market as market_module
 from analysis_tools.model_v2.market import (
@@ -447,6 +449,101 @@ class MarketTranslationTest(unittest.TestCase):
 
         self.assertEqual(block["direction"], "under")
         self.assertEqual(block["line"], 8.5)
+
+    def test_weak_under_gate_uses_unrounded_probability_from_translation(self):
+        simulation = self.simulation.to_dict()
+        target_under = 0.5500004
+        line = 8.5
+        simulation["score_summary"]["full_game_total"] = {
+            "mean": line - NormalDist().inv_cdf(target_under),
+            "stddev": 1.0,
+        }
+        context = starter_guardrail_context(
+            home_risk=0.90,
+            away_risk=0.10,
+        )
+        del context["starter_survival"]
+
+        result = translate_thresholds(
+            simulation,
+            {"full_game_total": line},
+            priority_context=context,
+        )
+
+        self.assertEqual(
+            result["products"]["full_game_total"]["probabilities"]["under"],
+            0.55,
+        )
+        self.assertNotIn(
+            "weak_under_late_bullpen_tail_risk",
+            {block["reason"] for block in result["priority_blocks"]},
+        )
+        self.assertNotIn("_decision_probabilities", json.dumps(result))
+
+    def test_handicap_display_uses_unrounded_probability_from_translation(self):
+        context = starter_guardrail_context(
+            home_exit=0.20,
+            away_exit=0.40,
+            home_uncertainty=0.50,
+            away_uncertainty=0.10,
+            home_risk=0.30,
+            away_risk=0.30,
+        )
+
+        with patch(
+            "analysis_tools.model_v2.market._normal_tail",
+            return_value=0.4999996,
+        ):
+            result = translate_thresholds(
+                self.simulation,
+                {"full_game_handicap": {"team_id": "LG", "line": -1.5}},
+                priority_context=context,
+            )
+
+        self.assertEqual(
+            result["products"]["full_game_handicap"]["probabilities"],
+            {"cover": 0.5, "no_cover": 0.5},
+        )
+        self.assertIn(
+            {
+                "kind": "handicap",
+                "segment": "full_game",
+                "team_id": "DOO",
+                "line": 1.5,
+                "reason": "starter_survival_uncertainty_gate",
+            },
+            result["priority_blocks"],
+        )
+        self.assertNotIn("_decision_probabilities", json.dumps(result))
+
+    def test_handicap_decision_metadata_rejects_malformed_probabilities(self):
+        valid_product = {
+            "team_id": "LG",
+            "line": -1.5,
+            "probabilities": {"cover": 0.5, "no_cover": 0.5},
+        }
+        invalid_cases = (
+            {"cover": 0.4},
+            {"cover": 0.4, "no_cover": 0.6, "extra": 0.0},
+            {"cover": True, "no_cover": 0.6},
+            {"cover": math.nan, "no_cover": 0.6},
+            {"cover": math.inf, "no_cover": 0.6},
+            {"cover": -0.1, "no_cover": 0.6},
+            {"cover": 1.1, "no_cover": 0.6},
+            {"cover": 0.4, "no_cover": False},
+        )
+
+        for probabilities in invalid_cases:
+            with self.subTest(probabilities=probabilities):
+                product = {
+                    **valid_product,
+                    "_decision_probabilities": probabilities,
+                }
+                with self.assertRaises(MarketThresholdError):
+                    market_module._displayed_handicap_selection(
+                        product,
+                        {"home_team": "LG", "away_team": "DOO"},
+                    )
 
     def test_fragile_first_five_side_is_blocked_at_inclusive_boundaries(self):
         simulation = simulation_with_selections(

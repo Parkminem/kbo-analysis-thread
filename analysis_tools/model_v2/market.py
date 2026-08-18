@@ -32,6 +32,9 @@ _CURRENT_PRIORITY_GUARDRAIL_FIELDS = _LEGACY_PRIORITY_GUARDRAIL_FIELDS | {
     "full_game_bullpen_tail_advantage",
     "late_bullpen_tail_risk_threshold",
 }
+_DECISION_PROBABILITIES_KEY = "_decision_probabilities"
+_HANDICAP_PROBABILITY_FIELDS = frozenset({"cover", "no_cover"})
+_TOTAL_PROBABILITY_FIELDS = frozenset({"under", "over", "push"})
 _BASEBALL_KEYS = (
     "home_team",
     "away_team",
@@ -225,7 +228,10 @@ def translate_thresholds(
     status = "available" if len(products) >= 2 else "partial"
     return {
         "status": status,
-        "products": products,
+        "products": {
+            name: _public_product(product)
+            for name, product in products.items()
+        },
         "priorities": priorities,
         "priority_blocks": priority_blocks,
         "unavailable_products": _unavailable_products(snapshot, products),
@@ -477,13 +483,23 @@ def _handicap_product(simulation, handicap, segment, segment_name):
         ) / len(scores)
     else:
         probability = _normal_tail(mean * direction, stddev, -line)
-    return {
-        "available": True,
-        "team_id": team_id,
-        "line": line,
-        "probabilities": {"cover": _round(probability), "no_cover": _round(1.0 - probability)},
-        "segment": segment_name,
-    }
+    return _with_decision_probabilities(
+        {
+            "available": True,
+            "team_id": team_id,
+            "line": line,
+            "probabilities": {
+                "cover": _round(probability),
+                "no_cover": _round(1.0 - probability),
+            },
+            "segment": segment_name,
+        },
+        {
+            "cover": probability,
+            "no_cover": 1.0 - probability,
+        },
+        _HANDICAP_PROBABILITY_FIELDS,
+    )
 
 
 def _total_product(summary, line, values=None):
@@ -493,11 +509,23 @@ def _total_product(summary, line, values=None):
         under = sum(value < line for value in values) / len(values)
         over = sum(value > line for value in values) / len(values)
         push = sum(value == line for value in values) / len(values)
-        return {
-            "available": True,
-            "line": line,
-            "probabilities": {"under": _round(under), "over": _round(over), "push": _round(push)},
-        }
+        return _with_decision_probabilities(
+            {
+                "available": True,
+                "line": line,
+                "probabilities": {
+                    "under": _round(under),
+                    "over": _round(over),
+                    "push": _round(push),
+                },
+            },
+            {
+                "under": under,
+                "over": over,
+                "push": push,
+            },
+            _TOTAL_PROBABILITY_FIELDS,
+        )
     mean = _float(summary.get("mean"))
     stddev = _float(summary.get("stddev"))
     if abs(line - round(line)) < 1e-9:
@@ -508,10 +536,59 @@ def _total_product(summary, line, values=None):
         under = _normal_cdf(line, mean, stddev)
         over = 1.0 - under
         push = 0.0
+    return _with_decision_probabilities(
+        {
+            "available": True,
+            "line": line,
+            "probabilities": {
+                "under": _round(under),
+                "over": _round(over),
+                "push": _round(push),
+            },
+        },
+        {
+            "under": under,
+            "over": over,
+            "push": push,
+        },
+        _TOTAL_PROBABILITY_FIELDS,
+    )
+
+
+def _with_decision_probabilities(product, probabilities, expected_fields):
+    product[_DECISION_PROBABILITIES_KEY] = dict(probabilities)
+    _decision_probabilities(product, expected_fields)
+    return product
+
+
+def _decision_probabilities(product, expected_fields):
+    public = product.get("probabilities")
+    decision = product.get(_DECISION_PROBABILITIES_KEY, public)
+    for label, probabilities in (
+        ("public product probabilities", public),
+        ("decision probabilities", decision),
+    ):
+        if not isinstance(probabilities, Mapping) or set(probabilities) != set(
+            expected_fields
+        ):
+            raise MarketThresholdError(
+                f"{label} fields do not match the approved contract"
+            )
+        for field in expected_fields:
+            _strict_contract_probability(
+                probabilities[field], f"{label} {field}"
+            )
     return {
-        "available": True,
-        "line": line,
-        "probabilities": {"under": _round(under), "over": _round(over), "push": _round(push)},
+        field: float(decision[field])
+        for field in expected_fields
+    }
+
+
+def _public_product(product):
+    return {
+        key: value
+        for key, value in product.items()
+        if key != _DECISION_PROBABILITIES_KEY
     }
 
 
@@ -800,7 +877,9 @@ def _weak_under_bullpen_conflict(
     total = products.get("full_game_total")
     if total is None:
         return None
-    probabilities = total["probabilities"]
+    probabilities = _decision_probabilities(
+        total, _TOTAL_PROBABILITY_FIELDS
+    )
     under = probabilities["under"]
     if under <= probabilities["over"]:
         return None
@@ -979,10 +1058,12 @@ def _newcomer_sample_blocks(products, simulation, policy, samples):
         ("first_five_total", "first_five"),
     ):
         total = products.get(product_name)
-        if total is not None and (
-            total["probabilities"]["under"]
-            > total["probabilities"]["over"]
-        ):
+        if total is None:
+            continue
+        probabilities = _decision_probabilities(
+            total, _TOTAL_PROBABILITY_FIELDS
+        )
+        if probabilities["under"] > probabilities["over"]:
             blocks.append(
                 _newcomer_block(
                     "total",
@@ -1016,8 +1097,11 @@ def _displayed_handicap_selection(product, segment):
     away_team = str(segment.get("away_team", "AWAY"))
     stated_team = str(product["team_id"])
     stated_line = float(product["line"])
-    cover = float(product["probabilities"]["cover"])
-    no_cover = float(product["probabilities"]["no_cover"])
+    probabilities = _decision_probabilities(
+        product, _HANDICAP_PROBABILITY_FIELDS
+    )
+    cover = probabilities["cover"]
+    no_cover = probabilities["no_cover"]
     if cover >= no_cover:
         selected_team = stated_team
         selected_line = stated_line
@@ -1143,10 +1227,12 @@ def _conversion_gate_blocks(products, full, first, support):
             ("first_five_total", "first_five"),
         ):
             total = products.get(product_name)
-            if total is not None and (
-                total["probabilities"]["over"]
-                > total["probabilities"]["under"]
-            ):
+            if total is None:
+                continue
+            probabilities = _decision_probabilities(
+                total, _TOTAL_PROBABILITY_FIELDS
+            )
+            if probabilities["over"] > probabilities["under"]:
                 blocks.append(_guardrail_block("total", segment))
     return blocks
 
@@ -1161,10 +1247,10 @@ def _guardrail_block(kind, segment):
 
 def _first_five_under_conflict(products, simulation, collapse):
     total = products.get("first_five_total")
-    if total is None or (
-        total["probabilities"]["under"]
-        <= total["probabilities"]["over"]
-    ):
+    if total is None:
+        return None
+    probabilities = _decision_probabilities(total, _TOTAL_PROBABILITY_FIELDS)
+    if probabilities["under"] <= probabilities["over"]:
         return None
     first = _mapping(simulation.get("first_five"))
     direction = (
