@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,6 +19,27 @@ from tools.build_daily_v2_bundle import (
 
 
 class DailyReplayBundleTest(unittest.TestCase):
+    def test_direct_script_help_bootstraps_repository_imports(self):
+        repository = Path(__file__).resolve().parents[2]
+        environment = os.environ.copy()
+        environment.pop("PYTHONPATH", None)
+
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(repository / "tools" / "build_daily_v2_bundle.py"),
+                "--help",
+            ],
+            cwd=repository,
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("usage:", completed.stdout)
+
     @staticmethod
     def _write_record(
         root,
