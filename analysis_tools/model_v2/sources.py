@@ -2772,7 +2772,7 @@ def _terminal_relay_outcome(value: Any) -> str | None:
     return None
 
 
-def _baseball_innings_to_outs(value: Any) -> int:
+def baseball_innings_to_outs(value: Any) -> int:
     if type(value) is int:
         return _nonnegative_int(value, "pitcher innings") * 3
     if type(value) is not str or len(value) > 16:
@@ -2791,6 +2791,9 @@ def _baseball_innings_to_outs(value: Any) -> int:
     if cleaned.isdigit():
         return int(cleaned) * 3
     raise SourceValidationError("pitcher innings has invalid format")
+
+
+_baseball_innings_to_outs = baseball_innings_to_outs
 
 
 def _hand_from_text(value: Any) -> str | None:
@@ -3370,7 +3373,7 @@ __all__ = [
     "SessionInventory", "SourceCacheError", "SourceError", "TeamBattingLine",
     "SourceEvidence", "SourcePreflight", "SourceSnapshotCache",
     "SourceValidationError", "UnsafeSourcePathError", "canonical_json_hash",
-    "inventory_session", "merge_source_evidence", "normalize_lineup",
+    "baseball_innings_to_outs", "inventory_session", "merge_source_evidence", "normalize_lineup",
     "normalize_preview", "normalize_record", "normalize_relay",
     "normalize_relay_pitch_events", "normalize_schedule",
     "read_approved_exclusions", "reconstruct_historical_responses", "write_inventory",

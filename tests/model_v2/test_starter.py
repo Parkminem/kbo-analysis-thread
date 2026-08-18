@@ -119,6 +119,30 @@ class StarterProjectionTest(unittest.TestCase):
             (1 + 40 * priors["exit_before_5"]) / 43,
         )
 
+    def test_legacy_exit_triple_uses_appearances_denominator(self):
+        profile = starter_profile()
+        profile.update(
+            {
+                "appearances": 12,
+                "exit_before_4": 1.5,
+                "exit_before_5": 2.5,
+                "exit_before_6": 4.0,
+            }
+        )
+        priors = starter_prior_means()
+
+        projection = project_live_starter(
+            profile,
+            priors,
+            40.0,
+            {"traffic_rate": 0.34, "damage_rate": 0.39},
+        )
+
+        self.assertEqual(
+            projection.exit_before_5,
+            0.24038461538461536,
+        )
+
     def test_exit_history_does_not_change_count_targets_or_uncertainty(self):
         legacy = starter_profile()
         current = dict(legacy)
@@ -182,6 +206,7 @@ class StarterProjectionTest(unittest.TestCase):
     def test_live_starter_rejects_incoherent_exit_history_contracts(self):
         cases = {
             "partial": {"exit_opportunities": 2, "exit_before_4": 0},
+            "partial legacy": {"exit_before_4": 0, "exit_before_5": 1},
             "boolean": {
                 "exit_opportunities": True,
                 "exit_before_4": 0,

@@ -31,6 +31,7 @@ from analysis_tools.model_v2.sources import (
     SourceSnapshotCache,
     SourceValidationError,
     UnsafeSourcePathError,
+    baseball_innings_to_outs,
     canonical_json_hash,
     inventory_session,
     merge_source_evidence,
@@ -87,6 +88,13 @@ class FakeTransport:
 class NaverNormalizerTest(unittest.TestCase):
     def setUp(self):
         self.schedule = normalize_schedule(fixture("naver_schedule.json"))[0]
+
+    def test_public_baseball_innings_parser_supports_decimal_and_unicode_fractions(self):
+        self.assertEqual(baseball_innings_to_outs("5.0"), 15)
+        self.assertEqual(baseball_innings_to_outs("5.1"), 16)
+        self.assertEqual(baseball_innings_to_outs("5.2"), 17)
+        self.assertEqual(baseball_innings_to_outs("3⅓"), 10)
+        self.assertEqual(baseball_innings_to_outs("3⅔"), 11)
 
     def test_schedule_normalizes_stable_identity_and_official_fields(self):
         game = self.schedule

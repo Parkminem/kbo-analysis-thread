@@ -484,14 +484,33 @@ def _project_live_starter(
     exit_targets = tuple(
         f"exit_before_{inning}" for inning in EXIT_THRESHOLDS
     )
-    exit_contract = ("exit_opportunities", *exit_targets)
-    present_exit_fields = tuple(field in profile for field in exit_contract)
-    if any(present_exit_fields) and not all(present_exit_fields):
+    exit_count_fields = tuple(target in profile for target in exit_targets)
+    has_exit_opportunities = "exit_opportunities" in profile
+    if any(exit_count_fields) and not all(exit_count_fields):
         raise StarterProjectionError(
             "profile exit history fields must be provided together"
         )
-    if not any(present_exit_fields):
+    if has_exit_opportunities and not all(exit_count_fields):
+        raise StarterProjectionError(
+            "profile exit history fields must be provided together"
+        )
+    if not any(exit_count_fields) and not has_exit_opportunities:
         exit_values = list(prior_exits)
+    elif not has_exit_opportunities:
+        legacy_counts = [
+            _live_nonnegative_number(profile[target], f"profile.{target}")
+            for target in exit_targets
+        ]
+        if any(count > appearances for count in legacy_counts):
+            raise StarterProjectionError(
+                "profile exit counts cannot exceed appearances"
+            )
+        if legacy_counts != sorted(legacy_counts):
+            raise StarterProjectionError("profile exit counts must be monotonic")
+        exit_values = [
+            posterior(target, count)
+            for target, count in zip(exit_targets, legacy_counts)
+        ]
     else:
         exit_opportunities = _live_nonnegative_integer(
             profile["exit_opportunities"], "profile.exit_opportunities"

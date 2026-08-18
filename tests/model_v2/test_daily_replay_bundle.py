@@ -17,12 +17,42 @@ from tools.build_daily_v2_bundle import (
 
 class DailyReplayBundleTest(unittest.TestCase):
     @staticmethod
-    def _write_record(root, snapshot, game_id, away, home):
-        path = root / snapshot / game_id / "record.json"
+    def _write_record(
+        root,
+        snapshot,
+        game_id,
+        away,
+        home,
+        *,
+        path_game_id=None,
+        regular_season=True,
+        completion_status="final",
+        fetched_at="2026-07-21T12:00:00+09:00",
+    ):
+        path = root / snapshot / (path_game_id or game_id) / "record.json"
         path.parent.mkdir(parents=True)
+        parts = game_id.split("-")
+        starters = [
+            {
+                "team_id": team_id,
+                "source_player_id": str(rows[0].get("pcode", "")),
+                "starter": True,
+                "outs": innings_to_outs(rows[0].get("inn", "5.0")),
+            }
+            for team_id, rows in ((parts[1], away), (parts[2], home))
+        ]
         path.write_text(
             json.dumps(
                 {
+                    "fetched_at": fetched_at,
+                    "normalized": [
+                        {
+                            "game_id": game_id,
+                            "regular_season": regular_season,
+                            "completion_status": completion_status,
+                            "pitcher_appearances": starters,
+                        }
+                    ],
                     "payload": {
                         "result": {
                             "recordData": {
@@ -124,6 +154,7 @@ class DailyReplayBundleTest(unittest.TestCase):
                         "20260720-HH-KIA-G1",
                         [self._pitcher("P1", "3⅔")],
                         [self._pitcher("P2", "6.0")],
+                        path_game_id=f"alias-{snapshot}",
                     )
                 )
             paths.append(
@@ -142,6 +173,48 @@ class DailyReplayBundleTest(unittest.TestCase):
         self.assertEqual(history["P1"]["exit_before_4"], 1)
         self.assertEqual(history["P1"]["exit_before_5"], 2)
         self.assertEqual(history["P1"]["exit_before_6"], 2)
+
+    def test_requires_final_regular_season_normalized_metadata_before_target(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            cases = [
+                ("20260720-HH-KIA", True, "final"),
+                ("20260315-HH-KIA", False, "final"),
+                ("20260719-HH-KIA", True, "unknown"),
+                ("20260722-HH-KIA", True, "final"),
+                ("20250720-HH-KIA", True, "final"),
+            ]
+            paths = [
+                self._write_record(
+                    root,
+                    f"snapshot-{index}",
+                    game_id,
+                    [self._pitcher(f"A{index}", "5.0")],
+                    [self._pitcher(f"H{index}", "6.0")],
+                    regular_season=regular_season,
+                    completion_status=status,
+                )
+                for index, (game_id, regular_season, status) in enumerate(cases)
+            ]
+            malformed = self._write_record(
+                root,
+                "malformed",
+                "20260718-HH-KIA",
+                [self._pitcher("BAD-A", "5.0")],
+                [self._pitcher("BAD-H", "6.0")],
+            )
+            payload = json.loads(malformed.read_text(encoding="utf-8"))
+            payload["normalized"] = []
+            malformed.write_text(json.dumps(payload), encoding="utf-8")
+            paths.append(malformed)
+
+            history = index_naver_pitcher_history(paths, "2026-07-22")
+
+        self.assertEqual(set(history), {"A0", "H0"})
+        self.assertEqual(
+            sum(row.get("exit_opportunities", 0) for row in history.values()),
+            2,
+        )
 
     def test_invalid_duplicate_does_not_hide_later_valid_snapshot(self):
         with TemporaryDirectory() as raw:
@@ -170,7 +243,7 @@ class DailyReplayBundleTest(unittest.TestCase):
         self.assertEqual(history["P1"]["exit_opportunities"], 1)
         self.assertEqual(history["P1"]["exit_before_6"], 1)
 
-    def test_conflicting_valid_duplicates_exclude_starter_exit_history(self):
+    def test_conflicting_starter_snapshots_exclude_only_affected_side_exit(self):
         with TemporaryDirectory() as raw:
             root = Path(raw)
             paths = [
@@ -178,21 +251,93 @@ class DailyReplayBundleTest(unittest.TestCase):
                     root,
                     "a",
                     "20260720-HH-KIA",
-                    [self._pitcher("P1", "3.2")],
+                    [self._pitcher("P1", "3.2"), self._pitcher("RP", "1.0")],
                     [self._pitcher("P2", "6.0")],
+                    fetched_at="2026-07-20T22:00:00+09:00",
                 ),
                 self._write_record(
                     root,
                     "b",
                     "20260720-HH-KIA",
-                    [self._pitcher("P1", "6.0")],
+                    [self._pitcher("P1", "6.0"), self._pitcher("RP", "1.0")],
                     [self._pitcher("P2", "6.0")],
+                    fetched_at="2026-07-20T23:00:00+09:00",
                 ),
             ]
 
             history = index_naver_pitcher_history(paths, "2026-07-22")
 
-        self.assertNotIn("P1", history)
+        self.assertNotIn("exit_opportunities", history["P1"])
+        self.assertEqual(history["P2"]["exit_opportunities"], 1)
+        self.assertIn("RP", history)
+
+    def test_latest_duplicate_supplies_cumulative_rows_without_recounting_starter(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            older_reliever = self._pitcher("RP", "1.0", game_count=8)
+            older_reliever.update({"era": "2.00", "s": 1})
+            latest_reliever = self._pitcher("RP", "1.0", game_count=9)
+            latest_reliever.update({"era": "7.50", "s": 2})
+            paths = [
+                self._write_record(
+                    root,
+                    "latest",
+                    "20260720-HH-KIA",
+                    [self._pitcher("SP", "5.0"), latest_reliever],
+                    [self._pitcher("P2", "6.0")],
+                    fetched_at="2026-07-21T01:00:00+09:00",
+                ),
+                self._write_record(
+                    root,
+                    "older",
+                    "20260720-HH-KIA",
+                    [self._pitcher("SP", "5.0"), older_reliever],
+                    [self._pitcher("P2", "6.0")],
+                    fetched_at="2026-07-20T23:00:00+09:00",
+                ),
+            ]
+
+            history = index_naver_pitcher_history(paths, "2026-07-22")
+
+        self.assertEqual(history["SP"]["exit_opportunities"], 1)
+        self.assertEqual(history["RP"]["appearances"], 9)
+        self.assertEqual(history["RP"]["save_opportunities"], 2)
+        self.assertEqual(history["RP"]["era"], 7.5)
+        self.assertEqual(len(history["RP"]["recent_appearances"]), 1)
+
+    def test_g2_supersedes_g1_cumulative_totals_but_both_appearances_count(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            g1 = self._pitcher("SP", "5.0", game_count=10)
+            g1.update({"s": 1, "era": "3.10", "bf": 81})
+            g2 = self._pitcher("SP", "4.0", game_count=11)
+            g2.update({"s": 2, "era": "2.90", "bf": 72})
+            paths = [
+                self._write_record(
+                    root,
+                    "snapshot",
+                    "20260720-HH-KIA-G2",
+                    [g2],
+                    [self._pitcher("P2", "6.0")],
+                    fetched_at="2026-07-20T23:30:00+09:00",
+                ),
+                self._write_record(
+                    root,
+                    "snapshot",
+                    "20260720-HH-KIA-G1",
+                    [g1],
+                    [self._pitcher("P2", "6.0")],
+                    fetched_at="2026-07-20T18:00:00+09:00",
+                ),
+            ]
+
+            history = index_naver_pitcher_history(paths, "2026-07-22")
+
+        self.assertEqual(history["SP"]["appearances"], 11)
+        self.assertEqual(history["SP"]["save_opportunities"], 2)
+        self.assertEqual(history["SP"]["era"], 2.9)
+        self.assertEqual(history["SP"]["exit_opportunities"], 2)
+        self.assertEqual(len(history["SP"]["recent_appearances"]), 2)
 
     def test_only_first_pitcher_row_contributes_starter_exit_history(self):
         with TemporaryDirectory() as raw:
