@@ -262,6 +262,18 @@ class MarketTranslationTest(unittest.TestCase):
             {block["reason"] for block in result["priority_blocks"]},
             {"side_priority_calibration_pending", "linked_side_priority_ineligible"},
         )
+        displayed = result["products"]["full_game_handicap"][
+            "displayed_selection"
+        ]
+        self.assertIn(
+            {
+                "kind": "handicap",
+                "team_id": displayed["team_id"],
+                "line": displayed["line"],
+                "reason": "linked_side_priority_ineligible",
+            },
+            result["priority_blocks"],
+        )
 
     def test_pending_calibration_blocks_handicap_priority_without_side_threshold(self):
         result = translate_thresholds(
@@ -512,6 +524,21 @@ class MarketTranslationTest(unittest.TestCase):
                 "selection_probability": 0.5000004,
             },
         )
+        self.assertEqual(
+            [
+                priority
+                for priority in result["priorities"]
+                if priority["kind"] == "handicap"
+            ],
+            [
+                {
+                    "kind": "handicap",
+                    "team_id": "DOO",
+                    "line": 1.5,
+                    "probability": 0.5000004,
+                }
+            ],
+        )
         self.assertIn(
             {
                 "kind": "handicap",
@@ -523,6 +550,52 @@ class MarketTranslationTest(unittest.TestCase):
             result["priority_blocks"],
         )
         self.assertNotIn("_decision_probabilities", json.dumps(result))
+
+    def test_flipped_handicap_opposite_selected_side_is_not_prioritized(self):
+        with patch(
+            "analysis_tools.model_v2.market._normal_tail",
+            return_value=0.4999996,
+        ):
+            result = translate_thresholds(
+                self.simulation,
+                {
+                    "side": {"team_id": "LG"},
+                    "full_game_handicap": {
+                        "team_id": "LG",
+                        "line": -1.5,
+                    },
+                },
+                priority_policy={
+                    "calibration_status": "calibrated",
+                    "minimum_no_tie_probability": 0.51,
+                    "minimum_win_probability_gap": 0.01,
+                    "require_v1_v2_direction_agreement": False,
+                },
+            )
+
+        self.assertEqual(
+            result["products"]["full_game_handicap"]["displayed_selection"],
+            {
+                "team_id": "DOO",
+                "line": 1.5,
+                "selection_probability": 0.5000004,
+            },
+        )
+        self.assertIn(
+            {"kind": "side", "team_id": "LG"},
+            [
+                {"kind": priority["kind"], "team_id": priority["team_id"]}
+                for priority in result["priorities"]
+            ],
+        )
+        self.assertNotIn(
+            "handicap",
+            {priority["kind"] for priority in result["priorities"]},
+        )
+        self.assertNotIn(
+            "linked_side_priority_ineligible",
+            {block["reason"] for block in result["priority_blocks"]},
+        )
 
     def test_handicap_decision_metadata_rejects_malformed_probabilities(self):
         valid_product = {

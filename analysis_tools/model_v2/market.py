@@ -653,21 +653,42 @@ def _consistent_priorities(
                 "probability": side["conditional_probabilities"][side_team],
                 "raw_probability": probabilities[side_team],
             })
-    if handicap and (side_team is None or handicap["team_id"] in {side["home_team"], side["away_team"]}):
-        if side_team is None or handicap["team_id"] == (side["home_team"] if side_team == "home" else side["away_team"]):
-            pending_without_side = (
-                side is None
-                and isinstance(priority_policy, Mapping)
-                and priority_policy.get("calibration_status") == "pending"
-            )
-            if (side is not None and not side_is_eligible) or pending_without_side:
-                blocks.append({
+    if handicap and (
+        side_team is None
+        or handicap["team_id"] in {side["home_team"], side["away_team"]}
+    ):
+        selected_handicap = _displayed_handicap_selection(
+            handicap, _mapping(simulation.get("full_game"))
+        )
+        selected_side_team = None
+        if side_team is not None:
+            selected_side_team = side[f"{side_team}_team"]
+        pending_without_side = (
+            side is None
+            and isinstance(priority_policy, Mapping)
+            and priority_policy.get("calibration_status") == "pending"
+        )
+        if (side is not None and not side_is_eligible) or pending_without_side:
+            blocks.append(
+                {
                     "kind": "handicap",
-                    "team_id": handicap["team_id"],
+                    "team_id": selected_handicap["team_id"],
+                    "line": selected_handicap["line"],
                     "reason": "linked_side_priority_ineligible",
-                })
-            else:
-                priorities.append({"kind": "handicap", "team_id": handicap["team_id"], "probability": handicap["probabilities"]["cover"]})
+                }
+            )
+        elif (
+            selected_side_team is None
+            or selected_handicap["team_id"] == selected_side_team
+        ):
+            priorities.append(
+                {
+                    "kind": "handicap",
+                    "team_id": selected_handicap["team_id"],
+                    "line": selected_handicap["line"],
+                    "probability": selected_handicap["selection_probability"],
+                }
+            )
     blocks.extend(
         _approved_guardrail_blocks(products, simulation, priority_context)
     )
