@@ -9,6 +9,11 @@ from pathlib import Path
 import re
 from typing import Any
 
+from analysis_tools.model_v2.guardrail_labels import (
+    STARTER_SURVIVAL_UNCERTAINTY_REASON,
+    WEAK_UNDER_LATE_BULLPEN_TAIL_REASON,
+    shadow_guardrail_reason_label,
+)
 from analysis_tools.pregame_pipeline.prepared_cache import read_strict_json
 
 
@@ -59,12 +64,6 @@ _FILTERED_REASON_LABELS = {
     "weak_under_low_bullpen_confidence": "낮은 불펜 신뢰도와 근소한 언더가 겹쳐 우선순위 제외",
     "newcomer_starter_sample_gate": "소표본 선발의 이닝·구종 표본이 모두 작아 우선순위 제외",
 }
-_SHADOW_GUARDRAIL_REASON_LABELS = {
-    "starter_survival_uncertainty_gate": "선발 생존 우위가 불확실해 우선순위 제외",
-    "weak_under_late_bullpen_tail_risk": "후반 불펜 꼬리 위험과 근소한 언더가 겹쳐 우선순위 제외",
-}
-
-
 def render_confirmed_report(
     packet,
     v1_captures,
@@ -424,10 +423,17 @@ def _limitations_section(games, captures, v2_games, packet, filtered):
                     f"{game_id}: V1 5이닝 언더 편향 감사 표본 수집 중(우선순위 비차단)"
                 )
         market = _mapping_or_empty(v2_game.get("market_evaluation"))
+        diagnostic_blocks = []
         for row in _mapping_rows(market.get("priority_blocks")):
-            label = _SHADOW_GUARDRAIL_REASON_LABELS.get(row.get("reason"))
-            if label is not None:
-                limitations.append(f"{game_id}: V2 진단 제한 - {label}")
+            label = shadow_guardrail_reason_label(row.get("reason"))
+            block = dict(row)
+            if label is None or block in diagnostic_blocks:
+                continue
+            diagnostic_blocks.append(block)
+            limitations.append(
+                f"{game_id}: V2 진단 제한 - "
+                f"{_shadow_guardrail_scope(block)}: {label}"
+            )
     limitations.extend(
         f"{game_id} {product}: "
         f"{_FILTERED_REASON_LABELS.get(reason, reason)}"
@@ -548,6 +554,75 @@ def _validate_confirmed_v2_game(game, game_id):
         raise ValueError(
             f"confirmed report requires an executed priority guardrail contract: {game_id}"
         )
+    _validate_shadow_guardrail_evidence(priority_context, blocks, game_id)
+
+
+def _validate_shadow_guardrail_evidence(priority_context, blocks, game_id):
+    reasons = {
+        row.get("reason") for row in blocks if isinstance(row, Mapping)
+    }
+    if STARTER_SURVIVAL_UNCERTAINTY_REASON in reasons:
+        _validate_starter_survival_evidence(priority_context, game_id)
+    if WEAK_UNDER_LATE_BULLPEN_TAIL_REASON in reasons:
+        _validate_bullpen_tail_risk_evidence(priority_context, game_id)
+
+
+def _validate_starter_survival_evidence(priority_context, game_id):
+    evidence = priority_context.get("starter_survival")
+    if not isinstance(evidence, Mapping) or set(evidence) != {"home", "away"}:
+        raise ValueError(f"invalid starter survival evidence: {game_id}")
+    for side in ("home", "away"):
+        row = evidence[side]
+        if not isinstance(row, Mapping) or set(row) != {
+            "expected_outs",
+            "exit_before_5",
+            "uncertainty",
+        }:
+            raise ValueError(f"invalid starter survival evidence: {game_id}")
+        expected_outs = _finite(row["expected_outs"])
+        exit_before_5 = _finite(row["exit_before_5"])
+        uncertainty = _finite(row["uncertainty"])
+        if (
+            expected_outs is None
+            or not 0.0 <= expected_outs <= 27.0
+            or exit_before_5 is None
+            or not 0.0 <= exit_before_5 <= 1.0
+            or uncertainty is None
+            or uncertainty < 0.0
+        ):
+            raise ValueError(f"invalid starter survival evidence: {game_id}")
+
+
+def _validate_bullpen_tail_risk_evidence(priority_context, game_id):
+    evidence = priority_context.get("bullpen_tail_risk")
+    if not isinstance(evidence, Mapping) or set(evidence) != {"home", "away"}:
+        raise ValueError(f"invalid bullpen tail risk evidence: {game_id}")
+    for side in ("home", "away"):
+        row = evidence[side]
+        if not isinstance(row, Mapping) or set(row) != {
+            "risk",
+            "variance_weight",
+            "effective_sigma",
+        }:
+            raise ValueError(f"invalid bullpen tail risk evidence: {game_id}")
+        risk = _finite(row["risk"])
+        weight = _finite(row["variance_weight"])
+        sigma = _finite(row["effective_sigma"])
+        if (
+            risk is None
+            or not 0.0 <= risk <= 1.0
+            or weight is None
+            or not 0.0 <= weight <= 1.0
+            or sigma is None
+            or not 0.0 <= sigma <= 1.0
+            or not math.isclose(
+                sigma,
+                weight * risk,
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            )
+        ):
+            raise ValueError(f"invalid bullpen tail risk evidence: {game_id}")
 
 
 def _v1_products(capture, packet, game_id):
@@ -693,6 +768,28 @@ def _priority_block_product(row):
         ("total", "full_game"): "full_game_total",
         ("total", "first_five"): "first_five_total",
     }.get((kind, segment))
+
+
+def _shadow_guardrail_scope(row):
+    product = _priority_block_product(row)
+    values = [_PRODUCT_LABELS.get(product, "상품 미확보")]
+    team_id = row.get("team_id")
+    if team_id is not None and str(team_id).strip():
+        values.append(f"팀 {str(team_id).strip()}")
+    direction = row.get("direction")
+    if direction is not None and str(direction).strip():
+        normalized = str(direction).strip()
+        values.append(
+            "방향 "
+            + {"under": "언더", "over": "오버"}.get(
+                normalized.casefold(), normalized
+            )
+        )
+    if "line" in row:
+        line = _finite(row.get("line"))
+        rendered = f"{line:g}" if line is not None else str(row.get("line"))
+        values.append(f"기준선 {rendered}")
+    return " · ".join(values)
 
 
 def _capture_priorities(capture):

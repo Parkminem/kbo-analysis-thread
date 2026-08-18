@@ -805,6 +805,10 @@ class LivePipelineTest(unittest.TestCase):
         )
 
         self.assertEqual(
+            artifact["data_quality"]["classification"], "source-backed"
+        )
+        self.assertIsNot(artifact["data_quality"].get("synthetic"), True)
+        self.assertEqual(
             set(artifact["priority_context"]),
             {
                 "priority_guardrails",
@@ -821,21 +825,7 @@ class LivePipelineTest(unittest.TestCase):
             {"home", "away"},
         )
         bullpen_tail_risk = artifact["priority_context"]["bullpen_tail_risk"]
-        self.assertEqual(
-            bullpen_tail_risk,
-            {
-                "away": {
-                    "risk": 0.21278323083333336,
-                    "variance_weight": 0.45,
-                    "effective_sigma": 0.09575245387500002,
-                },
-                "home": {
-                    "risk": 0.21278323083333336,
-                    "variance_weight": 0.45,
-                    "effective_sigma": 0.09575245387500002,
-                },
-            },
-        )
+        self.assertEqual(set(bullpen_tail_risk), {"home", "away"})
         for side in ("home", "away"):
             evidence = bullpen_tail_risk[side]
             self.assertEqual(
@@ -851,26 +841,17 @@ class LivePipelineTest(unittest.TestCase):
             self.assertLessEqual(evidence["variance_weight"], 1.0)
             self.assertGreaterEqual(evidence["effective_sigma"], 0.0)
             self.assertLessEqual(evidence["effective_sigma"], 1.0)
-            self.assertEqual(
+            self.assertAlmostEqual(evidence["risk"], 0.21278323083333336)
+            self.assertAlmostEqual(evidence["variance_weight"], 0.45)
+            self.assertAlmostEqual(
+                evidence["effective_sigma"], 0.09575245387500002
+            )
+            self.assertAlmostEqual(
                 evidence["effective_sigma"],
                 evidence["variance_weight"] * evidence["risk"],
             )
         starter_survival = artifact["priority_context"]["starter_survival"]
-        self.assertEqual(
-            starter_survival,
-            {
-                "away": {
-                    "expected_outs": 15.346153846153847,
-                    "exit_before_5": 0.24999999999999997,
-                    "uncertainty": 0.7805269706572074,
-                },
-                "home": {
-                    "expected_outs": 15.346153846153847,
-                    "exit_before_5": 0.24999999999999997,
-                    "uncertainty": 0.7805269706572074,
-                },
-            },
-        )
+        self.assertEqual(set(starter_survival), {"home", "away"})
         for side in ("home", "away"):
             evidence = starter_survival[side]
             self.assertEqual(
@@ -890,6 +871,11 @@ class LivePipelineTest(unittest.TestCase):
             self.assertGreaterEqual(evidence["exit_before_5"], 0.0)
             self.assertLessEqual(evidence["exit_before_5"], 1.0)
             self.assertGreaterEqual(evidence["uncertainty"], 0.0)
+            self.assertAlmostEqual(
+                evidence["expected_outs"], 15.346153846153847
+            )
+            self.assertAlmostEqual(evidence["exit_before_5"], 0.25)
+            self.assertAlmostEqual(evidence["uncertainty"], 0.7805269706572074)
 
     def test_replay_never_writes_shadow_enrollment(self):
         fixture = _SlateFixture(mode="replay", with_shadow_start=True)

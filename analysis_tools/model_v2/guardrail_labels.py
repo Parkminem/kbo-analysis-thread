@@ -1,0 +1,26 @@
+"""Shared report labels for V2 shadow-only guardrail reasons."""
+
+from __future__ import annotations
+
+from types import MappingProxyType
+
+
+STARTER_SURVIVAL_UNCERTAINTY_REASON = "starter_survival_uncertainty_gate"
+WEAK_UNDER_LATE_BULLPEN_TAIL_REASON = "weak_under_late_bullpen_tail_risk"
+
+SHADOW_GUARDRAIL_REASON_LABELS = MappingProxyType(
+    {
+        STARTER_SURVIVAL_UNCERTAINTY_REASON: (
+            "선발 생존 우위가 불확실해 우선순위 제외"
+        ),
+        WEAK_UNDER_LATE_BULLPEN_TAIL_REASON: (
+            "후반 불펜 꼬리 위험과 근소한 언더가 겹쳐 우선순위 제외"
+        ),
+    }
+)
+
+
+def shadow_guardrail_reason_label(reason):
+    """Return the approved Korean label for a shadow-only reason."""
+
+    return SHADOW_GUARDRAIL_REASON_LABELS.get(reason)

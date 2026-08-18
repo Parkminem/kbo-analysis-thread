@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 import hashlib
 import json
 import os
@@ -14,6 +15,10 @@ from io import StringIO
 from unittest.mock import patch
 
 from analysis_tools.model_v2.cli import EXIT_SOURCE_ERROR, main
+from analysis_tools.model_v2.comparison import compare_v1_v2
+from analysis_tools.model_v2.guardrail_labels import (
+    SHADOW_GUARDRAIL_REASON_LABELS,
+)
 from analysis_tools.model_v2.live_input import LiveInputError
 from analysis_tools.model_v2.live_pipeline import project_live_slate
 from analysis_tools.model_v2.live_report import (
@@ -95,6 +100,10 @@ def _game_artifact():
         "game_date": "2026-07-21",
         "status": "projected",
         "market_status": "available",
+        "data_quality": {
+            "classification": "source-backed",
+            "limitations": [],
+        },
         "baseball_projection": {
             "full_game": {
                 "away_team": "AWAY",
@@ -189,6 +198,82 @@ def _game_artifact():
             ],
         },
     }
+
+
+def _source_backed_artifact_with_blocks(priority_blocks):
+    projection = {
+        "baseball_projection": {
+            "full_game": {
+                "home_team": "HOME",
+                "away_team": "AWAY",
+                "home_win_probability": 0.6,
+                "away_win_probability": 0.3,
+                "tie_probability": 0.1,
+                "home": {"mean": 4.8},
+                "away": {"mean": 4.2},
+            },
+            "first_five": {
+                "home_team": "HOME",
+                "away_team": "AWAY",
+                "home_win_probability": 0.55,
+                "away_win_probability": 0.35,
+                "tie_probability": 0.1,
+                "home": {"mean": 2.7},
+                "away": {"mean": 2.1},
+            },
+            "winner_summary": {
+                "home_team": "HOME",
+                "away_team": "AWAY",
+                "home_win_probability": 0.6,
+                "away_win_probability": 0.3,
+                "tie_probability": 0.1,
+            },
+            "score_summary": {
+                "home": {"mean": 4.8},
+                "away": {"mean": 4.2},
+            },
+        },
+        "market_evaluation": {
+            "status": "available",
+            "products": {
+                "full_game_side": {
+                    "available": True,
+                    "home_team": "HOME",
+                    "away_team": "AWAY",
+                    "probabilities": {
+                        "home": 0.6,
+                        "away": 0.3,
+                        "tie": 0.1,
+                    },
+                },
+                "full_game_total": {
+                    "available": True,
+                    "line": 8.5,
+                    "probabilities": {
+                        "under": 0.56,
+                        "over": 0.44,
+                        "push": 0.0,
+                    },
+                },
+            },
+            "priority_blocks": deepcopy(priority_blocks),
+            "priorities": [],
+        },
+    }
+    artifact = _game_artifact()
+    artifact["baseball_projection"] = deepcopy(projection["baseball_projection"])
+    artifact["market_evaluation"] = deepcopy(projection["market_evaluation"])
+    artifact["comparison"] = compare_v1_v2(
+        {
+            "categorical": {
+                "side": "HOME",
+                "first_five": "HOME",
+                "totals": {"full_game": "under", "first_five": "over"},
+            }
+        },
+        projection,
+    )
+    return artifact
 
 
 class LiveReportTest(unittest.TestCase):
@@ -301,25 +386,59 @@ class LiveReportTest(unittest.TestCase):
             (
                 "starter_survival_uncertainty_gate",
                 "선발 생존 우위가 불확실해 우선순위 제외",
+                {
+                    "kind": "side",
+                    "segment": "first_five",
+                    "team_id": "HOME",
+                },
+                "first_five_side",
             ),
             (
                 "weak_under_late_bullpen_tail_risk",
                 "후반 불펜 꼬리 위험과 근소한 언더가 겹쳐 우선순위 제외",
+                {
+                    "kind": "total",
+                    "segment": "full_game",
+                    "direction": "under",
+                    "line": 8.5,
+                },
+                "full_game_total",
             ),
         )
         unknown = "unknown_reason ![원격](https://remote.invalid/pixel.png)"
 
-        for reason, label in cases:
+        for reason, label, block, product in cases:
             with self.subTest(reason=reason):
-                baseline_artifact = _game_artifact()
+                baseline_artifact = _source_backed_artifact_with_blocks([])
                 baseline_game = render_live_game_report(baseline_artifact)
                 baseline_slate = render_live_slate_report(
                     self._slate_for(baseline_artifact)
                 )
-                artifact = _game_artifact()
-                artifact["comparison"]["products"]["full_game_side"][
-                    "limitations"
-                ] = [reason, reason, unknown]
+                guarded = {**block, "reason": reason}
+                artifact = _source_backed_artifact_with_blocks(
+                    [
+                        guarded,
+                        deepcopy(guarded),
+                        {**block, "reason": unknown},
+                    ]
+                )
+
+                self.assertEqual(
+                    artifact["data_quality"]["classification"], "source-backed"
+                )
+                self.assertEqual(
+                    artifact["comparison"]["products"][product]["limitations"],
+                    [reason, reason, unknown],
+                )
+                self.assertEqual(
+                    [
+                        row["reason"]
+                        for row in artifact["market_evaluation"][
+                            "priority_blocks"
+                        ]
+                    ],
+                    [reason, reason, unknown],
+                )
 
                 game_report = render_live_game_report(artifact)
                 slate_report = render_live_slate_report(self._slate_for(artifact))
@@ -338,6 +457,23 @@ class LiveReportTest(unittest.TestCase):
                     self._v1_priority_section(slate_report),
                     self._v1_priority_section(baseline_slate),
                 )
+
+    def test_shadow_guardrail_label_registry_is_immutable(self):
+        self.assertEqual(
+            SHADOW_GUARDRAIL_REASON_LABELS,
+            {
+                "starter_survival_uncertainty_gate": (
+                    "선발 생존 우위가 불확실해 우선순위 제외"
+                ),
+                "weak_under_late_bullpen_tail_risk": (
+                    "후반 불펜 꼬리 위험과 근소한 언더가 겹쳐 우선순위 제외"
+                ),
+            },
+        )
+        with self.assertRaises(TypeError):
+            SHADOW_GUARDRAIL_REASON_LABELS[
+                "starter_survival_uncertainty_gate"
+            ] = "drift"
 
     def test_report_escapes_markdown_table_values(self):
         artifact = _game_artifact()

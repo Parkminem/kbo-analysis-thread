@@ -15,6 +15,7 @@ import secrets
 import stat
 from typing import Any
 
+from .guardrail_labels import shadow_guardrail_reason_label
 from .live_input import LiveInputError
 
 
@@ -37,10 +38,6 @@ _AGREEMENT_LABELS = {
     "agree": "일치",
     "disagree": "불일치",
     "unavailable": "비교 불가",
-}
-_SHADOW_GUARDRAIL_REASON_LABELS = {
-    "starter_survival_uncertainty_gate": "선발 생존 우위가 불확실해 우선순위 제외",
-    "weak_under_late_bullpen_tail_risk": "후반 불펜 꼬리 위험과 근소한 언더가 겹쳐 우선순위 제외",
 }
 _SAFE_COMPONENT = re.compile(
     r"^(?:[A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._:-]{0,126}[A-Za-z0-9])$"
@@ -997,7 +994,7 @@ def _diagnostic_limitations(value):
     ):
         return ""
     labels = (
-        _SHADOW_GUARDRAIL_REASON_LABELS.get(item.strip(), item.strip())
+        shadow_guardrail_reason_label(item.strip()) or item.strip()
         for item in value
         if isinstance(item, str) and item.strip()
     )

@@ -522,6 +522,9 @@ class ConfirmedReportTest(unittest.TestCase):
                     "segment": "first_five",
                     "team_id": "SSG",
                 },
+                "starter_survival",
+                self._starter_survival_evidence(),
+                "5이닝 승패 · 팀 SSG",
             ),
             (
                 "weak_under_late_bullpen_tail_risk",
@@ -532,27 +535,175 @@ class ConfirmedReportTest(unittest.TestCase):
                     "direction": "under",
                     "line": 8.5,
                 },
+                "bullpen_tail_risk",
+                self._bullpen_tail_risk_evidence(),
+                "풀게임 언더오버 · 방향 언더 · 기준선 8.5",
             ),
         )
 
-        for reason, label, block in cases:
+        for reason, label, block, evidence_key, evidence, scope in cases:
             with self.subTest(reason=reason):
-                v2 = deepcopy(self.v2)
-                v2["games"][self.early_game]["market_evaluation"][
-                    "priority_blocks"
-                ] = [
-                    {**block, "reason": reason},
-                    {**block, "reason": reason},
-                ]
+                v2 = self._v2_with_shadow_block(
+                    reason,
+                    block,
+                    evidence_key=evidence_key,
+                    evidence=evidence,
+                    duplicate=True,
+                )
 
                 text = render_confirmed_report(self.packet, self.v1, v2)
                 priority = text.split("## 통합 우선순위", 1)[1].split(
                     "## 제한 사항", 1
                 )[0]
+                limitations = text.split("## 제한 사항", 1)[1]
 
                 self.assertEqual(priority, baseline_priority)
                 self.assertEqual(text.count(label), 1)
+                self.assertIn(f"{scope}: {label}", limitations)
                 self.assertNotIn(reason, text)
+
+    def test_starter_shadow_guardrail_requires_exact_valid_evidence(self):
+        reason = "starter_survival_uncertainty_gate"
+        block = {
+            "kind": "side",
+            "segment": "first_five",
+            "team_id": "SSG",
+        }
+        valid = self._starter_survival_evidence()
+        wrong_sides = {"home": deepcopy(valid["home"])}
+        wrong_fields = deepcopy(valid)
+        wrong_fields["home"]["unexpected"] = 0.0
+        invalid_outs = deepcopy(valid)
+        invalid_outs["away"]["expected_outs"] = 27.0001
+        invalid_exit = deepcopy(valid)
+        invalid_exit["home"]["exit_before_5"] = float("nan")
+        invalid_uncertainty = deepcopy(valid)
+        invalid_uncertainty["away"]["uncertainty"] = -0.01
+
+        for label, evidence in (
+            ("missing", None),
+            ("wrong sides", wrong_sides),
+            ("wrong fields", wrong_fields),
+            ("outs out of range", invalid_outs),
+            ("nonfinite exit", invalid_exit),
+            ("negative uncertainty", invalid_uncertainty),
+        ):
+            with self.subTest(label=label):
+                v2 = self._v2_with_shadow_block(
+                    reason,
+                    block,
+                    evidence_key="starter_survival",
+                    evidence=evidence,
+                )
+
+                with self.assertRaisesRegex(
+                    ValueError, "starter survival evidence"
+                ):
+                    render_confirmed_report(self.packet, self.v1, v2)
+
+    def test_bullpen_tail_shadow_guardrail_requires_exact_valid_evidence(self):
+        reason = "weak_under_late_bullpen_tail_risk"
+        block = {
+            "kind": "total",
+            "segment": "full_game",
+            "direction": "under",
+            "line": 8.5,
+        }
+        valid = self._bullpen_tail_risk_evidence()
+        wrong_sides = {"away": deepcopy(valid["away"])}
+        wrong_fields = deepcopy(valid)
+        wrong_fields["home"]["unexpected"] = 0.0
+        invalid_risk = deepcopy(valid)
+        invalid_risk["away"]["risk"] = 1.0001
+        invalid_weight = deepcopy(valid)
+        invalid_weight["home"]["variance_weight"] = float("inf")
+        invalid_sigma = deepcopy(valid)
+        invalid_sigma["home"]["effective_sigma"] = 0.5
+
+        for label, evidence in (
+            ("missing", None),
+            ("wrong sides", wrong_sides),
+            ("wrong fields", wrong_fields),
+            ("risk out of range", invalid_risk),
+            ("nonfinite weight", invalid_weight),
+            ("mismatched sigma", invalid_sigma),
+        ):
+            with self.subTest(label=label):
+                v2 = self._v2_with_shadow_block(
+                    reason,
+                    block,
+                    evidence_key="bullpen_tail_risk",
+                    evidence=evidence,
+                )
+
+                with self.assertRaisesRegex(
+                    ValueError, "bullpen tail risk evidence"
+                ):
+                    render_confirmed_report(self.packet, self.v1, v2)
+
+    def test_shadow_evidence_is_not_required_without_shadow_reason(self):
+        self.assertNotIn(
+            "starter_survival", self.v2["games"][self.early_game]["priority_context"]
+        )
+        self.assertNotIn(
+            "bullpen_tail_risk", self.v2["games"][self.early_game]["priority_context"]
+        )
+
+        render_confirmed_report(self.packet, self.v1, self.v2)
+
+    def test_shadow_diagnostics_keep_distinct_side_scopes(self):
+        reason = "starter_survival_uncertainty_gate"
+        label = "선발 생존 우위가 불확실해 우선순위 제외"
+        baseline = render_confirmed_report(self.packet, self.v1, self.v2)
+        baseline_priority = baseline.split("## 통합 우선순위", 1)[1].split(
+            "## 제한 사항", 1
+        )[0]
+        first_five = {
+            "kind": "side",
+            "segment": "first_five",
+            "team_id": "SSG",
+            "reason": reason,
+        }
+        full_game = {
+            "kind": "side",
+            "segment": "full_game",
+            "team_id": "NC",
+            "reason": reason,
+        }
+        handicap = {
+            "kind": "handicap",
+            "segment": "full_game",
+            "team_id": "NC",
+            "line": -1.5,
+            "reason": reason,
+        }
+        v2 = deepcopy(self.v2)
+        game = v2["games"][self.early_game]
+        game["market_evaluation"]["priority_blocks"] = [
+            first_five,
+            deepcopy(first_five),
+            full_game,
+            handicap,
+        ]
+        game["priority_context"]["starter_survival"] = (
+            self._starter_survival_evidence()
+        )
+
+        text = render_confirmed_report(self.packet, self.v1, v2)
+        priority = text.split("## 통합 우선순위", 1)[1].split(
+            "## 제한 사항", 1
+        )[0]
+        limitations = text.split("## 제한 사항", 1)[1]
+
+        self.assertEqual(priority, baseline_priority)
+        self.assertEqual(limitations.count(label), 3)
+        self.assertIn(f"5이닝 승패 · 팀 SSG: {label}", limitations)
+        self.assertIn(f"풀게임 승패 · 팀 NC: {label}", limitations)
+        self.assertIn(
+            f"풀게임 1.5 핸디캡 · 팀 NC · 기준선 -1.5: {label}",
+            limitations,
+        )
+        self.assertNotIn(reason, text)
 
     def test_bullpen_only_labels_consecutive_use_through_previous_day(self):
         packet = deepcopy(self.packet)
@@ -600,6 +751,57 @@ class ConfirmedReportTest(unittest.TestCase):
         )
 
         self.assertIn("NC Doubleheader", nc_row.split("|")[3])
+
+    def _v2_with_shadow_block(
+        self,
+        reason,
+        block,
+        *,
+        evidence_key,
+        evidence,
+        duplicate=False,
+    ):
+        v2 = deepcopy(self.v2)
+        game = v2["games"][self.early_game]
+        guarded = {**block, "reason": reason}
+        game["market_evaluation"]["priority_blocks"] = [guarded]
+        if duplicate:
+            game["market_evaluation"]["priority_blocks"].append(
+                deepcopy(guarded)
+            )
+        if evidence is not None:
+            game["priority_context"][evidence_key] = deepcopy(evidence)
+        return v2
+
+    @staticmethod
+    def _starter_survival_evidence():
+        return {
+            "away": {
+                "expected_outs": 14.8,
+                "exit_before_5": 0.42,
+                "uncertainty": 0.61,
+            },
+            "home": {
+                "expected_outs": 16.2,
+                "exit_before_5": 0.24,
+                "uncertainty": 0.38,
+            },
+        }
+
+    @staticmethod
+    def _bullpen_tail_risk_evidence():
+        return {
+            "away": {
+                "risk": 0.4,
+                "variance_weight": 0.45,
+                "effective_sigma": 0.18,
+            },
+            "home": {
+                "risk": 0.2,
+                "variance_weight": 0.45,
+                "effective_sigma": 0.09,
+            },
+        }
 
     @staticmethod
     def _lineup(game_id, *, away, home, first_pitch):
