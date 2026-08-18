@@ -1363,6 +1363,83 @@ class MarketTranslationTest(unittest.TestCase):
                         priority_context=context,
                     )
 
+    def test_no_product_translation_rejects_invalid_priority_context_contracts(self):
+        current = starter_guardrail_context()
+        mismatched_tail = copy.deepcopy(current)
+        mismatched_tail["bullpen_tail_risk"]["home"]["effective_sigma"] = 0.091
+        cases = (
+            (
+                "current evidence missing",
+                {},
+                {"priority_guardrails": priority_guardrail_policy()},
+                "current priority guardrail context",
+            ),
+            (
+                "legacy mixed with starter evidence",
+                {"thresholds": {"unsupported_product": 8.5}},
+                {
+                    "priority_guardrails": legacy_priority_guardrail_policy(),
+                    "starter_survival": current["starter_survival"],
+                },
+                "legacy priority guardrail policy",
+            ),
+            (
+                "tail formula mismatch",
+                {"unsupported_product": {"line": 8.5}},
+                mismatched_tail,
+                "effective sigma contradicts",
+            ),
+        )
+
+        for label, thresholds, context, message in cases:
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(MarketThresholdError, message):
+                    translate_thresholds(
+                        self.simulation,
+                        thresholds,
+                        priority_context=context,
+                    )
+
+    def test_no_product_translation_preserves_valid_unavailable_market(self):
+        unavailable_products = {
+            "full_game_side": "moneyline_threshold_missing",
+            "full_game_handicap": "full_game_handicap_threshold_missing",
+            "first_five_handicap": "first_five_handicap_threshold_missing",
+            "full_game_total": "full_game_total_threshold_missing",
+            "first_five_total": "first_five_total_threshold_missing",
+        }
+        expected = {
+            "status": "unavailable",
+            "products": {},
+            "priorities": [],
+            "priority_blocks": [],
+            "unavailable_products": unavailable_products,
+            "data_quality": ["no_supported_threshold_products"],
+        }
+        cases = (
+            (
+                "legacy",
+                {},
+                {"priority_guardrails": legacy_priority_guardrail_policy()},
+            ),
+            (
+                "current",
+                {"thresholds": {"unsupported_product": 8.5}},
+                starter_guardrail_context(),
+            ),
+        )
+
+        for label, thresholds, context in cases:
+            with self.subTest(label=label):
+                self.assertEqual(
+                    translate_thresholds(
+                        self.simulation,
+                        thresholds,
+                        priority_context=context,
+                    ),
+                    expected,
+                )
+
     def test_legacy_policy_preserves_weak_under_low_confidence_gate(self):
         result = self.translate_legacy(
             {"full_game_total": 6.5},

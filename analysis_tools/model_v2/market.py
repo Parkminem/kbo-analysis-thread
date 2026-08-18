@@ -191,6 +191,7 @@ def translate_thresholds(
         simulation = simulation.to_dict()
     snapshot = normalize_thresholds(thresholds)
     _validate_snapshot(snapshot)
+    guardrail_context = _validated_guardrail_context(priority_context)
     products: dict[str, Any] = {}
     full_game = _mapping(simulation.get("full_game"))
     first_five = _mapping(simulation.get("first_five"))
@@ -228,6 +229,7 @@ def translate_thresholds(
         priority_policy,
         priority_context,
         simulation,
+        guardrail_context,
     )
     status = "available" if len(products) >= 2 else "partial"
     return {
@@ -625,6 +627,7 @@ def _consistent_priorities(
     priority_policy,
     priority_context,
     simulation,
+    guardrail_context,
 ):
     priorities = []
     blocks = []
@@ -690,30 +693,21 @@ def _consistent_priorities(
                 }
             )
     blocks.extend(
-        _approved_guardrail_blocks(products, simulation, priority_context)
+        _approved_guardrail_blocks(products, simulation, guardrail_context)
     )
     return priorities, blocks
 
 
-def _approved_guardrail_blocks(products, simulation, context):
+def _validated_guardrail_context(context):
     if not isinstance(context, Mapping):
-        return []
-    blocks = []
+        return None
     conversion = _conversion_gate_context(context)
-    if conversion is not None:
-        full = _mapping(simulation.get("full_game"))
-        first = _mapping(simulation.get("first_five"))
-        blocks.extend(
-            _conversion_gate_blocks(products, full, first, conversion)
-        )
     collapse = _starter_collapse_context(context)
-    if collapse is not None:
-        conflict = _first_five_under_conflict(products, simulation, collapse)
-        if conflict is not None:
-            blocks.append(conflict)
     starter_survival = _starter_survival_context(context)
     bullpen_tail_risk = _bullpen_tail_risk_context(context)
     policy = _priority_guardrail_context(context)
+    bullpen_confidence = None
+    starter_sample = None
     if policy is not None:
         if (
             set(policy) == _LEGACY_PRIORITY_GUARDRAIL_FIELDS
@@ -731,6 +725,39 @@ def _approved_guardrail_blocks(products, simulation, context):
                 "survival and bullpen tail risk evidence"
             )
         bullpen_confidence = _bullpen_confidence_context(context)
+        starter_sample = _starter_sample_context(context)
+    return {
+        "conversion": conversion,
+        "collapse": collapse,
+        "starter_survival": starter_survival,
+        "bullpen_tail_risk": bullpen_tail_risk,
+        "policy": policy,
+        "bullpen_confidence": bullpen_confidence,
+        "starter_sample": starter_sample,
+    }
+
+
+def _approved_guardrail_blocks(products, simulation, context):
+    if context is None:
+        return []
+    blocks = []
+    conversion = context["conversion"]
+    if conversion is not None:
+        full = _mapping(simulation.get("full_game"))
+        first = _mapping(simulation.get("first_five"))
+        blocks.extend(
+            _conversion_gate_blocks(products, full, first, conversion)
+        )
+    collapse = context["collapse"]
+    if collapse is not None:
+        conflict = _first_five_under_conflict(products, simulation, collapse)
+        if conflict is not None:
+            blocks.append(conflict)
+    starter_survival = context["starter_survival"]
+    bullpen_tail_risk = context["bullpen_tail_risk"]
+    policy = context["policy"]
+    if policy is not None:
+        bullpen_confidence = context["bullpen_confidence"]
         conflict = _weak_under_bullpen_conflict(
             products,
             policy,
@@ -749,7 +776,7 @@ def _approved_guardrail_blocks(products, simulation, context):
                     bullpen_tail_risk,
                 )
             )
-        starter_sample = _starter_sample_context(context)
+        starter_sample = context["starter_sample"]
         if starter_sample is not None:
             blocks.extend(
                 _newcomer_sample_blocks(
