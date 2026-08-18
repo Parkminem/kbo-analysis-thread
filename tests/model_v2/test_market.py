@@ -1731,6 +1731,60 @@ class MarketTranslationTest(unittest.TestCase):
                             {product: {"team_id": team_id, "line": -1.5}},
                         )
 
+    def test_handicap_team_ids_must_be_canonical_stable_ids(self):
+        invalid_ids = (
+            ("non-string", 7),
+            ("internal space", "LG Twins"),
+            ("internal tab", "LG\tTwins"),
+            ("internal newline", "LG\nTwins"),
+            ("leading punctuation", ".LG"),
+            ("trailing punctuation", "LG-"),
+            ("overlength", "L" * 129),
+        )
+        for product, segment_name in (
+            ("full_game_handicap", "full_game"),
+            ("first_five_handicap", "first_five"),
+        ):
+            for label, invalid_id in invalid_ids:
+                for target in ("threshold_team_id", "home_team", "away_team"):
+                    with self.subTest(
+                        product=product, case=label, target=target
+                    ):
+                        simulation = self.simulation.to_dict()
+                        if target == "threshold_team_id":
+                            simulation[segment_name]["home_team"] = invalid_id
+                            team_id = invalid_id
+                        elif target == "home_team":
+                            simulation[segment_name]["home_team"] = invalid_id
+                            team_id = simulation[segment_name]["away_team"]
+                        else:
+                            simulation[segment_name]["away_team"] = invalid_id
+                            team_id = simulation[segment_name]["home_team"]
+
+                        with self.assertRaisesRegex(
+                            MarketThresholdError, "StableId"
+                        ):
+                            translate_thresholds(
+                                simulation,
+                                {product: {"team_id": team_id, "line": -1.5}},
+                            )
+
+    def test_handicap_team_ids_allow_canonical_colons(self):
+        for product, segment_name in (
+            ("full_game_handicap", "full_game"),
+            ("first_five_handicap", "first_five"),
+        ):
+            with self.subTest(product=product):
+                simulation = self.simulation.to_dict()
+                simulation[segment_name]["home_team"] = "KBO:LG"
+
+                result = translate_thresholds(
+                    simulation,
+                    {product: {"team_id": "KBO:LG", "line": -1.5}},
+                )
+
+                self.assertEqual(result["products"][product]["team_id"], "KBO:LG")
+
     def test_newcomer_sample_blocks_selected_side_and_under_priorities(self):
         result = translate_thresholds(
             self.simulation,

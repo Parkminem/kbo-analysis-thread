@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any
 
 from analysis_tools.model_v2.simulation import simulate_game
@@ -49,6 +50,10 @@ _TOTAL_PROBABILITY_FIELDS = frozenset({"under", "over", "push"})
 _DISPLAYED_HANDICAP_FIELDS = frozenset(
     {"team_id", "line", "selection_probability"}
 )
+_STABLE_ID = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9._:-]*[A-Za-z0-9])?$"
+)
+_STABLE_ID_MAX_LENGTH = 128
 _BASEBALL_KEYS = (
     "home_team",
     "away_team",
@@ -437,13 +442,9 @@ def _validate_snapshot(snapshot: ThresholdSnapshot, simulation: Mapping[str, Any
         if line not in _SUPPORTED_HANDICAP:
             raise MarketThresholdError("only exact -1.5 or +1.5 handicaps are supported")
         team_id = handicap.get("team_id")
-        if (
-            type(team_id) is not str
-            or not team_id
-            or team_id != team_id.strip()
-        ):
+        if not _is_canonical_stable_id(team_id):
             raise MarketThresholdError(
-                "handicap threshold requires canonical non-empty team_id"
+                "handicap threshold team_id must be a canonical StableId"
             )
         home_team, away_team = _handicap_segment_participants(
             simulation, segment_name
@@ -499,18 +500,25 @@ def _handicap_segment_participants(simulation, segment_name):
         )
     home_team = segment.get("home_team")
     away_team = segment.get("away_team")
-    if any(
-        type(team) is not str or not team or team != team.strip()
-        for team in (home_team, away_team)
+    if not all(
+        _is_canonical_stable_id(team) for team in (home_team, away_team)
     ):
         raise MarketThresholdError(
-            f"handicap {segment_name} participants must be canonical non-empty text"
+            f"handicap {segment_name} participants must be canonical StableIds"
         )
     if home_team == away_team:
         raise MarketThresholdError(
             f"handicap {segment_name} participants must be distinct"
         )
     return home_team, away_team
+
+
+def _is_canonical_stable_id(value):
+    return (
+        type(value) is str
+        and len(value) <= _STABLE_ID_MAX_LENGTH
+        and _STABLE_ID.fullmatch(value) is not None
+    )
 
 
 def _handicap_product(simulation, handicap, segment, segment_name):
