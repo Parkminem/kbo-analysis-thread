@@ -18,7 +18,20 @@ class MarketThresholdError(ValueError):
 
 
 _SUPPORTED_HANDICAP = {-1.5, 1.5}
-_PROBABILITY_EPSILON = 1e-12
+_LEGACY_PRIORITY_GUARDRAIL_FIELDS = frozenset(
+    {
+        "minimum_bullpen_confidence",
+        "weak_under_edge_ceiling",
+        "newcomer_max_outs",
+        "newcomer_max_pitch_mix_opportunities",
+    }
+)
+_CURRENT_PRIORITY_GUARDRAIL_FIELDS = _LEGACY_PRIORITY_GUARDRAIL_FIELDS | {
+    "starter_survival_minimum_edge",
+    "starter_uncertainty_threshold",
+    "full_game_bullpen_tail_advantage",
+    "late_bullpen_tail_risk_threshold",
+}
 _BASEBALL_KEYS = (
     "home_team",
     "away_team",
@@ -577,6 +590,13 @@ def _approved_guardrail_blocks(products, simulation, context):
     bullpen_tail_risk = _bullpen_tail_risk_context(context)
     policy = _priority_guardrail_context(context)
     if policy is not None:
+        if (
+            set(policy) == _LEGACY_PRIORITY_GUARDRAIL_FIELDS
+            and (starter_survival is not None or bullpen_tail_risk is not None)
+        ):
+            raise MarketThresholdError(
+                "legacy priority guardrail policy cannot use current-only evidence"
+            )
         bullpen_confidence = _bullpen_confidence_context(context)
         conflict = _weak_under_bullpen_conflict(
             products,
@@ -610,17 +630,11 @@ def _priority_guardrail_context(context):
     if "priority_guardrails" not in context:
         return None
     raw = context["priority_guardrails"]
-    required = {
-        "minimum_bullpen_confidence",
-        "weak_under_edge_ceiling",
-        "newcomer_max_outs",
-        "newcomer_max_pitch_mix_opportunities",
-        "starter_survival_minimum_edge",
-        "starter_uncertainty_threshold",
-        "full_game_bullpen_tail_advantage",
-        "late_bullpen_tail_risk_threshold",
-    }
-    if not isinstance(raw, Mapping) or set(raw) != required:
+    fields = set(raw) if isinstance(raw, Mapping) else None
+    if fields not in (
+        _LEGACY_PRIORITY_GUARDRAIL_FIELDS,
+        _CURRENT_PRIORITY_GUARDRAIL_FIELDS,
+    ):
         raise MarketThresholdError(
             "priority guardrail policy fields do not match the approved contract"
         )
@@ -630,6 +644,17 @@ def _priority_guardrail_context(context):
     pitches = _strict_nonnegative_integer(
         raw["newcomer_max_pitch_mix_opportunities"]
     )
+    if bullpen is None or edge is None or not 0.0 < edge <= 0.25:
+        raise MarketThresholdError("priority guardrail probability values are invalid")
+    result = {
+        "minimum_bullpen_confidence": bullpen,
+        "weak_under_edge_ceiling": edge,
+        "newcomer_max_outs": outs,
+        "newcomer_max_pitch_mix_opportunities": pitches,
+    }
+    if fields == _LEGACY_PRIORITY_GUARDRAIL_FIELDS:
+        return result
+
     starter_edge = _strict_probability(raw["starter_survival_minimum_edge"])
     starter_uncertainty = _strict_nonnegative_number(
         raw["starter_uncertainty_threshold"],
@@ -642,10 +667,7 @@ def _priority_guardrail_context(context):
         raw["late_bullpen_tail_risk_threshold"]
     )
     if (
-        bullpen is None
-        or edge is None
-        or not 0.0 < edge <= 0.25
-        or starter_edge is None
+        starter_edge is None
         or not 0.0 <= starter_edge <= 1.0
         or starter_uncertainty > 4.0
         or bullpen_tail_advantage is None
@@ -654,16 +676,15 @@ def _priority_guardrail_context(context):
         or not 0.0 <= bullpen_tail_risk <= 1.0
     ):
         raise MarketThresholdError("priority guardrail probability values are invalid")
-    return {
-        "minimum_bullpen_confidence": bullpen,
-        "weak_under_edge_ceiling": edge,
-        "newcomer_max_outs": outs,
-        "newcomer_max_pitch_mix_opportunities": pitches,
-        "starter_survival_minimum_edge": starter_edge,
-        "starter_uncertainty_threshold": starter_uncertainty,
-        "full_game_bullpen_tail_advantage": bullpen_tail_advantage,
-        "late_bullpen_tail_risk_threshold": bullpen_tail_risk,
-    }
+    result.update(
+        {
+            "starter_survival_minimum_edge": starter_edge,
+            "starter_uncertainty_threshold": starter_uncertainty,
+            "full_game_bullpen_tail_advantage": bullpen_tail_advantage,
+            "late_bullpen_tail_risk_threshold": bullpen_tail_risk,
+        }
+    )
+    return result
 
 
 def _bullpen_confidence_context(context):
@@ -783,17 +804,13 @@ def _weak_under_bullpen_conflict(
     under = probabilities["under"]
     if under <= probabilities["over"]:
         return None
-    if (
-        under
-        > 0.5 + policy["weak_under_edge_ceiling"] + _PROBABILITY_EPSILON
-    ):
+    if under > 0.5 + policy["weak_under_edge_ceiling"]:
         return None
     low_confidence = confidence is not None and (
         min(confidence.values()) < policy["minimum_bullpen_confidence"]
     )
     high_tail_risk = bullpen_tail_risk is not None and (
         max(row["risk"] for row in bullpen_tail_risk.values())
-        + _PROBABILITY_EPSILON
         >= policy["late_bullpen_tail_risk_threshold"]
     )
     if not low_confidence and not high_tail_risk:
@@ -885,10 +902,8 @@ def _fragile_starter_selection(selected, starter_survival, policy):
         row["uncertainty"] for row in starter_survival.values()
     )
     return (
-        survival_edge
-        <= policy["starter_survival_minimum_edge"] + _PROBABILITY_EPSILON
-        and max_uncertainty + _PROBABILITY_EPSILON
-        >= policy["starter_uncertainty_threshold"]
+        survival_edge <= policy["starter_survival_minimum_edge"]
+        and max_uncertainty >= policy["starter_uncertainty_threshold"]
     )
 
 
@@ -898,11 +913,7 @@ def _lacks_bullpen_tail_advantage(selected, bullpen_tail_risk, policy):
         bullpen_tail_risk[opponent]["risk"]
         - bullpen_tail_risk[selected]["risk"]
     )
-    return (
-        tail_advantage
-        <= policy["full_game_bullpen_tail_advantage"]
-        + _PROBABILITY_EPSILON
-    )
+    return tail_advantage <= policy["full_game_bullpen_tail_advantage"]
 
 
 def _starter_survival_block(kind, segment, *, team_id, line=None):

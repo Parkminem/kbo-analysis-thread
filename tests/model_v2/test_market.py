@@ -36,6 +36,15 @@ def priority_guardrail_policy():
     }
 
 
+def legacy_priority_guardrail_policy():
+    return {
+        "minimum_bullpen_confidence": 0.20,
+        "weak_under_edge_ceiling": 0.05,
+        "newcomer_max_outs": 45,
+        "newcomer_max_pitch_mix_opportunities": 200,
+    }
+
+
 def starter_guardrail_context(
     *,
     home_exit=0.40,
@@ -125,6 +134,46 @@ def simulation_with_under_probability(simulation, under_count):
     return result
 
 
+def simulation_with_total_counts(
+    simulation,
+    *,
+    under_count,
+    over_count,
+    push_count,
+):
+    result = copy.deepcopy(simulation)
+    result["draws"] = [
+        *(
+            {
+                "full_home": 3,
+                "full_away": 4,
+                "first_home": 2,
+                "first_away": 2,
+            }
+            for _ in range(under_count)
+        ),
+        *(
+            {
+                "full_home": 5,
+                "full_away": 4,
+                "first_home": 2,
+                "first_away": 2,
+            }
+            for _ in range(over_count)
+        ),
+        *(
+            {
+                "full_home": 4,
+                "full_away": 4,
+                "first_home": 2,
+                "first_away": 2,
+            }
+            for _ in range(push_count)
+        ),
+    ]
+    return result
+
+
 class MarketTranslationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -132,6 +181,17 @@ class MarketTranslationTest(unittest.TestCase):
         cls.fitted = read_json(FITTED_FIXTURE)
         cls.thresholds = read_json(THRESHOLD_FIXTURE)
         cls.simulation = simulate_game(cls.pregame)
+
+    def translate_legacy(self, thresholds, priority_context, **kwargs):
+        try:
+            return translate_thresholds(
+                self.simulation,
+                thresholds,
+                priority_context=priority_context,
+                **kwargs,
+            )
+        except MarketThresholdError as error:
+            self.fail(f"approved legacy context was rejected: {error}")
 
     def test_rejects_any_handicap_other_than_exact_one_and_a_half(self):
         with self.assertRaises(MarketThresholdError):
@@ -395,10 +455,16 @@ class MarketTranslationTest(unittest.TestCase):
             first_home_wins=60,
         )
         context = starter_guardrail_context(
-            home_exit=0.32,
-            away_exit=0.40,
-            home_uncertainty=1.25,
-            away_uncertainty=0.10,
+            home_exit=0.50,
+            away_exit=0.50,
+            home_uncertainty=0.50,
+            away_uncertainty=0.25,
+        )
+        context["priority_guardrails"].update(
+            {
+                "starter_survival_minimum_edge": 0.0,
+                "starter_uncertainty_threshold": 0.50,
+            }
         )
 
         result = translate_thresholds(
@@ -415,6 +481,96 @@ class MarketTranslationTest(unittest.TestCase):
                 "reason": "starter_survival_uncertainty_gate",
             },
             result["priority_blocks"],
+        )
+
+    def test_fragile_survival_edge_without_uncertainty_does_not_block(self):
+        simulation = simulation_with_selections(
+            self.simulation.to_dict(),
+            full_home_wins=60,
+            first_home_wins=60,
+        )
+        context = starter_guardrail_context(
+            home_exit=0.50,
+            away_exit=0.50,
+            home_uncertainty=0.25,
+            away_uncertainty=0.25,
+        )
+        context["priority_guardrails"].update(
+            {
+                "starter_survival_minimum_edge": 0.0,
+                "starter_uncertainty_threshold": 0.50,
+            }
+        )
+
+        result = translate_thresholds(
+            simulation,
+            {"full_game_total": 8.5},
+            priority_context=context,
+        )
+
+        self.assertNotIn(
+            "starter_survival_uncertainty_gate",
+            {block["reason"] for block in result["priority_blocks"]},
+        )
+
+    def test_positive_survival_edge_above_zero_is_not_fragile(self):
+        simulation = simulation_with_selections(
+            self.simulation.to_dict(),
+            full_home_wins=60,
+            first_home_wins=60,
+        )
+        context = starter_guardrail_context(
+            home_exit=0.25,
+            away_exit=0.25 + 2.0 ** -50,
+            home_uncertainty=0.50,
+            away_uncertainty=0.25,
+        )
+        context["priority_guardrails"].update(
+            {
+                "starter_survival_minimum_edge": 0.0,
+                "starter_uncertainty_threshold": 0.50,
+            }
+        )
+
+        result = translate_thresholds(
+            simulation,
+            {"full_game_total": 8.5},
+            priority_context=context,
+        )
+
+        self.assertNotIn(
+            "starter_survival_uncertainty_gate",
+            {block["reason"] for block in result["priority_blocks"]},
+        )
+
+    def test_uncertainty_immediately_below_threshold_does_not_block(self):
+        simulation = simulation_with_selections(
+            self.simulation.to_dict(),
+            full_home_wins=60,
+            first_home_wins=60,
+        )
+        context = starter_guardrail_context(
+            home_exit=0.50,
+            away_exit=0.50,
+            home_uncertainty=math.nextafter(0.50, 0.0),
+            away_uncertainty=0.25,
+        )
+        context["priority_guardrails"].update(
+            {
+                "starter_survival_minimum_edge": 0.0,
+                "starter_uncertainty_threshold": 0.50,
+            }
+        )
+
+        result = translate_thresholds(
+            simulation,
+            {"full_game_total": 8.5},
+            priority_context=context,
+        )
+
+        self.assertNotIn(
+            "starter_survival_uncertainty_gate",
+            {block["reason"] for block in result["priority_blocks"]},
         )
 
     def test_robust_starter_survival_edge_remains_eligible(self):
@@ -447,7 +603,21 @@ class MarketTranslationTest(unittest.TestCase):
             full_home_wins=60,
             first_home_wins=60,
         )
-        context = starter_guardrail_context(home_risk=0.10, away_risk=0.30)
+        context = starter_guardrail_context(
+            home_exit=0.50,
+            away_exit=0.50,
+            home_uncertainty=0.50,
+            away_uncertainty=0.25,
+            home_risk=0.0,
+            away_risk=0.25,
+        )
+        context["priority_guardrails"].update(
+            {
+                "starter_survival_minimum_edge": 0.0,
+                "starter_uncertainty_threshold": 0.50,
+                "full_game_bullpen_tail_advantage": 0.125,
+            }
+        )
 
         result = translate_thresholds(
             simulation,
@@ -463,6 +633,15 @@ class MarketTranslationTest(unittest.TestCase):
                 if block["reason"] == "starter_survival_uncertainty_gate"
             },
         )
+        self.assertIn(
+            {
+                "kind": "side",
+                "segment": "first_five",
+                "team_id": "LG",
+                "reason": "starter_survival_uncertainty_gate",
+            },
+            result["priority_blocks"],
+        )
 
     def test_full_game_side_is_blocked_without_bullpen_tail_advantage(self):
         simulation = simulation_with_selections(
@@ -470,7 +649,21 @@ class MarketTranslationTest(unittest.TestCase):
             full_home_wins=60,
             first_home_wins=60,
         )
-        context = starter_guardrail_context(home_risk=0.20, away_risk=0.30)
+        context = starter_guardrail_context(
+            home_exit=0.50,
+            away_exit=0.50,
+            home_uncertainty=0.50,
+            away_uncertainty=0.25,
+            home_risk=0.25,
+            away_risk=0.25,
+        )
+        context["priority_guardrails"].update(
+            {
+                "starter_survival_minimum_edge": 0.0,
+                "starter_uncertainty_threshold": 0.50,
+                "full_game_bullpen_tail_advantage": 0.0,
+            }
+        )
 
         result = translate_thresholds(
             simulation,
@@ -486,6 +679,43 @@ class MarketTranslationTest(unittest.TestCase):
                 "reason": "starter_survival_uncertainty_gate",
             },
             result["priority_blocks"],
+        )
+
+    def test_positive_tail_advantage_above_zero_preserves_full_game_side(self):
+        simulation = simulation_with_selections(
+            self.simulation.to_dict(),
+            full_home_wins=60,
+            first_home_wins=60,
+        )
+        context = starter_guardrail_context(
+            home_exit=0.50,
+            away_exit=0.50,
+            home_uncertainty=0.50,
+            away_uncertainty=0.25,
+            home_risk=math.nextafter(0.25, 0.0),
+            away_risk=0.25,
+        )
+        context["priority_guardrails"].update(
+            {
+                "starter_survival_minimum_edge": 0.0,
+                "starter_uncertainty_threshold": 0.50,
+                "full_game_bullpen_tail_advantage": 0.0,
+            }
+        )
+
+        result = translate_thresholds(
+            simulation,
+            {"side": {"team_id": "LG"}},
+            priority_context=context,
+        )
+
+        self.assertNotIn(
+            ("side", "full_game"),
+            {
+                (block["kind"], block.get("segment"))
+                for block in result["priority_blocks"]
+                if block["reason"] == "starter_survival_uncertainty_gate"
+            },
         )
 
     def test_starter_handicap_gate_uses_displayed_probability_flip(self):
@@ -554,17 +784,26 @@ class MarketTranslationTest(unittest.TestCase):
         self.assertEqual(starter_blocks, {("side", "full_game", "LG")})
 
     def test_weak_under_at_inclusive_edge_is_blocked_by_late_tail_risk(self):
-        simulation = simulation_with_under_probability(
-            self.simulation.to_dict(), 55
+        simulation = simulation_with_total_counts(
+            self.simulation.to_dict(),
+            under_count=9,
+            over_count=7,
+            push_count=0,
         )
         context = starter_guardrail_context(
-            home_risk=0.35,
-            away_risk=0.10,
+            home_risk=0.50,
+            away_risk=0.25,
+        )
+        context["priority_guardrails"].update(
+            {
+                "weak_under_edge_ceiling": 0.0625,
+                "late_bullpen_tail_risk_threshold": 0.50,
+            }
         )
 
         result = translate_thresholds(
             simulation,
-            {"full_game_total": 8.5},
+            {"full_game_total": 8.0},
             priority_context=context,
         )
 
@@ -573,11 +812,67 @@ class MarketTranslationTest(unittest.TestCase):
                 "kind": "total",
                 "segment": "full_game",
                 "direction": "under",
-                "line": 8.5,
+                "line": 8.0,
                 "reason": "weak_under_late_bullpen_tail_risk",
             },
             result["priority_blocks"],
         )
+
+    def test_marginal_under_below_tail_threshold_remains_eligible(self):
+        simulation = simulation_with_total_counts(
+            self.simulation.to_dict(),
+            under_count=9,
+            over_count=7,
+            push_count=0,
+        )
+        context = starter_guardrail_context(
+            home_risk=math.nextafter(0.50, 0.0),
+            away_risk=math.nextafter(0.50, 0.0),
+        )
+        context["priority_guardrails"].update(
+            {
+                "weak_under_edge_ceiling": 0.0625,
+                "late_bullpen_tail_risk_threshold": 0.50,
+            }
+        )
+
+        result = translate_thresholds(
+            simulation,
+            {"full_game_total": 8.0},
+            priority_context=context,
+        )
+
+        self.assertNotIn(
+            "weak_under_late_bullpen_tail_risk",
+            {block["reason"] for block in result["priority_blocks"]},
+        )
+
+    def test_under_immediately_above_weak_edge_is_strong(self):
+        policy = priority_guardrail_policy()
+        policy["weak_under_edge_ceiling"] = 0.0625
+        products = {
+            "full_game_total": {
+                "line": 8.0,
+                "probabilities": {
+                    "under": math.nextafter(0.5625, 1.0),
+                    "over": 0.4375,
+                    "push": 0.0,
+                },
+            }
+        }
+        tail_risk = starter_guardrail_context(
+            home_risk=0.50,
+            away_risk=0.25,
+        )["bullpen_tail_risk"]
+
+        block = market_module._weak_under_bullpen_conflict(
+            products,
+            policy,
+            {"home": 0.50, "away": 0.50},
+            tail_risk,
+        )
+
+        self.assertIsNone(block)
 
     def test_strong_under_remains_eligible_despite_late_tail_risk(self):
         simulation = simulation_with_under_probability(
@@ -695,19 +990,18 @@ class MarketTranslationTest(unittest.TestCase):
                         priority_context=context,
                     )
 
-    def test_old_priority_context_without_new_evidence_remains_neutral(self):
-        result = translate_thresholds(
-            self.simulation,
+    def test_legacy_priority_context_without_new_evidence_remains_neutral(self):
+        result = self.translate_legacy(
             {"side": {"team_id": "LG"}},
+            {
+                "priority_guardrails": legacy_priority_guardrail_policy(),
+                "bullpen_confidence": {"home": 0.50, "away": 0.50},
+            },
             priority_policy={
                 "calibration_status": "calibrated",
                 "minimum_no_tie_probability": 0.51,
                 "minimum_win_probability_gap": 0.01,
                 "require_v1_v2_direction_agreement": False,
-            },
-            priority_context={
-                "priority_guardrails": priority_guardrail_policy(),
-                "bullpen_confidence": {"home": 0.50, "away": 0.50},
             },
         )
 
@@ -718,6 +1012,83 @@ class MarketTranslationTest(unittest.TestCase):
         self.assertNotIn(
             "weak_under_late_bullpen_tail_risk",
             {block["reason"] for block in result["priority_blocks"]},
+        )
+
+    def test_legacy_policy_preserves_weak_under_low_confidence_gate(self):
+        result = self.translate_legacy(
+            {"full_game_total": 6.5},
+            {
+                "priority_guardrails": legacy_priority_guardrail_policy(),
+                "bullpen_confidence": {"home": 0.15, "away": 0.25},
+            },
+        )
+
+        self.assertIn(
+            {
+                "kind": "total",
+                "segment": "full_game",
+                "direction": "under",
+                "line": 6.5,
+                "reason": "weak_under_low_bullpen_confidence",
+            },
+            result["priority_blocks"],
+        )
+
+    def test_legacy_policy_preserves_newcomer_sample_gate(self):
+        result = self.translate_legacy(
+            {"side": {"team_id": "LG"}},
+            {
+                "priority_guardrails": legacy_priority_guardrail_policy(),
+                "starter_sample": {
+                    "home": {"outs": 18, "pitch_mix_opportunities": 80},
+                    "away": {"outs": 180, "pitch_mix_opportunities": 900},
+                },
+            },
+        )
+
+        newcomer_blocks = {
+            (block["kind"], block["segment"], block.get("team_id"))
+            for block in result["priority_blocks"]
+            if block["reason"] == "newcomer_starter_sample_gate"
+        }
+        self.assertEqual(
+            newcomer_blocks,
+            {
+                ("side", "full_game", "LG"),
+                ("side", "first_five", "LG"),
+            },
+        )
+
+    def test_legacy_policy_rejects_current_only_evidence(self):
+        current = starter_guardrail_context()
+        for evidence_key in ("starter_survival", "bullpen_tail_risk"):
+            with self.subTest(evidence_key=evidence_key):
+                context = {
+                    "priority_guardrails": legacy_priority_guardrail_policy(),
+                    evidence_key: copy.deepcopy(current[evidence_key]),
+                }
+                with self.assertRaisesRegex(
+                    MarketThresholdError,
+                    "legacy priority guardrail policy cannot use current-only evidence",
+                ):
+                    translate_thresholds(
+                        self.simulation,
+                        {"full_game_total": 8.5},
+                        priority_context=context,
+                    )
+
+    def test_priority_guardrail_context_parses_exact_legacy_policy(self):
+        policy = legacy_priority_guardrail_policy()
+
+        try:
+            parsed = market_module._priority_guardrail_context(
+                {"priority_guardrails": policy}
+            )
+        except MarketThresholdError as error:
+            self.fail(f"approved legacy policy was rejected: {error}")
+        self.assertEqual(
+            parsed,
+            policy,
         )
 
     def test_priority_guardrail_context_parses_the_exact_approved_policy(self):
@@ -738,6 +1109,25 @@ class MarketTranslationTest(unittest.TestCase):
             ),
             policy,
         )
+
+    def test_priority_guardrail_context_rejects_unapproved_field_sets(self):
+        missing_legacy_field = legacy_priority_guardrail_policy()
+        del missing_legacy_field["newcomer_max_outs"]
+        extra_legacy_field = legacy_priority_guardrail_policy()
+        extra_legacy_field["unexpected"] = 1
+        missing_current_field = priority_guardrail_policy()
+        del missing_current_field["starter_uncertainty_threshold"]
+
+        for policy in (
+            missing_legacy_field,
+            extra_legacy_field,
+            missing_current_field,
+        ):
+            with self.subTest(policy=policy):
+                with self.assertRaises(MarketThresholdError):
+                    market_module._priority_guardrail_context(
+                        {"priority_guardrails": policy}
+                    )
 
     def test_newcomer_sample_blocks_selected_side_and_under_priorities(self):
         result = translate_thresholds(
