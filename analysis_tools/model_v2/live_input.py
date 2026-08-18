@@ -18,7 +18,7 @@ from pydantic import ValidationError
 
 from .bullpen import fit_bullpen_model, normalize_reliever_role, project_bullpen
 from .context import GameContextInput, project_game_context
-from .features import build_recency_features
+from .features import build_recency_features, canonical_recency_label
 from .live_sources import (
     LiveSourceBundle,
     LiveSourceError,
@@ -2619,22 +2619,9 @@ def _cumulative_cycle_difference(
 
 
 def _cycle_window_days(label: str) -> int | None:
-    normalized = label.lower().replace("-", "").replace("_", "").replace(" ", "")
-    aliases = {
-        "threeday": 3,
-        "threedays": 3,
-        "week": 7,
-        "weekly": 7,
-        "month": 30,
-        "monthly": 30,
-    }
-    if normalized in aliases:
-        return aliases[normalized]
-    for suffix in ("days", "day", "d"):
-        if normalized.endswith(suffix):
-            digits = normalized[: -len(suffix)]
-            return int(digits) if digits.isdigit() else None
-    return None
+    canonical = canonical_recency_label(label)
+    digits = canonical.removesuffix("day") if canonical.endswith("day") else ""
+    return int(digits) if digits.isdigit() else None
 
 
 def _cycle_rate_input(
@@ -2664,8 +2651,7 @@ def _has_cycle_metric(row: Mapping[str, Any], metric: str) -> bool:
 
 
 def _canonical_window_label(value: str) -> str:
-    days = _cycle_window_days(value)
-    return f"{days}day" if days is not None else value
+    return canonical_recency_label(value)
 
 
 def _season_opportunities(scope: Mapping[str, Any]) -> int:

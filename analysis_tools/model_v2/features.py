@@ -94,6 +94,29 @@ def build_matchup_response(
     }
 
 
+def canonical_recency_label(label: str) -> str:
+    """Canonicalize named recency windows shared by feature and live inputs."""
+    if not isinstance(label, str):
+        raise TypeError("recency window labels must be strings")
+    normalized = label.lower().replace("-", "").replace("_", "").replace(" ", "")
+    aliases = {
+        "threeday": 3,
+        "threedays": 3,
+        "week": 7,
+        "weekly": 7,
+        "month": 30,
+        "monthly": 30,
+    }
+    days = aliases.get(normalized)
+    if days is None:
+        for suffix in ("days", "day", "d"):
+            if normalized.endswith(suffix):
+                digits = normalized[: -len(suffix)]
+                days = int(digits) if digits.isdigit() else None
+                break
+    return f"{days}day" if days is not None else label
+
+
 def build_recency_features(
     *,
     season: Mapping[str, Any] | float,
@@ -110,10 +133,15 @@ def build_recency_features(
     modeled: list[tuple[float, int, float]] = []
     descriptive_3day: dict[str, Any] | None = None
     eligible_3day: tuple[float, int, float] | None = None
+    seen_labels: set[str] = set()
     for label, raw in windows.items():
+        canonical_label = canonical_recency_label(label)
+        if canonical_label in seen_labels:
+            raise ValueError("recency window labels must be unique")
+        seen_labels.add(canonical_label)
         rate, opportunities = _rate_and_opportunities(raw, label)
-        days_ago = _days_ago(label, raw)
-        if label.lower().replace("-", "") in {"3d", "3day", "3days"}:
+        days_ago = _days_ago(canonical_label, raw)
+        if canonical_label == "3day":
             sample_eligible = opportunities >= minimum_opportunities
             descriptive_3day = {
                 "rate": rate,
@@ -139,7 +167,16 @@ def build_recency_features(
     three_day_cold_suppressed = bool(
         eligible_3day
         and eligible_3day[0] < season_rate
-        and (non_three_day_rate is None or non_three_day_rate >= season_rate)
+        and (
+            non_three_day_rate is None
+            or non_three_day_rate >= season_rate
+            or math.isclose(
+                non_three_day_rate,
+                season_rate,
+                rel_tol=1e-12,
+                abs_tol=1e-15,
+            )
+        )
     )
     three_day_sample_eligible = eligible_3day is not None
     three_day_model_eligible = (

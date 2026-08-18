@@ -165,6 +165,60 @@ class FeatureQualityTest(unittest.TestCase):
         self.assertEqual(result["ewma_residual"], 0.0)
         self.assertEqual(result["opportunities"], 40)
 
+    def test_multi_window_weighted_equality_does_not_confirm_cold(self):
+        result = build_recency_features(
+            season={"rate": 0.300, "opportunities": 300},
+            windows={
+                "older_a": {
+                    "rate": 0.600,
+                    "opportunities": 27,
+                    "days_ago": 0,
+                },
+                "older_b": {
+                    "rate": 0.210,
+                    "opportunities": 90,
+                    "days_ago": 0,
+                },
+                "3d": {"rate": 0.200, "opportunities": 20},
+            },
+            half_life_days=14,
+            minimum_opportunities=20,
+        )
+
+        self.assertTrue(result["three_day_sample_eligible"])
+        self.assertFalse(result["three_day_model_eligible"])
+        self.assertTrue(result["three_day_cold_suppressed"])
+        self.assertEqual(result["opportunities"], 117)
+
+    def test_direct_recency_accepts_canonical_three_day_aliases(self):
+        for label in ("3_day", "three-day", "three_day", "three days"):
+            with self.subTest(label=label):
+                result = build_recency_features(
+                    season={"rate": 0.300, "opportunities": 300},
+                    windows={label: {"rate": 0.200, "opportunities": 20}},
+                    half_life_days=14,
+                    minimum_opportunities=20,
+                )
+
+                self.assertTrue(result["three_day_sample_eligible"])
+                self.assertFalse(result["three_day_model_eligible"])
+                self.assertTrue(result["three_day_cold_suppressed"])
+
+    def test_direct_recency_rejects_duplicate_canonical_windows_in_any_order(self):
+        row = {"rate": 0.300, "opportunities": 20}
+        for aliases in (("3d", "three_day"), ("14d", "14_day")):
+            for labels in (aliases, tuple(reversed(aliases))):
+                with self.subTest(labels=labels):
+                    with self.assertRaisesRegex(
+                        ValueError, "window labels must be unique"
+                    ):
+                        build_recency_features(
+                            season={"rate": 0.300, "opportunities": 300},
+                            windows={label: row for label in labels},
+                            half_life_days=14,
+                            minimum_opportunities=20,
+                        )
+
     def test_three_day_rate_equal_to_season_remains_modeled(self):
         result = build_recency_features(
             season={"rate": 0.300, "opportunities": 300},
