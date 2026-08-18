@@ -821,7 +821,21 @@ class LivePipelineTest(unittest.TestCase):
             {"home", "away"},
         )
         bullpen_tail_risk = artifact["priority_context"]["bullpen_tail_risk"]
-        self.assertEqual(set(bullpen_tail_risk), {"home", "away"})
+        self.assertEqual(
+            bullpen_tail_risk,
+            {
+                "away": {
+                    "risk": 0.21278323083333336,
+                    "variance_weight": 0.45,
+                    "effective_sigma": 0.09575245387500002,
+                },
+                "home": {
+                    "risk": 0.21278323083333336,
+                    "variance_weight": 0.45,
+                    "effective_sigma": 0.09575245387500002,
+                },
+            },
+        )
         for side in ("home", "away"):
             evidence = bullpen_tail_risk[side]
             self.assertEqual(
@@ -833,12 +847,30 @@ class LivePipelineTest(unittest.TestCase):
             )
             self.assertGreaterEqual(evidence["risk"], 0.0)
             self.assertLessEqual(evidence["risk"], 1.0)
+            self.assertGreaterEqual(evidence["variance_weight"], 0.0)
+            self.assertLessEqual(evidence["variance_weight"], 1.0)
+            self.assertGreaterEqual(evidence["effective_sigma"], 0.0)
+            self.assertLessEqual(evidence["effective_sigma"], 1.0)
             self.assertEqual(
                 evidence["effective_sigma"],
                 evidence["variance_weight"] * evidence["risk"],
             )
         starter_survival = artifact["priority_context"]["starter_survival"]
-        self.assertEqual(set(starter_survival), {"home", "away"})
+        self.assertEqual(
+            starter_survival,
+            {
+                "away": {
+                    "expected_outs": 15.346153846153847,
+                    "exit_before_5": 0.24999999999999997,
+                    "uncertainty": 0.7805269706572074,
+                },
+                "home": {
+                    "expected_outs": 15.346153846153847,
+                    "exit_before_5": 0.24999999999999997,
+                    "uncertainty": 0.7805269706572074,
+                },
+            },
+        )
         for side in ("home", "away"):
             evidence = starter_survival[side]
             self.assertEqual(

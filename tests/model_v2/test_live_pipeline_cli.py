@@ -296,6 +296,49 @@ class LiveReportTest(unittest.TestCase):
         self.assertIn("### V1 경기별 우선순위", report)
         self.assertIn("### V2 확률순 진단 우선순위", report)
 
+    def test_shadow_guardrails_render_korean_in_game_and_slate_reports(self):
+        cases = (
+            (
+                "starter_survival_uncertainty_gate",
+                "선발 생존 우위가 불확실해 우선순위 제외",
+            ),
+            (
+                "weak_under_late_bullpen_tail_risk",
+                "후반 불펜 꼬리 위험과 근소한 언더가 겹쳐 우선순위 제외",
+            ),
+        )
+        unknown = "unknown_reason ![원격](https://remote.invalid/pixel.png)"
+
+        for reason, label in cases:
+            with self.subTest(reason=reason):
+                baseline_artifact = _game_artifact()
+                baseline_game = render_live_game_report(baseline_artifact)
+                baseline_slate = render_live_slate_report(
+                    self._slate_for(baseline_artifact)
+                )
+                artifact = _game_artifact()
+                artifact["comparison"]["products"]["full_game_side"][
+                    "limitations"
+                ] = [reason, reason, unknown]
+
+                game_report = render_live_game_report(artifact)
+                slate_report = render_live_slate_report(self._slate_for(artifact))
+
+                for report in (game_report, slate_report):
+                    self.assertEqual(report.count(label), 1)
+                    self.assertNotIn(reason, report)
+                    self.assertIn("unknown&#95;reason", report)
+                    self.assertNotIn("![원격]", report)
+                    self.assertNotIn("https://remote.invalid", report)
+                self.assertEqual(
+                    self._v1_priority_section(game_report),
+                    self._v1_priority_section(baseline_game),
+                )
+                self.assertEqual(
+                    self._v1_priority_section(slate_report),
+                    self._v1_priority_section(baseline_slate),
+                )
+
     def test_report_escapes_markdown_table_values(self):
         artifact = _game_artifact()
         artifact["response_detail"]["away"]["lineup"][0]["name"] = (
@@ -311,6 +354,22 @@ class LiveReportTest(unittest.TestCase):
         )
         self.assertNotIn("<img", report)
         self.assertNotIn("B\n", report)
+
+    @staticmethod
+    def _slate_for(artifact):
+        return {
+            "schema_version": "v2-live-slate.v1",
+            "game_date": "2026-07-21",
+            "mode": "replay",
+            "counts": {"projected": 1, "blocked": 0, "market_partial": 0},
+            "games": {artifact["game_id"]: artifact},
+        }
+
+    @staticmethod
+    def _v1_priority_section(report):
+        return report.split("## 최종 V1 우선순위", 1)[1].split(
+            "## V2 진단 우선순위", 1
+        )[0]
 
     def test_report_neutralizes_active_gfm_constructs_in_table_cells(self):
         artifact = _game_artifact()

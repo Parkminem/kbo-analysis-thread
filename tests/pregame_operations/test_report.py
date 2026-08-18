@@ -508,6 +508,52 @@ class ConfirmedReportTest(unittest.TestCase):
         self.assertIn("낮은 불펜 신뢰도와 근소한 언더", limitations)
         self.assertIn("소표본 선발의 이닝·구종 표본", limitations)
 
+    def test_v2_shadow_guardrails_are_korean_diagnostics_only(self):
+        baseline = render_confirmed_report(self.packet, self.v1, self.v2)
+        baseline_priority = baseline.split("## 통합 우선순위", 1)[1].split(
+            "## 제한 사항", 1
+        )[0]
+        cases = (
+            (
+                "starter_survival_uncertainty_gate",
+                "선발 생존 우위가 불확실해 우선순위 제외",
+                {
+                    "kind": "side",
+                    "segment": "first_five",
+                    "team_id": "SSG",
+                },
+            ),
+            (
+                "weak_under_late_bullpen_tail_risk",
+                "후반 불펜 꼬리 위험과 근소한 언더가 겹쳐 우선순위 제외",
+                {
+                    "kind": "total",
+                    "segment": "full_game",
+                    "direction": "under",
+                    "line": 8.5,
+                },
+            ),
+        )
+
+        for reason, label, block in cases:
+            with self.subTest(reason=reason):
+                v2 = deepcopy(self.v2)
+                v2["games"][self.early_game]["market_evaluation"][
+                    "priority_blocks"
+                ] = [
+                    {**block, "reason": reason},
+                    {**block, "reason": reason},
+                ]
+
+                text = render_confirmed_report(self.packet, self.v1, v2)
+                priority = text.split("## 통합 우선순위", 1)[1].split(
+                    "## 제한 사항", 1
+                )[0]
+
+                self.assertEqual(priority, baseline_priority)
+                self.assertEqual(text.count(label), 1)
+                self.assertNotIn(reason, text)
+
     def test_bullpen_only_labels_consecutive_use_through_previous_day(self):
         packet = deepcopy(self.packet)
         packet["bullpen"]["NC"]["relievers"].append(

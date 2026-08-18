@@ -38,6 +38,10 @@ _AGREEMENT_LABELS = {
     "disagree": "불일치",
     "unavailable": "비교 불가",
 }
+_SHADOW_GUARDRAIL_REASON_LABELS = {
+    "starter_survival_uncertainty_gate": "선발 생존 우위가 불확실해 우선순위 제외",
+    "weak_under_late_bullpen_tail_risk": "후반 불펜 꼬리 위험과 근소한 언더가 겹쳐 우선순위 제외",
+}
 _SAFE_COMPONENT = re.compile(
     r"^(?:[A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._:-]{0,126}[A-Za-z0-9])$"
 )
@@ -374,7 +378,9 @@ def _product_section(games):
             available = product.get("available") is True
             selection = _text(product.get("selection"), "이용 불가" if not available else "미제시")
             probability = _probability(product.get("selection_probability"))
-            limitations = _text_list(product.get("limitations")) or "없음"
+            limitations = (
+                _diagnostic_limitations(product.get("limitations")) or "없음"
+            )
             agreement = _AGREEMENT_LABELS.get(
                 _text(agreements.get(product_id), "unavailable"), "비교 불가"
             )
@@ -983,6 +989,19 @@ def _text_list(value):
     ):
         return ""
     return ", ".join(item.strip() for item in value if isinstance(item, str) and item.strip())
+
+
+def _diagnostic_limitations(value):
+    if not isinstance(value, Sequence) or isinstance(
+        value, (str, bytes, bytearray)
+    ):
+        return ""
+    labels = (
+        _SHADOW_GUARDRAIL_REASON_LABELS.get(item.strip(), item.strip())
+        for item in value
+        if isinstance(item, str) and item.strip()
+    )
+    return ", ".join(dict.fromkeys(labels))
 
 
 def _cell(value):

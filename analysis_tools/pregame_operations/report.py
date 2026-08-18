@@ -59,6 +59,10 @@ _FILTERED_REASON_LABELS = {
     "weak_under_low_bullpen_confidence": "낮은 불펜 신뢰도와 근소한 언더가 겹쳐 우선순위 제외",
     "newcomer_starter_sample_gate": "소표본 선발의 이닝·구종 표본이 모두 작아 우선순위 제외",
 }
+_SHADOW_GUARDRAIL_REASON_LABELS = {
+    "starter_survival_uncertainty_gate": "선발 생존 우위가 불확실해 우선순위 제외",
+    "weak_under_late_bullpen_tail_risk": "후반 불펜 꼬리 위험과 근소한 언더가 겹쳐 우선순위 제외",
+}
 
 
 def render_confirmed_report(
@@ -419,6 +423,11 @@ def _limitations_section(games, captures, v2_games, packet, filtered):
                 limitations.append(
                     f"{game_id}: V1 5이닝 언더 편향 감사 표본 수집 중(우선순위 비차단)"
                 )
+        market = _mapping_or_empty(v2_game.get("market_evaluation"))
+        for row in _mapping_rows(market.get("priority_blocks")):
+            label = _SHADOW_GUARDRAIL_REASON_LABELS.get(row.get("reason"))
+            if label is not None:
+                limitations.append(f"{game_id}: V2 진단 제한 - {label}")
     limitations.extend(
         f"{game_id} {product}: "
         f"{_FILTERED_REASON_LABELS.get(reason, reason)}"
