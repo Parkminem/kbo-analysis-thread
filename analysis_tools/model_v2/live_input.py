@@ -722,6 +722,18 @@ def _compile_live_game(
             "home": _starter_sample_evidence(home_starter_profile),
             "away": _starter_sample_evidence(away_starter_profile),
         },
+        "starter_survival": {
+            "home": {
+                "expected_outs": home_starter.expected_outs,
+                "exit_before_5": home_starter.exit_before_5,
+                "uncertainty": home_starter.uncertainty,
+            },
+            "away": {
+                "expected_outs": away_starter.expected_outs,
+                "exit_before_5": away_starter.exit_before_5,
+                "uncertainty": away_starter.uncertainty,
+            },
+        },
         "starter_collapse": {
             "home": home_starter.collapse_probability,
             "away": away_starter.collapse_probability,

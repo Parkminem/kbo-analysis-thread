@@ -1,5 +1,6 @@
 import copy
 import json
+import math
 from pathlib import Path
 import unittest
 
@@ -20,6 +21,108 @@ THRESHOLD_FIXTURE = ROOT / "fixtures" / "model_v2" / "market_thresholds.json"
 
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def priority_guardrail_policy():
+    return {
+        "minimum_bullpen_confidence": 0.20,
+        "weak_under_edge_ceiling": 0.05,
+        "newcomer_max_outs": 45,
+        "newcomer_max_pitch_mix_opportunities": 200,
+        "starter_survival_minimum_edge": 0.08,
+        "starter_uncertainty_threshold": 0.35,
+        "full_game_bullpen_tail_advantage": 0.10,
+        "late_bullpen_tail_risk_threshold": 0.35,
+    }
+
+
+def starter_guardrail_context(
+    *,
+    home_exit=0.40,
+    away_exit=0.35,
+    home_uncertainty=0.35,
+    away_uncertainty=0.20,
+    home_risk=0.20,
+    away_risk=0.30,
+    home_confidence=0.50,
+    away_confidence=0.50,
+):
+    return {
+        "priority_guardrails": priority_guardrail_policy(),
+        "starter_survival": {
+            "home": {
+                "expected_outs": 15.0,
+                "exit_before_5": home_exit,
+                "uncertainty": home_uncertainty,
+            },
+            "away": {
+                "expected_outs": 16.0,
+                "exit_before_5": away_exit,
+                "uncertainty": away_uncertainty,
+            },
+        },
+        "bullpen_tail_risk": {
+            "home": {
+                "risk": home_risk,
+                "variance_weight": 0.45,
+                "effective_sigma": 0.45 * home_risk,
+            },
+            "away": {
+                "risk": away_risk,
+                "variance_weight": 0.45,
+                "effective_sigma": 0.45 * away_risk,
+            },
+        },
+        "bullpen_confidence": {
+            "home": home_confidence,
+            "away": away_confidence,
+        },
+    }
+
+
+def simulation_with_selections(
+    simulation,
+    *,
+    full_home_wins,
+    first_home_wins,
+    home_win_margin=2,
+):
+    result = copy.deepcopy(simulation)
+    result["draws"] = []
+    for index in range(100):
+        if index < full_home_wins:
+            full_home, full_away = 4 + home_win_margin, 4
+        else:
+            full_home, full_away = 2, 4
+        if index < first_home_wins:
+            first_home, first_away = 3, 1
+        else:
+            first_home, first_away = 1, 3
+        result["draws"].append(
+            {
+                "full_home": full_home,
+                "full_away": full_away,
+                "first_home": first_home,
+                "first_away": first_away,
+            }
+        )
+    result["first_five"]["home_win_probability"] = first_home_wins / 100
+    result["first_five"]["away_win_probability"] = 1 - first_home_wins / 100
+    return result
+
+
+def simulation_with_under_probability(simulation, under_count):
+    result = copy.deepcopy(simulation)
+    result["draws"] = [
+        {
+            "full_home": 4 if index < under_count else 5,
+            "full_away": 4,
+            "first_home": 2,
+            "first_away": 2,
+        }
+        for index in range(100)
+    ]
+    return result
 
 
 class MarketTranslationTest(unittest.TestCase):
@@ -284,6 +387,338 @@ class MarketTranslationTest(unittest.TestCase):
 
         self.assertEqual(block["direction"], "under")
         self.assertEqual(block["line"], 8.5)
+
+    def test_fragile_first_five_side_is_blocked_at_inclusive_boundaries(self):
+        simulation = simulation_with_selections(
+            self.simulation.to_dict(),
+            full_home_wins=60,
+            first_home_wins=60,
+        )
+        context = starter_guardrail_context(
+            home_exit=0.32,
+            away_exit=0.40,
+            home_uncertainty=1.25,
+            away_uncertainty=0.10,
+        )
+
+        result = translate_thresholds(
+            simulation,
+            {"full_game_total": 8.5},
+            priority_context=context,
+        )
+
+        self.assertIn(
+            {
+                "kind": "side",
+                "segment": "first_five",
+                "team_id": "LG",
+                "reason": "starter_survival_uncertainty_gate",
+            },
+            result["priority_blocks"],
+        )
+
+    def test_robust_starter_survival_edge_remains_eligible(self):
+        simulation = simulation_with_selections(
+            self.simulation.to_dict(),
+            full_home_wins=60,
+            first_home_wins=60,
+        )
+        context = starter_guardrail_context(
+            home_exit=0.20,
+            away_exit=0.40,
+            home_uncertainty=0.90,
+            away_uncertainty=0.10,
+        )
+
+        result = translate_thresholds(
+            simulation,
+            {"full_game_total": 8.5},
+            priority_context=context,
+        )
+
+        self.assertNotIn(
+            "starter_survival_uncertainty_gate",
+            {block["reason"] for block in result["priority_blocks"]},
+        )
+
+    def test_full_game_side_survives_with_bullpen_tail_advantage(self):
+        simulation = simulation_with_selections(
+            self.simulation.to_dict(),
+            full_home_wins=60,
+            first_home_wins=60,
+        )
+        context = starter_guardrail_context(home_risk=0.10, away_risk=0.30)
+
+        result = translate_thresholds(
+            simulation,
+            {"side": {"team_id": "LG"}},
+            priority_context=context,
+        )
+
+        self.assertNotIn(
+            ("side", "full_game"),
+            {
+                (block["kind"], block.get("segment"))
+                for block in result["priority_blocks"]
+                if block["reason"] == "starter_survival_uncertainty_gate"
+            },
+        )
+
+    def test_full_game_side_is_blocked_without_bullpen_tail_advantage(self):
+        simulation = simulation_with_selections(
+            self.simulation.to_dict(),
+            full_home_wins=60,
+            first_home_wins=60,
+        )
+        context = starter_guardrail_context(home_risk=0.20, away_risk=0.30)
+
+        result = translate_thresholds(
+            simulation,
+            {"side": {"team_id": "LG"}},
+            priority_context=context,
+        )
+
+        self.assertIn(
+            {
+                "kind": "side",
+                "segment": "full_game",
+                "team_id": "LG",
+                "reason": "starter_survival_uncertainty_gate",
+            },
+            result["priority_blocks"],
+        )
+
+    def test_starter_handicap_gate_uses_displayed_probability_flip(self):
+        simulation = simulation_with_selections(
+            self.simulation.to_dict(),
+            full_home_wins=100,
+            first_home_wins=100,
+            home_win_margin=1,
+        )
+        context = starter_guardrail_context(
+            home_exit=0.20,
+            away_exit=0.40,
+            home_uncertainty=0.50,
+            away_uncertainty=0.10,
+            home_risk=0.30,
+            away_risk=0.30,
+        )
+
+        result = translate_thresholds(
+            simulation,
+            {"full_game_handicap": {"team_id": "LG", "line": -1.5}},
+            priority_context=context,
+        )
+
+        self.assertIn(
+            {
+                "kind": "handicap",
+                "segment": "full_game",
+                "team_id": "DOO",
+                "line": 1.5,
+                "reason": "starter_survival_uncertainty_gate",
+            },
+            result["priority_blocks"],
+        )
+
+    def test_starter_gate_evaluates_divergent_product_selections_independently(self):
+        simulation = simulation_with_selections(
+            self.simulation.to_dict(),
+            full_home_wins=60,
+            first_home_wins=40,
+            home_win_margin=1,
+        )
+        context = starter_guardrail_context(
+            home_exit=0.45,
+            away_exit=0.35,
+            home_uncertainty=0.50,
+            away_uncertainty=0.10,
+            home_risk=0.30,
+            away_risk=0.30,
+        )
+
+        result = translate_thresholds(
+            simulation,
+            {
+                "side": {"team_id": "LG"},
+                "full_game_handicap": {"team_id": "LG", "line": -1.5},
+            },
+            priority_context=context,
+        )
+
+        starter_blocks = {
+            (block["kind"], block["segment"], block.get("team_id"))
+            for block in result["priority_blocks"]
+            if block["reason"] == "starter_survival_uncertainty_gate"
+        }
+        self.assertEqual(starter_blocks, {("side", "full_game", "LG")})
+
+    def test_weak_under_at_inclusive_edge_is_blocked_by_late_tail_risk(self):
+        simulation = simulation_with_under_probability(
+            self.simulation.to_dict(), 55
+        )
+        context = starter_guardrail_context(
+            home_risk=0.35,
+            away_risk=0.10,
+        )
+
+        result = translate_thresholds(
+            simulation,
+            {"full_game_total": 8.5},
+            priority_context=context,
+        )
+
+        self.assertIn(
+            {
+                "kind": "total",
+                "segment": "full_game",
+                "direction": "under",
+                "line": 8.5,
+                "reason": "weak_under_late_bullpen_tail_risk",
+            },
+            result["priority_blocks"],
+        )
+
+    def test_strong_under_remains_eligible_despite_late_tail_risk(self):
+        simulation = simulation_with_under_probability(
+            self.simulation.to_dict(), 56
+        )
+        context = starter_guardrail_context(
+            home_risk=0.90,
+            away_risk=0.10,
+        )
+
+        result = translate_thresholds(
+            simulation,
+            {"full_game_total": 8.5},
+            priority_context=context,
+        )
+
+        self.assertNotIn(
+            "weak_under_late_bullpen_tail_risk",
+            {block["reason"] for block in result["priority_blocks"]},
+        )
+
+    def test_low_bullpen_confidence_reason_precedes_tail_risk_without_duplicate(self):
+        simulation = simulation_with_under_probability(
+            self.simulation.to_dict(), 55
+        )
+        context = starter_guardrail_context(
+            home_risk=0.90,
+            away_risk=0.10,
+            home_confidence=0.19,
+        )
+
+        result = translate_thresholds(
+            simulation,
+            {"full_game_total": 8.5},
+            priority_context=context,
+        )
+
+        weak_under_blocks = [
+            block
+            for block in result["priority_blocks"]
+            if block["reason"].startswith("weak_under_")
+        ]
+        self.assertEqual(
+            weak_under_blocks,
+            [
+                {
+                    "kind": "total",
+                    "segment": "full_game",
+                    "direction": "under",
+                    "line": 8.5,
+                    "reason": "weak_under_low_bullpen_confidence",
+                }
+            ],
+        )
+
+    def test_starter_survival_context_rejects_malformed_contract_values(self):
+        valid = starter_guardrail_context()["starter_survival"]
+        invalid_cases = []
+
+        missing_side = copy.deepcopy(valid)
+        del missing_side["away"]
+        invalid_cases.append(missing_side)
+
+        wrong_fields = copy.deepcopy(valid)
+        wrong_fields["home"]["extra"] = 1.0
+        invalid_cases.append(wrong_fields)
+
+        for field, values in (
+            ("expected_outs", (True, "15", math.nan, math.inf, -0.1, 27.1)),
+            ("exit_before_5", (True, "0.4", math.nan, math.inf, -0.1, 1.1)),
+            ("uncertainty", (True, "0.4", math.nan, math.inf, -0.1)),
+        ):
+            for value in values:
+                malformed = copy.deepcopy(valid)
+                malformed["home"][field] = value
+                invalid_cases.append(malformed)
+
+        for malformed in invalid_cases:
+            with self.subTest(malformed=malformed):
+                context = starter_guardrail_context()
+                context["starter_survival"] = malformed
+                with self.assertRaises(MarketThresholdError):
+                    translate_thresholds(
+                        self.simulation,
+                        {"full_game_total": 8.5},
+                        priority_context=context,
+                    )
+
+    def test_bullpen_tail_risk_context_rejects_malformed_contract_values(self):
+        valid = starter_guardrail_context()["bullpen_tail_risk"]
+        invalid_cases = []
+
+        missing_side = copy.deepcopy(valid)
+        del missing_side["away"]
+        invalid_cases.append(missing_side)
+
+        wrong_fields = copy.deepcopy(valid)
+        wrong_fields["home"]["extra"] = 1.0
+        invalid_cases.append(wrong_fields)
+
+        for field in ("risk", "variance_weight", "effective_sigma"):
+            for value in (True, "0.4", math.nan, math.inf, -0.1, 1.1):
+                malformed = copy.deepcopy(valid)
+                malformed["home"][field] = value
+                invalid_cases.append(malformed)
+
+        for malformed in invalid_cases:
+            with self.subTest(malformed=malformed):
+                context = starter_guardrail_context()
+                context["bullpen_tail_risk"] = malformed
+                with self.assertRaises(MarketThresholdError):
+                    translate_thresholds(
+                        self.simulation,
+                        {"full_game_total": 8.5},
+                        priority_context=context,
+                    )
+
+    def test_old_priority_context_without_new_evidence_remains_neutral(self):
+        result = translate_thresholds(
+            self.simulation,
+            {"side": {"team_id": "LG"}},
+            priority_policy={
+                "calibration_status": "calibrated",
+                "minimum_no_tie_probability": 0.51,
+                "minimum_win_probability_gap": 0.01,
+                "require_v1_v2_direction_agreement": False,
+            },
+            priority_context={
+                "priority_guardrails": priority_guardrail_policy(),
+                "bullpen_confidence": {"home": 0.50, "away": 0.50},
+            },
+        )
+
+        self.assertNotIn(
+            "starter_survival_uncertainty_gate",
+            {block["reason"] for block in result["priority_blocks"]},
+        )
+        self.assertNotIn(
+            "weak_under_late_bullpen_tail_risk",
+            {block["reason"] for block in result["priority_blocks"]},
+        )
 
     def test_priority_guardrail_context_parses_the_exact_approved_policy(self):
         policy = {

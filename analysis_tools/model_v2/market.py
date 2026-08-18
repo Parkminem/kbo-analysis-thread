@@ -573,15 +573,29 @@ def _approved_guardrail_blocks(products, simulation, context):
         conflict = _first_five_under_conflict(products, simulation, collapse)
         if conflict is not None:
             blocks.append(conflict)
+    starter_survival = _starter_survival_context(context)
+    bullpen_tail_risk = _bullpen_tail_risk_context(context)
     policy = _priority_guardrail_context(context)
     if policy is not None:
         bullpen_confidence = _bullpen_confidence_context(context)
-        if bullpen_confidence is not None:
-            conflict = _weak_under_bullpen_conflict(
-                products, policy, bullpen_confidence
+        conflict = _weak_under_bullpen_conflict(
+            products,
+            policy,
+            bullpen_confidence,
+            bullpen_tail_risk,
+        )
+        if conflict is not None:
+            blocks.append(conflict)
+        if starter_survival is not None:
+            blocks.extend(
+                _starter_survival_blocks(
+                    products,
+                    simulation,
+                    policy,
+                    starter_survival,
+                    bullpen_tail_risk,
+                )
             )
-            if conflict is not None:
-                blocks.append(conflict)
         starter_sample = _starter_sample_context(context)
         if starter_sample is not None:
             blocks.extend(
@@ -666,6 +680,72 @@ def _bullpen_confidence_context(context):
     return result
 
 
+def _starter_survival_context(context):
+    if "starter_survival" not in context:
+        return None
+    raw = context["starter_survival"]
+    if not isinstance(raw, Mapping) or set(raw) != {"home", "away"}:
+        raise MarketThresholdError(
+            "starter survival must contain exact home and away entries"
+        )
+    result = {}
+    for side in ("home", "away"):
+        row = raw[side]
+        if not isinstance(row, Mapping) or set(row) != {
+            "expected_outs",
+            "exit_before_5",
+            "uncertainty",
+        }:
+            raise MarketThresholdError(
+                "starter survival fields do not match the approved contract"
+            )
+        expected_outs = _strict_nonnegative_number(
+            row["expected_outs"], "starter survival expected outs"
+        )
+        if expected_outs > 27.0:
+            raise MarketThresholdError(
+                "starter survival expected outs must be between zero and 27"
+            )
+        result[side] = {
+            "expected_outs": expected_outs,
+            "exit_before_5": _strict_contract_probability(
+                row["exit_before_5"], "starter survival exit-before-five"
+            ),
+            "uncertainty": _strict_nonnegative_number(
+                row["uncertainty"], "starter survival uncertainty"
+            ),
+        }
+    return result
+
+
+def _bullpen_tail_risk_context(context):
+    if "bullpen_tail_risk" not in context:
+        return None
+    raw = context["bullpen_tail_risk"]
+    if not isinstance(raw, Mapping) or set(raw) != {"home", "away"}:
+        raise MarketThresholdError(
+            "bullpen tail risk must contain exact home and away entries"
+        )
+    result = {}
+    for side in ("home", "away"):
+        row = raw[side]
+        if not isinstance(row, Mapping) or set(row) != {
+            "risk",
+            "variance_weight",
+            "effective_sigma",
+        }:
+            raise MarketThresholdError(
+                "bullpen tail risk fields do not match the approved contract"
+            )
+        result[side] = {
+            field: _strict_contract_probability(
+                row[field], f"bullpen tail risk {field}"
+            )
+            for field in ("risk", "variance_weight", "effective_sigma")
+        }
+    return result
+
+
 def _starter_sample_context(context):
     if "starter_sample" not in context:
         return None
@@ -690,7 +770,12 @@ def _starter_sample_context(context):
     return result
 
 
-def _weak_under_bullpen_conflict(products, policy, confidence):
+def _weak_under_bullpen_conflict(
+    products,
+    policy,
+    confidence=None,
+    bullpen_tail_risk=None,
+):
     total = products.get("full_game_total")
     if total is None:
         return None
@@ -703,15 +788,133 @@ def _weak_under_bullpen_conflict(products, policy, confidence):
         > 0.5 + policy["weak_under_edge_ceiling"] + _PROBABILITY_EPSILON
     ):
         return None
-    if min(confidence.values()) >= policy["minimum_bullpen_confidence"]:
+    low_confidence = confidence is not None and (
+        min(confidence.values()) < policy["minimum_bullpen_confidence"]
+    )
+    high_tail_risk = bullpen_tail_risk is not None and (
+        max(row["risk"] for row in bullpen_tail_risk.values())
+        + _PROBABILITY_EPSILON
+        >= policy["late_bullpen_tail_risk_threshold"]
+    )
+    if not low_confidence and not high_tail_risk:
         return None
     return {
         "kind": "total",
         "segment": "full_game",
         "direction": "under",
         "line": float(total["line"]),
-        "reason": "weak_under_low_bullpen_confidence",
+        "reason": (
+            "weak_under_low_bullpen_confidence"
+            if low_confidence
+            else "weak_under_late_bullpen_tail_risk"
+        ),
     }
+
+
+def _starter_survival_blocks(
+    products,
+    simulation,
+    policy,
+    starter_survival,
+    bullpen_tail_risk,
+):
+    blocks = []
+    full = _mapping(simulation.get("full_game"))
+    first = _mapping(simulation.get("first_five"))
+
+    side = products.get("full_game_side")
+    side_probabilities = side["probabilities"] if side is not None else full
+    selected_full_side = _selected_probability_side(side_probabilities)
+    if (
+        full
+        and bullpen_tail_risk is not None
+        and _fragile_starter_selection(
+            selected_full_side, starter_survival, policy
+        )
+        and _lacks_bullpen_tail_advantage(
+            selected_full_side, bullpen_tail_risk, policy
+        )
+    ):
+        blocks.append(
+            _starter_survival_block(
+                "side",
+                "full_game",
+                team_id=_segment_team_id(full, selected_full_side),
+            )
+        )
+
+    handicap = products.get("full_game_handicap")
+    if handicap is not None and bullpen_tail_risk is not None:
+        selected_handicap = _displayed_handicap_selection(handicap, full)
+        handicap_side = selected_handicap["side"]
+        if _fragile_starter_selection(
+            handicap_side, starter_survival, policy
+        ) and _lacks_bullpen_tail_advantage(
+            handicap_side, bullpen_tail_risk, policy
+        ):
+            blocks.append(
+                _starter_survival_block(
+                    "handicap",
+                    "full_game",
+                    team_id=selected_handicap["team_id"],
+                    line=selected_handicap["line"],
+                )
+            )
+
+    if first:
+        selected_first_side = _selected_probability_side(first)
+        if _fragile_starter_selection(
+            selected_first_side, starter_survival, policy
+        ):
+            blocks.append(
+                _starter_survival_block(
+                    "side",
+                    "first_five",
+                    team_id=_segment_team_id(first, selected_first_side),
+                )
+            )
+    return blocks
+
+
+def _fragile_starter_selection(selected, starter_survival, policy):
+    opponent = "away" if selected == "home" else "home"
+    selected_survival = 1.0 - starter_survival[selected]["exit_before_5"]
+    opponent_survival = 1.0 - starter_survival[opponent]["exit_before_5"]
+    survival_edge = selected_survival - opponent_survival
+    max_uncertainty = max(
+        row["uncertainty"] for row in starter_survival.values()
+    )
+    return (
+        survival_edge
+        <= policy["starter_survival_minimum_edge"] + _PROBABILITY_EPSILON
+        and max_uncertainty + _PROBABILITY_EPSILON
+        >= policy["starter_uncertainty_threshold"]
+    )
+
+
+def _lacks_bullpen_tail_advantage(selected, bullpen_tail_risk, policy):
+    opponent = "away" if selected == "home" else "home"
+    tail_advantage = (
+        bullpen_tail_risk[opponent]["risk"]
+        - bullpen_tail_risk[selected]["risk"]
+    )
+    return (
+        tail_advantage
+        <= policy["full_game_bullpen_tail_advantage"]
+        + _PROBABILITY_EPSILON
+    )
+
+
+def _starter_survival_block(kind, segment, *, team_id, line=None):
+    block = {
+        "kind": kind,
+        "segment": segment,
+        "team_id": str(team_id),
+        "reason": "starter_survival_uncertainty_gate",
+    }
+    if line is not None:
+        block["line"] = float(line)
+    return block
 
 
 def _newcomer_sample_blocks(products, simulation, policy, samples):
@@ -838,6 +1041,13 @@ def _strict_nonnegative_number(value, label):
     result = float(value)
     if not math.isfinite(result) or result < 0.0:
         raise MarketThresholdError(f"{label} must be finite and nonnegative")
+    return result
+
+
+def _strict_contract_probability(value, label):
+    result = _strict_nonnegative_number(value, label)
+    if result > 1.0:
+        raise MarketThresholdError(f"{label} must be between zero and one")
     return result
 
 

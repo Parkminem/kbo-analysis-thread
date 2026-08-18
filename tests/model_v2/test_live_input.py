@@ -1629,6 +1629,53 @@ class LiveContextInputTest(unittest.TestCase):
 
 
 class CompiledLiveGameTest(unittest.TestCase):
+    def test_priority_context_preserves_exact_starter_survival_evidence(self):
+        def make_away_starter_sparse(evidence):
+            evidence["away"]["starter"]["profile"].update(
+                {
+                    "appearances": 1,
+                    "outs": 18,
+                    "batters_faced": 25,
+                    "hits": 5,
+                    "walks_hbp": 2,
+                    "home_runs": 1,
+                    "strikeouts": 6,
+                    "runs": 3,
+                    "pitch_mix_opportunities": 0,
+                    "pitch_mix": [],
+                }
+            )
+
+        result = compile_live_game(
+            game(),
+            _compiled_game_bundle(evidence_mutator=make_away_starter_sparse),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+
+        expected = {
+            side: {
+                "expected_outs": result.baseball_input[f"{side}_starter"][
+                    "expected_outs"
+                ],
+                "exit_before_5": result.baseball_input[f"{side}_starter"][
+                    "exit_before_5"
+                ],
+                "uncertainty": result.baseball_input[f"{side}_starter"][
+                    "uncertainty"
+                ],
+            }
+            for side in ("home", "away")
+        }
+
+        self.assertGreater(expected["away"]["uncertainty"], 1.0)
+        self.assertIn("starter_survival", result.priority_context)
+        self.assertEqual(
+            result.priority_context["starter_survival"],
+            expected,
+        )
+
     def test_priority_context_preserves_exact_bullpen_tail_risk_evidence(self):
         config = repository_config()
 
