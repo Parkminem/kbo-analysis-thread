@@ -2686,7 +2686,9 @@ def _empty_recency() -> dict[str, Any]:
         "opportunities": 0,
         "uncertainty": 1.0,
         "three_day_descriptive": None,
+        "three_day_sample_eligible": False,
         "three_day_model_eligible": False,
+        "three_day_cold_suppressed": False,
     }
 
 

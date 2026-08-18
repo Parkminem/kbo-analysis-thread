@@ -635,6 +635,90 @@ class LiveOffenseInputTest(unittest.TestCase):
             ]
         )
 
+    def test_three_day_cold_suppression_is_independent_by_metric_and_scope(self):
+        cycle = {
+            "overall": {
+                "season": {
+                    "traffic": {"rate": 0.300, "opportunities": 200},
+                    "damage": {"rate": 0.400, "opportunities": 200},
+                },
+                "older": {
+                    "days_ago": 14,
+                    "traffic": {"rate": 0.360, "opportunities": 40},
+                    "damage": {"rate": 0.340, "opportunities": 40},
+                },
+                "3_day": {
+                    "traffic": {"rate": 0.200, "opportunities": 20},
+                    "damage": {"rate": 0.300, "opportunities": 20},
+                },
+            },
+            "opposing_hand": {
+                "season": {
+                    "traffic": {"rate": 0.320, "opportunities": 100},
+                    "damage": {"rate": 0.420, "opportunities": 100},
+                },
+                "older": {
+                    "days_ago": 14,
+                    "traffic": {"rate": 0.240, "opportunities": 40},
+                    "damage": {"rate": 0.500, "opportunities": 40},
+                },
+                "3_day": {
+                    "traffic": {"rate": 0.220, "opportunities": 20},
+                    "damage": {"rate": 0.320, "opportunities": 20},
+                },
+            },
+        }
+
+        result = compile_offense(
+            final_lineup(),
+            hitter_profiles(),
+            {},
+            cycle,
+            fitted_priors(),
+            live_config(),
+        )
+
+        detail = result.detail["cycle"]
+        overall_traffic = detail["overall"]["traffic"]
+        overall_damage = detail["overall"]["damage"]
+        split_traffic = detail["opposing_hand"]["traffic"]
+        split_damage = detail["opposing_hand"]["damage"]
+        self.assertTrue(overall_traffic["three_day_cold_suppressed"])
+        self.assertFalse(overall_traffic["three_day_model_eligible"])
+        self.assertFalse(overall_damage["three_day_cold_suppressed"])
+        self.assertTrue(overall_damage["three_day_model_eligible"])
+        self.assertFalse(split_traffic["three_day_cold_suppressed"])
+        self.assertTrue(split_traffic["three_day_model_eligible"])
+        self.assertTrue(split_damage["three_day_cold_suppressed"])
+        self.assertFalse(split_damage["three_day_model_eligible"])
+        self.assertTrue(
+            all(
+                recency["three_day_sample_eligible"]
+                for recency in (
+                    overall_traffic,
+                    overall_damage,
+                    split_traffic,
+                    split_damage,
+                )
+            )
+        )
+
+    def test_missing_cycle_uses_neutral_three_day_guardrail_defaults(self):
+        result = compile_offense(
+            final_lineup(),
+            hitter_profiles(),
+            {},
+            {},
+            fitted_priors(),
+            live_config(),
+        )
+
+        for metric in ("traffic", "damage"):
+            recency = result.detail["cycle"]["overall"][metric]
+            self.assertFalse(recency["three_day_sample_eligible"])
+            self.assertFalse(recency["three_day_model_eligible"])
+            self.assertFalse(recency["three_day_cold_suppressed"])
+
     def test_cumulative_cycle_windows_use_each_plate_appearance_once(self):
         cycle = {
             "overall": {

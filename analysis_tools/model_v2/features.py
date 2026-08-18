@@ -109,20 +109,46 @@ def build_recency_features(
     season_rate, season_opportunities = _rate_and_opportunities(season, "season")
     modeled: list[tuple[float, int, float]] = []
     descriptive_3day: dict[str, Any] | None = None
+    eligible_3day: tuple[float, int, float] | None = None
     for label, raw in windows.items():
         rate, opportunities = _rate_and_opportunities(raw, label)
         days_ago = _days_ago(label, raw)
         if label.lower().replace("-", "") in {"3d", "3day", "3days"}:
-            eligible = opportunities >= minimum_opportunities
+            sample_eligible = opportunities >= minimum_opportunities
             descriptive_3day = {
                 "rate": rate,
                 "opportunities": opportunities,
-                "model_eligible": eligible,
+                "model_eligible": sample_eligible,
             }
-            if not eligible:
-                continue
+            if sample_eligible:
+                decay = math.exp(-math.log(2.0) * days_ago / half_life_days)
+                eligible_3day = (rate, opportunities, decay)
+            continue
         decay = math.exp(-math.log(2.0) * days_ago / half_life_days)
         modeled.append((rate, opportunities, decay))
+
+    non_three_day_weight = sum(
+        opportunities * decay for _, opportunities, decay in modeled
+    )
+    non_three_day_rate = (
+        sum(rate * opportunities * decay for rate, opportunities, decay in modeled)
+        / non_three_day_weight
+        if non_three_day_weight
+        else None
+    )
+    three_day_cold_suppressed = bool(
+        eligible_3day
+        and eligible_3day[0] < season_rate
+        and (non_three_day_rate is None or non_three_day_rate >= season_rate)
+    )
+    three_day_sample_eligible = eligible_3day is not None
+    three_day_model_eligible = (
+        three_day_sample_eligible and not three_day_cold_suppressed
+    )
+    if descriptive_3day is not None:
+        descriptive_3day["model_eligible"] = three_day_model_eligible
+    if three_day_model_eligible:
+        modeled.append(eligible_3day)
 
     weighted_opportunities = sum(opportunities * decay for _, opportunities, decay in modeled)
     if weighted_opportunities:
@@ -140,7 +166,9 @@ def build_recency_features(
         "opportunities": opportunities,
         "uncertainty": uncertainty,
         "three_day_descriptive": descriptive_3day,
-        "three_day_model_eligible": bool(descriptive_3day and descriptive_3day["model_eligible"]),
+        "three_day_sample_eligible": three_day_sample_eligible,
+        "three_day_model_eligible": three_day_model_eligible,
+        "three_day_cold_suppressed": three_day_cold_suppressed,
     }
 
 
