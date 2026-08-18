@@ -36,7 +36,9 @@ _POLICY_GUARDRAIL_EVIDENCE_FIELDS = frozenset(
     {
         "bullpen_confidence",
         "bullpen_tail_risk",
+        "run_conversion_gate",
         "starter_sample",
+        "starter_collapse",
         "starter_survival",
     }
 )

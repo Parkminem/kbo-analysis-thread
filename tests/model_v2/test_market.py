@@ -359,6 +359,7 @@ class MarketTranslationTest(unittest.TestCase):
                 "require_v1_v2_direction_agreement": False,
             },
             priority_context={
+                "priority_guardrails": legacy_priority_guardrail_policy(),
                 "run_conversion_gate": {
                     "home": {"supported": False},
                     "away": {"supported": False},
@@ -401,7 +402,10 @@ class MarketTranslationTest(unittest.TestCase):
                 result = translate_thresholds(
                     self.simulation,
                     {"full_game_handicap": {"team_id": "LG", "line": -1.5}},
-                    priority_context={"run_conversion_gate": support},
+                    priority_context={
+                        "priority_guardrails": legacy_priority_guardrail_policy(),
+                        "run_conversion_gate": support,
+                    },
                 )
 
             handicap = result["products"]["full_game_handicap"]
@@ -440,6 +444,7 @@ class MarketTranslationTest(unittest.TestCase):
             self.simulation,
             {"first_five_total": 5.5},
             priority_context={
+                "priority_guardrails": legacy_priority_guardrail_policy(),
                 "starter_collapse": {"home": 0.10, "away": 0.40}
             },
         )
@@ -1373,6 +1378,11 @@ class MarketTranslationTest(unittest.TestCase):
                 "home": {"outs": 18, "pitch_mix_opportunities": 80},
                 "away": {"outs": 180, "pitch_mix_opportunities": 900},
             },
+            "run_conversion_gate": {
+                "home": {"supported": True},
+                "away": {"supported": False},
+            },
+            "starter_collapse": {"home": 0.10, "away": 0.40},
         }
         paths = (
             (

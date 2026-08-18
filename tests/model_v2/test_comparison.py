@@ -282,6 +282,12 @@ class ComparisonTest(unittest.TestCase):
                 simulation,
                 {"full_game_handicap": {"team_id": "LG", "line": -1.5}},
                 priority_context={
+                    "priority_guardrails": {
+                        "minimum_bullpen_confidence": 0.20,
+                        "weak_under_edge_ceiling": 0.05,
+                        "newcomer_max_outs": 45,
+                        "newcomer_max_pitch_mix_opportunities": 200,
+                    },
                     "run_conversion_gate": {
                         "home": {"supported": True},
                         "away": {"supported": False},
