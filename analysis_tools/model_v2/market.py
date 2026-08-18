@@ -601,6 +601,10 @@ def _priority_guardrail_context(context):
         "weak_under_edge_ceiling",
         "newcomer_max_outs",
         "newcomer_max_pitch_mix_opportunities",
+        "starter_survival_minimum_edge",
+        "starter_uncertainty_threshold",
+        "full_game_bullpen_tail_advantage",
+        "late_bullpen_tail_risk_threshold",
     }
     if not isinstance(raw, Mapping) or set(raw) != required:
         raise MarketThresholdError(
@@ -612,13 +616,39 @@ def _priority_guardrail_context(context):
     pitches = _strict_nonnegative_integer(
         raw["newcomer_max_pitch_mix_opportunities"]
     )
-    if bullpen is None or edge is None or not 0.0 < edge <= 0.25:
+    starter_edge = _strict_probability(raw["starter_survival_minimum_edge"])
+    starter_uncertainty = _strict_nonnegative_number(
+        raw["starter_uncertainty_threshold"],
+        "priority guardrail starter uncertainty threshold",
+    )
+    bullpen_tail_advantage = _strict_probability(
+        raw["full_game_bullpen_tail_advantage"]
+    )
+    bullpen_tail_risk = _strict_probability(
+        raw["late_bullpen_tail_risk_threshold"]
+    )
+    if (
+        bullpen is None
+        or edge is None
+        or not 0.0 < edge <= 0.25
+        or starter_edge is None
+        or not 0.0 <= starter_edge <= 1.0
+        or starter_uncertainty > 4.0
+        or bullpen_tail_advantage is None
+        or not 0.0 <= bullpen_tail_advantage <= 1.0
+        or bullpen_tail_risk is None
+        or not 0.0 <= bullpen_tail_risk <= 1.0
+    ):
         raise MarketThresholdError("priority guardrail probability values are invalid")
     return {
         "minimum_bullpen_confidence": bullpen,
         "weak_under_edge_ceiling": edge,
         "newcomer_max_outs": outs,
         "newcomer_max_pitch_mix_opportunities": pitches,
+        "starter_survival_minimum_edge": starter_edge,
+        "starter_uncertainty_threshold": starter_uncertainty,
+        "full_game_bullpen_tail_advantage": bullpen_tail_advantage,
+        "late_bullpen_tail_risk_threshold": bullpen_tail_risk,
     }
 
 

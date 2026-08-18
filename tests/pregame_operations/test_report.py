@@ -622,6 +622,10 @@ class ConfirmedReportTest(unittest.TestCase):
                     "weak_under_edge_ceiling": 0.05,
                     "newcomer_max_outs": 45,
                     "newcomer_max_pitch_mix_opportunities": 200,
+                    "starter_survival_minimum_edge": 0.08,
+                    "starter_uncertainty_threshold": 0.35,
+                    "full_game_bullpen_tail_advantage": 0.10,
+                    "late_bullpen_tail_risk_threshold": 0.35,
                 }
             },
             "market_evaluation": {

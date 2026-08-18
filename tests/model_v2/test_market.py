@@ -235,6 +235,10 @@ class MarketTranslationTest(unittest.TestCase):
                     "weak_under_edge_ceiling": 0.05,
                     "newcomer_max_outs": 45,
                     "newcomer_max_pitch_mix_opportunities": 200,
+                    "starter_survival_minimum_edge": 0.08,
+                    "starter_uncertainty_threshold": 0.35,
+                    "full_game_bullpen_tail_advantage": 0.10,
+                    "late_bullpen_tail_risk_threshold": 0.35,
                 },
                 "bullpen_confidence": {"home": 0.15, "away": 0.25},
             },
@@ -266,6 +270,10 @@ class MarketTranslationTest(unittest.TestCase):
             "weak_under_edge_ceiling": 0.05,
             "newcomer_max_outs": 45,
             "newcomer_max_pitch_mix_opportunities": 200,
+            "starter_survival_minimum_edge": 0.08,
+            "starter_uncertainty_threshold": 0.35,
+            "full_game_bullpen_tail_advantage": 0.10,
+            "late_bullpen_tail_risk_threshold": 0.35,
         }
 
         block = market_module._weak_under_bullpen_conflict(
@@ -276,6 +284,25 @@ class MarketTranslationTest(unittest.TestCase):
 
         self.assertEqual(block["direction"], "under")
         self.assertEqual(block["line"], 8.5)
+
+    def test_priority_guardrail_context_parses_the_exact_approved_policy(self):
+        policy = {
+            "minimum_bullpen_confidence": 0.20,
+            "weak_under_edge_ceiling": 0.05,
+            "newcomer_max_outs": 45,
+            "newcomer_max_pitch_mix_opportunities": 200,
+            "starter_survival_minimum_edge": 0.08,
+            "starter_uncertainty_threshold": 0.35,
+            "full_game_bullpen_tail_advantage": 0.10,
+            "late_bullpen_tail_risk_threshold": 0.35,
+        }
+
+        self.assertEqual(
+            market_module._priority_guardrail_context(
+                {"priority_guardrails": policy}
+            ),
+            policy,
+        )
 
     def test_newcomer_sample_blocks_selected_side_and_under_priorities(self):
         result = translate_thresholds(
@@ -292,6 +319,10 @@ class MarketTranslationTest(unittest.TestCase):
                     "weak_under_edge_ceiling": 0.05,
                     "newcomer_max_outs": 45,
                     "newcomer_max_pitch_mix_opportunities": 200,
+                    "starter_survival_minimum_edge": 0.08,
+                    "starter_uncertainty_threshold": 0.35,
+                    "full_game_bullpen_tail_advantage": 0.10,
+                    "late_bullpen_tail_risk_threshold": 0.35,
                 },
                 "starter_sample": {
                     "home": {"outs": 18, "pitch_mix_opportunities": 80},
@@ -332,6 +363,10 @@ class MarketTranslationTest(unittest.TestCase):
                 "weak_under_edge_ceiling": 0.05,
                 "newcomer_max_outs": 45,
                 "newcomer_max_pitch_mix_opportunities": 200,
+                "starter_survival_minimum_edge": 0.08,
+                "starter_uncertainty_threshold": 0.35,
+                "full_game_bullpen_tail_advantage": 0.10,
+                "late_bullpen_tail_risk_threshold": 0.35,
             },
             "starter_sample": {
                 "home": {"outs": 18, "pitch_mix_opportunities": 80},
@@ -379,6 +414,10 @@ class MarketTranslationTest(unittest.TestCase):
                     "weak_under_edge_ceiling": 0.05,
                     "newcomer_max_outs": 45,
                     "newcomer_max_pitch_mix_opportunities": 200,
+                    "starter_survival_minimum_edge": 0.08,
+                    "starter_uncertainty_threshold": 0.35,
+                    "full_game_bullpen_tail_advantage": 0.10,
+                    "late_bullpen_tail_risk_threshold": 0.35,
                 },
                 "starter_sample": {
                     "home": {"outs": 18, "pitch_mix_opportunities": 80},

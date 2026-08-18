@@ -73,6 +73,10 @@ class ModelConfigTest(unittest.TestCase):
                 "weak_under_edge_ceiling": 0.05,
                 "newcomer_max_outs": 45,
                 "newcomer_max_pitch_mix_opportunities": 200,
+                "starter_survival_minimum_edge": 0.08,
+                "starter_uncertainty_threshold": 0.35,
+                "full_game_bullpen_tail_advantage": 0.10,
+                "late_bullpen_tail_risk_threshold": 0.35,
             },
         )
         self.assertEqual(config.training.audit_window.start.isoformat(), "2026-06-19")
@@ -238,6 +242,38 @@ class ModelConfigTest(unittest.TestCase):
                     "newcomer_max_pitch_mix_opportunities",
                 ),
             ),
+            (
+                "priority guardrail starter survival edge",
+                (
+                    "market",
+                    "priority_guardrails",
+                    "starter_survival_minimum_edge",
+                ),
+            ),
+            (
+                "priority guardrail starter uncertainty",
+                (
+                    "market",
+                    "priority_guardrails",
+                    "starter_uncertainty_threshold",
+                ),
+            ),
+            (
+                "priority guardrail bullpen tail advantage",
+                (
+                    "market",
+                    "priority_guardrails",
+                    "full_game_bullpen_tail_advantage",
+                ),
+            ),
+            (
+                "priority guardrail late bullpen tail risk",
+                (
+                    "market",
+                    "priority_guardrails",
+                    "late_bullpen_tail_risk_threshold",
+                ),
+            ),
             ("training audit start", ("training", "audit_window", "start")),
             ("training audit end", ("training", "audit_window", "end")),
             (
@@ -384,6 +420,48 @@ class ModelConfigTest(unittest.TestCase):
                 config_data["market"]["allow_odds_as_features"] = value
                 with self.assertRaises(ValidationError):
                     ModelConfig.model_validate(config_data)
+
+    def test_rejects_invalid_priority_guardrail_ranges(self):
+        invalid_cases = (
+            (
+                "starter_survival_minimum_edge",
+                -0.01,
+                "greater_than_equal",
+            ),
+            ("starter_survival_minimum_edge", 1.01, "less_than_equal"),
+            (
+                "starter_uncertainty_threshold",
+                -0.01,
+                "greater_than_equal",
+            ),
+            ("starter_uncertainty_threshold", 4.01, "less_than_equal"),
+            (
+                "full_game_bullpen_tail_advantage",
+                -0.01,
+                "greater_than_equal",
+            ),
+            ("full_game_bullpen_tail_advantage", 1.01, "less_than_equal"),
+            (
+                "late_bullpen_tail_risk_threshold",
+                -0.01,
+                "greater_than_equal",
+            ),
+            ("late_bullpen_tail_risk_threshold", 1.01, "less_than_equal"),
+        )
+
+        for field, value, expected_error_type in invalid_cases:
+            with self.subTest(field=field, value=value):
+                config_data = self.repository_config_data()
+                config_data["market"]["priority_guardrails"][field] = value
+                with self.assertRaises(ValidationError) as raised:
+                    ModelConfig.model_validate(config_data)
+                self.assertTrue(
+                    any(
+                        error["loc"][-1] == field
+                        and error["type"] == expected_error_type
+                        for error in raised.exception.errors()
+                    )
+                )
 
     def test_rejects_invalid_live_configuration(self):
         invalid_cases = (

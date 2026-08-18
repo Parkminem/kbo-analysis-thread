@@ -48,6 +48,10 @@ _PRIORITY_GUARDRAIL_FIELDS = {
     "weak_under_edge_ceiling",
     "newcomer_max_outs",
     "newcomer_max_pitch_mix_opportunities",
+    "starter_survival_minimum_edge",
+    "starter_uncertainty_threshold",
+    "full_game_bullpen_tail_advantage",
+    "late_bullpen_tail_risk_threshold",
 }
 _FILTERED_REASON_LABELS = {
     "winning_side_conflict": "경기 단일 승리 방향과 충돌한 우선순위 제외",
