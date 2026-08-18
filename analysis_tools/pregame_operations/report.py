@@ -14,6 +14,11 @@ from analysis_tools.model_v2.guardrail_labels import (
     WEAK_UNDER_LATE_BULLPEN_TAIL_REASON,
     shadow_guardrail_reason_label,
 )
+from analysis_tools.model_v2.market import (
+    MarketThresholdError,
+    recompute_legacy_integrated_priority_blocks,
+)
+from analysis_tools.model_v2.sources import canonical_json_hash
 from analysis_tools.pregame_pipeline.prepared_cache import read_strict_json
 
 
@@ -869,7 +874,7 @@ def _priority_rows(games, captures, v2_games):
     filtered = []
     for game_id, _game in games:
         valid, rejected = _capture_priorities(captures[game_id])
-        blocks = _integrated_priority_blocks(v2_games[game_id])
+        blocks = _integrated_priority_blocks(v2_games[game_id], valid)
         for row in valid:
             matching = [
                 block
@@ -901,7 +906,7 @@ def _priority_rows(games, captures, v2_games):
     return rows, tuple(filtered)
 
 
-def _integrated_priority_blocks(v2_game):
+def _integrated_priority_blocks(v2_game, v1_priorities):
     blocked = {}
     comparison = _mapping_or_empty(v2_game.get("comparison"))
     comparison_rows = comparison.get("integrated_priority_blocks")
@@ -923,19 +928,119 @@ def _integrated_priority_blocks(v2_game):
             continue
         if {row["product"] for row in comparison_rows} != expected_products:
             continue
+        if not _comparison_pair_has_causal_conflict(
+            v2_game,
+            comparison,
+            v1_priorities,
+        ):
+            continue
         for row in comparison_rows:
             product = row["product"]
             blocked.setdefault(product, []).append(dict(row))
 
     market = _mapping_or_empty(v2_game.get("market_evaluation"))
-    for row in _mapping_rows(market.get("priority_blocks")):
-        reason = row.get("reason")
-        if reason not in _INTEGRATED_GUARDRAIL_REASONS:
-            continue
+    raw_rows = market.get("priority_blocks")
+    if (
+        not isinstance(raw_rows, Sequence)
+        or isinstance(raw_rows, (str, bytes, bytearray))
+        or not all(isinstance(row, Mapping) for row in raw_rows)
+        or not all(type(row.get("reason")) is str for row in raw_rows)
+    ):
+        return blocked
+    try:
+        approved = recompute_legacy_integrated_priority_blocks(
+            market,
+            v2_game.get("baseball_projection"),
+            v2_game.get("priority_context"),
+        )
+    except (MarketThresholdError, TypeError, ValueError):
+        return blocked
+    approved_hashes = {canonical_json_hash(row) for row in approved}
+    legacy_rows = [
+        row
+        for row in raw_rows
+        if row["reason"] in _INTEGRATED_GUARDRAIL_REASONS
+    ]
+    legacy_hashes = [canonical_json_hash(row) for row in legacy_rows]
+    if (
+        len(legacy_hashes) != len(set(legacy_hashes))
+        or any(value not in approved_hashes for value in legacy_hashes)
+    ):
+        return blocked
+    for row in legacy_rows:
         product = _priority_block_product(row)
         if product is not None:
             blocked.setdefault(product, []).append(dict(row))
     return blocked
+
+
+def _comparison_pair_has_causal_conflict(v2_game, comparison, priorities):
+    v1_teams = {}
+    for product in ("full_game_side", "full_game_handicap"):
+        selected = {
+            _winning_selection_team(row["product"], row["selection"])
+            for row in priorities
+            if row["product"] == product
+        }
+        if None in selected or len(selected) != 1:
+            return False
+        v1_teams[product] = next(iter(selected))
+
+    products = comparison.get("products")
+    if not isinstance(products, Mapping):
+        return False
+    side_team = _comparison_product_team(
+        products.get("full_game_side"),
+        "full_game_side",
+    )
+    handicap_team = _comparison_product_team(
+        products.get("full_game_handicap"),
+        "full_game_handicap",
+    )
+    if side_team is None or handicap_team is None:
+        return False
+    projection = v2_game.get("baseball_projection")
+    full_game = (
+        projection.get("full_game")
+        if isinstance(projection, Mapping)
+        else None
+    )
+    if not isinstance(full_game, Mapping):
+        return False
+    participants = {full_game.get("home_team"), full_game.get("away_team")}
+    if (
+        None in participants
+        or len(participants) != 2
+        or side_team not in participants
+        or handicap_team not in participants
+    ):
+        return False
+    return (
+        v1_teams["full_game_side"] == side_team
+        and v1_teams["full_game_handicap"] != handicap_team
+    )
+
+
+def _comparison_product_team(product, product_name):
+    if not isinstance(product, Mapping) or product.get("available") is not True:
+        return None
+    team_id = product.get("team_id")
+    selection = product.get("selection")
+    probability = _finite(product.get("selection_probability"))
+    if (
+        type(team_id) is not str
+        or not team_id
+        or type(selection) is not str
+        or probability is None
+        or not 0.5 <= probability <= 1.0
+    ):
+        return None
+    if product_name == "full_game_side":
+        return team_id if selection == f"{team_id} 승" else None
+    line = _finite(product.get("line"))
+    if line not in {-1.5, 1.5} or selection != f"{team_id} {line:+g}":
+        return None
+    return team_id
 
 
 def _priority_block_matches(priority, block):

@@ -50,6 +50,47 @@ _TOTAL_PROBABILITY_FIELDS = frozenset({"under", "over", "push"})
 _DISPLAYED_HANDICAP_FIELDS = frozenset(
     {"team_id", "line", "selection_probability"}
 )
+_LEGACY_INTEGRATED_GUARDRAIL_REASONS = frozenset(
+    {
+        "weak_under_low_bullpen_confidence",
+        "newcomer_starter_sample_gate",
+    }
+)
+_PUBLIC_PRODUCT_FIELDS = {
+    "full_game_side": frozenset(
+        {
+            "available",
+            "home_team",
+            "away_team",
+            "probabilities",
+            "conditional_probabilities",
+            "segment",
+        }
+    ),
+    "full_game_handicap": frozenset(
+        {
+            "available",
+            "team_id",
+            "line",
+            "probabilities",
+            "segment",
+            "displayed_selection",
+        }
+    ),
+    "first_five_handicap": frozenset(
+        {
+            "available",
+            "team_id",
+            "line",
+            "probabilities",
+            "segment",
+            "displayed_selection",
+        }
+    ),
+    "full_game_total": frozenset({"available", "line", "probabilities"}),
+    "first_five_total": frozenset({"available", "line", "probabilities"}),
+}
+_PUBLIC_PROBABILITY_TOLERANCE = 2e-6
 _STABLE_ID = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9._:-]*[A-Za-z0-9])?$"
 )
@@ -849,6 +890,254 @@ def _approved_guardrail_blocks(products, simulation, context):
                 )
             )
     return blocks
+
+
+def recompute_legacy_integrated_priority_blocks(
+    market_evaluation: Mapping[str, Any],
+    baseball_projection: Mapping[str, Any],
+    priority_context: Mapping[str, Any],
+) -> tuple[dict[str, Any], ...]:
+    """Recompute report-integrated legacy blocks from current causal inputs."""
+
+    if not isinstance(market_evaluation, Mapping):
+        raise MarketThresholdError("market evaluation must be a mapping")
+    if not isinstance(baseball_projection, Mapping):
+        raise MarketThresholdError("baseball projection must be a mapping")
+    context = _validated_guardrail_context(priority_context)
+    if context is None or context["policy"] is None:
+        return ()
+    products = _validated_public_guardrail_products(
+        market_evaluation.get("products")
+    )
+    simulation = _validated_newcomer_projection(
+        baseball_projection,
+        products,
+    )
+    blocks = []
+    conflict = _weak_under_bullpen_conflict(
+        products,
+        context["policy"],
+        context["bullpen_confidence"],
+        context["bullpen_tail_risk"],
+    )
+    if (
+        conflict is not None
+        and conflict["reason"] in _LEGACY_INTEGRATED_GUARDRAIL_REASONS
+    ):
+        blocks.append(conflict)
+    if context["starter_sample"] is not None:
+        blocks.extend(
+            block
+            for block in _newcomer_sample_blocks(
+                products,
+                simulation,
+                context["policy"],
+                context["starter_sample"],
+            )
+            if block["reason"] in _LEGACY_INTEGRATED_GUARDRAIL_REASONS
+        )
+    return tuple(blocks)
+
+
+def _validated_public_guardrail_products(raw):
+    if not isinstance(raw, Mapping):
+        raise MarketThresholdError(
+            "market evaluation products must be a mapping"
+        )
+    if any(type(name) is not str or name not in _PUBLIC_PRODUCT_FIELDS for name in raw):
+        raise MarketThresholdError("market evaluation product is unsupported")
+    products = {}
+    for name, value in raw.items():
+        expected_fields = _PUBLIC_PRODUCT_FIELDS[name]
+        if not isinstance(value, Mapping) or set(value) != expected_fields:
+            raise MarketThresholdError(
+                f"{name} public fields do not match the approved contract"
+            )
+        if value["available"] is not True:
+            raise MarketThresholdError(f"{name} must be available")
+        product = dict(value)
+        if name == "full_game_side":
+            _validate_public_side_product(product)
+        elif name.endswith("_handicap"):
+            _validate_public_handicap_product(name, product)
+        else:
+            _validate_public_total_product(name, product)
+        products[name] = product
+    return products
+
+
+def _validate_public_side_product(product):
+    if (
+        product["segment"] != "full_game"
+        or not _is_canonical_stable_id(product["home_team"])
+        or not _is_canonical_stable_id(product["away_team"])
+        or product["home_team"] == product["away_team"]
+    ):
+        raise MarketThresholdError(
+            "full_game_side participants or segment are invalid"
+        )
+    probabilities = _strict_public_probabilities(
+        product["probabilities"],
+        {"home", "away", "tie"},
+        "full_game_side probabilities",
+    )
+    conditional = _strict_public_probabilities(
+        product["conditional_probabilities"],
+        {"home", "away"},
+        "full_game_side conditional probabilities",
+    )
+    decisive = probabilities["home"] + probabilities["away"]
+    if decisive <= 0.0 or any(
+        abs(conditional[side] - probabilities[side] / decisive)
+        > _PUBLIC_PROBABILITY_TOLERANCE
+        for side in ("home", "away")
+    ):
+        raise MarketThresholdError(
+            "full_game_side conditional probabilities contradict raw probabilities"
+        )
+
+
+def _validate_public_handicap_product(name, product):
+    expected_segment = (
+        "first_five" if name == "first_five_handicap" else "full_game"
+    )
+    if (
+        product["segment"] != expected_segment
+        or not _is_canonical_stable_id(product["team_id"])
+    ):
+        raise MarketThresholdError(f"{name} team or segment is invalid")
+    line = _strict_finite_number(product["line"], f"{name} line")
+    if line not in _SUPPORTED_HANDICAP:
+        raise MarketThresholdError(f"{name} line is unsupported")
+    probabilities = _strict_public_probabilities(
+        product["probabilities"],
+        _HANDICAP_PROBABILITY_FIELDS,
+        f"{name} probabilities",
+    )
+    displayed = product["displayed_selection"]
+    if not isinstance(displayed, Mapping) or set(displayed) != _DISPLAYED_HANDICAP_FIELDS:
+        raise MarketThresholdError(
+            f"{name} displayed selection fields do not match the approved contract"
+        )
+    displayed_team = displayed["team_id"]
+    displayed_line = _strict_finite_number(
+        displayed["line"], f"{name} displayed line"
+    )
+    displayed_probability = _strict_contract_probability(
+        displayed["selection_probability"],
+        f"{name} displayed probability",
+    )
+    expected_team = product["team_id"]
+    expected_line = line
+    if probabilities["cover"] < probabilities["no_cover"]:
+        expected_team = None
+        expected_line = -line
+    if (
+        not _is_canonical_stable_id(displayed_team)
+        or displayed_line != expected_line
+        or _round(displayed_probability)
+        != _round(max(probabilities.values()))
+        or (expected_team is not None and displayed_team != expected_team)
+    ):
+        raise MarketThresholdError(
+            f"{name} displayed selection contradicts probabilities"
+        )
+    normalized_display = dict(displayed)
+    normalized_display["selection_probability"] = max(probabilities.values())
+    product["displayed_selection"] = normalized_display
+
+
+def _validate_public_total_product(name, product):
+    line = _strict_finite_number(product["line"], f"{name} line")
+    if line <= 0.0:
+        raise MarketThresholdError(f"{name} line must be positive")
+    _strict_public_probabilities(
+        product["probabilities"],
+        _TOTAL_PROBABILITY_FIELDS,
+        f"{name} probabilities",
+    )
+
+
+def _strict_public_probabilities(raw, fields, label):
+    if not isinstance(raw, Mapping) or set(raw) != set(fields):
+        raise MarketThresholdError(
+            f"{label} fields do not match the approved contract"
+        )
+    values = {
+        field: _strict_contract_probability(raw[field], f"{label} {field}")
+        for field in fields
+    }
+    if abs(sum(values.values()) - 1.0) > _PUBLIC_PROBABILITY_TOLERANCE:
+        raise MarketThresholdError(f"{label} must sum to one")
+    return values
+
+
+def _validated_newcomer_projection(simulation, products):
+    result = dict(simulation)
+    segments = {}
+    for name in ("full_game", "first_five"):
+        segment = simulation.get(name)
+        if not isinstance(segment, Mapping):
+            raise MarketThresholdError(
+                f"newcomer guardrail requires {name} projection"
+            )
+        home_team = segment.get("home_team")
+        away_team = segment.get("away_team")
+        if (
+            not _is_canonical_stable_id(home_team)
+            or not _is_canonical_stable_id(away_team)
+            or home_team == away_team
+        ):
+            raise MarketThresholdError(
+                f"newcomer guardrail {name} participants are invalid"
+            )
+        probabilities = {
+            side: _strict_contract_probability(
+                segment.get(f"{side}_win_probability"),
+                f"newcomer guardrail {name} {side} probability",
+            )
+            for side in ("home", "away")
+        }
+        if sum(probabilities.values()) > 1.0 + _PUBLIC_PROBABILITY_TOLERANCE:
+            raise MarketThresholdError(
+                f"newcomer guardrail {name} probabilities are invalid"
+            )
+        segments[name] = dict(segment)
+    side = products.get("full_game_side")
+    full = segments["full_game"]
+    if side is not None and (
+        side["home_team"] != full["home_team"]
+        or side["away_team"] != full["away_team"]
+    ):
+        raise MarketThresholdError(
+            "full-game side product contradicts projection participants"
+        )
+    for name in ("full_game_handicap", "first_five_handicap"):
+        product = products.get(name)
+        if product is None:
+            continue
+        segment = segments[product["segment"]]
+        participants = {segment["home_team"], segment["away_team"]}
+        displayed = product["displayed_selection"]
+        if (
+            product["team_id"] not in participants
+            or displayed["team_id"] not in participants
+        ):
+            raise MarketThresholdError(
+                f"{name} product contradicts projection participants"
+            )
+        expected_team = product["team_id"]
+        if (
+            product["probabilities"]["cover"]
+            < product["probabilities"]["no_cover"]
+        ):
+            expected_team = next(iter(participants - {product["team_id"]}))
+        if displayed["team_id"] != expected_team:
+            raise MarketThresholdError(
+                f"{name} displayed selection contradicts projection participants"
+            )
+    result.update(segments)
+    return result
 
 
 def _priority_guardrail_context(context):
@@ -1772,6 +2061,7 @@ __all__ = [
     "load_threshold_snapshot",
     "normalize_thresholds",
     "project",
+    "recompute_legacy_integrated_priority_blocks",
     "run_projection",
     "translate_thresholds",
     "unavailable_market",

@@ -21,8 +21,12 @@ if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from analysis_tools.model_v2.sources import (
+    MAX_ENVELOPE_BYTES,
+    NORMALIZED_SCHEMA_VERSION,
+    NORMALIZER_REVISION,
     SourceValidationError,
     baseball_innings_to_outs,
+    canonical_json_hash,
 )
 
 
@@ -93,6 +97,7 @@ LEAGUE = {
 _CANONICAL_GAME_ID = re.compile(
     r"^(?P<date>\d{8})-(?P<away>[A-Z0-9]+)-(?P<home>[A-Z0-9]+)(?:-G(?P<game>[12]))?$"
 )
+_CANONICAL_HASH = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 def innings_to_outs(value: str | float | int) -> int:
@@ -357,10 +362,64 @@ class _HistoryCandidate:
     starters: tuple[tuple[str, int], tuple[str, int]]
 
 
-def _history_candidate(path: Path) -> _HistoryCandidate:
-    payload = _load(path)
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _load_history_envelope(path: Path) -> Mapping[str, Any]:
+    with path.open("rb") as source:
+        raw = source.read(MAX_ENVELOPE_BYTES + 1)
+    if len(raw) > MAX_ENVELOPE_BYTES:
+        raise ValueError("Naver record envelope exceeds the size limit")
+    payload = json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_unique_json_object,
+    )
     if not isinstance(payload, Mapping):
         raise ValueError("Naver record payload is invalid")
+    return payload
+
+
+def _validate_current_envelope(payload: Mapping[str, Any]) -> None:
+    payload_hash = payload.get("payload_hash")
+    normalized_hash = payload.get("normalized_hash")
+    schema_version = payload.get("normalized_schema_version")
+    normalizer_revision = payload.get("normalizer_revision")
+    if (
+        type(payload_hash) is not str
+        or _CANONICAL_HASH.fullmatch(payload_hash) is None
+        or type(normalized_hash) is not str
+        or _CANONICAL_HASH.fullmatch(normalized_hash) is None
+    ):
+        raise ValueError("Naver record envelope hash is invalid")
+    if (
+        type(schema_version) is not str
+        or schema_version != NORMALIZED_SCHEMA_VERSION
+        or type(normalizer_revision) is not str
+        or normalizer_revision != NORMALIZER_REVISION
+    ):
+        raise ValueError("Naver record normalized semantics are unsupported")
+    if "payload" not in payload or "normalized" not in payload:
+        raise ValueError("Naver record envelope evidence is missing")
+    if canonical_json_hash(payload["payload"]) != payload_hash:
+        raise ValueError("Naver record payload hash mismatch")
+    normalized_identity = {
+        "normalized_schema_version": schema_version,
+        "normalizer_revision": normalizer_revision,
+        "rows": payload["normalized"],
+    }
+    if canonical_json_hash(normalized_identity) != normalized_hash:
+        raise ValueError("Naver record normalized hash mismatch")
+
+
+def _history_candidate(path: Path) -> _HistoryCandidate:
+    payload = _load_history_envelope(path)
+    _validate_current_envelope(payload)
     normalized = payload.get("normalized")
     if (
         not isinstance(normalized, Sequence)

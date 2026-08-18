@@ -1566,6 +1566,113 @@ class MarketTranslationTest(unittest.TestCase):
             },
         )
 
+    def test_public_legacy_block_recomputation_matches_market_producer(self):
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy(),
+            "bullpen_confidence": {"home": 0.15, "away": 0.25},
+            "starter_sample": {
+                "home": {"outs": 18, "pitch_mix_opportunities": 80},
+                "away": {"outs": 180, "pitch_mix_opportunities": 900},
+            },
+        }
+        evaluation = self.translate_legacy(
+            {
+                "side": {"team_id": "LG"},
+                "full_game_total": 6.5,
+            },
+            context,
+        )
+        expected = tuple(
+            block
+            for block in evaluation["priority_blocks"]
+            if block["reason"]
+            in {
+                "weak_under_low_bullpen_confidence",
+                "newcomer_starter_sample_gate",
+            }
+        )
+
+        self.assertTrue(
+            hasattr(
+                market_module,
+                "recompute_legacy_integrated_priority_blocks",
+            ),
+            "public legacy block recomputation helper is missing",
+        )
+        recomputed = market_module.recompute_legacy_integrated_priority_blocks(
+            evaluation,
+            self.simulation.to_dict(),
+            context,
+        )
+
+        self.assertEqual(recomputed, expected)
+
+    def test_public_legacy_recomputation_rejects_contradictory_handicap_display(self):
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy(),
+            "bullpen_confidence": {"home": 0.15, "away": 0.25},
+        }
+        evaluation = self.translate_legacy(
+            {
+                "full_game_total": 6.5,
+                "full_game_handicap": {
+                    "team_id": "LG",
+                    "line": -1.5,
+                },
+            },
+            context,
+        )
+        handicap = evaluation["products"]["full_game_handicap"]
+        handicap["probabilities"] = {"cover": 0.40, "no_cover": 0.60}
+        handicap["displayed_selection"] = {
+            "team_id": handicap["team_id"],
+            "line": -float(handicap["line"]),
+            "selection_probability": 0.60,
+        }
+
+        with self.assertRaisesRegex(
+            MarketThresholdError,
+            "displayed selection",
+        ):
+            market_module.recompute_legacy_integrated_priority_blocks(
+                evaluation,
+                self.simulation.to_dict(),
+                context,
+            )
+
+    def test_public_legacy_recomputation_binds_handicap_to_projection_teams(self):
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy(),
+            "bullpen_confidence": {"home": 0.15, "away": 0.25},
+        }
+        evaluation = self.translate_legacy(
+            {
+                "full_game_total": 6.5,
+                "full_game_handicap": {
+                    "team_id": "LG",
+                    "line": -1.5,
+                },
+            },
+            context,
+        )
+        handicap = evaluation["products"]["full_game_handicap"]
+        handicap["probabilities"] = {"cover": 0.40, "no_cover": 0.60}
+        handicap["displayed_selection"] = {
+            "team_id": "THIRD",
+            "line": -float(handicap["line"]),
+            "selection_probability": 0.60,
+        }
+
+        with self.assertRaisesRegex(
+            MarketThresholdError,
+            "projection participants",
+        ):
+            market_module.recompute_legacy_integrated_priority_blocks(
+                evaluation,
+                self.simulation.to_dict(),
+                context,
+            )
+
     def test_legacy_policy_rejects_current_only_evidence(self):
         current = starter_guardrail_context()
         for evidence_key in ("starter_survival", "bullpen_tail_risk"):

@@ -6,6 +6,11 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from analysis_tools.model_v2.sources import (
+    NORMALIZED_SCHEMA_VERSION,
+    NORMALIZER_REVISION,
+    canonical_json_hash,
+)
 from tools.build_daily_v2_bundle import (
     _starter_profile,
     build_game_context_bundle,
@@ -65,34 +70,58 @@ class DailyReplayBundleTest(unittest.TestCase):
             }
             for team_id, rows in ((parts[1], away), (parts[2], home))
         ]
+        normalized = [
+            {
+                "game_id": game_id,
+                "regular_season": regular_season,
+                "completion_status": completion_status,
+                "pitcher_appearances": starters,
+            }
+        ]
+        raw_payload = {
+            "result": {
+                "recordData": {
+                    "pitchersBoxscore": {
+                        "away": away,
+                        "home": home,
+                    }
+                }
+            }
+        }
         path.write_text(
             json.dumps(
                 {
                     "fetched_at": fetched_at,
-                    "normalized": [
+                    "payload_hash": canonical_json_hash(raw_payload),
+                    "normalized_schema_version": NORMALIZED_SCHEMA_VERSION,
+                    "normalizer_revision": NORMALIZER_REVISION,
+                    "normalized_hash": canonical_json_hash(
                         {
-                            "game_id": game_id,
-                            "regular_season": regular_season,
-                            "completion_status": completion_status,
-                            "pitcher_appearances": starters,
+                            "normalized_schema_version": NORMALIZED_SCHEMA_VERSION,
+                            "normalizer_revision": NORMALIZER_REVISION,
+                            "rows": normalized,
                         }
-                    ],
-                    "payload": {
-                        "result": {
-                            "recordData": {
-                                "pitchersBoxscore": {
-                                    "away": away,
-                                    "home": home,
-                                }
-                            }
-                        }
-                    }
+                    ),
+                    "normalized": normalized,
+                    "payload": raw_payload,
                 },
                 ensure_ascii=False,
             ),
             encoding="utf-8",
         )
         return path
+
+    @staticmethod
+    def _rehash_normalized(envelope):
+        envelope["normalized_hash"] = canonical_json_hash(
+            {
+                "normalized_schema_version": envelope[
+                    "normalized_schema_version"
+                ],
+                "normalizer_revision": envelope["normalizer_revision"],
+                "rows": envelope["normalized"],
+            }
+        )
 
     @staticmethod
     def _pitcher(player_id, innings, *, name=None, game_count=10):
@@ -229,6 +258,7 @@ class DailyReplayBundleTest(unittest.TestCase):
             )
             payload = json.loads(malformed.read_text(encoding="utf-8"))
             payload["normalized"] = []
+            self._rehash_normalized(payload)
             malformed.write_text(json.dumps(payload), encoding="utf-8")
             paths.append(malformed)
 
@@ -264,6 +294,147 @@ class DailyReplayBundleTest(unittest.TestCase):
 
             history = index_naver_pitcher_history(paths, "2026-07-22")
 
+        self.assertIn("exit_opportunities", history["P1"])
+        self.assertEqual(history["P1"]["exit_opportunities"], 1)
+        self.assertEqual(history["P1"]["exit_before_6"], 1)
+
+    def test_tampered_payload_and_normalized_envelopes_do_not_contribute(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            payload_path = self._write_record(
+                root,
+                "payload-tampered",
+                "20260719-HH-KIA",
+                [self._pitcher("PAYLOAD-A", "5.0")],
+                [self._pitcher("PAYLOAD-H", "6.0")],
+            )
+            normalized_path = self._write_record(
+                root,
+                "normalized-tampered",
+                "20260720-HH-KIA",
+                [self._pitcher("NORMALIZED-A", "5.0")],
+                [self._pitcher("NORMALIZED-H", "6.0")],
+            )
+            payload = json.loads(payload_path.read_text(encoding="utf-8"))
+            payload["payload"]["tampered"] = True
+            payload_path.write_text(json.dumps(payload), encoding="utf-8")
+            normalized = json.loads(
+                normalized_path.read_text(encoding="utf-8")
+            )
+            normalized["normalized"][0]["tampered"] = True
+            normalized_path.write_text(
+                json.dumps(normalized), encoding="utf-8"
+            )
+
+            history = index_naver_pitcher_history(
+                [payload_path, normalized_path],
+                "2026-07-22",
+            )
+
+        self.assertEqual(history, {})
+
+    def test_missing_malformed_and_mismatched_envelope_hashes_are_rejected(self):
+        mutations = (
+            ("missing payload hash", lambda row: row.pop("payload_hash")),
+            ("boolean payload hash", lambda row: row.update(payload_hash=True)),
+            (
+                "malformed normalized hash",
+                lambda row: row.update(normalized_hash="sha256:not-a-digest"),
+            ),
+            (
+                "mismatched normalized hash",
+                lambda row: row.update(
+                    normalized_hash="sha256:" + "0" * 64
+                ),
+            ),
+        )
+        for index, (label, mutate) in enumerate(mutations):
+            with self.subTest(label=label), TemporaryDirectory() as raw:
+                path = self._write_record(
+                    Path(raw),
+                    "snapshot",
+                    f"202607{10 + index:02d}-HH-KIA",
+                    [self._pitcher(f"A{index}", "5.0")],
+                    [self._pitcher(f"H{index}", "6.0")],
+                )
+                envelope = json.loads(path.read_text(encoding="utf-8"))
+                mutate(envelope)
+                path.write_text(json.dumps(envelope), encoding="utf-8")
+
+                history = index_naver_pitcher_history(
+                    [path], "2026-07-22"
+                )
+
+                self.assertEqual(history, {})
+
+    def test_unsupported_or_missing_normalized_semantics_are_rejected(self):
+        mutations = (
+            (
+                "missing schema",
+                lambda row: row.pop("normalized_schema_version"),
+            ),
+            (
+                "unsupported schema",
+                lambda row: row.update(
+                    normalized_schema_version="task6-normalized-envelope-v2"
+                ),
+            ),
+            (
+                "boolean revision",
+                lambda row: row.update(normalizer_revision=True),
+            ),
+            (
+                "unsupported revision",
+                lambda row: row.update(
+                    normalizer_revision="kbo-model-v2-unsupported"
+                ),
+            ),
+        )
+        for index, (label, mutate) in enumerate(mutations):
+            with self.subTest(label=label), TemporaryDirectory() as raw:
+                path = self._write_record(
+                    Path(raw),
+                    "snapshot",
+                    f"202607{10 + index:02d}-HH-KIA",
+                    [self._pitcher(f"A{index}", "5.0")],
+                    [self._pitcher(f"H{index}", "6.0")],
+                )
+                envelope = json.loads(path.read_text(encoding="utf-8"))
+                mutate(envelope)
+                path.write_text(json.dumps(envelope), encoding="utf-8")
+
+                history = index_naver_pitcher_history(
+                    [path], "2026-07-22"
+                )
+
+                self.assertEqual(history, {})
+
+    def test_invalid_envelope_duplicate_does_not_hide_later_valid_snapshot(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            invalid = self._write_record(
+                root,
+                "a-invalid",
+                "20260720-HH-KIA",
+                [self._pitcher("P1", "3.0")],
+                [self._pitcher("P2", "6.0")],
+            )
+            envelope = json.loads(invalid.read_text(encoding="utf-8"))
+            envelope["payload"]["tampered"] = True
+            invalid.write_text(json.dumps(envelope), encoding="utf-8")
+            valid = self._write_record(
+                root,
+                "z-valid",
+                "20260720-HH-KIA",
+                [self._pitcher("P1", "5.1")],
+                [self._pitcher("P2", "6.0")],
+            )
+
+            history = index_naver_pitcher_history(
+                [invalid, valid], "2026-07-22"
+            )
+
+        self.assertIn("exit_opportunities", history["P1"])
         self.assertEqual(history["P1"]["exit_opportunities"], 1)
         self.assertEqual(history["P1"]["exit_before_6"], 1)
 
