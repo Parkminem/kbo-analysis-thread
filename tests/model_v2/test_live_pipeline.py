@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -808,6 +809,7 @@ class LivePipelineTest(unittest.TestCase):
             {
                 "priority_guardrails",
                 "run_conversion_gate",
+                "bullpen_tail_risk",
                 "bullpen_confidence",
                 "starter_sample",
                 "starter_collapse",
@@ -817,6 +819,23 @@ class LivePipelineTest(unittest.TestCase):
             set(artifact["priority_context"]["run_conversion_gate"]),
             {"home", "away"},
         )
+        bullpen_tail_risk = artifact["priority_context"]["bullpen_tail_risk"]
+        self.assertEqual(set(bullpen_tail_risk), {"home", "away"})
+        for side in ("home", "away"):
+            evidence = bullpen_tail_risk[side]
+            self.assertEqual(
+                set(evidence),
+                {"risk", "variance_weight", "effective_sigma"},
+            )
+            self.assertTrue(
+                all(math.isfinite(value) for value in evidence.values())
+            )
+            self.assertGreaterEqual(evidence["risk"], 0.0)
+            self.assertLessEqual(evidence["risk"], 1.0)
+            self.assertEqual(
+                evidence["effective_sigma"],
+                evidence["variance_weight"] * evidence["risk"],
+            )
 
     def test_replay_never_writes_shadow_enrollment(self):
         fixture = _SlateFixture(mode="replay", with_shadow_start=True)

@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import json
+import math
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -17,6 +18,46 @@ FIXTURE = Path(__file__).parents[1] / "fixtures" / "model_v2" / "simulation_inpu
 
 def fixture():
     return json.loads(FIXTURE.read_text(encoding="utf-8"))
+
+
+def simulate_with_first_five_trace(payload):
+    trace = []
+    first_five_score = simulation_module._first_five_score
+
+    def capture(
+        offense_side,
+        pitching_side,
+        starter_outs,
+        context,
+        rng,
+        risk_rng,
+    ):
+        score = first_five_score(
+            offense_side,
+            pitching_side,
+            starter_outs,
+            context,
+            rng,
+            risk_rng,
+        )
+        trace.append(
+            (
+                offense_side.team_id,
+                starter_outs,
+                rng.material,
+                risk_rng.material,
+                score,
+            )
+        )
+        return score
+
+    with patch.object(
+        simulation_module,
+        "_first_five_score",
+        side_effect=capture,
+    ):
+        result = simulate_game(payload)
+    return result, tuple(trace)
 
 
 class SimulationReproducibilityTest(unittest.TestCase):
@@ -70,9 +111,15 @@ class SimulationSegmentOwnershipTest(unittest.TestCase):
                 }
             )
 
-        baseline = simulate_game(baseline_payload)
-        exposed = simulate_game(exposed_payload)
+        baseline, baseline_first_five_trace = simulate_with_first_five_trace(
+            baseline_payload
+        )
+        exposed, exposed_first_five_trace = simulate_with_first_five_trace(
+            exposed_payload
+        )
 
+        self.assertEqual(len(baseline_first_five_trace), 20_000)
+        self.assertEqual(baseline_first_five_trace, exposed_first_five_trace)
         self.assertEqual(baseline["first_five"], exposed["first_five"])
         self.assertNotEqual(baseline["full_game"], exposed["full_game"])
         baseline_total = baseline["score_summary"]["full_game_total"]
@@ -87,7 +134,7 @@ class SimulationSegmentOwnershipTest(unittest.TestCase):
             baseline_total["p90"] - baseline_total["p50"],
         )
 
-    def test_late_score_adds_tail_sigma_before_uncertainty_bound(self):
+    def test_late_score_adds_tail_sigma_after_existing_uncertainty_bound(self):
         offense = simulation_module._SideInputs(
             "HOME",
             {},
@@ -136,7 +183,65 @@ class SimulationSegmentOwnershipTest(unittest.TestCase):
         )
         self.assertEqual(
             incremental_sigma,
-            simulation_module._bounded_uncertainty_sigma(existing_raw_sigma + 0.45),
+            simulation_module._bounded_uncertainty_sigma(existing_raw_sigma) + 0.45,
+        )
+        self.assertTrue(math.isfinite(incremental_sigma))
+        self.assertGreaterEqual(incremental_sigma, 0.0)
+
+    def test_late_tail_sigma_widens_tail_with_common_random_numbers(self):
+        offense = simulation_module._SideInputs(
+            "HOME",
+            {},
+            {"damage_mean": 0.38, "traffic_mean": 0.33},
+            {},
+        )
+        baseline_pitching = simulation_module._SideInputs(
+            "AWAY",
+            {},
+            {},
+            {"late_runs": 2.0, "uncertainty": 0.12, "late_tail_sigma": 0.0},
+        )
+        exposed_pitching = simulation_module._SideInputs(
+            "AWAY",
+            {},
+            {},
+            {"late_runs": 2.0, "uncertainty": 0.12, "late_tail_sigma": 0.45},
+        )
+        context = {
+            "traffic_multiplier": 1.0,
+            "damage_multiplier": 1.0,
+            "uncertainty": 0.04,
+        }
+        baseline_scores = []
+        exposed_scores = []
+
+        for index in range(10_000):
+            material = f"late-tail-common:{index}"
+            baseline_scores.append(
+                simulation_module._late_score(
+                    offense,
+                    baseline_pitching,
+                    15.0,
+                    context,
+                    simulation_module._StableRandom(material),
+                )
+            )
+            exposed_scores.append(
+                simulation_module._late_score(
+                    offense,
+                    exposed_pitching,
+                    15.0,
+                    context,
+                    simulation_module._StableRandom(material),
+                )
+            )
+
+        baseline = simulation_module._score_summary(baseline_scores)
+        exposed = simulation_module._score_summary(exposed_scores)
+        self.assertAlmostEqual(baseline["mean"], exposed["mean"], delta=0.20)
+        self.assertGreater(
+            exposed["p90"] - exposed["p50"],
+            baseline["p90"] - baseline["p50"],
         )
 
     def test_late_bullpen_changes_full_game_but_not_first_five(self):
