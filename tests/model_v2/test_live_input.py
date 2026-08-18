@@ -34,7 +34,7 @@ from tests.model_v2.live_test_support import (
     fitted_priors,
     game,
     hitter_profiles,
-    live_config,
+    live_config as _base_live_config,
     repository_config,
     starter_prior_means,
     starter_profile,
@@ -43,6 +43,12 @@ from tests.model_v2.live_test_support import (
 
 
 FIRST_PITCH = "2026-07-21T18:30:00+09:00"
+
+
+def live_config():
+    config = _base_live_config()
+    config["bullpen_late_tail_variance_weight"] = 0.45
+    return config
 
 
 def _starter_projection(team_id="HOME"):
@@ -1291,6 +1297,23 @@ class LiveOffenseInputTest(unittest.TestCase):
 
 
 class LiveBullpenInputTest(unittest.TestCase):
+    def test_compiles_incremental_late_tail_risk_from_low_leverage_exposure(self):
+        config = live_config()
+        config["bullpen_late_tail_variance_weight"] = 0.45
+
+        result = compile_bullpen(
+            bullpen_profile(), _starter_projection(), fitted_priors(), config
+        )
+
+        risk = result.simulation["late_tail_risk"]
+        self.assertEqual(risk, result.detail["low_leverage_exposure"])
+        self.assertGreaterEqual(risk, 0.0)
+        self.assertLessEqual(risk, 1.0)
+        self.assertEqual(
+            result.simulation["late_tail_sigma"],
+            config["bullpen_late_tail_variance_weight"] * risk,
+        )
+
     def test_core_unavailability_costs_more_than_noncore_workload(self):
         baseline = compile_bullpen(
             bullpen_profile(), _starter_projection(), fitted_priors(), live_config()
@@ -1606,6 +1629,35 @@ class LiveContextInputTest(unittest.TestCase):
 
 
 class CompiledLiveGameTest(unittest.TestCase):
+    def test_priority_context_preserves_exact_bullpen_tail_risk_evidence(self):
+        config = repository_config()
+
+        result = compile_live_game(
+            game(),
+            _compiled_game_bundle(),
+            fitted_priors(),
+            config,
+            "prospective",
+        )
+
+        weight = config.live.bullpen_late_tail_variance_weight
+        expected = {}
+        for side in ("home", "away"):
+            bullpen = result.baseball_input["bullpen"][side]
+            expected[side] = {
+                "risk": bullpen["late_tail_risk"],
+                "variance_weight": weight,
+                "effective_sigma": bullpen["late_tail_sigma"],
+            }
+            self.assertTrue(
+                all(math.isfinite(value) for value in expected[side].values())
+            )
+
+        self.assertEqual(
+            result.priority_context["bullpen_tail_risk"],
+            expected,
+        )
+
     def test_priority_context_preserves_conversion_and_starter_collapse_evidence(self):
         result = compile_live_game(
             game(),

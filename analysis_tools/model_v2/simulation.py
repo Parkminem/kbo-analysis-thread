@@ -404,11 +404,14 @@ def _late_score(
     rate = late * late_exposure * offense_pressure * context["traffic_multiplier"]
     rate *= context["damage_multiplier"]
     uncertainty = _number(bullpen, "uncertainty", default=0.12)
+    late_tail_sigma = max(
+        0.0, _number(bullpen, "late_tail_sigma", default=0.0)
+    )
     return rng.poisson(
         _mean_preserving_lognormal(
             rate,
             _bounded_uncertainty_sigma(
-                uncertainty + 1.5 * context["uncertainty"]
+                uncertainty + 1.5 * context["uncertainty"] + late_tail_sigma
             ),
             rng,
         )
@@ -544,7 +547,15 @@ def _without_late_bullpen(value: Any) -> Any:
         return {
             key: _without_late_bullpen(item)
             for key, item in value.items()
-            if str(key).lower() not in {"late_runs", "late_mean", "late_quality", "late_relief"}
+            if str(key).lower()
+            not in {
+                "late_runs",
+                "late_mean",
+                "late_quality",
+                "late_relief",
+                "late_tail_risk",
+                "late_tail_sigma",
+            }
         }
     if isinstance(value, list):
         return [_without_late_bullpen(item) for item in value]

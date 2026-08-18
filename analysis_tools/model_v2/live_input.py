@@ -208,6 +208,8 @@ def _compile_bullpen(
         + projection.team_penalty
         - (projection.late_quality - 0.5) * weight
     )
+    late_tail_risk = _bounded(projection.low_leverage_exposure)
+    late_tail_variance_weight = _bullpen_late_tail_variance_weight(config)
     simulation = {
         "bridge_runs": max(
             0.0, league_runs_per_inning * bridge_innings * bridge_factor
@@ -216,11 +218,19 @@ def _compile_bullpen(
             0.0, league_runs_per_inning * late_innings * late_factor
         ),
         "uncertainty": projection.uncertainty,
+        "late_tail_risk": late_tail_risk,
+        "late_tail_sigma": late_tail_variance_weight * late_tail_risk,
         "entry_band": entry_band_from_outs(expected_outs),
     }
     if not all(
         math.isfinite(float(simulation[name]))
-        for name in ("bridge_runs", "late_runs", "uncertainty")
+        for name in (
+            "bridge_runs",
+            "late_runs",
+            "uncertainty",
+            "late_tail_risk",
+            "late_tail_sigma",
+        )
     ):
         raise LiveInputError("compiled bullpen simulation must be finite")
     return CompiledComponent(
@@ -685,11 +695,24 @@ def _compile_live_game(
         },
         "context": context.simulation,
     }
+    late_tail_variance_weight = _bullpen_late_tail_variance_weight(live_config)
     priority_context = {
         "priority_guardrails": _priority_guardrail_policy(config),
         "run_conversion_gate": {
             "home": _run_conversion_gate(home_offense),
             "away": _run_conversion_gate(away_offense),
+        },
+        "bullpen_tail_risk": {
+            "home": {
+                "risk": home_bullpen.simulation["late_tail_risk"],
+                "variance_weight": late_tail_variance_weight,
+                "effective_sigma": home_bullpen.simulation["late_tail_sigma"],
+            },
+            "away": {
+                "risk": away_bullpen.simulation["late_tail_risk"],
+                "variance_weight": late_tail_variance_weight,
+                "effective_sigma": away_bullpen.simulation["late_tail_sigma"],
+            },
         },
         "bullpen_confidence": {
             "home": home_bullpen.confidence,
@@ -1811,6 +1834,14 @@ def _live_config(config: Any) -> Any:
     if hasattr(config, "live"):
         return getattr(config, "live")
     return config
+
+
+def _bullpen_late_tail_variance_weight(config: Any) -> float:
+    label = "bullpen_late_tail_variance_weight"
+    weight = _config_number(config, (label,), label, nonnegative=True)
+    if weight > 1.0:
+        raise LiveInputError(f"{label} must be between 0 and 1")
+    return weight
 
 
 def _priority_guardrail_policy(config: Any) -> dict[str, Any]:

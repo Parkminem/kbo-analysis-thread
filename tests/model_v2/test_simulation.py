@@ -3,7 +3,9 @@ import hashlib
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
+import analysis_tools.model_v2.simulation as simulation_module
 from analysis_tools.model_v2.simulation import (
     baseball_input_hash,
     simulate_game,
@@ -49,6 +51,94 @@ class SimulationReproducibilityTest(unittest.TestCase):
 
 
 class SimulationSegmentOwnershipTest(unittest.TestCase):
+    def test_late_tail_sigma_widens_only_full_game_upper_tail(self):
+        baseline_payload = fixture()
+        exposed_payload = copy.deepcopy(baseline_payload)
+        for side in ("home", "away"):
+            baseline_payload["baseball_input"]["bullpen"][side].update(
+                {
+                    "late_runs": 2.0,
+                    "late_tail_risk": 1.0,
+                    "late_tail_sigma": 0.0,
+                }
+            )
+            exposed_payload["baseball_input"]["bullpen"][side].update(
+                {
+                    "late_runs": 2.0,
+                    "late_tail_risk": 1.0,
+                    "late_tail_sigma": 0.45,
+                }
+            )
+
+        baseline = simulate_game(baseline_payload)
+        exposed = simulate_game(exposed_payload)
+
+        self.assertEqual(baseline["first_five"], exposed["first_five"])
+        self.assertNotEqual(baseline["full_game"], exposed["full_game"])
+        baseline_total = baseline["score_summary"]["full_game_total"]
+        exposed_total = exposed["score_summary"]["full_game_total"]
+        self.assertAlmostEqual(
+            baseline_total["mean"],
+            exposed_total["mean"],
+            delta=0.20,
+        )
+        self.assertGreater(
+            exposed_total["p90"] - exposed_total["p50"],
+            baseline_total["p90"] - baseline_total["p50"],
+        )
+
+    def test_late_score_adds_tail_sigma_before_uncertainty_bound(self):
+        offense = simulation_module._SideInputs(
+            "HOME",
+            {},
+            {"damage_mean": 0.38, "traffic_mean": 0.33},
+            {},
+        )
+        context = {
+            "traffic_multiplier": 1.0,
+            "damage_multiplier": 1.0,
+            "uncertainty": 0.04,
+        }
+
+        def passed_sigma(bullpen):
+            pitching = simulation_module._SideInputs("AWAY", {}, {}, bullpen)
+            with patch.object(
+                simulation_module,
+                "_mean_preserving_lognormal",
+                return_value=0.0,
+            ) as transform:
+                simulation_module._late_score(
+                    offense,
+                    pitching,
+                    18.0,
+                    context,
+                    simulation_module._StableRandom("late-tail-sigma-capture"),
+                )
+            transform.assert_called_once()
+            return transform.call_args.args[1]
+
+        existing_raw_sigma = 0.12 + 1.5 * context["uncertainty"]
+        missing_field_sigma = passed_sigma(
+            {"late_runs": 1.0, "uncertainty": 0.12, "late_tail_risk": 1.0}
+        )
+        incremental_sigma = passed_sigma(
+            {
+                "late_runs": 1.0,
+                "uncertainty": 0.12,
+                "late_tail_risk": 1.0,
+                "late_tail_sigma": 0.45,
+            }
+        )
+
+        self.assertEqual(
+            missing_field_sigma,
+            simulation_module._bounded_uncertainty_sigma(existing_raw_sigma),
+        )
+        self.assertEqual(
+            incremental_sigma,
+            simulation_module._bounded_uncertainty_sigma(existing_raw_sigma + 0.45),
+        )
+
     def test_late_bullpen_changes_full_game_but_not_first_five(self):
         baseline = fixture()
         changed_late = copy.deepcopy(baseline)
