@@ -157,6 +157,7 @@ class LiveConfig(StrictModel):
     bullpen_late_innings: float = Field(gt=0, le=5)
     bullpen_quality_run_weight: float = Field(ge=0, le=1)
     context_base_confidence: float = Field(ge=0, le=1)
+    bullpen_late_tail_variance_weight: float = Field(ge=0.0, le=1.0)
 
 
 class SensitivityConfig(StrictModel):

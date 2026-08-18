@@ -104,6 +104,7 @@ class ModelConfigTest(unittest.TestCase):
         self.assertEqual(config.live.bullpen_late_innings, 1.8)
         self.assertEqual(config.live.bullpen_quality_run_weight, 0.35)
         self.assertEqual(config.live.context_base_confidence, 0.92)
+        self.assertEqual(config.live.bullpen_late_tail_variance_weight, 0.45)
         self.assertEqual(config.promotion.shadow_block_size, 30)
         self.assertEqual(config.promotion.minimum_shadow_games, 100)
         self.assertEqual(config.promotion.minimum_completed_blocks, 3)
@@ -505,6 +506,34 @@ class ModelConfigTest(unittest.TestCase):
                 config_data["live"][field] = value
                 with self.assertRaises(ValidationError):
                     ModelConfig.model_validate(config_data)
+
+    def test_bullpen_late_tail_variance_weight_is_required(self):
+        config_data = self.repository_config_data()
+        config_data["live"].pop("bullpen_late_tail_variance_weight", None)
+
+        with self.assertRaises(ValidationError):
+            ModelConfig.model_validate(config_data)
+
+    def test_rejects_out_of_range_bullpen_late_tail_variance_weight(self):
+        invalid_cases = (
+            (-0.01, "greater_than_equal"),
+            (1.01, "less_than_equal"),
+        )
+
+        for value, expected_error_type in invalid_cases:
+            with self.subTest(value=value):
+                config_data = self.repository_config_data()
+                config_data["live"]["bullpen_late_tail_variance_weight"] = value
+                with self.assertRaises(ValidationError) as raised:
+                    ModelConfig.model_validate(config_data)
+                self.assertTrue(
+                    any(
+                        error["loc"][-1]
+                        == "bullpen_late_tail_variance_weight"
+                        and error["type"] == expected_error_type
+                        for error in raised.exception.errors()
+                    )
+                )
 
     def test_pending_side_calibration_rejects_unapproved_thresholds(self):
         config_data = self.repository_config_data()

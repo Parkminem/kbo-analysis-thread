@@ -59,6 +59,7 @@ live:
   bullpen_late_innings: 1.8
   bullpen_quality_run_weight: 0.35
   context_base_confidence: 0.92
+  bullpen_late_tail_variance_weight: 0.45
 promotion:
   shadow_block_size: 30
   minimum_shadow_games: 100
