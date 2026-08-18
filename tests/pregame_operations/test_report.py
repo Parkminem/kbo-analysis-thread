@@ -422,6 +422,22 @@ class ConfirmedReportTest(unittest.TestCase):
                 "malformed approved extra",
                 [side, handicap, {**side, "team_id": "NC"}],
             ),
+            ("non-mapping extra", [side, handicap, "injected"]),
+            (
+                "unknown reason extra",
+                [
+                    side,
+                    handicap,
+                    {
+                        "product": "full_game_total",
+                        "reason": "unknown_comparison_reason",
+                    },
+                ],
+            ),
+            (
+                "malformed mapping extra",
+                [side, handicap, {"product": "full_game_side"}],
+            ),
         )
 
         for label, rows in invalid_collections:

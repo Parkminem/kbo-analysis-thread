@@ -904,23 +904,26 @@ def _priority_rows(games, captures, v2_games):
 def _integrated_priority_blocks(v2_game):
     blocked = {}
     comparison = _mapping_or_empty(v2_game.get("comparison"))
-    comparison_rows = _mapping_rows(
-        comparison.get("integrated_priority_blocks")
-    )
+    comparison_rows = comparison.get("integrated_priority_blocks")
     for reason, expected_products in _INTEGRATED_COMPARISON_PRODUCTS.items():
-        rows = [row for row in comparison_rows if row.get("reason") == reason]
-        if len(rows) != len(expected_products):
+        if (
+            not isinstance(comparison_rows, Sequence)
+            or isinstance(comparison_rows, (str, bytes, bytearray))
+            or len(comparison_rows) != len(expected_products)
+            or not all(isinstance(row, Mapping) for row in comparison_rows)
+        ):
             continue
         if any(
             set(row) != _INTEGRATED_COMPARISON_BLOCK_FIELDS
             or type(row.get("product")) is not str
             or type(row.get("reason")) is not str
-            for row in rows
+            or row["reason"] != reason
+            for row in comparison_rows
         ):
             continue
-        if {row["product"] for row in rows} != expected_products:
+        if {row["product"] for row in comparison_rows} != expected_products:
             continue
-        for row in rows:
+        for row in comparison_rows:
             product = row["product"]
             blocked.setdefault(product, []).append(dict(row))
 
