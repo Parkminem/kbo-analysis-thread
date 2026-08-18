@@ -4,12 +4,18 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import math
 from pathlib import Path
 from typing import Any
+
+from analysis_tools.model_v2.sources import (
+    SourceValidationError,
+    _baseball_innings_to_outs,
+)
 
 
 KST = timezone(timedelta(hours=9))
@@ -79,12 +85,11 @@ LEAGUE = {
 
 
 def innings_to_outs(value: str | float | int) -> int:
-    text = str(value)
-    whole, dot, fraction = text.partition(".")
-    partial = int(fraction or "0") if dot else 0
-    if partial not in (0, 1, 2):
-        raise ValueError(f"invalid baseball innings: {value}")
-    return int(whole) * 3 + partial
+    normalized = str(value) if type(value) is float else value
+    try:
+        return _baseball_innings_to_outs(normalized)
+    except SourceValidationError as error:
+        raise ValueError(f"invalid baseball innings: {value}") from error
 
 
 def stabilize_rate(observed: float, opportunities: int, prior: float, strength: int = 40) -> float:
@@ -243,7 +248,11 @@ def _hitter_profile(row: dict[str, Any], lineup_row: dict[str, Any]) -> dict[str
     }
 
 
-def _starter_profile(raw: dict[str, Any], identity: dict[str, Any]) -> dict[str, Any]:
+def _starter_profile(
+    raw: dict[str, Any],
+    identity: dict[str, Any],
+    history: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     stats = raw["currentSeasonStats"]
     outs = innings_to_outs(stats["inn"])
     walks_hbp = int(stats["bb"]) + int(stats.get("hp", 0))
@@ -257,7 +266,7 @@ def _starter_profile(raw: dict[str, Any], identity: dict[str, Any]) -> dict[str,
         for item in raw.get("currentPitKindStats", [])
     ]
     appearances = int(stats["gameCount"])
-    return {
+    profile = {
         "starter_id": identity["player_id"],
         "team_id": identity["team_id"],
         "name": identity["name"],
@@ -276,6 +285,22 @@ def _starter_profile(raw: dict[str, Any], identity: dict[str, Any]) -> dict[str,
         "source_as_of": str(stats.get("gday", "20260721")),
         "batters_faced_derivation": "outs + hits + walks + hit_by_pitch; ROE and interference unavailable",
     }
+    exit_fields = (
+        "exit_opportunities",
+        "exit_before_4",
+        "exit_before_5",
+        "exit_before_6",
+    )
+    if history is not None and all(field in history for field in exit_fields):
+        values = [history[field] for field in exit_fields]
+        opportunities, *counts = values
+        if (
+            all(type(value) is int for value in values)
+            and 0 < opportunities <= appearances
+            and 0 <= counts[0] <= counts[1] <= counts[2] <= opportunities
+        ):
+            profile.update(dict(zip(exit_fields, values)))
+    return profile
 
 
 def _cycle_scope(cycle: dict[str, Any], team_id: str) -> dict[str, Any]:
@@ -299,27 +324,97 @@ def _cycle_scope(cycle: dict[str, Any], team_id: str) -> dict[str, Any]:
     }
 
 
+def _history_nonnegative_int(value: Any, field: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"invalid Naver pitcher {field}")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(f"invalid Naver pitcher {field}") from error
+    if parsed < 0 or (isinstance(value, float) and value != parsed):
+        raise ValueError(f"invalid Naver pitcher {field}")
+    return parsed
+
+
+def _history_candidate(path: Path) -> tuple[Mapping[str, Any], tuple[Any, ...]]:
+    payload = _load(path)
+    if not isinstance(payload, Mapping):
+        raise ValueError("Naver record payload is invalid")
+    envelope = payload.get("payload", payload)
+    if not isinstance(envelope, Mapping):
+        raise ValueError("Naver record envelope is invalid")
+    result = envelope.get("result")
+    if not isinstance(result, Mapping):
+        raise ValueError("Naver record result is invalid")
+    record = result.get("recordData")
+    if not isinstance(record, Mapping):
+        raise ValueError("Naver record data is invalid")
+    boxes = record.get("pitchersBoxscore")
+    if not isinstance(boxes, Mapping):
+        raise ValueError("Naver pitcher boxscore is unavailable")
+    material = []
+    for side in ("away", "home"):
+        rows = boxes.get(side)
+        if (
+            not isinstance(rows, Sequence)
+            or isinstance(rows, (str, bytes, bytearray))
+            or not rows
+        ):
+            raise ValueError(f"Naver {side} pitcher boxscore is invalid")
+        side_material = []
+        for index, row in enumerate(rows):
+            if not isinstance(row, Mapping):
+                raise ValueError(f"Naver {side} pitcher row is invalid")
+            player_id = str(row.get("pcode", "")).strip()
+            if not player_id:
+                raise ValueError(f"Naver {side} pitcher ID is invalid")
+            era_raw = row.get("era")
+            era = None if era_raw in (None, "") else float(era_raw)
+            if era is not None and not math.isfinite(era):
+                raise ValueError("Naver pitcher ERA is invalid")
+            outs = innings_to_outs(row.get("inn")) if index == 0 else None
+            side_material.append(
+                (
+                    player_id,
+                    str(row.get("name", player_id)),
+                    _history_nonnegative_int(row.get("gameCount", 0), "gameCount"),
+                    _history_nonnegative_int(row.get("s", 0), "saves"),
+                    era,
+                    _history_nonnegative_int(row.get("bf", 0), "pitches"),
+                    _history_nonnegative_int(row.get("r", 0), "runs"),
+                    outs,
+                )
+            )
+        material.append((side, tuple(side_material)))
+    return boxes, tuple(material)
+
+
 def index_naver_pitcher_history(paths: list[Path], target_date: str) -> dict[str, dict[str, Any]]:
     cutoff = date.fromisoformat(target_date)
-    games_seen: set[str] = set()
-    history: dict[str, dict[str, Any]] = {}
-    for path in sorted(paths, key=lambda item: str(item)):
+    candidates: dict[str, list[tuple[Path, date, Mapping[str, Any], tuple[Any, ...]]]] = {}
+    for path in paths:
         game_id = path.parent.name
         try:
             game_day = datetime.strptime(game_id[:8], "%Y%m%d").date()
         except ValueError:
             continue
-        if game_day.year != cutoff.year or game_day >= cutoff or game_id in games_seen:
+        if game_day.year != cutoff.year or game_day >= cutoff:
             continue
-        games_seen.add(game_id)
-        payload = _load(path)
-        record = payload.get("payload", payload).get("result", {}).get("recordData", {})
-        boxes = record.get("pitchersBoxscore", {})
+        try:
+            boxes, material = _history_candidate(path)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            continue
+        candidates.setdefault(game_id, []).append((path, game_day, boxes, material))
+
+    history: dict[str, dict[str, Any]] = {}
+    for game_id in sorted(candidates):
+        snapshots = candidates[game_id]
+        if len({snapshot[3] for snapshot in snapshots}) != 1:
+            continue
+        _, game_day, boxes, _ = min(snapshots, key=lambda item: str(item[0]))
         for side in ("away", "home"):
-            for row in boxes.get(side, []):
+            for index, row in enumerate(boxes[side]):
                 player_id = str(row.get("pcode", "")).strip()
-                if not player_id:
-                    continue
                 item = history.setdefault(
                     player_id,
                     {
@@ -350,6 +445,16 @@ def index_naver_pitcher_history(paths: list[Path], target_date: str) -> dict[str
                             "runs": max(0, int(row.get("r", 0))),
                         }
                     )
+                if index == 0:
+                    outs = innings_to_outs(row.get("inn"))
+                    item.setdefault("exit_opportunities", 0)
+                    item.setdefault("exit_before_4", 0)
+                    item.setdefault("exit_before_5", 0)
+                    item.setdefault("exit_before_6", 0)
+                    item["exit_opportunities"] += 1
+                    item["exit_before_4"] += int(outs < 12)
+                    item["exit_before_5"] += int(outs < 15)
+                    item["exit_before_6"] += int(outs < 18)
     for item in history.values():
         item["recent_appearances"].sort(key=lambda row: row["days_ago"])
     return history
@@ -661,7 +766,14 @@ def _baseball_evidence(
                     side,
                     {
                         "hitters": {"team_id": team_id, "players": profiles},
-                        "starter": {"identity": identity, "profile": _starter_profile(preview[starter_key], identity)},
+                        "starter": {
+                            "identity": identity,
+                            "profile": _starter_profile(
+                                preview[starter_key],
+                                identity,
+                                bullpen_history.get(identity["player_id"]),
+                            ),
+                        },
                         "bullpen": build_bullpen_profile(
                             team_name,
                             team_id,
@@ -690,7 +802,7 @@ def _baseball_evidence(
             "classification": "source-backed",
             "hitter_source": statiz["source_url"],
             "hitter_statistics_through": statiz["statistics_through"],
-            "starter_source": "Naver preview currentSeasonStats through 2026-07-21",
+            "starter_source": "Naver preview currentSeasonStats plus pregame pitcher boxscore history through 2026-07-21",
             "bullpen_source": "Naver season pitcher rows plus frozen role tiers and recent usage",
             "cycle_source": "cache/team_batting_cycle_2026-07-21_pregame.json",
         },

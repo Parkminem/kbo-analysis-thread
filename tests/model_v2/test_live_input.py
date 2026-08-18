@@ -1741,7 +1741,77 @@ class CompiledLiveGameTest(unittest.TestCase):
         for side in ("home", "away"):
             self.assertEqual(
                 set(result.priority_context["starter_sample"][side]),
-                {"outs", "pitch_mix_opportunities"},
+                {
+                    "outs",
+                    "pitch_mix_opportunities",
+                    "exit_opportunities",
+                    "exit_history_available",
+                },
+            )
+            self.assertEqual(
+                result.priority_context["starter_sample"][side],
+                {
+                    "outs": 198.0,
+                    "pitch_mix_opportunities": 960,
+                    "exit_opportunities": 0,
+                    "exit_history_available": False,
+                },
+            )
+
+    def test_source_backed_exit_history_changes_survival_without_uncertainty_drift(self):
+        def add_distinct_history(evidence):
+            evidence["away"]["starter"]["profile"].update(
+                {
+                    "exit_opportunities": 3,
+                    "exit_before_4": 0,
+                    "exit_before_5": 0,
+                    "exit_before_6": 1,
+                }
+            )
+            evidence["home"]["starter"]["profile"].update(
+                {
+                    "exit_opportunities": 3,
+                    "exit_before_4": 1,
+                    "exit_before_5": 2,
+                    "exit_before_6": 3,
+                }
+            )
+
+        legacy = compile_live_game(
+            game(),
+            _compiled_game_bundle(),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+        current = compile_live_game(
+            game(),
+            _compiled_game_bundle(evidence_mutator=add_distinct_history),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+
+        self.assertNotEqual(
+            current.priority_context["starter_survival"]["away"]["exit_before_5"],
+            current.priority_context["starter_survival"]["home"]["exit_before_5"],
+        )
+        for side in ("away", "home"):
+            self.assertEqual(
+                current.priority_context["starter_survival"][side]["uncertainty"],
+                legacy.priority_context["starter_survival"][side]["uncertainty"],
+            )
+            self.assertEqual(
+                current.priority_context["starter_sample"][side][
+                    "exit_opportunities"
+                ],
+                3,
+            )
+            self.assertIs(
+                current.priority_context["starter_sample"][side][
+                    "exit_history_available"
+                ],
+                True,
             )
 
     def test_synthetic_evidence_classification_is_preserved(self):

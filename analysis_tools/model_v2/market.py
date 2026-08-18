@@ -1025,16 +1025,46 @@ def _starter_sample_context(context):
     result = {}
     for side in ("home", "away"):
         row = raw[side]
-        if not isinstance(row, Mapping) or set(row) != {
+        legacy_fields = {
             "outs",
             "pitch_mix_opportunities",
+        }
+        current_fields = {
+            *legacy_fields,
+            "exit_opportunities",
+            "exit_history_available",
+        }
+        fields = frozenset(row) if isinstance(row, Mapping) else frozenset()
+        if not isinstance(row, Mapping) or fields not in {
+            frozenset(legacy_fields),
+            frozenset(current_fields),
         }:
             raise MarketThresholdError(
                 "starter sample fields do not match the approved contract"
             )
         outs = _strict_nonnegative_number(row["outs"], "starter sample outs")
         pitches = _strict_nonnegative_integer(row["pitch_mix_opportunities"])
-        result[side] = {"outs": outs, "pitch_mix_opportunities": pitches}
+        exit_opportunities = 0
+        exit_history_available = False
+        if fields == current_fields:
+            exit_opportunities = _strict_nonnegative_integer(
+                row["exit_opportunities"]
+            )
+            exit_history_available = row["exit_history_available"]
+            if type(exit_history_available) is not bool:
+                raise MarketThresholdError(
+                    "starter sample exit history availability must be boolean"
+                )
+            if exit_history_available != (exit_opportunities > 0):
+                raise MarketThresholdError(
+                    "starter sample exit history availability contradicts opportunities"
+                )
+        result[side] = {
+            "outs": outs,
+            "pitch_mix_opportunities": pitches,
+            "exit_opportunities": exit_opportunities,
+            "exit_history_available": exit_history_available,
+        }
     return result
 
 

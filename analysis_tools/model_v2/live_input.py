@@ -2182,9 +2182,16 @@ def _starter_sample_evidence(profile: Mapping[str, Any]) -> dict[str, Any]:
         raise LiveInputError(
             "starter profile pitch_mix_opportunities must be nonnegative"
         )
+    exit_opportunities = profile.get("exit_opportunities", 0)
+    if type(exit_opportunities) is not int or exit_opportunities < 0:
+        raise LiveInputError(
+            "starter profile exit_opportunities must be nonnegative"
+        )
     return {
         "outs": outs,
         "pitch_mix_opportunities": pitch_mix,
+        "exit_opportunities": exit_opportunities,
+        "exit_history_available": exit_opportunities > 0,
     }
 
 
