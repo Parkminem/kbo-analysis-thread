@@ -379,6 +379,62 @@ class MarketTranslationTest(unittest.TestCase):
         }
         self.assertTrue(expected.issubset(blocked))
 
+    def test_conversion_gate_uses_flipped_handicap_selection_team(self):
+        cases = (
+            (
+                "displayed team supported",
+                {"home": {"supported": False}, "away": {"supported": True}},
+                False,
+            ),
+            (
+                "displayed team unsupported",
+                {"home": {"supported": True}, "away": {"supported": False}},
+                True,
+            ),
+        )
+
+        for label, support, should_block in cases:
+            with self.subTest(label=label), patch(
+                "analysis_tools.model_v2.market._normal_tail",
+                return_value=0.4,
+            ):
+                result = translate_thresholds(
+                    self.simulation,
+                    {"full_game_handicap": {"team_id": "LG", "line": -1.5}},
+                    priority_context={"run_conversion_gate": support},
+                )
+
+            handicap = result["products"]["full_game_handicap"]
+            self.assertEqual(
+                handicap["displayed_selection"],
+                {
+                    "team_id": "DOO",
+                    "line": 1.5,
+                    "selection_probability": 0.6,
+                },
+            )
+            conversion_blocks = [
+                block
+                for block in result["priority_blocks"]
+                if block["reason"] == "run_conversion_gate_failed"
+                and block["kind"] == "handicap"
+            ]
+            if should_block:
+                self.assertEqual(
+                    conversion_blocks,
+                    [
+                        {
+                            "kind": "handicap",
+                            "segment": "full_game",
+                            "team_id": "DOO",
+                            "line": 1.5,
+                            "reason": "run_conversion_gate_failed",
+                        }
+                    ],
+                )
+            else:
+                self.assertEqual(conversion_blocks, [])
+
     def test_first_five_under_is_blocked_when_selected_side_has_four_run_collapse_path(self):
         result = translate_thresholds(
             self.simulation,
@@ -407,16 +463,7 @@ class MarketTranslationTest(unittest.TestCase):
             self.simulation,
             {"full_game_total": 6.5},
             priority_context={
-                "priority_guardrails": {
-                    "minimum_bullpen_confidence": 0.20,
-                    "weak_under_edge_ceiling": 0.05,
-                    "newcomer_max_outs": 45,
-                    "newcomer_max_pitch_mix_opportunities": 200,
-                    "starter_survival_minimum_edge": 0.08,
-                    "starter_uncertainty_threshold": 0.35,
-                    "full_game_bullpen_tail_advantage": 0.10,
-                    "late_bullpen_tail_risk_threshold": 0.35,
-                },
+                "priority_guardrails": legacy_priority_guardrail_policy(),
                 "bullpen_confidence": {"home": 0.15, "away": 0.25},
             },
         )
@@ -474,8 +521,6 @@ class MarketTranslationTest(unittest.TestCase):
             home_risk=0.90,
             away_risk=0.10,
         )
-        del context["starter_survival"]
-
         result = translate_thresholds(
             simulation,
             {"full_game_total": line},
@@ -1255,6 +1300,10 @@ class MarketTranslationTest(unittest.TestCase):
                 malformed["home"][field] = value
                 invalid_cases.append(malformed)
 
+        mismatched_sigma = copy.deepcopy(valid)
+        mismatched_sigma["home"]["effective_sigma"] = 0.091
+        invalid_cases.append(mismatched_sigma)
+
         for malformed in invalid_cases:
             with self.subTest(malformed=malformed):
                 context = starter_guardrail_context()
@@ -1289,6 +1338,30 @@ class MarketTranslationTest(unittest.TestCase):
             "weak_under_late_bullpen_tail_risk",
             {block["reason"] for block in result["priority_blocks"]},
         )
+
+    def test_current_policy_requires_both_current_evidence_contracts(self):
+        valid = starter_guardrail_context()
+        cases = (
+            {},
+            {"starter_survival": valid["starter_survival"]},
+            {"bullpen_tail_risk": valid["bullpen_tail_risk"]},
+        )
+
+        for evidence in cases:
+            with self.subTest(evidence=tuple(evidence)):
+                context = {
+                    "priority_guardrails": priority_guardrail_policy(),
+                    **copy.deepcopy(evidence),
+                }
+                with self.assertRaisesRegex(
+                    MarketThresholdError,
+                    "current priority guardrail context",
+                ):
+                    translate_thresholds(
+                        self.simulation,
+                        {"full_game_total": 8.5},
+                        priority_context=context,
+                    )
 
     def test_legacy_policy_preserves_weak_under_low_confidence_gate(self):
         result = self.translate_legacy(
@@ -1415,16 +1488,7 @@ class MarketTranslationTest(unittest.TestCase):
                 "first_five_total": 5.5,
             },
             priority_context={
-                "priority_guardrails": {
-                    "minimum_bullpen_confidence": 0.20,
-                    "weak_under_edge_ceiling": 0.05,
-                    "newcomer_max_outs": 45,
-                    "newcomer_max_pitch_mix_opportunities": 200,
-                    "starter_survival_minimum_edge": 0.08,
-                    "starter_uncertainty_threshold": 0.35,
-                    "full_game_bullpen_tail_advantage": 0.10,
-                    "late_bullpen_tail_risk_threshold": 0.35,
-                },
+                "priority_guardrails": legacy_priority_guardrail_policy(),
                 "starter_sample": {
                     "home": {"outs": 18, "pitch_mix_opportunities": 80},
                     "away": {"outs": 180, "pitch_mix_opportunities": 900},
@@ -1459,16 +1523,7 @@ class MarketTranslationTest(unittest.TestCase):
             for _ in range(100)
         ]
         context = {
-            "priority_guardrails": {
-                "minimum_bullpen_confidence": 0.20,
-                "weak_under_edge_ceiling": 0.05,
-                "newcomer_max_outs": 45,
-                "newcomer_max_pitch_mix_opportunities": 200,
-                "starter_survival_minimum_edge": 0.08,
-                "starter_uncertainty_threshold": 0.35,
-                "full_game_bullpen_tail_advantage": 0.10,
-                "late_bullpen_tail_risk_threshold": 0.35,
-            },
+            "priority_guardrails": legacy_priority_guardrail_policy(),
             "starter_sample": {
                 "home": {"outs": 18, "pitch_mix_opportunities": 80},
                 "away": {"outs": 180, "pitch_mix_opportunities": 900},
@@ -1510,16 +1565,7 @@ class MarketTranslationTest(unittest.TestCase):
             self.simulation,
             {"full_game_total": 8.5},
             priority_context={
-                "priority_guardrails": {
-                    "minimum_bullpen_confidence": 0.20,
-                    "weak_under_edge_ceiling": 0.05,
-                    "newcomer_max_outs": 45,
-                    "newcomer_max_pitch_mix_opportunities": 200,
-                    "starter_survival_minimum_edge": 0.08,
-                    "starter_uncertainty_threshold": 0.35,
-                    "full_game_bullpen_tail_advantage": 0.10,
-                    "late_bullpen_tail_risk_threshold": 0.35,
-                },
+                "priority_guardrails": legacy_priority_guardrail_policy(),
                 "starter_sample": {
                     "home": {"outs": 18, "pitch_mix_opportunities": 80},
                     "away": {"outs": 180, "pitch_mix_opportunities": 900},

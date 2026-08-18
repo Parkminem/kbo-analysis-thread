@@ -722,6 +722,14 @@ def _approved_guardrail_blocks(products, simulation, context):
             raise MarketThresholdError(
                 "legacy priority guardrail policy cannot use current-only evidence"
             )
+        if (
+            set(policy) == _CURRENT_PRIORITY_GUARDRAIL_FIELDS
+            and (starter_survival is None or bullpen_tail_risk is None)
+        ):
+            raise MarketThresholdError(
+                "current priority guardrail context requires exact starter "
+                "survival and bullpen tail risk evidence"
+            )
         bullpen_confidence = _bullpen_confidence_context(context)
         conflict = _weak_under_bullpen_conflict(
             products,
@@ -883,11 +891,28 @@ def _bullpen_tail_risk_context(context):
             raise MarketThresholdError(
                 "bullpen tail risk fields do not match the approved contract"
             )
-        result[side] = {
-            field: _strict_contract_probability(
-                row[field], f"bullpen tail risk {field}"
+        risk = _strict_contract_probability(
+            row["risk"], "bullpen tail risk risk"
+        )
+        variance_weight = _strict_contract_probability(
+            row["variance_weight"], "bullpen tail risk variance_weight"
+        )
+        effective_sigma = _strict_contract_probability(
+            row["effective_sigma"], "bullpen tail risk effective_sigma"
+        )
+        if not math.isclose(
+            effective_sigma,
+            variance_weight * risk,
+            rel_tol=1e-12,
+            abs_tol=1e-12,
+        ):
+            raise MarketThresholdError(
+                "bullpen tail risk effective sigma contradicts risk and variance weight"
             )
-            for field in ("risk", "variance_weight", "effective_sigma")
+        result[side] = {
+            "risk": risk,
+            "variance_weight": variance_weight,
+            "effective_sigma": effective_sigma,
         }
     return result
 
@@ -1302,10 +1327,16 @@ def _conversion_gate_blocks(products, full, first, support):
 
     handicap = products.get("full_game_handicap")
     if handicap is not None:
-        home_team = str(full.get("home_team", ""))
-        direction = "home" if handicap["team_id"] == home_team else "away"
-        if not support[direction]:
-            blocks.append(_guardrail_block("handicap", "full_game"))
+        selected_handicap = _displayed_handicap_selection(handicap, full)
+        if not support[selected_handicap["side"]]:
+            blocks.append(
+                _guardrail_block(
+                    "handicap",
+                    "full_game",
+                    team_id=selected_handicap["team_id"],
+                    line=selected_handicap["line"],
+                )
+            )
 
     if first:
         direction = (
@@ -1333,12 +1364,17 @@ def _conversion_gate_blocks(products, full, first, support):
     return blocks
 
 
-def _guardrail_block(kind, segment):
-    return {
+def _guardrail_block(kind, segment, *, team_id=None, line=None):
+    block = {
         "kind": kind,
         "segment": segment,
         "reason": "run_conversion_gate_failed",
     }
+    if team_id is not None:
+        block["team_id"] = team_id
+    if line is not None:
+        block["line"] = line
+    return block
 
 
 def _first_five_under_conflict(products, simulation, collapse):

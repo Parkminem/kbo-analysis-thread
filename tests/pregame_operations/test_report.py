@@ -562,6 +562,271 @@ class ConfirmedReportTest(unittest.TestCase):
                 self.assertIn(f"{scope}: {label}", limitations)
                 self.assertNotIn(reason, text)
 
+    def test_shadow_diagnostic_team_id_rejects_markdown_injection(self):
+        remote_url = "https://remote.invalid/pixel.png"
+        rendered = ""
+        v2 = self._v2_with_shadow_block(
+            "starter_survival_uncertainty_gate",
+            {
+                "kind": "side",
+                "segment": "full_game",
+                "team_id": f"SSG\n![remote]({remote_url})",
+            },
+            evidence_key="starter_survival",
+            evidence=self._starter_survival_evidence(),
+        )
+
+        with self.assertRaisesRegex(ValueError, "diagnostic block"):
+            rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertNotIn(remote_url, rendered)
+
+    def test_shadow_diagnostic_blocks_require_exact_approved_shapes(self):
+        valid_cases = (
+            (
+                "starter_survival_uncertainty_gate",
+                {
+                    "kind": "side",
+                    "segment": "full_game",
+                    "team_id": "NC",
+                },
+                "starter_survival",
+                self._starter_survival_evidence(),
+            ),
+            (
+                "starter_survival_uncertainty_gate",
+                {
+                    "kind": "side",
+                    "segment": "first_five",
+                    "team_id": "SSG",
+                },
+                "starter_survival",
+                self._starter_survival_evidence(),
+            ),
+            (
+                "starter_survival_uncertainty_gate",
+                {
+                    "kind": "handicap",
+                    "segment": "full_game",
+                    "team_id": "NC",
+                    "line": -1.5,
+                },
+                "starter_survival",
+                self._starter_survival_evidence(),
+            ),
+            (
+                "weak_under_late_bullpen_tail_risk",
+                {
+                    "kind": "total",
+                    "segment": "full_game",
+                    "direction": "under",
+                    "line": 8.5,
+                },
+                "bullpen_tail_risk",
+                self._bullpen_tail_risk_evidence(),
+            ),
+        )
+        for reason, block, evidence_key, evidence in valid_cases:
+            with self.subTest(valid=(reason, block)):
+                render_confirmed_report(
+                    self.packet,
+                    self.v1,
+                    self._v2_with_shadow_block(
+                        reason,
+                        block,
+                        evidence_key=evidence_key,
+                        evidence=evidence,
+                    ),
+                )
+
+        invalid_cases = (
+            (
+                "starter missing team",
+                "starter_survival_uncertainty_gate",
+                {"kind": "side", "segment": "full_game"},
+                "starter_survival",
+                self._starter_survival_evidence(),
+            ),
+            (
+                "starter extra field",
+                "starter_survival_uncertainty_gate",
+                {
+                    "kind": "side",
+                    "segment": "full_game",
+                    "team_id": "NC",
+                    "unexpected": "value",
+                },
+                "starter_survival",
+                self._starter_survival_evidence(),
+            ),
+            (
+                "starter wrong side segment",
+                "starter_survival_uncertainty_gate",
+                {
+                    "kind": "side",
+                    "segment": "extra_innings",
+                    "team_id": "NC",
+                },
+                "starter_survival",
+                self._starter_survival_evidence(),
+            ),
+            (
+                "starter wrong handicap segment",
+                "starter_survival_uncertainty_gate",
+                {
+                    "kind": "handicap",
+                    "segment": "first_five",
+                    "team_id": "NC",
+                    "line": -1.5,
+                },
+                "starter_survival",
+                self._starter_survival_evidence(),
+            ),
+            (
+                "starter unsupported handicap",
+                "starter_survival_uncertainty_gate",
+                {
+                    "kind": "handicap",
+                    "segment": "full_game",
+                    "team_id": "NC",
+                    "line": -2.5,
+                },
+                "starter_survival",
+                self._starter_survival_evidence(),
+            ),
+            (
+                "starter nonfinite handicap",
+                "starter_survival_uncertainty_gate",
+                {
+                    "kind": "handicap",
+                    "segment": "full_game",
+                    "team_id": "NC",
+                    "line": float("nan"),
+                },
+                "starter_survival",
+                self._starter_survival_evidence(),
+            ),
+            (
+                "starter unknown team",
+                "starter_survival_uncertainty_gate",
+                {
+                    "kind": "side",
+                    "segment": "full_game",
+                    "team_id": "THIRD",
+                },
+                "starter_survival",
+                self._starter_survival_evidence(),
+            ),
+            (
+                "starter gfm team",
+                "starter_survival_uncertainty_gate",
+                {
+                    "kind": "side",
+                    "segment": "full_game",
+                    "team_id": "SSG|remote",
+                },
+                "starter_survival",
+                self._starter_survival_evidence(),
+            ),
+            (
+                "weak under missing line",
+                "weak_under_late_bullpen_tail_risk",
+                {
+                    "kind": "total",
+                    "segment": "full_game",
+                    "direction": "under",
+                },
+                "bullpen_tail_risk",
+                self._bullpen_tail_risk_evidence(),
+            ),
+            (
+                "weak under extra field",
+                "weak_under_late_bullpen_tail_risk",
+                {
+                    "kind": "total",
+                    "segment": "full_game",
+                    "direction": "under",
+                    "line": 8.5,
+                    "unexpected": "value",
+                },
+                "bullpen_tail_risk",
+                self._bullpen_tail_risk_evidence(),
+            ),
+            (
+                "weak under wrong direction",
+                "weak_under_late_bullpen_tail_risk",
+                {
+                    "kind": "total",
+                    "segment": "full_game",
+                    "direction": "over",
+                    "line": 8.5,
+                },
+                "bullpen_tail_risk",
+                self._bullpen_tail_risk_evidence(),
+            ),
+            (
+                "weak under wrong kind",
+                "weak_under_late_bullpen_tail_risk",
+                {
+                    "kind": "side",
+                    "segment": "full_game",
+                    "direction": "under",
+                    "line": 8.5,
+                },
+                "bullpen_tail_risk",
+                self._bullpen_tail_risk_evidence(),
+            ),
+            (
+                "weak under wrong segment",
+                "weak_under_late_bullpen_tail_risk",
+                {
+                    "kind": "total",
+                    "segment": "first_five",
+                    "direction": "under",
+                    "line": 8.5,
+                },
+                "bullpen_tail_risk",
+                self._bullpen_tail_risk_evidence(),
+            ),
+            (
+                "weak under nonpositive line",
+                "weak_under_late_bullpen_tail_risk",
+                {
+                    "kind": "total",
+                    "segment": "full_game",
+                    "direction": "under",
+                    "line": 0.0,
+                },
+                "bullpen_tail_risk",
+                self._bullpen_tail_risk_evidence(),
+            ),
+            (
+                "weak under nonfinite line",
+                "weak_under_late_bullpen_tail_risk",
+                {
+                    "kind": "total",
+                    "segment": "full_game",
+                    "direction": "under",
+                    "line": float("inf"),
+                },
+                "bullpen_tail_risk",
+                self._bullpen_tail_risk_evidence(),
+            ),
+        )
+        for label, reason, block, evidence_key, evidence in invalid_cases:
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(ValueError, "diagnostic block"):
+                    render_confirmed_report(
+                        self.packet,
+                        self.v1,
+                        self._v2_with_shadow_block(
+                            reason,
+                            block,
+                            evidence_key=evidence_key,
+                            evidence=evidence,
+                        ),
+                    )
+
     def test_starter_shadow_guardrail_requires_exact_valid_evidence(self):
         reason = "starter_survival_uncertainty_gate"
         block = {
@@ -641,15 +906,81 @@ class ConfirmedReportTest(unittest.TestCase):
                 ):
                     render_confirmed_report(self.packet, self.v1, v2)
 
-    def test_shadow_evidence_is_not_required_without_shadow_reason(self):
-        self.assertNotIn(
-            "starter_survival", self.v2["games"][self.early_game]["priority_context"]
-        )
-        self.assertNotIn(
-            "bullpen_tail_risk", self.v2["games"][self.early_game]["priority_context"]
-        )
-
+    def test_current_shadow_evidence_is_required_without_shadow_reason(self):
         render_confirmed_report(self.packet, self.v1, self.v2)
+
+        for evidence_key, message in (
+            ("starter_survival", "starter survival evidence"),
+            ("bullpen_tail_risk", "bullpen tail risk evidence"),
+        ):
+            with self.subTest(evidence_key=evidence_key):
+                v2 = deepcopy(self.v2)
+                del v2["games"][self.early_game]["priority_context"][evidence_key]
+                with self.assertRaisesRegex(ValueError, message):
+                    render_confirmed_report(self.packet, self.v1, v2)
+
+    def test_legacy_guardrail_artifact_with_existing_blocks_remains_reportable(self):
+        v2 = deepcopy(self.v2)
+        legacy_policy = {
+            "minimum_bullpen_confidence": 0.20,
+            "weak_under_edge_ceiling": 0.05,
+            "newcomer_max_outs": 45,
+            "newcomer_max_pitch_mix_opportunities": 200,
+        }
+        for game in v2["games"].values():
+            context = game["priority_context"]
+            context["priority_guardrails"] = deepcopy(legacy_policy)
+            del context["starter_survival"]
+            del context["bullpen_tail_risk"]
+        v2["games"][self.early_game]["market_evaluation"]["priority_blocks"] = [
+            {
+                "kind": "total",
+                "segment": "full_game",
+                "direction": "under",
+                "line": 8.5,
+                "reason": "weak_under_low_bullpen_confidence",
+            }
+        ]
+
+        text = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertIn("낮은 불펜 신뢰도와 근소한 언더", text)
+
+    def test_legacy_guardrail_artifact_rejects_current_reason_or_evidence(self):
+        legacy = deepcopy(self.v2)
+        game = legacy["games"][self.early_game]
+        game["priority_context"]["priority_guardrails"] = {
+            "minimum_bullpen_confidence": 0.20,
+            "weak_under_edge_ceiling": 0.05,
+            "newcomer_max_outs": 45,
+            "newcomer_max_pitch_mix_opportunities": 200,
+        }
+        del game["priority_context"]["starter_survival"]
+        del game["priority_context"]["bullpen_tail_risk"]
+
+        with_current_reason = deepcopy(legacy)
+        with_current_reason["games"][self.early_game]["market_evaluation"][
+            "priority_blocks"
+        ] = [
+            {
+                "kind": "side",
+                "segment": "full_game",
+                "team_id": "NC",
+                "reason": "starter_survival_uncertainty_gate",
+            }
+        ]
+        with_current_evidence = deepcopy(legacy)
+        with_current_evidence["games"][self.early_game]["priority_context"][
+            "starter_survival"
+        ] = self._starter_survival_evidence()
+
+        for label, v2 in (
+            ("reason", with_current_reason),
+            ("evidence", with_current_evidence),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(ValueError, "legacy priority guardrail"):
+                    render_confirmed_report(self.packet, self.v1, v2)
 
     def test_shadow_diagnostics_keep_distinct_side_scopes(self):
         reason = "starter_survival_uncertainty_gate"
@@ -677,6 +1008,7 @@ class ConfirmedReportTest(unittest.TestCase):
             "line": -1.5,
             "reason": reason,
         }
+        opposite_handicap_line = {**handicap, "line": 1.5}
         v2 = deepcopy(self.v2)
         game = v2["games"][self.early_game]
         game["market_evaluation"]["priority_blocks"] = [
@@ -684,6 +1016,7 @@ class ConfirmedReportTest(unittest.TestCase):
             deepcopy(first_five),
             full_game,
             handicap,
+            opposite_handicap_line,
         ]
         game["priority_context"]["starter_survival"] = (
             self._starter_survival_evidence()
@@ -696,11 +1029,15 @@ class ConfirmedReportTest(unittest.TestCase):
         limitations = text.split("## 제한 사항", 1)[1]
 
         self.assertEqual(priority, baseline_priority)
-        self.assertEqual(limitations.count(label), 3)
+        self.assertEqual(limitations.count(label), 4)
         self.assertIn(f"5이닝 승패 · 팀 SSG: {label}", limitations)
         self.assertIn(f"풀게임 승패 · 팀 NC: {label}", limitations)
         self.assertIn(
             f"풀게임 1.5 핸디캡 · 팀 NC · 기준선 -1.5: {label}",
+            limitations,
+        )
+        self.assertIn(
+            f"풀게임 1.5 핸디캡 · 팀 NC · 기준선 1.5: {label}",
             limitations,
         )
         self.assertNotIn(reason, text)
@@ -771,6 +1108,8 @@ class ConfirmedReportTest(unittest.TestCase):
             )
         if evidence is not None:
             game["priority_context"][evidence_key] = deepcopy(evidence)
+        else:
+            game["priority_context"].pop(evidence_key, None)
         return v2
 
     @staticmethod
@@ -874,7 +1213,9 @@ class ConfirmedReportTest(unittest.TestCase):
                     "starter_uncertainty_threshold": 0.35,
                     "full_game_bullpen_tail_advantage": 0.10,
                     "late_bullpen_tail_risk_threshold": 0.35,
-                }
+                },
+                "starter_survival": ConfirmedReportTest._starter_survival_evidence(),
+                "bullpen_tail_risk": ConfirmedReportTest._bullpen_tail_risk_evidence(),
             },
             "market_evaluation": {
                 "status": "available",

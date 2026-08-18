@@ -270,6 +270,60 @@ class ComparisonTest(unittest.TestCase):
             handicap["limitations"],
         )
 
+    def test_flipped_conversion_block_priority_and_comparison_team_stay_aligned(self):
+        pregame = json.loads(SIMULATION_FIXTURE.read_text(encoding="utf-8"))
+        simulation = simulate_game(pregame).to_dict()
+
+        with patch(
+            "analysis_tools.model_v2.market._normal_tail",
+            return_value=0.4,
+        ):
+            market = translate_thresholds(
+                simulation,
+                {"full_game_handicap": {"team_id": "LG", "line": -1.5}},
+                priority_context={
+                    "run_conversion_gate": {
+                        "home": {"supported": True},
+                        "away": {"supported": False},
+                    }
+                },
+            )
+        compared = compare_v1_v2(
+            None,
+            {
+                "baseball_projection": simulation,
+                "market_evaluation": market,
+            },
+        )
+
+        displayed = market["products"]["full_game_handicap"][
+            "displayed_selection"
+        ]
+        block = next(
+            row
+            for row in market["priority_blocks"]
+            if row["reason"] == "run_conversion_gate_failed"
+            and row["kind"] == "handicap"
+        )
+        market_priority = next(
+            row for row in market["priorities"] if row["kind"] == "handicap"
+        )
+        comparison = compared["products"]["full_game_handicap"]
+
+        self.assertEqual(displayed["team_id"], "DOO")
+        self.assertEqual(displayed["line"], 1.5)
+        self.assertEqual(block["team_id"], displayed["team_id"])
+        self.assertEqual(block["line"], displayed["line"])
+        self.assertEqual(market_priority["team_id"], displayed["team_id"])
+        self.assertEqual(market_priority["line"], displayed["line"])
+        self.assertEqual(comparison["team_id"], displayed["team_id"])
+        self.assertEqual(comparison["line"], displayed["line"])
+        self.assertIn("run_conversion_gate_failed", comparison["limitations"])
+        self.assertNotIn(
+            "full_game_handicap",
+            {row["product"] for row in compared["v2_diagnostic_priority"]},
+        )
+
     def test_explicit_handicap_display_contract_is_strict_and_coherent(self):
         valid = {
             "selection": "HOME",

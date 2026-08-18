@@ -48,16 +48,19 @@ _INTEGRATED_GUARDRAIL_REASONS = {
     "weak_under_low_bullpen_confidence",
     "newcomer_starter_sample_gate",
 }
-_PRIORITY_GUARDRAIL_FIELDS = {
+_LEGACY_PRIORITY_GUARDRAIL_FIELDS = {
     "minimum_bullpen_confidence",
     "weak_under_edge_ceiling",
     "newcomer_max_outs",
     "newcomer_max_pitch_mix_opportunities",
+}
+_CURRENT_PRIORITY_GUARDRAIL_FIELDS = _LEGACY_PRIORITY_GUARDRAIL_FIELDS | {
     "starter_survival_minimum_edge",
     "starter_uncertainty_threshold",
     "full_game_bullpen_tail_advantage",
     "late_bullpen_tail_risk_threshold",
 }
+_SAFE_TEAM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _FILTERED_REASON_LABELS = {
     "winning_side_conflict": "경기 단일 승리 방향과 충돌한 우선순위 제외",
     "side_handicap_family_conflict": "승패와 1.5 핸디캡 방향 충돌로 사이드 계열 우선순위 제외",
@@ -425,8 +428,10 @@ def _limitations_section(games, captures, v2_games, packet, filtered):
         market = _mapping_or_empty(v2_game.get("market_evaluation"))
         diagnostic_blocks = []
         for row in _mapping_rows(market.get("priority_blocks")):
-            label = shadow_guardrail_reason_label(row.get("reason"))
-            block = dict(row)
+            block = _normalize_shadow_diagnostic_block(v2_game, row, game_id)
+            if block is None:
+                continue
+            label = shadow_guardrail_reason_label(block["reason"])
             if label is None or block in diagnostic_blocks:
                 continue
             diagnostic_blocks.append(block)
@@ -543,28 +548,118 @@ def _validate_confirmed_v2_game(game, game_id):
         if isinstance(priority_context, Mapping)
         else None
     )
+    policy_fields = frozenset(policy) if isinstance(policy, Mapping) else None
     market = game.get("market_evaluation")
     blocks = market.get("priority_blocks") if isinstance(market, Mapping) else None
     if (
         not isinstance(policy, Mapping)
-        or set(policy) != _PRIORITY_GUARDRAIL_FIELDS
+        or policy_fields
+        not in {
+            frozenset(_LEGACY_PRIORITY_GUARDRAIL_FIELDS),
+            frozenset(_CURRENT_PRIORITY_GUARDRAIL_FIELDS),
+        }
         or not isinstance(blocks, Sequence)
         or isinstance(blocks, (str, bytes, bytearray))
     ):
         raise ValueError(
             f"confirmed report requires an executed priority guardrail contract: {game_id}"
         )
-    _validate_shadow_guardrail_evidence(priority_context, blocks, game_id)
+    if policy_fields == frozenset(_LEGACY_PRIORITY_GUARDRAIL_FIELDS):
+        reasons = {
+            row.get("reason") for row in blocks if isinstance(row, Mapping)
+        }
+        if (
+            reasons
+            & {
+                STARTER_SURVIVAL_UNCERTAINTY_REASON,
+                WEAK_UNDER_LATE_BULLPEN_TAIL_REASON,
+            }
+            or "starter_survival" in priority_context
+            or "bullpen_tail_risk" in priority_context
+        ):
+            raise ValueError(
+                f"legacy priority guardrail contract cannot use current evidence: {game_id}"
+            )
+        return
+    for row in blocks:
+        if isinstance(row, Mapping):
+            _normalize_shadow_diagnostic_block(game, row, game_id)
+    _validate_shadow_guardrail_evidence(priority_context, game_id)
 
 
-def _validate_shadow_guardrail_evidence(priority_context, blocks, game_id):
-    reasons = {
-        row.get("reason") for row in blocks if isinstance(row, Mapping)
+def _normalize_shadow_diagnostic_block(game, row, game_id):
+    reason = row.get("reason")
+    if reason not in {
+        STARTER_SURVIVAL_UNCERTAINTY_REASON,
+        WEAK_UNDER_LATE_BULLPEN_TAIL_REASON,
+    }:
+        return None
+
+    if reason == STARTER_SURVIVAL_UNCERTAINTY_REASON:
+        kind = row.get("kind")
+        expected_fields = {
+            "reason",
+            "kind",
+            "segment",
+            "team_id",
+        }
+        if kind == "handicap":
+            expected_fields.add("line")
+        if (
+            set(row) != expected_fields
+            or kind not in {"side", "handicap"}
+            or row.get("segment")
+            not in ({"full_game", "first_five"} if kind == "side" else {"full_game"})
+            or not _valid_shadow_team_id(game, row.get("team_id"))
+        ):
+            raise ValueError(f"invalid shadow diagnostic block: {game_id}")
+        block = {
+            "reason": reason,
+            "kind": kind,
+            "segment": row["segment"],
+            "team_id": row["team_id"],
+        }
+        if kind == "handicap":
+            line = _finite(row["line"])
+            if line not in {-1.5, 1.5}:
+                raise ValueError(f"invalid shadow diagnostic block: {game_id}")
+            block["line"] = line
+        return block
+
+    if (
+        set(row) != {"reason", "kind", "segment", "direction", "line"}
+        or row.get("kind") != "total"
+        or row.get("segment") != "full_game"
+        or row.get("direction") != "under"
+    ):
+        raise ValueError(f"invalid shadow diagnostic block: {game_id}")
+    line = _finite(row["line"])
+    if line is None or line <= 0.0:
+        raise ValueError(f"invalid shadow diagnostic block: {game_id}")
+    return {
+        "reason": reason,
+        "kind": "total",
+        "segment": "full_game",
+        "direction": "under",
+        "line": line,
     }
-    if STARTER_SURVIVAL_UNCERTAINTY_REASON in reasons:
-        _validate_starter_survival_evidence(priority_context, game_id)
-    if WEAK_UNDER_LATE_BULLPEN_TAIL_REASON in reasons:
-        _validate_bullpen_tail_risk_evidence(priority_context, game_id)
+
+
+def _valid_shadow_team_id(game, team_id):
+    if type(team_id) is not str or _SAFE_TEAM_ID.fullmatch(team_id) is None:
+        return False
+    full_game = game.get("baseball_projection")
+    full_game = (
+        full_game.get("full_game") if isinstance(full_game, Mapping) else None
+    )
+    if not isinstance(full_game, Mapping):
+        return False
+    return team_id in {full_game.get("home_team"), full_game.get("away_team")}
+
+
+def _validate_shadow_guardrail_evidence(priority_context, game_id):
+    _validate_starter_survival_evidence(priority_context, game_id)
+    _validate_bullpen_tail_risk_evidence(priority_context, game_id)
 
 
 def _validate_starter_survival_evidence(priority_context, game_id):
