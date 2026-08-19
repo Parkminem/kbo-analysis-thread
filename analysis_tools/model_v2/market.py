@@ -1596,6 +1596,12 @@ def _validated_projection_draw_row(raw, index, alias):
         raise MarketThresholdError(
             f"projection draw payload {alias}[{index}] scores must be nonnegative integers"
         )
+    first_home, first_away, full_home, full_away = values
+    if full_home < first_home or full_away < first_away:
+        raise MarketThresholdError(
+            f"projection draw payload {alias}[{index}] full-game scores "
+            "must not be below first-five scores"
+        )
     return dict(zip(_DRAW_SCORE_FIELDS, values))
 
 
@@ -1852,7 +1858,7 @@ def _draw_percentile(values, percentile):
 
 def _require_draw_parity(actual, expected, message):
     for field, value in expected.items():
-        if field in actual and _round(actual[field]) != _round(value):
+        if field in actual and actual[field] != value:
             raise MarketThresholdError(message)
 
 

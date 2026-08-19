@@ -238,6 +238,73 @@ class MarketTranslationTest(unittest.TestCase):
         evaluation["provenance"] = dict(snapshot.provenance)
         return evaluation
 
+    def complete_all_product_draw_evaluation(self):
+        projection = self.simulation.to_dict()
+        rows = [
+            *((3, 1, 5, 3) for _ in range(5000)),
+            *((1, 3, 3, 5) for _ in range(5000)),
+        ]
+        projection["draw_count"] = len(rows)
+        projection["draws"] = rows
+        projection["draw_hash"] = canonical_draw_hash(rows)
+        projection["winner_summary"] = {
+            "home_win_probability": 0.5,
+            "away_win_probability": 0.5,
+            "tie_probability": 0.0,
+        }
+        for segment in ("full_game", "first_five"):
+            projection[segment].update(
+                {
+                    "home_win_probability": 0.5,
+                    "away_win_probability": 0.5,
+                    "tie_probability": 0.0,
+                }
+            )
+        projection["first_five"]["home"] = {
+            "mean": 2.0,
+            "stddev": 1.0,
+        }
+        projection["first_five"]["away"] = {
+            "mean": 2.0,
+            "stddev": 1.0,
+        }
+        projection["score_summary"].update(
+            {
+                "full_game_total": {"mean": 8.0, "stddev": 0.0},
+                "first_five_total": {"mean": 4.0, "stddev": 0.0},
+            }
+        )
+        projection["margin_summary"] = {
+            "mean": 0.0,
+            "percentiles": {"p10": -2.0, "p90": 2.0},
+        }
+        home_team = projection["full_game"]["home_team"]
+        thresholds = {
+            "side": {"team_id": home_team},
+            "full_game_total": 8.5,
+            "first_five_total": 4.5,
+            "full_game_handicap": {
+                "team_id": home_team,
+                "line": -1.5,
+            },
+            "first_five_handicap": {
+                "team_id": home_team,
+                "line": -1.5,
+            },
+        }
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy()
+        }
+        evaluation = translate_thresholds(
+            projection,
+            thresholds,
+            priority_context=context,
+        )
+        snapshot = market_module.normalize_thresholds(thresholds)
+        evaluation["threshold_snapshot"] = copy.deepcopy(thresholds)
+        evaluation["provenance"] = dict(snapshot.provenance)
+        return evaluation, projection, context
+
     def test_rejects_any_handicap_other_than_exact_one_and_a_half(self):
         with self.assertRaises(MarketThresholdError):
             translate_thresholds(
@@ -2196,6 +2263,138 @@ class MarketTranslationTest(unittest.TestCase):
                 )
 
                 self.assertEqual(validated, ())
+
+    def test_integrated_market_rejects_impossible_cumulative_draw_scores(self):
+        rows = [(3, 1, 2, 1)] * 10000
+        projection = self.simulation.to_dict()
+        projection["draw_count"] = len(rows)
+        projection["draws"] = rows
+        projection["draw_hash"] = canonical_draw_hash(rows)
+        projection["winner_summary"] = {
+            "home_win_probability": 1.0,
+            "away_win_probability": 0.0,
+            "tie_probability": 0.0,
+        }
+        for segment in ("full_game", "first_five"):
+            projection[segment].update(
+                {
+                    "home_win_probability": 1.0,
+                    "away_win_probability": 0.0,
+                    "tie_probability": 0.0,
+                }
+            )
+        projection["score_summary"]["full_game_total"] = {
+            "mean": 3.0,
+            "stddev": 0.0,
+        }
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy()
+        }
+        thresholds = {
+            "side": {"team_id": projection["full_game"]["home_team"]},
+            "full_game_total": 8.5,
+        }
+        evaluation = translate_thresholds(
+            projection,
+            thresholds,
+            priority_context=context,
+        )
+        snapshot = market_module.normalize_thresholds(thresholds)
+        evaluation["threshold_snapshot"] = copy.deepcopy(thresholds)
+        evaluation["provenance"] = dict(snapshot.provenance)
+
+        with self.assertRaisesRegex(
+            MarketThresholdError,
+            "full-game scores.*first-five scores",
+        ):
+            market_module.validated_integrated_market_evaluation(
+                evaluation,
+                projection,
+                context,
+            )
+
+    def test_integrated_market_requires_exact_draw_derived_summaries(self):
+        evaluation, projection, context = (
+            self.complete_all_product_draw_evaluation()
+        )
+
+        validated = market_module.validated_integrated_market_evaluation(
+            evaluation,
+            projection,
+            context,
+        )
+
+        self.assertEqual(validated, ())
+
+        cases = (
+            (
+                "winner probability",
+                ("winner_summary", "home_win_probability"),
+                0.4999996,
+            ),
+            (
+                "full-game probability",
+                ("full_game", "away_win_probability"),
+                0.5000004,
+            ),
+            (
+                "first-five tie reversal home",
+                ("first_five", "home_win_probability"),
+                0.4999996,
+            ),
+            (
+                "first-five tie reversal away",
+                ("first_five", "away_win_probability"),
+                0.5000004,
+            ),
+            (
+                "full-game total mean",
+                ("score_summary", "full_game_total", "mean"),
+                8.0000004,
+            ),
+            (
+                "first-five total spread",
+                ("score_summary", "first_five_total", "stddev"),
+                0.0000004,
+            ),
+            (
+                "margin mean",
+                ("margin_summary", "mean"),
+                0.0000004,
+            ),
+            (
+                "margin percentile",
+                ("margin_summary", "percentiles", "p10"),
+                -1.9999996,
+            ),
+            (
+                "first-five home mean",
+                ("first_five", "home", "mean"),
+                2.0000004,
+            ),
+            (
+                "first-five away spread",
+                ("first_five", "away", "stddev"),
+                1.0000004,
+            ),
+        )
+        for label, path, value in cases:
+            with self.subTest(label=label):
+                hidden = copy.deepcopy(projection)
+                target = hidden
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+
+                with self.assertRaisesRegex(
+                    MarketThresholdError,
+                    "draw rows contradict projection",
+                ):
+                    market_module.validated_integrated_market_evaluation(
+                        evaluation,
+                        hidden,
+                        context,
+                    )
 
     def test_integrated_market_requires_canonical_draw_hash(self):
         rows = [(3, 1, 5, 3)] * 10000

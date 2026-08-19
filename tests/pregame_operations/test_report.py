@@ -1289,6 +1289,115 @@ class ConfirmedReportTest(unittest.TestCase):
         self.assertEqual(self._priority_bytes(rendered), baseline)
         self.assertNotIn("소표본 선발의 이닝·구종 표본", rendered)
 
+    def test_impossible_cumulative_draw_scores_preserve_v1_priority_bytes(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        v2 = deepcopy(self.v2)
+        self._set_newcomer_context(v2)
+        game = v2["games"][self.early_game]
+        projection = game["baseball_projection"]
+        rows = [(3, 1, 2, 1)] * 10000
+        projection.update(
+            {
+                "draw_count": len(rows),
+                "draws": rows,
+                "draw_hash": _canonical_draw_hash(rows),
+                "winner_summary": {
+                    "home_win_probability": 1.0,
+                    "away_win_probability": 0.0,
+                    "tie_probability": 0.0,
+                },
+                "score_summary": {
+                    "full_game_total": {"mean": 3.0, "stddev": 0.0}
+                },
+            }
+        )
+        for segment in ("full_game", "first_five"):
+            projection[segment].update(
+                {
+                    "home_win_probability": 1.0,
+                    "away_win_probability": 0.0,
+                    "tie_probability": 0.0,
+                }
+            )
+        market = self._install_producer_market(game)
+        self.assertIn(
+            self._newcomer_total_block(),
+            market["priority_blocks"],
+        )
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+        self.assertNotIn("소표본 선발의 이닝·구종 표본", rendered)
+
+    def test_hidden_first_five_tie_reversal_preserves_v1_priority_bytes(self):
+        v1 = deepcopy(self.v1)
+        first_five = next(
+            row
+            for row in v1[self.early_game]["categorical"][
+                "priority_scores"
+            ]
+            if row["product"] == "first_five_side"
+        )
+        first_five["selection"] = "NC 5이닝 승"
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, v1, self.v2)
+        )
+        v2 = deepcopy(self.v2)
+        self._set_newcomer_context(v2)
+        game = v2["games"][self.early_game]
+        projection = game["baseball_projection"]
+        rows = [
+            *((3, 1, 6, 4) for _ in range(5000)),
+            *((1, 3, 6, 4) for _ in range(5000)),
+        ]
+        projection.update(
+            {
+                "draw_count": len(rows),
+                "draws": rows,
+                "draw_hash": _canonical_draw_hash(rows),
+                "winner_summary": {
+                    "home_win_probability": 1.0,
+                    "away_win_probability": 0.0,
+                    "tie_probability": 0.0,
+                },
+                "score_summary": {
+                    "full_game_total": {"mean": 10.0, "stddev": 0.0}
+                },
+            }
+        )
+        projection["full_game"].update(
+            {
+                "home_win_probability": 1.0,
+                "away_win_probability": 0.0,
+                "tie_probability": 0.0,
+            }
+        )
+        projection["first_five"].update(
+            {
+                "home_win_probability": 0.4999996,
+                "away_win_probability": 0.5000004,
+                "tie_probability": 0.0,
+            }
+        )
+        market = self._install_producer_market(game)
+        self.assertIn(
+            {
+                "kind": "side",
+                "segment": "first_five",
+                "team_id": "NC",
+                "reason": "newcomer_starter_sample_gate",
+            },
+            market["priority_blocks"],
+        )
+
+        rendered = render_confirmed_report(self.packet, v1, v2)
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+        self.assertNotIn("소표본 선발의 이닝·구종 표본", rendered)
+
     def test_causally_rejected_shadow_block_is_not_rendered(self):
         reason = "starter_survival_uncertainty_gate"
         label = "선발 생존 우위가 불확실해 우선순위 제외"
