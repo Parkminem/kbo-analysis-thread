@@ -1618,64 +1618,70 @@ class MarketTranslationTest(unittest.TestCase):
 
         self.assertEqual(recomputed, expected)
 
-    def test_exact_public_side_tie_accepts_only_producer_home_block(self):
-        market, simulation, context = (
-            self._complete_exact_side_tie_evaluation()
+    def test_public_side_selection_accepts_only_the_producer_team(self):
+        cases = (
+            (
+                "adjacent home",
+                {"home": 0.450001, "away": 0.450000, "tie": 0.099999},
+                "LG",
+                "DOO",
+            ),
+            (
+                "adjacent away",
+                {"home": 0.450000, "away": 0.450001, "tie": 0.099999},
+                "DOO",
+                "LG",
+            ),
+            (
+                "exact tie",
+                {"home": 0.45, "away": 0.45, "tie": 0.10},
+                "LG",
+                "DOO",
+            ),
         )
-        expected_home_block = {
-            "kind": "side",
-            "team_id": "LG",
-            "reason": "side_priority_policy_missing",
+        for label, probabilities, selected_team, opposite_team in cases:
+            with self.subTest(label=label):
+                market, simulation, context = (
+                    self._complete_public_side_evaluation(probabilities)
+                )
+                expected_block = {
+                    "kind": "side",
+                    "team_id": selected_team,
+                    "reason": "side_priority_policy_missing",
+                }
+
+                self.assertEqual(
+                    market["products"]["full_game_side"]["probabilities"],
+                    probabilities,
+                )
+                self.assertEqual(market["priority_blocks"], [expected_block])
+                try:
+                    validated = (
+                        market_module.validated_integrated_market_evaluation(
+                            market, simulation, context
+                        )
+                    )
+                except MarketThresholdError as error:
+                    self.fail(f"producer side selection was rejected: {error}")
+                self.assertEqual(validated, ())
+
+                forged = copy.deepcopy(market)
+                forged["priority_blocks"][0]["team_id"] = opposite_team
+                with self.assertRaisesRegex(
+                    MarketThresholdError,
+                    "side priority block contradicts",
+                ):
+                    market_module.validated_integrated_market_evaluation(
+                        forged, simulation, context
+                    )
+
+    def _complete_public_side_evaluation(self, probabilities):
+        simulation = self.simulation.to_dict()
+        simulation["winner_summary"] = {
+            "home_win_probability": probabilities["home"],
+            "away_win_probability": probabilities["away"],
+            "tie_probability": probabilities["tie"],
         }
-
-        self.assertEqual(
-            market["priority_blocks"],
-            [expected_home_block],
-        )
-        try:
-            validated = market_module.validated_integrated_market_evaluation(
-                market, simulation, context
-            )
-        except MarketThresholdError as error:
-            self.fail(f"producer exact side tie was rejected: {error}")
-        self.assertEqual(validated, ())
-
-        forged = copy.deepcopy(market)
-        forged["priority_blocks"][0]["team_id"] = "DOO"
-        with self.assertRaisesRegex(
-            MarketThresholdError,
-            "side priority block contradicts",
-        ):
-            market_module.validated_integrated_market_evaluation(
-                forged, simulation, context
-            )
-
-    def test_adjacent_public_side_probability_tick_remains_ambiguous(self):
-        market, simulation, context = (
-            self._complete_exact_side_tie_evaluation()
-        )
-        market["products"]["full_game_side"][
-            "probabilities"
-        ] = {
-            "home": 0.500001,
-            "away": 0.500000,
-            "tie": 0.0,
-        }
-
-        with self.assertRaisesRegex(
-            MarketThresholdError,
-            "side priority block contradicts",
-        ):
-            market_module.validated_integrated_market_evaluation(
-                market, simulation, context
-            )
-
-    def _complete_exact_side_tie_evaluation(self):
-        simulation = simulation_with_selections(
-            self.simulation.to_dict(),
-            full_home_wins=50,
-            first_home_wins=50,
-        )
         thresholds = {
             "side": {"team_id": "LG"},
             "full_game_total": 8.5,
