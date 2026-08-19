@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 import unittest
+from unittest.mock import patch
 
 from analysis_tools.model_v2.comparison import compare_v1_v2
+from analysis_tools.pregame_pipeline import orchestrator as orchestrator_module
 from analysis_tools.pregame_operations.report import render_confirmed_report
 
 
@@ -383,6 +385,40 @@ class ConfirmedReportTest(unittest.TestCase):
                 self.assertIn(
                     "승패와 1.5 핸디캡 방향 충돌", limitations
                 )
+
+    def test_comparison_conflict_requires_complete_valid_market_collection(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+
+        def missing_total(market):
+            market["products"].pop("full_game_total")
+
+        def malformed_priority_block(market):
+            market["priority_blocks"].append(
+                {"reason": "run_conversion_gate_failed"}
+            )
+
+        corruptions = (
+            ("partial status", lambda market: market.update(status="partial")),
+            (
+                "unavailable status",
+                lambda market: market.update(status="unavailable"),
+            ),
+            ("missing advertised total", missing_total),
+            ("malformed untouched priority block", malformed_priority_block),
+        )
+        for label, corrupt in corruptions:
+            with self.subTest(label=label):
+                v2 = deepcopy(self.v2)
+                self._set_market_bound_comparison_conflict(self.v1, v2)
+                corrupt(
+                    v2["games"][self.early_game]["market_evaluation"]
+                )
+
+                rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+                self.assertEqual(self._priority_bytes(rendered), baseline)
 
     def test_forged_comparison_handicap_without_market_product_preserves_v1(self):
         baseline = self._priority_bytes(
@@ -985,6 +1021,48 @@ class ConfirmedReportTest(unittest.TestCase):
         rendered = render_confirmed_report(self.packet, self.v1, v2)
 
         self.assertEqual(self._priority_bytes(rendered), baseline)
+
+    def test_cached_reprice_matches_fresh_weak_under_causal_filtering(self):
+        fresh = deepcopy(self.v2)
+        self._set_weak_under_block(fresh)
+        fresh_game = fresh["games"][self.early_game]
+        fresh_priority = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, fresh)
+        )
+        translated_market = {
+            key: deepcopy(value)
+            for key, value in fresh_game["market_evaluation"].items()
+            if key not in {"provenance", "threshold_snapshot"}
+        }
+        cached_seed = deepcopy(fresh_game)
+        cached_seed["provenance"] = {"threshold_hash": "stale"}
+
+        with patch.object(
+            orchestrator_module,
+            "translate_thresholds",
+            return_value=translated_market,
+        ):
+            repriced = orchestrator_module.reprice_cached_v2_game(
+                cached_seed,
+                deepcopy(
+                    fresh_game["market_evaluation"]["threshold_snapshot"]
+                ),
+                priority_policy={},
+                priority_context=deepcopy(fresh_game["priority_context"]),
+            )
+
+        cached = deepcopy(fresh)
+        cached["games"][self.early_game] = repriced
+        cached_priority = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, cached)
+        )
+
+        self.assertEqual(
+            repriced["market_evaluation"]["provenance"],
+            fresh_game["market_evaluation"]["provenance"],
+        )
+        self.assertEqual(cached_priority, fresh_priority)
+        self.assertNotIn("8.5 언더", cached_priority.decode("utf-8"))
 
     def test_partial_or_unavailable_market_cannot_authorize_legacy_filter(self):
         baseline = self._priority_bytes(
@@ -1900,6 +1978,7 @@ class ConfirmedReportTest(unittest.TestCase):
 
     def _set_market_bound_comparison_conflict(self, v1, v2):
         game = v2["games"][self.early_game]
+        self._use_legacy_guardrail_context(game)
         self._set_market_handicap(game, selected_team="SSG")
         self._bind_comparison_conflict_from_producer(v1, game)
 

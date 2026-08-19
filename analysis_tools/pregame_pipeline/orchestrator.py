@@ -24,6 +24,7 @@ from analysis_tools.model_v2.market import (
     MarketThresholdError,
     build_threshold_snapshot,
     canonical_json_hash,
+    normalize_thresholds,
     translate_thresholds,
 )
 from analysis_tools.model_v2.sources import (
@@ -365,11 +366,15 @@ def reprice_cached_v2_game(
     cached_artifact, thresholds, *, priority_policy, priority_context
 ):
     artifact = copy.deepcopy(cached_artifact)
+    threshold_snapshot = normalize_thresholds(thresholds)
     artifact["market_evaluation"] = translate_thresholds(
         artifact["baseball_projection"],
-        thresholds,
+        threshold_snapshot,
         priority_policy=priority_policy,
         priority_context=priority_context,
+    )
+    artifact["market_evaluation"]["provenance"] = dict(
+        threshold_snapshot.provenance
     )
     artifact["market_evaluation"]["threshold_snapshot"] = thresholds
     artifact["market_status"] = artifact["market_evaluation"]["status"]

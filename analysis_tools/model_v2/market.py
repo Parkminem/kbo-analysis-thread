@@ -953,12 +953,12 @@ def recompute_legacy_integrated_priority_blocks(
     )
 
 
-def validated_legacy_integrated_priority_blocks(
+def validated_integrated_market_evaluation(
     market_evaluation: Mapping[str, Any],
     baseball_projection: Mapping[str, Any],
     priority_context: Mapping[str, Any],
 ) -> tuple[dict[str, Any], ...]:
-    """Return supplied legacy blocks only when they are the complete causal set."""
+    """Validate the complete integrated market and return causal legacy blocks."""
 
     if not isinstance(market_evaluation, Mapping):
         raise MarketThresholdError("market evaluation must be a mapping")
@@ -1024,6 +1024,20 @@ def validated_legacy_integrated_priority_blocks(
             "supplied legacy priority blocks do not match the complete causal set"
         )
     return tuple(dict(row) for row in supplied)
+
+
+def validated_legacy_integrated_priority_blocks(
+    market_evaluation: Mapping[str, Any],
+    baseball_projection: Mapping[str, Any],
+    priority_context: Mapping[str, Any],
+) -> tuple[dict[str, Any], ...]:
+    """Return supplied legacy blocks only when they are the complete causal set."""
+
+    return validated_integrated_market_evaluation(
+        market_evaluation,
+        baseball_projection,
+        priority_context,
+    )
 
 
 def _validated_integrated_market_envelope(market_evaluation, simulation):
@@ -2496,6 +2510,7 @@ __all__ = [
     "run_projection",
     "translate_thresholds",
     "unavailable_market",
+    "validated_integrated_market_evaluation",
     "validated_legacy_integrated_priority_blocks",
     "write_threshold_snapshot",
 ]

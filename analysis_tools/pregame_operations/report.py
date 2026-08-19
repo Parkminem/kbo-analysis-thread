@@ -17,7 +17,7 @@ from analysis_tools.model_v2.guardrail_labels import (
 )
 from analysis_tools.model_v2.market import (
     MarketThresholdError,
-    validated_legacy_integrated_priority_blocks,
+    validated_integrated_market_evaluation,
 )
 from analysis_tools.model_v2.sources import canonical_json_hash
 from analysis_tools.pregame_pipeline.prepared_cache import read_strict_json
@@ -907,6 +907,16 @@ def _priority_rows(games, captures, v2_games):
 
 def _integrated_priority_blocks(v2_game, v1_capture):
     blocked = {}
+    market = _mapping_or_empty(v2_game.get("market_evaluation"))
+    try:
+        legacy_rows = validated_integrated_market_evaluation(
+            market,
+            v2_game.get("baseball_projection"),
+            v2_game.get("priority_context"),
+        )
+    except (MarketThresholdError, TypeError, ValueError):
+        return blocked
+
     comparison = _mapping_or_empty(v2_game.get("comparison"))
     comparison_rows = comparison.get("integrated_priority_blocks")
     for reason, expected_products in _INTEGRATED_COMPARISON_PRODUCTS.items():
@@ -937,23 +947,6 @@ def _integrated_priority_blocks(v2_game, v1_capture):
             product = row["product"]
             blocked.setdefault(product, []).append(dict(row))
 
-    market = _mapping_or_empty(v2_game.get("market_evaluation"))
-    raw_rows = market.get("priority_blocks")
-    if (
-        not isinstance(raw_rows, Sequence)
-        or isinstance(raw_rows, (str, bytes, bytearray))
-        or not all(isinstance(row, Mapping) for row in raw_rows)
-        or not all(type(row.get("reason")) is str for row in raw_rows)
-    ):
-        return blocked
-    try:
-        legacy_rows = validated_legacy_integrated_priority_blocks(
-            market,
-            v2_game.get("baseball_projection"),
-            v2_game.get("priority_context"),
-        )
-    except (MarketThresholdError, TypeError, ValueError):
-        return blocked
     for row in legacy_rows:
         product = _priority_block_product(row)
         if product is not None:

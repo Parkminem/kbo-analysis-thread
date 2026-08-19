@@ -453,6 +453,10 @@ def read_verified_source_envelope(path: str | os.PathLike[str]) -> RawEnvelope:
                 f"normalized derivative payload hash mismatch: {derivative_path}"
             )
         normalized_rows = derivative["rows"]
+        if type(normalized_rows) is not list or len(normalized_rows) > MAX_ROWS:
+            raise SourceCacheError(
+                f"normalized derivative rows are invalid: {derivative_path}"
+            )
         normalized_hash = derivative["normalized_hash"]
         schema_version = derivative["normalized_schema_version"]
         normalizer_revision = derivative["normalizer_revision"]

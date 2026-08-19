@@ -182,6 +182,44 @@ class DailyReplayBundleTest(unittest.TestCase):
         self.assertEqual(candidate.game_id, envelope.normalized[0]["game_id"])
         self.assertEqual(history["P1"]["exit_opportunities"], 1)
 
+    def test_history_matches_canonical_oversized_derivative_row_rejection(self):
+        with TemporaryDirectory() as raw:
+            path = self._write_record(
+                Path(raw),
+                "snapshot",
+                "20260720-HH-KIA",
+                [self._pitcher("P1", "5.0")],
+                [self._pitcher("P2", "6.0")],
+            )
+            current = json.loads(path.read_text(encoding="utf-8"))
+            rows = list(range(source_module.MAX_ROWS + 1))
+            identity = {
+                "normalized_schema_version": NORMALIZED_SCHEMA_VERSION,
+                "normalizer_revision": NORMALIZER_REVISION,
+                "rows": rows,
+            }
+            derivative_path = path.with_name(
+                f"{path.stem}.{NORMALIZER_REVISION}.json"
+            )
+            derivative_path.write_text(
+                json.dumps(
+                    {
+                        "payload_hash": current["payload_hash"],
+                        **identity,
+                        "normalized_hash": canonical_json_hash(identity),
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(
+                source_module.SourceCacheError, "derivative rows"
+            ):
+                source_module.read_verified_source_envelope(path)
+            history = index_naver_pitcher_history([path], "2026-07-22")
+
+        self.assertEqual(history, {})
+
     def test_history_matches_canonical_duplicate_key_rejection(self):
         with TemporaryDirectory() as raw:
             path = self._write_record(
