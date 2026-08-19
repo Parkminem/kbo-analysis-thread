@@ -794,6 +794,162 @@ class ConfirmedReportTest(unittest.TestCase):
 
         self.assertEqual(self._priority_bytes(rendered), baseline)
 
+    def test_mutually_exclusive_side_reason_pairs_disable_legacy_filtering(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        policy_missing = "side_priority_policy_missing"
+        pending = "side_priority_calibration_pending"
+        no_tie = "side_no_tie_probability_below_calibrated_minimum"
+        gap = "side_win_probability_gap_below_calibrated_minimum"
+        agreement_missing = "v1_v2_direction_agreement_missing"
+        disagreement = "v1_v2_direction_disagreement"
+        incompatible_pairs = (
+            (policy_missing, pending),
+            (policy_missing, no_tie),
+            (policy_missing, gap),
+            (policy_missing, agreement_missing),
+            (policy_missing, disagreement),
+            (pending, no_tie),
+            (pending, gap),
+            (pending, agreement_missing),
+            (pending, disagreement),
+            (agreement_missing, disagreement),
+        )
+
+        for reasons in incompatible_pairs:
+            with self.subTest(reasons=reasons):
+                v2 = deepcopy(self.v2)
+                self._set_weak_under_block(v2)
+                rows = v2["games"][self.early_game]["market_evaluation"][
+                    "priority_blocks"
+                ]
+                rows.extend(self._side_priority_block(reason) for reason in reasons)
+
+                rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+                self.assertEqual(self._priority_bytes(rendered), baseline)
+
+    def test_valid_calibrated_side_reason_collection_keeps_legacy_filtering(self):
+        v2 = deepcopy(self.v2)
+        self._set_weak_under_block(v2)
+        rows = v2["games"][self.early_game]["market_evaluation"][
+            "priority_blocks"
+        ]
+        rows.extend(
+            self._side_priority_block(reason)
+            for reason in (
+                "side_no_tie_probability_below_calibrated_minimum",
+                "side_win_probability_gap_below_calibrated_minimum",
+                "v1_v2_direction_agreement_missing",
+            )
+        )
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertNotIn("8.5 언더", self._priority_bytes(rendered).decode())
+
+    def test_linked_handicap_block_can_coexist_with_pending_side_reason(self):
+        v2 = deepcopy(self.v2)
+        self._set_weak_under_block(v2)
+        game = v2["games"][self.early_game]
+        self._set_market_handicap(game, selected_team="NC")
+        game["market_evaluation"]["priority_blocks"].extend(
+            [
+                self._side_priority_block(
+                    "side_priority_calibration_pending"
+                ),
+                {
+                    "kind": "handicap",
+                    "team_id": "NC",
+                    "line": -1.5,
+                    "reason": "linked_side_priority_ineligible",
+                },
+            ]
+        )
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertNotIn("8.5 언더", self._priority_bytes(rendered).decode())
+
+    def test_side_priority_cannot_coexist_with_side_priority_block(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        v2 = deepcopy(self.v2)
+        self._set_weak_under_block(v2)
+        market = v2["games"][self.early_game]["market_evaluation"]
+        market["priority_blocks"].append(
+            self._side_priority_block("side_priority_calibration_pending")
+        )
+        side = market["products"]["full_game_side"]
+        market["priorities"] = [
+            {
+                "kind": "side",
+                "team_id": "NC",
+                "probability": side["conditional_probabilities"]["away"],
+                "raw_probability": side["probabilities"]["away"],
+            }
+        ]
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+
+    def test_side_block_with_handicap_requires_linked_handicap_block(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        v2 = deepcopy(self.v2)
+        self._set_weak_under_block(v2)
+        game = v2["games"][self.early_game]
+        self._set_market_handicap(game, selected_team="NC")
+        game["market_evaluation"]["priority_blocks"].append(
+            self._side_priority_block("side_priority_calibration_pending")
+        )
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+
+    def test_linked_handicap_block_cannot_coexist_with_handicap_priority(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        v2 = deepcopy(self.v2)
+        self._set_weak_under_block(v2)
+        game = v2["games"][self.early_game]
+        self._set_market_handicap(game, selected_team="NC")
+        market = game["market_evaluation"]
+        market["priority_blocks"].extend(
+            [
+                self._side_priority_block(
+                    "side_priority_calibration_pending"
+                ),
+                {
+                    "kind": "handicap",
+                    "team_id": "NC",
+                    "line": -1.5,
+                    "reason": "linked_side_priority_ineligible",
+                },
+            ]
+        )
+        displayed = market["products"]["full_game_handicap"][
+            "displayed_selection"
+        ]
+        market["priorities"] = [
+            {
+                "kind": "handicap",
+                "team_id": displayed["team_id"],
+                "line": displayed["line"],
+                "probability": displayed["selection_probability"],
+            }
+        ]
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+
     def test_overlapping_guardrails_preserve_every_reason(self):
         v2 = deepcopy(self.v2)
         self._set_weak_under_block(v2)
@@ -1671,6 +1827,14 @@ class ConfirmedReportTest(unittest.TestCase):
             "direction": "under",
             "line": 8.5,
             "reason": "weak_under_low_bullpen_confidence",
+        }
+
+    @staticmethod
+    def _side_priority_block(reason):
+        return {
+            "kind": "side",
+            "team_id": "NC",
+            "reason": reason,
         }
 
     @staticmethod

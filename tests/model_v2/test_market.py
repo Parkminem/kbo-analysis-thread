@@ -1618,6 +1618,37 @@ class MarketTranslationTest(unittest.TestCase):
 
         self.assertEqual(recomputed, expected)
 
+    def test_public_legacy_recomputation_requires_ordered_segment_participants(self):
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy(),
+            "bullpen_confidence": {"home": 0.15, "away": 0.25},
+        }
+        evaluation = self.complete_legacy_evaluation(
+            {
+                "side": {"team_id": "LG"},
+                "full_game_total": 8.5,
+            },
+            context,
+        )
+        cases = {
+            "swapped": {"home_team": "DOO", "away_team": "LG"},
+            "mismatched": {"home_team": "LG", "away_team": "THIRD"},
+        }
+        for label, participants in cases.items():
+            with self.subTest(label=label):
+                projection = self.simulation.to_dict()
+                projection["first_five"].update(participants)
+
+                with self.assertRaisesRegex(
+                    MarketThresholdError,
+                    "ordered participants",
+                ):
+                    market_module.recompute_legacy_integrated_priority_blocks(
+                        evaluation,
+                        projection,
+                        context,
+                    )
+
     def test_public_legacy_recomputation_rejects_contradictory_handicap_display(self):
         context = {
             "priority_guardrails": legacy_priority_guardrail_policy(),
@@ -1770,6 +1801,28 @@ class MarketTranslationTest(unittest.TestCase):
         )
 
         total["probabilities"] = {
+            "under": 0.5,
+            "over": 0.5,
+            "push": 0.0,
+        }
+        tied = market_module.recompute_legacy_integrated_priority_blocks(
+            evaluation,
+            self.simulation.to_dict(),
+            context,
+        )
+
+        total["probabilities"] = {
+            "under": 0.500001,
+            "over": 0.5,
+            "push": 0.0,
+        }
+        adjacent = market_module.recompute_legacy_integrated_priority_blocks(
+            evaluation,
+            self.simulation.to_dict(),
+            context,
+        )
+
+        total["probabilities"] = {
             "under": 0.549999,
             "over": 0.450001,
             "push": 0.0,
@@ -1791,6 +1844,8 @@ class MarketTranslationTest(unittest.TestCase):
         )
 
         self.assertNotIn(expected, ambiguous)
+        self.assertNotIn(expected, tied)
+        self.assertNotIn(expected, adjacent)
         self.assertIn(expected, authoritative)
         self.assertIn(expected, directional)
 

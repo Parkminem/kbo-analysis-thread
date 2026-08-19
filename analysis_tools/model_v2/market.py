@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from decimal import Decimal, ROUND_HALF_EVEN
 import hashlib
 import json
 import math
@@ -45,7 +46,7 @@ _POLICY_GUARDRAIL_EVIDENCE_FIELDS = frozenset(
 )
 _DECISION_PROBABILITIES_KEY = "_decision_probabilities"
 _DECISION_PROBABILITY_TOLERANCE = 1e-12
-_PUBLIC_ROUNDING_ERROR = 0.5e-6
+_PUBLIC_PROBABILITY_QUANTUM = Decimal("0.000001")
 _HANDICAP_PROBABILITY_FIELDS = frozenset({"cover", "no_cover"})
 _TOTAL_PROBABILITY_FIELDS = frozenset({"under", "over", "push"})
 _DISPLAYED_HANDICAP_FIELDS = frozenset(
@@ -996,7 +997,11 @@ def validated_legacy_integrated_priority_blocks(
         raise MarketThresholdError(
             "supplied guardrail priority blocks do not match the complete causal set"
         )
-    _validate_non_guard_priority_blocks(raw_rows, products)
+    _validate_non_guard_priority_blocks(
+        raw_rows,
+        products,
+        market_evaluation.get("priorities"),
+    )
 
     approved = tuple(
         block
@@ -1195,7 +1200,7 @@ def _block_hash_set(rows):
     return frozenset(hashes)
 
 
-def _validate_non_guard_priority_blocks(raw_rows, products):
+def _validate_non_guard_priority_blocks(raw_rows, products, priorities):
     rows = tuple(
         row
         for row in raw_rows
@@ -1209,6 +1214,7 @@ def _validate_non_guard_priority_blocks(raw_rows, products):
         else None
     )
     side_blocks = []
+    linked_blocks = []
     for row in rows:
         reason = row["reason"]
         if reason in _SIDE_PRIORITY_BLOCK_REASONS:
@@ -1237,11 +1243,43 @@ def _validate_non_guard_priority_blocks(raw_rows, products):
             or not isinstance(displayed, Mapping)
             or row["team_id"] != displayed["team_id"]
             or row["line"] != displayed["line"]
-            or (side is not None and not side_blocks)
         ):
             raise MarketThresholdError(
                 "linked handicap block contradicts product eligibility"
             )
+        linked_blocks.append(row)
+
+    side_reasons = {row["reason"] for row in side_blocks}
+    policy_missing = "side_priority_policy_missing"
+    calibration_pending = "side_priority_calibration_pending"
+    direction_reasons = {
+        "v1_v2_direction_agreement_missing",
+        "v1_v2_direction_disagreement",
+    }
+    if (
+        policy_missing in side_reasons
+        and side_reasons != {policy_missing}
+    ) or (
+        calibration_pending in side_reasons
+        and side_reasons != {calibration_pending}
+    ) or len(side_reasons & direction_reasons) > 1:
+        raise MarketThresholdError(
+            "side priority block reasons contradict producer policy state"
+        )
+    if side is not None and bool(linked_blocks) != bool(
+        side_blocks and "full_game_handicap" in products
+    ):
+        raise MarketThresholdError(
+            "linked handicap block contradicts side block collection"
+        )
+    if any(row.get("kind") == "side" for row in priorities) and side_blocks:
+        raise MarketThresholdError(
+            "side priority cannot coexist with a side priority block"
+        )
+    if any(row.get("kind") == "handicap" for row in priorities) and linked_blocks:
+        raise MarketThresholdError(
+            "handicap priority cannot coexist with a linked priority block"
+        )
 
 
 def _validated_public_guardrail_products(raw):
@@ -1420,6 +1458,18 @@ def _validated_newcomer_projection(simulation, products):
                 f"newcomer guardrail {name} probabilities are invalid"
             )
         segments[name] = dict(segment)
+    full_participants = (
+        segments["full_game"]["home_team"],
+        segments["full_game"]["away_team"],
+    )
+    first_participants = (
+        segments["first_five"]["home_team"],
+        segments["first_five"]["away_team"],
+    )
+    if first_participants != full_participants:
+        raise MarketThresholdError(
+            "first-five ordered participants contradict full-game projection"
+        )
     side = products.get("full_game_side")
     full = segments["full_game"]
     if side is not None and (
@@ -1979,17 +2029,23 @@ def _probability_order_is_ambiguous(product, left, right):
     if _DECISION_PROBABILITIES_KEY in product:
         return False
     probabilities = product["probabilities"]
-    return abs(float(probabilities[left]) - float(probabilities[right])) <= (
-        2.0 * _PUBLIC_ROUNDING_ERROR
-    )
+    return abs(
+        _public_probability_tick(probabilities[left])
+        - _public_probability_tick(probabilities[right])
+    ) <= 1
 
 
 def _public_probability_near_boundary(product, field, boundary):
     if _DECISION_PROBABILITIES_KEY in product:
         return False
-    return abs(float(product["probabilities"][field]) - float(boundary)) <= (
-        _PUBLIC_ROUNDING_ERROR
-    )
+    value = Decimal(str(product["probabilities"][field]))
+    limit = Decimal(str(boundary))
+    return abs(value - limit) <= _PUBLIC_PROBABILITY_QUANTUM / 2
+
+
+def _public_probability_tick(value):
+    scaled = Decimal(str(value)) / _PUBLIC_PROBABILITY_QUANTUM
+    return int(scaled.to_integral_value(rounding=ROUND_HALF_EVEN))
 
 
 def _computed_handicap_selection(product, segment):
