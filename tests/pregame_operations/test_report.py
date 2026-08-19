@@ -3,6 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 import unittest
 
+from analysis_tools.model_v2.comparison import compare_v1_v2
 from analysis_tools.pregame_operations.report import render_confirmed_report
 
 
@@ -360,30 +361,15 @@ class ConfirmedReportTest(unittest.TestCase):
         )
 
     def test_complete_integrated_side_family_pair_removes_both_in_any_order(self):
-        pair = [
-            {
-                "product": "full_game_side",
-                "reason": "side_handicap_family_conflict",
-            },
-            {
-                "product": "full_game_handicap",
-                "reason": "side_handicap_family_conflict",
-            },
-        ]
-        for rows in (pair, list(reversed(pair))):
-            with self.subTest(products=[row["product"] for row in rows]):
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
                 v2 = deepcopy(self.v2)
-                comparison = v2["games"][self.early_game]["comparison"]
-                comparison["integrated_priority_blocks"] = rows
-                comparison["products"]["full_game_handicap"] = {
-                    "available": True,
-                    "selection": "SSG +1.5",
-                    "team_id": "SSG",
-                    "line": 1.5,
-                    "selection_probability": 0.56,
-                    "probability_basis": "표시 핸디캡 적중확률",
-                    "limitations": [],
-                }
+                self._set_market_bound_comparison_conflict(self.v1, v2)
+                rows = v2["games"][self.early_game]["comparison"][
+                    "integrated_priority_blocks"
+                ]
+                if reverse:
+                    rows.reverse()
 
                 text = render_confirmed_report(self.packet, self.v1, v2)
                 priority = text.split("## 통합 우선순위", 1)[1].split(
@@ -397,6 +383,82 @@ class ConfirmedReportTest(unittest.TestCase):
                 self.assertIn(
                     "승패와 1.5 핸디캡 방향 충돌", limitations
                 )
+
+    def test_forged_comparison_handicap_without_market_product_preserves_v1(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        v2 = deepcopy(self.v2)
+        game = v2["games"][self.early_game]
+        self._bind_comparison_side_to_market(self.v1, game)
+        game["comparison"]["products"]["full_game_handicap"] = (
+            self._forged_comparison_handicap()
+        )
+        game["comparison"]["integrated_priority_blocks"] = (
+            self._comparison_conflict_pair()
+        )
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+
+    def test_forged_comparison_handicap_different_from_market_preserves_v1(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        v2 = deepcopy(self.v2)
+        game = v2["games"][self.early_game]
+        game["market_evaluation"]["products"]["full_game_handicap"] = (
+            self._market_handicap(selected_team="NC")
+        )
+        self._bind_comparison_side_to_market(self.v1, game)
+        game["comparison"]["products"]["full_game_handicap"] = (
+            self._forged_comparison_handicap()
+        )
+        game["comparison"]["integrated_priority_blocks"] = (
+            self._comparison_conflict_pair()
+        )
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+
+    def test_altered_comparison_agreements_do_not_override_causal_conflict(self):
+        v2 = deepcopy(self.v2)
+        self._set_market_bound_comparison_conflict(self.v1, v2)
+        v2["games"][self.early_game]["comparison"]["agreements"] = {
+            "full_game_side": "disagree",
+            "full_game_handicap": "agree",
+        }
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+        priority = self._priority_bytes(rendered).decode("utf-8")
+
+        self.assertNotIn("NC 승", priority)
+        self.assertNotIn("NC -1.5", priority)
+
+    def test_categorical_conflict_filters_ranked_side_family_member(self):
+        cases = (
+            ("full_game_handicap", "NC 승"),
+            ("full_game_side", "NC -1.5"),
+        )
+        for omitted_product, expected_filtered_selection in cases:
+            with self.subTest(omitted_product=omitted_product):
+                v1 = deepcopy(self.v1)
+                priorities = v1[self.early_game]["categorical"][
+                    "priority_scores"
+                ]
+                priorities[:] = [
+                    row for row in priorities
+                    if row["product"] != omitted_product
+                ]
+                v2 = deepcopy(self.v2)
+                self._set_market_bound_comparison_conflict(v1, v2)
+
+                rendered = render_confirmed_report(self.packet, v1, v2)
+                priority = self._priority_bytes(rendered).decode("utf-8")
+
+                self.assertNotIn(expected_filtered_selection, priority)
 
     def test_injected_comparison_pair_without_handicap_product_preserves_v1_bytes(self):
         baseline = self._priority_bytes(
@@ -633,20 +695,76 @@ class ConfirmedReportTest(unittest.TestCase):
 
         self.assertIn("SSG 승", priority)
 
+    def test_partial_newcomer_block_set_preserves_exact_v1_priority_bytes(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        v2 = deepcopy(self.v2)
+        self._set_newcomer_context(v2)
+        v2["games"][self.early_game]["market_evaluation"][
+            "priority_blocks"
+        ] = [self._newcomer_side_block()]
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+
+    def test_complete_newcomer_block_set_filters_all_matching_v1_rows(self):
+        v2 = deepcopy(self.v2)
+        self._set_newcomer_side_block(v2)
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+        priority = self._priority_bytes(rendered).decode("utf-8")
+
+        self.assertNotIn("NC 승", priority)
+        self.assertNotIn("8.5 언더", priority)
+        self.assertIn("NC -1.5", priority)
+
+    def test_unknown_legacy_shaped_row_invalidates_complete_block_set(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        v2 = deepcopy(self.v2)
+        self._set_newcomer_side_block(v2)
+        v2["games"][self.early_game]["market_evaluation"][
+            "priority_blocks"
+        ].append(
+            {
+                **self._newcomer_side_block(),
+                "reason": "unknown_legacy_reason",
+            }
+        )
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+
+    def test_duplicate_legacy_row_invalidates_complete_block_set(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        v2 = deepcopy(self.v2)
+        self._set_newcomer_side_block(v2)
+        rows = v2["games"][self.early_game]["market_evaluation"][
+            "priority_blocks"
+        ]
+        rows.append(deepcopy(rows[0]))
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+
     def test_overlapping_guardrails_preserve_every_reason(self):
         v2 = deepcopy(self.v2)
         self._set_weak_under_block(v2)
         self._set_newcomer_context(v2)
         v2["games"][self.early_game]["market_evaluation"][
             "priority_blocks"
-        ].append(
-            {
-                "kind": "total",
-                "segment": "full_game",
-                "direction": "under",
-                "line": 8.5,
-                "reason": "newcomer_starter_sample_gate",
-            }
+        ].extend(
+            [
+                self._newcomer_side_block(),
+                self._newcomer_total_block(),
+            ]
         )
 
         text = render_confirmed_report(self.packet, self.v1, v2)
@@ -678,7 +796,9 @@ class ConfirmedReportTest(unittest.TestCase):
         self._set_newcomer_context(v2)
         v2["games"][self.early_game]["market_evaluation"][
             "priority_blocks"
-        ].append(self._newcomer_side_block())
+        ].extend(
+            [self._newcomer_side_block(), self._newcomer_total_block()]
+        )
 
         rendered = render_confirmed_report(self.packet, self.v1, v2)
         priority = rendered.split("## 통합 우선순위", 1)[1].split(
@@ -1464,6 +1584,79 @@ class ConfirmedReportTest(unittest.TestCase):
             "reason": "newcomer_starter_sample_gate",
         }
 
+    @staticmethod
+    def _newcomer_total_block():
+        return {
+            "kind": "total",
+            "segment": "full_game",
+            "direction": "under",
+            "line": 8.5,
+            "reason": "newcomer_starter_sample_gate",
+        }
+
+    @staticmethod
+    def _market_handicap(*, selected_team):
+        if selected_team == "NC":
+            cover, no_cover = 0.56, 0.44
+            displayed_team, displayed_line = "NC", -1.5
+        else:
+            cover, no_cover = 0.44, 0.56
+            displayed_team, displayed_line = "SSG", 1.5
+        return {
+            "available": True,
+            "team_id": "NC",
+            "line": -1.5,
+            "probabilities": {"cover": cover, "no_cover": no_cover},
+            "segment": "full_game",
+            "displayed_selection": {
+                "team_id": displayed_team,
+                "line": displayed_line,
+                "selection_probability": max(cover, no_cover),
+            },
+        }
+
+    @staticmethod
+    def _forged_comparison_handicap():
+        return {
+            "available": True,
+            "selection": "SSG +1.5",
+            "selection_probability": 0.56,
+            "probability_basis": "표시 핸디캡 적중확률",
+            "team_id": "SSG",
+            "line": 1.5,
+            "raw_team_id": "NC",
+            "raw_line": -1.5,
+            "raw_cover_probability": 0.44,
+            "limitations": [],
+        }
+
+    def _bind_comparison_side_to_market(self, v1, game):
+        expected = compare_v1_v2(v1[self.early_game], game)
+        game["comparison"]["products"]["full_game_side"] = deepcopy(
+            expected["products"]["full_game_side"]
+        )
+
+    def _set_market_bound_comparison_conflict(self, v1, v2):
+        game = v2["games"][self.early_game]
+        game["market_evaluation"]["products"]["full_game_handicap"] = (
+            self._market_handicap(selected_team="SSG")
+        )
+        expected = compare_v1_v2(v1[self.early_game], game)
+        self.assertEqual(
+            expected["integrated_priority_blocks"],
+            self._comparison_conflict_pair(),
+        )
+        game["comparison"]["products"]["full_game_side"] = deepcopy(
+            expected["products"]["full_game_side"]
+        )
+        game["comparison"]["products"]["full_game_handicap"] = deepcopy(
+            expected["products"]["full_game_handicap"]
+        )
+        game["comparison"]["agreements"] = deepcopy(expected["agreements"])
+        game["comparison"]["integrated_priority_blocks"] = deepcopy(
+            expected["integrated_priority_blocks"]
+        )
+
     def _set_weak_under_block(self, v2):
         game = v2["games"][self.early_game]
         game["priority_context"]["bullpen_confidence"]["away"] = 0.19
@@ -1492,7 +1685,7 @@ class ConfirmedReportTest(unittest.TestCase):
         self._set_newcomer_context(v2)
         v2["games"][self.early_game]["market_evaluation"][
             "priority_blocks"
-        ] = [self._newcomer_side_block()]
+        ] = [self._newcomer_side_block(), self._newcomer_total_block()]
 
     def _v2_with_shadow_block(
         self,

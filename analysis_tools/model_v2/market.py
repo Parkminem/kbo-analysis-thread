@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 import hashlib
 import json
@@ -54,6 +54,22 @@ _LEGACY_INTEGRATED_GUARDRAIL_REASONS = frozenset(
     {
         "weak_under_low_bullpen_confidence",
         "newcomer_starter_sample_gate",
+    }
+)
+_KNOWN_PRIORITY_BLOCK_REASONS = frozenset(
+    {
+        *_LEGACY_INTEGRATED_GUARDRAIL_REASONS,
+        "first_five_side_under_collapse_conflict",
+        "linked_side_priority_ineligible",
+        "run_conversion_gate_failed",
+        "side_no_tie_probability_below_calibrated_minimum",
+        "side_priority_calibration_pending",
+        "side_priority_policy_missing",
+        "side_win_probability_gap_below_calibrated_minimum",
+        "starter_survival_uncertainty_gate",
+        "v1_v2_direction_agreement_missing",
+        "v1_v2_direction_disagreement",
+        "weak_under_late_bullpen_tail_risk",
     }
 )
 _PUBLIC_PRODUCT_FIELDS = {
@@ -937,6 +953,50 @@ def recompute_legacy_integrated_priority_blocks(
             if block["reason"] in _LEGACY_INTEGRATED_GUARDRAIL_REASONS
         )
     return tuple(blocks)
+
+
+def validated_legacy_integrated_priority_blocks(
+    market_evaluation: Mapping[str, Any],
+    baseball_projection: Mapping[str, Any],
+    priority_context: Mapping[str, Any],
+) -> tuple[dict[str, Any], ...]:
+    """Return supplied legacy blocks only when they are the complete causal set."""
+
+    if not isinstance(market_evaluation, Mapping):
+        raise MarketThresholdError("market evaluation must be a mapping")
+    raw_rows = market_evaluation.get("priority_blocks")
+    if (
+        not isinstance(raw_rows, Sequence)
+        or isinstance(raw_rows, (str, bytes, bytearray))
+        or not all(isinstance(row, Mapping) for row in raw_rows)
+    ):
+        raise MarketThresholdError("market priority blocks must be a sequence")
+    for row in raw_rows:
+        reason = row.get("reason")
+        if type(reason) is not str or reason not in _KNOWN_PRIORITY_BLOCK_REASONS:
+            raise MarketThresholdError("market priority block reason is unsupported")
+
+    approved = recompute_legacy_integrated_priority_blocks(
+        market_evaluation,
+        baseball_projection,
+        priority_context,
+    )
+    supplied = tuple(
+        row
+        for row in raw_rows
+        if row["reason"] in _LEGACY_INTEGRATED_GUARDRAIL_REASONS
+    )
+    supplied_hashes = tuple(canonical_json_hash(row) for row in supplied)
+    approved_hashes = tuple(canonical_json_hash(row) for row in approved)
+    if (
+        len(supplied_hashes) != len(set(supplied_hashes))
+        or len(approved_hashes) != len(set(approved_hashes))
+        or set(supplied_hashes) != set(approved_hashes)
+    ):
+        raise MarketThresholdError(
+            "supplied legacy priority blocks do not match the complete causal set"
+        )
+    return tuple(dict(row) for row in supplied)
 
 
 def _validated_public_guardrail_products(raw):
@@ -2065,5 +2125,6 @@ __all__ = [
     "run_projection",
     "translate_thresholds",
     "unavailable_market",
+    "validated_legacy_integrated_priority_blocks",
     "write_threshold_snapshot",
 ]
