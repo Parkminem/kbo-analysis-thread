@@ -286,6 +286,33 @@ def translate_thresholds(
     snapshot = normalize_thresholds(thresholds)
     _validate_snapshot(snapshot, simulation)
     guardrail_context = _validated_guardrail_context(priority_context)
+    products = _construct_market_products(simulation, snapshot)
+
+    if not products:
+        return unavailable_market(
+            "no_supported_threshold_products",
+            _unavailable_products(snapshot),
+        )
+    priorities, priority_blocks = _consistent_priorities(
+        products,
+        snapshot,
+        priority_policy,
+        priority_context,
+        simulation,
+        guardrail_context,
+    )
+    status = "available" if len(products) >= 2 else "partial"
+    return {
+        "status": status,
+        "products": _public_products(products),
+        "priorities": priorities,
+        "priority_blocks": priority_blocks,
+        "unavailable_products": _unavailable_products(snapshot, products),
+        "data_quality": [] if priorities or "total" in "".join(products) else ["market_priority_unavailable"],
+    }
+
+
+def _construct_market_products(simulation, snapshot):
     products: dict[str, Any] = {}
     full_game = _mapping(simulation.get("full_game"))
     first_five = _mapping(simulation.get("first_five"))
@@ -311,32 +338,7 @@ def translate_thresholds(
             snapshot.first_five_total,
             [row["first_home"] + row["first_away"] for row in _draw_rows(simulation)],
         )
-
-    if not products:
-        return unavailable_market(
-            "no_supported_threshold_products",
-            _unavailable_products(snapshot),
-        )
-    priorities, priority_blocks = _consistent_priorities(
-        products,
-        snapshot,
-        priority_policy,
-        priority_context,
-        simulation,
-        guardrail_context,
-    )
-    status = "available" if len(products) >= 2 else "partial"
-    return {
-        "status": status,
-        "products": {
-            name: _public_product(product)
-            for name, product in products.items()
-        },
-        "priorities": priorities,
-        "priority_blocks": priority_blocks,
-        "unavailable_products": _unavailable_products(snapshot, products),
-        "data_quality": [] if priorities or "total" in "".join(products) else ["market_priority_unavailable"],
-    }
+    return products
 
 
 evaluate_market = translate_thresholds
@@ -757,6 +759,13 @@ def _public_product(product):
     }
 
 
+def _public_products(products):
+    return {
+        name: _public_product(product)
+        for name, product in products.items()
+    }
+
+
 def _consistent_priorities(
     products,
     snapshot,
@@ -1061,6 +1070,15 @@ def _validated_integrated_market_envelope(market_evaluation, simulation):
         validated_simulation,
         products,
     )
+    expected_products = _public_products(
+        _construct_market_products(validated_simulation, snapshot)
+    )
+    if canonical_json_hash(products) != canonical_json_hash(
+        expected_products
+    ):
+        raise MarketThresholdError(
+            "market products contradict the baseball projection"
+        )
     provenance = market_evaluation.get("provenance")
     if not isinstance(provenance, Mapping) or dict(provenance) != dict(
         snapshot.provenance

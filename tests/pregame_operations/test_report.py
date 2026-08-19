@@ -1111,6 +1111,95 @@ class ConfirmedReportTest(unittest.TestCase):
 
         self.assertEqual(self._priority_bytes(rendered), baseline)
 
+    def test_projection_mismatched_weak_under_preserves_v1_bytes(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        v2 = deepcopy(self.v2)
+        self._set_weak_under_block(v2)
+        game = v2["games"][self.early_game]
+        game["baseball_projection"]["winner_summary"] = {
+            "home_win_probability": 0.30,
+            "away_win_probability": 0.60,
+            "tie_probability": 0.10,
+        }
+        game["baseball_projection"]["score_summary"] = {
+            "full_game_total": {"mean": 12.0, "stddev": 2.0}
+        }
+
+        self.assertEqual(
+            game["market_evaluation"]["products"]["full_game_total"][
+                "probabilities"
+            ],
+            {"under": 0.53, "over": 0.47, "push": 0.0},
+        )
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+
+    def test_causally_rejected_shadow_block_is_not_rendered(self):
+        reason = "starter_survival_uncertainty_gate"
+        label = "선발 생존 우위가 불확실해 우선순위 제외"
+        evidence = self._starter_survival_evidence()
+        evidence["home"]["exit_before_5"] = 0.10
+        evidence["away"]["exit_before_5"] = 0.90
+        v2 = self._v2_with_shadow_block(
+            reason,
+            {
+                "kind": "side",
+                "segment": "first_five",
+                "team_id": "SSG",
+            },
+            evidence_key="starter_survival",
+            evidence=evidence,
+        )
+        game = v2["games"][self.early_game]
+        forged = deepcopy(
+            game["market_evaluation"]["priority_blocks"][0]
+        )
+        projection = game["baseball_projection"]
+        projection["winner_summary"] = {
+            "home_win_probability": 0.30,
+            "away_win_probability": 0.60,
+            "tie_probability": 0.10,
+        }
+        projection["score_summary"] = {
+            "full_game_total": {
+                "mean": 8.42473013790017,
+                "stddev": 1.0,
+            }
+        }
+        thresholds = deepcopy(
+            game["market_evaluation"]["threshold_snapshot"]
+        )
+        market = market_module.translate_thresholds(
+            projection,
+            thresholds,
+            priority_context=game["priority_context"],
+        )
+        snapshot = market_module.normalize_thresholds(thresholds)
+        market["threshold_snapshot"] = thresholds
+        market["provenance"] = dict(snapshot.provenance)
+        self.assertNotIn(forged, market["priority_blocks"])
+        market["priority_blocks"].append(forged)
+        game["market_evaluation"] = market
+        self._bind_shadow_products(game, market["priority_blocks"])
+
+        with self.assertRaisesRegex(
+            market_module.MarketThresholdError,
+            "complete causal set",
+        ):
+            market_module.validated_integrated_market_evaluation(
+                market,
+                projection,
+                game["priority_context"],
+            )
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+        limitations = rendered.split("## 제한 사항", 1)[1]
+
+        self.assertNotIn(label, limitations)
+
     def test_cached_reprice_matches_fresh_weak_under_causal_filtering(self):
         fresh = deepcopy(self.v2)
         self._set_weak_under_block(fresh)
@@ -1253,38 +1342,45 @@ class ConfirmedReportTest(unittest.TestCase):
             (
                 "starter_survival_uncertainty_gate",
                 "선발 생존 우위가 불확실해 우선순위 제외",
-                {
-                    "kind": "side",
-                    "segment": "first_five",
-                    "team_id": "SSG",
-                },
-                "starter_survival",
-                self._starter_survival_evidence(),
                 "5이닝 승패 · 팀 SSG",
             ),
             (
                 "weak_under_late_bullpen_tail_risk",
                 "후반 불펜 꼬리 위험과 근소한 언더가 겹쳐 우선순위 제외",
-                {
-                    "kind": "total",
-                    "segment": "full_game",
-                    "direction": "under",
-                    "line": 8.5,
-                },
-                "bullpen_tail_risk",
-                self._bullpen_tail_risk_evidence(),
                 "풀게임 언더오버 · 방향 언더 · 기준선 8.5",
             ),
         )
 
-        for reason, label, block, evidence_key, evidence, scope in cases:
+        for reason, label, scope in cases:
             with self.subTest(reason=reason):
-                v2 = self._v2_with_shadow_block(
+                v2 = deepcopy(self.v2)
+                game = v2["games"][self.early_game]
+                if reason == "starter_survival_uncertainty_gate":
+                    evidence = self._starter_survival_evidence()
+                    evidence["home"]["exit_before_5"] = 0.40
+                    evidence["away"]["exit_before_5"] = 0.42
+                    game["priority_context"]["starter_survival"] = evidence
+                    game["priority_context"]["bullpen_tail_risk"] = {
+                        "home": {
+                            "risk": 0.30,
+                            "variance_weight": 0.45,
+                            "effective_sigma": 0.135,
+                        },
+                        "away": {
+                            "risk": 0.10,
+                            "variance_weight": 0.45,
+                            "effective_sigma": 0.045,
+                        },
+                    }
+                else:
+                    evidence = self._starter_survival_evidence()
+                    evidence["home"]["uncertainty"] = 0.10
+                    evidence["away"]["uncertainty"] = 0.10
+                    game["priority_context"]["starter_survival"] = evidence
+                market = self._install_producer_market(game)
+                self.assertIn(
                     reason,
-                    block,
-                    evidence_key=evidence_key,
-                    evidence=evidence,
-                    duplicate=True,
+                    {row["reason"] for row in market["priority_blocks"]},
                 )
 
                 text = render_confirmed_report(self.packet, self.v1, v2)
@@ -1318,18 +1414,14 @@ class ConfirmedReportTest(unittest.TestCase):
         self.assertNotIn(remote_url, rendered)
 
     def test_shadow_diagnostic_team_id_accepts_canonical_colon(self):
-        v2 = self._v2_with_shadow_block(
-            "starter_survival_uncertainty_gate",
-            {
-                "kind": "side",
-                "segment": "full_game",
-                "team_id": "KBO:NC",
-            },
-            evidence_key="starter_survival",
-            evidence=self._starter_survival_evidence(),
-        )
+        v2 = deepcopy(self.v2)
         game = v2["games"][self.early_game]
         game["baseball_projection"]["full_game"]["away_team"] = "KBO:NC"
+        game["baseball_projection"]["first_five"]["away_team"] = "KBO:NC"
+        game["market_evaluation"]["threshold_snapshot"]["side"] = {
+            "team_id": "KBO:NC"
+        }
+        self._install_producer_market(game)
         product = game["comparison"]["products"]["full_game_side"]
         product["selection"] = "KBO:NC 승"
         product["team_id"] = "KBO:NC"
@@ -1807,36 +1899,17 @@ class ConfirmedReportTest(unittest.TestCase):
         baseline_priority = baseline.split("## 통합 우선순위", 1)[1].split(
             "## 제한 사항", 1
         )[0]
-        first_five = {
-            "kind": "side",
-            "segment": "first_five",
-            "team_id": "SSG",
-            "reason": reason,
-        }
-        full_game = {
-            "kind": "side",
-            "segment": "full_game",
-            "team_id": "NC",
-            "reason": reason,
-        }
-        handicap = {
-            "kind": "handicap",
-            "segment": "full_game",
-            "team_id": "NC",
-            "line": -1.5,
-            "reason": reason,
-        }
         v2 = deepcopy(self.v2)
         game = v2["games"][self.early_game]
-        game["market_evaluation"]["priority_blocks"] = [
-            first_five,
-            deepcopy(first_five),
-            full_game,
-            handicap,
-        ]
-        self._bind_shadow_products(game, game["market_evaluation"]["priority_blocks"])
-        game["priority_context"]["starter_survival"] = (
-            self._starter_survival_evidence()
+        evidence = self._starter_survival_evidence()
+        evidence["home"]["exit_before_5"] = 0.40
+        evidence["away"]["exit_before_5"] = 0.42
+        game["priority_context"]["starter_survival"] = evidence
+        self._set_market_handicap(game, selected_team="NC")
+        market = self._install_producer_market(game)
+        self.assertEqual(
+            sum(row["reason"] == reason for row in market["priority_blocks"]),
+            3,
         )
 
         text = render_confirmed_report(self.packet, self.v1, v2)
@@ -2073,13 +2146,22 @@ class ConfirmedReportTest(unittest.TestCase):
 
     def _set_market_handicap(self, game, *, selected_team):
         market = game["market_evaluation"]
-        market["products"]["full_game_handicap"] = self._market_handicap(
-            selected_team=selected_team
-        )
+        game["baseball_projection"]["margin_summary"] = {
+            "mean": -3.0 if selected_team == "NC" else 0.0,
+            "stddev": 3.0,
+        }
         market["threshold_snapshot"]["full_game_handicap"] = {
             "team_id": "NC",
             "line": -1.5,
         }
+        translated = market_module.translate_thresholds(
+            game["baseball_projection"],
+            market["threshold_snapshot"],
+            priority_context=game["priority_context"],
+        )
+        market["products"]["full_game_handicap"] = deepcopy(
+            translated["products"]["full_game_handicap"]
+        )
         market["unavailable_products"].pop("full_game_handicap", None)
 
     def _bind_comparison_conflict_from_producer(self, v1, game):
@@ -2169,6 +2251,22 @@ class ConfirmedReportTest(unittest.TestCase):
         else:
             game["priority_context"].pop(evidence_key, None)
         return v2
+
+    def _install_producer_market(self, game):
+        thresholds = deepcopy(
+            game["market_evaluation"]["threshold_snapshot"]
+        )
+        market = market_module.translate_thresholds(
+            game["baseball_projection"],
+            thresholds,
+            priority_context=game["priority_context"],
+        )
+        snapshot = market_module.normalize_thresholds(thresholds)
+        market["threshold_snapshot"] = thresholds
+        market["provenance"] = dict(snapshot.provenance)
+        game["market_evaluation"] = market
+        self._bind_shadow_products(game, market["priority_blocks"])
+        return market
 
     @staticmethod
     def _bind_shadow_products(game, blocks):
@@ -2340,8 +2438,8 @@ class ConfirmedReportTest(unittest.TestCase):
                             "tie": 0.10,
                         },
                         "conditional_probabilities": {
-                            "home": 1.0 / 3.0,
-                            "away": 2.0 / 3.0,
+                            "home": 0.333333,
+                            "away": 0.666667,
                         },
                         "segment": "full_game",
                     },
@@ -2393,6 +2491,17 @@ class ConfirmedReportTest(unittest.TestCase):
                 },
             },
             "baseball_projection": {
+                "winner_summary": {
+                    "home_win_probability": 0.30,
+                    "away_win_probability": 0.60,
+                    "tie_probability": 0.10,
+                },
+                "score_summary": {
+                    "full_game_total": {
+                        "mean": 8.42473013790017,
+                        "stddev": 1.0,
+                    }
+                },
                 "full_game": {
                     "away_team": away,
                     "home_team": home,

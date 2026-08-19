@@ -1675,6 +1675,150 @@ class MarketTranslationTest(unittest.TestCase):
                         forged, simulation, context
                     )
 
+    def test_integrated_market_rejects_total_from_a_different_projection(self):
+        simulation = self.simulation.to_dict()
+        simulation["score_summary"]["full_game_total"] = {
+            "mean": 8.42473013790017,
+            "stddev": 1.0,
+        }
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy(),
+            "bullpen_confidence": {"home": 0.15, "away": 0.25},
+        }
+        evaluation = self.complete_legacy_evaluation(
+            {
+                "side": {"team_id": "LG"},
+                "full_game_total": 8.5,
+            },
+            context,
+        )
+        evaluation = translate_thresholds(
+            simulation,
+            evaluation["threshold_snapshot"],
+            priority_context=context,
+        )
+        snapshot = market_module.normalize_thresholds(
+            {"side": {"team_id": "LG"}, "full_game_total": 8.5}
+        )
+        evaluation["threshold_snapshot"] = {
+            "side": {"team_id": "LG"},
+            "full_game_total": 8.5,
+        }
+        evaluation["provenance"] = dict(snapshot.provenance)
+        forged_projection = copy.deepcopy(simulation)
+        forged_projection["score_summary"]["full_game_total"] = {
+            "mean": 12.0,
+            "stddev": 2.0,
+        }
+
+        self.assertEqual(
+            evaluation["products"]["full_game_total"]["probabilities"],
+            {"under": 0.53, "over": 0.47, "push": 0.0},
+        )
+        self.assertIn(
+            {
+                "kind": "total",
+                "segment": "full_game",
+                "direction": "under",
+                "line": 8.5,
+                "reason": "weak_under_low_bullpen_confidence",
+            },
+            evaluation["priority_blocks"],
+        )
+        with self.assertRaisesRegex(
+            MarketThresholdError,
+            "products contradict.*projection",
+        ):
+            market_module.validated_integrated_market_evaluation(
+                evaluation,
+                forged_projection,
+                context,
+            )
+
+    def test_integrated_market_binds_every_public_product_to_projection(self):
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy()
+        }
+        thresholds_by_product = {
+            "full_game_side": {
+                "side": {"team_id": "LG"},
+                "full_game_total": 8.5,
+            },
+            "full_game_total": {
+                "side": {"team_id": "LG"},
+                "full_game_total": 8.5,
+            },
+            "first_five_total": {
+                "side": {"team_id": "LG"},
+                "first_five_total": 4.5,
+            },
+            "full_game_handicap": {
+                "full_game_total": 8.5,
+                "full_game_handicap": {
+                    "team_id": "LG",
+                    "line": -1.5,
+                },
+            },
+            "first_five_handicap": {
+                "full_game_total": 8.5,
+                "first_five_handicap": {
+                    "team_id": "LG",
+                    "line": -1.5,
+                },
+            },
+        }
+        for product_name, thresholds in thresholds_by_product.items():
+            with self.subTest(product=product_name):
+                evaluation = self.complete_legacy_evaluation(
+                    thresholds, context
+                )
+                product = evaluation["products"][product_name]
+                if product_name == "full_game_side":
+                    product["probabilities"] = {
+                        "home": 0.45,
+                        "away": 0.45,
+                        "tie": 0.10,
+                    }
+                    product["conditional_probabilities"] = {
+                        "home": 0.5,
+                        "away": 0.5,
+                    }
+                elif product_name.endswith("_total"):
+                    product["probabilities"] = {
+                        "under": 0.54,
+                        "over": 0.46,
+                        "push": 0.0,
+                    }
+                else:
+                    product["probabilities"] = {
+                        "cover": 0.4,
+                        "no_cover": 0.6,
+                    }
+                    product["displayed_selection"] = {
+                        "team_id": "DOO",
+                        "line": 1.5,
+                        "selection_probability": 0.6,
+                    }
+                    if product_name == "full_game_handicap":
+                        evaluation["priorities"] = [
+                            {
+                                "kind": "handicap",
+                                "team_id": "DOO",
+                                "line": 1.5,
+                                "probability": 0.6,
+                            }
+                        ]
+
+                with self.assertRaisesRegex(
+                    MarketThresholdError,
+                    "products contradict.*projection",
+                ):
+                    market_module.validated_integrated_market_evaluation(
+                        evaluation,
+                        self.simulation.to_dict(),
+                        context,
+                    )
+
     def _complete_public_side_evaluation(self, probabilities):
         simulation = self.simulation.to_dict()
         simulation["winner_summary"] = {
@@ -1764,108 +1908,72 @@ class MarketTranslationTest(unittest.TestCase):
             )
 
     def test_public_handicap_display_resolves_rounded_probability_tie(self):
-        context = {
-            "priority_guardrails": legacy_priority_guardrail_policy(),
-            "starter_sample": {
-                "home": {"outs": 180, "pitch_mix_opportunities": 900},
-                "away": {"outs": 18, "pitch_mix_opportunities": 80},
-            },
-        }
-        evaluation = self.complete_legacy_evaluation(
-            {
-                "full_game_total": 8.5,
-                "full_game_handicap": {
-                    "team_id": "LG",
-                    "line": -1.5,
-                },
-            },
-            context,
+        cases = (
+            (0.4999996, "away", "DOO", 1.5),
+            (0.5000006, "home", "LG", -1.5),
         )
-        handicap = evaluation["products"]["full_game_handicap"]
-        handicap["probabilities"] = {"cover": 0.5, "no_cover": 0.5}
-        handicap["displayed_selection"] = {
-            "team_id": "DOO",
-            "line": 1.5,
-            "selection_probability": 0.5000004,
-        }
-        evaluation["priorities"] = [
-            {
-                "kind": "handicap",
-                "team_id": "DOO",
-                "line": 1.5,
-                "probability": 0.5000004,
-            }
-        ]
+        for target_cover, small_side, team_id, displayed_line in cases:
+            with self.subTest(target_cover=target_cover):
+                simulation = self.simulation.to_dict()
+                simulation["margin_summary"] = {
+                    "mean": 1.5
+                    - NormalDist().inv_cdf(1.0 - target_cover),
+                    "stddev": 1.0,
+                }
+                other_side = "away" if small_side == "home" else "home"
+                context = {
+                    "priority_guardrails": legacy_priority_guardrail_policy(),
+                    "starter_sample": {
+                        small_side: {
+                            "outs": 18,
+                            "pitch_mix_opportunities": 80,
+                        },
+                        other_side: {
+                            "outs": 180,
+                            "pitch_mix_opportunities": 900,
+                        },
+                    },
+                }
+                thresholds = {
+                    "full_game_total": 8.5,
+                    "full_game_handicap": {
+                        "team_id": "LG",
+                        "line": -1.5,
+                    },
+                }
+                evaluation = translate_thresholds(
+                    simulation,
+                    thresholds,
+                    priority_context=context,
+                )
+                snapshot = market_module.normalize_thresholds(thresholds)
+                evaluation["threshold_snapshot"] = copy.deepcopy(thresholds)
+                evaluation["provenance"] = dict(snapshot.provenance)
 
-        recomputed = market_module.recompute_legacy_integrated_priority_blocks(
-            evaluation,
-            self.simulation.to_dict(),
-            context,
-        )
+                recomputed = (
+                    market_module.recompute_legacy_integrated_priority_blocks(
+                        evaluation,
+                        simulation,
+                        context,
+                    )
+                )
 
-        self.assertIn(
-            {
-                "kind": "handicap",
-                "segment": "full_game",
-                "team_id": "DOO",
-                "line": 1.5,
-                "reason": "newcomer_starter_sample_gate",
-            },
-            recomputed,
-        )
-
-        context["starter_sample"] = {
-            "home": {"outs": 18, "pitch_mix_opportunities": 80},
-            "away": {"outs": 180, "pitch_mix_opportunities": 900},
-        }
-        handicap["probabilities"] = {
-            "cover": 0.500001,
-            "no_cover": 0.499999,
-        }
-        handicap["displayed_selection"] = {
-            "team_id": "LG",
-            "line": -1.5,
-            "selection_probability": 0.5000006,
-        }
-        evaluation["priorities"] = [
-            {
-                "kind": "handicap",
-                "team_id": "LG",
-                "line": -1.5,
-                "probability": 0.5000006,
-            }
-        ]
-
-        just_away = market_module.recompute_legacy_integrated_priority_blocks(
-            evaluation,
-            self.simulation.to_dict(),
-            context,
-        )
-
-        self.assertIn(
-            {
-                "kind": "handicap",
-                "segment": "full_game",
-                "team_id": "LG",
-                "line": -1.5,
-                "reason": "newcomer_starter_sample_gate",
-            },
-            just_away,
-        )
+                self.assertIn(
+                    {
+                        "kind": "handicap",
+                        "segment": "full_game",
+                        "team_id": team_id,
+                        "line": displayed_line,
+                        "reason": "newcomer_starter_sample_gate",
+                    },
+                    recomputed,
+                )
 
     def test_public_weak_under_recomputation_rejects_rounded_boundary(self):
         context = {
             "priority_guardrails": legacy_priority_guardrail_policy(),
             "bullpen_confidence": {"home": 0.15, "away": 0.25},
         }
-        evaluation = self.complete_legacy_evaluation(
-            {
-                "side": {"team_id": "LG"},
-                "full_game_total": 8.5,
-            },
-            context,
-        )
-        total = evaluation["products"]["full_game_total"]
         expected = {
             "kind": "total",
             "segment": "full_game",
@@ -1873,62 +1981,44 @@ class MarketTranslationTest(unittest.TestCase):
             "line": 8.5,
             "reason": "weak_under_low_bullpen_confidence",
         }
-
-        total["probabilities"] = {"under": 0.55, "over": 0.45, "push": 0.0}
-        ambiguous = market_module.recompute_legacy_integrated_priority_blocks(
-            evaluation,
-            self.simulation.to_dict(),
-            context,
+        cases = (
+            ("rounded upper boundary", 0.5500004, False),
+            ("exact tie", 0.5, False),
+            ("inside upper boundary", 0.5499994, True),
+            ("directional", 0.5000006, True),
         )
+        for label, target_under, should_block in cases:
+            with self.subTest(label=label):
+                simulation = self.simulation.to_dict()
+                simulation["score_summary"]["full_game_total"] = {
+                    "mean": 8.5 - NormalDist().inv_cdf(target_under),
+                    "stddev": 1.0,
+                }
+                thresholds = {
+                    "side": {"team_id": "LG"},
+                    "full_game_total": 8.5,
+                }
+                evaluation = translate_thresholds(
+                    simulation,
+                    thresholds,
+                    priority_context=context,
+                )
+                snapshot = market_module.normalize_thresholds(thresholds)
+                evaluation["threshold_snapshot"] = copy.deepcopy(thresholds)
+                evaluation["provenance"] = dict(snapshot.provenance)
 
-        total["probabilities"] = {
-            "under": 0.5,
-            "over": 0.5,
-            "push": 0.0,
-        }
-        tied = market_module.recompute_legacy_integrated_priority_blocks(
-            evaluation,
-            self.simulation.to_dict(),
-            context,
-        )
+                recomputed = (
+                    market_module.recompute_legacy_integrated_priority_blocks(
+                        evaluation,
+                        simulation,
+                        context,
+                    )
+                )
 
-        total["probabilities"] = {
-            "under": 0.500001,
-            "over": 0.5,
-            "push": 0.0,
-        }
-        adjacent = market_module.recompute_legacy_integrated_priority_blocks(
-            evaluation,
-            self.simulation.to_dict(),
-            context,
-        )
-
-        total["probabilities"] = {
-            "under": 0.549999,
-            "over": 0.450001,
-            "push": 0.0,
-        }
-        authoritative = market_module.recompute_legacy_integrated_priority_blocks(
-            evaluation,
-            self.simulation.to_dict(),
-            context,
-        )
-        total["probabilities"] = {
-            "under": 0.500001,
-            "over": 0.499999,
-            "push": 0.0,
-        }
-        directional = market_module.recompute_legacy_integrated_priority_blocks(
-            evaluation,
-            self.simulation.to_dict(),
-            context,
-        )
-
-        self.assertNotIn(expected, ambiguous)
-        self.assertNotIn(expected, tied)
-        self.assertNotIn(expected, adjacent)
-        self.assertIn(expected, authoritative)
-        self.assertIn(expected, directional)
+                if should_block:
+                    self.assertIn(expected, recomputed)
+                else:
+                    self.assertNotIn(expected, recomputed)
 
     def test_public_legacy_recomputation_binds_handicap_to_projection_teams(self):
         context = {

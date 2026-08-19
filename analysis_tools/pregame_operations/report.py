@@ -99,7 +99,9 @@ def render_confirmed_report(
     game_ids = tuple(game_id for game_id, _game in games)
     captures = _load_v1_captures(v1_captures, game_ids)
     v2_games = _load_v2_games(v2_result, game_ids)
-    priority_rows, filtered = _priority_rows(games, captures, v2_games)
+    priority_rows, filtered, validated_markets = _priority_rows(
+        games, captures, v2_games
+    )
 
     lines = [
         "# KBO 확정 라인업 정밀분석",
@@ -115,7 +117,12 @@ def render_confirmed_report(
     lines.extend(_priority_section(priority_rows))
     lines.extend(
         _limitations_section(
-            games, captures, v2_games, packet, filtered
+            games,
+            captures,
+            v2_games,
+            packet,
+            filtered,
+            validated_markets,
         )
     )
     return "\n".join(lines).rstrip() + "\n"
@@ -395,7 +402,14 @@ def _priority_section(rows):
     return lines
 
 
-def _limitations_section(games, captures, v2_games, packet, filtered):
+def _limitations_section(
+    games,
+    captures,
+    v2_games,
+    packet,
+    filtered,
+    validated_markets,
+):
     limitations = []
     raw = packet.get("data_limitations")
     if isinstance(raw, Sequence) and not isinstance(
@@ -437,7 +451,12 @@ def _limitations_section(games, captures, v2_games, packet, filtered):
                 )
         market = _mapping_or_empty(v2_game.get("market_evaluation"))
         diagnostic_blocks = []
-        for row in _mapping_rows(market.get("priority_blocks")):
+        diagnostic_rows = (
+            _mapping_rows(market.get("priority_blocks"))
+            if game_id in validated_markets
+            else ()
+        )
+        for row in diagnostic_rows:
             block = _normalize_shadow_diagnostic_block(v2_game, row, game_id)
             if block is None:
                 continue
@@ -869,11 +888,14 @@ def _priority_rows(games, captures, v2_games):
     game_order = {game_id: index for index, (game_id, _game) in enumerate(games)}
     rows = []
     filtered = []
+    validated_markets = set()
     for game_id, _game in games:
         valid, rejected = _capture_priorities(captures[game_id])
-        blocks = _integrated_priority_blocks(
+        blocks, market_is_valid = _integrated_priority_blocks(
             v2_games[game_id], captures[game_id]
         )
+        if market_is_valid:
+            validated_markets.add(game_id)
         for row in valid:
             matching = [
                 block
@@ -902,7 +924,7 @@ def _priority_rows(games, captures, v2_games):
             row["selection"],
         )
     )
-    return rows, tuple(filtered)
+    return rows, tuple(filtered), frozenset(validated_markets)
 
 
 def _integrated_priority_blocks(v2_game, v1_capture):
@@ -915,7 +937,7 @@ def _integrated_priority_blocks(v2_game, v1_capture):
             v2_game.get("priority_context"),
         )
     except (MarketThresholdError, TypeError, ValueError):
-        return blocked
+        return blocked, False
 
     comparison = _mapping_or_empty(v2_game.get("comparison"))
     comparison_rows = comparison.get("integrated_priority_blocks")
@@ -951,7 +973,7 @@ def _integrated_priority_blocks(v2_game, v1_capture):
         product = _priority_block_product(row)
         if product is not None:
             blocked.setdefault(product, []).append(dict(row))
-    return blocked
+    return blocked, True
 
 
 def _comparison_pair_has_causal_conflict(v2_game, comparison, v1_capture):
