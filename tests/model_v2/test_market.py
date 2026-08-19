@@ -2413,6 +2413,50 @@ class MarketTranslationTest(unittest.TestCase):
                 context,
             )
 
+    def test_integrated_market_rejects_draw_arithmetic_overflow(self):
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy()
+        }
+        evaluation = self.complete_legacy_evaluation(
+            {
+                "side": {"team_id": "LG"},
+                "full_game_total": 8.5,
+            },
+            context,
+        )
+        projection = self.simulation.to_dict()
+        rows = [(0, 0, 10**400, 10**400)] * 10000
+        projection["draw_count"] = len(rows)
+        projection["draws"] = rows
+        projection["draw_hash"] = canonical_draw_hash(rows)
+        projection["winner_summary"] = {
+            "home_win_probability": 0.0,
+            "away_win_probability": 0.0,
+            "tie_probability": 1.0,
+        }
+        for segment in ("full_game", "first_five"):
+            projection[segment].update(
+                {
+                    "home_win_probability": 0.0,
+                    "away_win_probability": 0.0,
+                    "tie_probability": 1.0,
+                }
+            )
+        projection["score_summary"]["full_game_total"] = {
+            "mean": 0.0,
+            "stddev": 0.0,
+        }
+
+        with self.assertRaisesRegex(
+            MarketThresholdError,
+            "draw arithmetic",
+        ):
+            market_module.validated_integrated_market_evaluation(
+                evaluation,
+                projection,
+                context,
+            )
+
     def test_integrated_market_requires_exact_draw_derived_summaries(self):
         evaluation, projection, context = (
             self.complete_all_product_draw_evaluation()

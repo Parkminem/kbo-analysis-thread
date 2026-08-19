@@ -1485,7 +1485,12 @@ def _validated_integrated_projection_inputs(simulation, products):
         for alias in _DRAW_PAYLOAD_ALIASES:
             result.pop(alias, None)
         result["draws"] = rows
-        _validate_draw_summary_parity(result, products, rows)
+        try:
+            _validate_draw_summary_parity(result, products, rows)
+        except ArithmeticError:
+            raise MarketThresholdError(
+                "projection draw arithmetic is out of range"
+            ) from None
     return result
 
 

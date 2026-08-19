@@ -1229,6 +1229,49 @@ class ConfirmedReportTest(unittest.TestCase):
         self.assertEqual(self._priority_bytes(rendered), baseline)
         self.assertNotIn("소표본 선발의 이닝·구종 표본", rendered)
 
+    def test_draw_arithmetic_overflow_preserves_v1_priority_bytes(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        v2 = deepcopy(self.v2)
+        self._set_newcomer_context(v2)
+        game = v2["games"][self.early_game]
+        market = self._install_producer_market(game)
+        self.assertIn(
+            self._newcomer_total_block(),
+            market["priority_blocks"],
+        )
+        projection = game["baseball_projection"]
+        rows = [(0, 0, 10**400, 10**400)] * 10000
+        projection.update(
+            {
+                "draw_count": len(rows),
+                "draws": rows,
+                "draw_hash": _canonical_draw_hash(rows),
+                "winner_summary": {
+                    "home_win_probability": 0.0,
+                    "away_win_probability": 0.0,
+                    "tie_probability": 1.0,
+                },
+                "score_summary": {
+                    "full_game_total": {"mean": 0.0, "stddev": 0.0}
+                },
+            }
+        )
+        for segment in ("full_game", "first_five"):
+            projection[segment].update(
+                {
+                    "home_win_probability": 0.0,
+                    "away_win_probability": 0.0,
+                    "tie_probability": 1.0,
+                }
+            )
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+        self.assertNotIn("소표본 선발의 이닝·구종 표본", rendered)
+
     def test_mismatched_draw_hash_preserves_v1_priority_bytes(self):
         baseline = self._priority_bytes(
             render_confirmed_report(self.packet, self.v1, self.v2)
