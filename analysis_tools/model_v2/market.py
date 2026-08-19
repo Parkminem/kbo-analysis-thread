@@ -128,6 +128,13 @@ _PUBLIC_PRODUCT_FIELDS = {
     "first_five_total": frozenset({"available", "line", "probabilities"}),
 }
 _PUBLIC_PROBABILITY_TOLERANCE = 2e-6
+_DRAW_PAYLOAD_ALIASES = ("draws", "draw_records", "simulated_draws")
+_DRAW_SCORE_FIELDS = (
+    "first_home",
+    "first_away",
+    "full_home",
+    "full_away",
+)
 _STABLE_ID = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9._:-]*[A-Za-z0-9])?$"
 )
@@ -1061,9 +1068,11 @@ def _validated_integrated_market_envelope(market_evaluation, simulation):
         raise MarketThresholdError(
             "available market must contain at least two products"
         )
+    validated_inputs = _validated_integrated_projection_inputs(
+        simulation, products
+    )
     validated_simulation = _validated_newcomer_projection(
-        simulation,
-        products,
+        validated_inputs, products
     )
     snapshot = _validated_market_threshold_snapshot(
         market_evaluation.get("threshold_snapshot"),
@@ -1457,6 +1466,365 @@ def _strict_public_probabilities(raw, fields, label):
     if abs(sum(values.values()) - 1.0) > _PUBLIC_PROBABILITY_TOLERANCE:
         raise MarketThresholdError(f"{label} must sum to one")
     return values
+
+
+def _validated_integrated_projection_inputs(simulation, products):
+    if not isinstance(simulation, Mapping):
+        raise MarketThresholdError(
+            "integrated baseball projection must be a mapping"
+        )
+    result = dict(simulation)
+    rows, payload_supplied = _validated_projection_draw_rows(simulation)
+    _validate_consumed_projection_summaries(result, products)
+    if payload_supplied:
+        for alias in _DRAW_PAYLOAD_ALIASES:
+            result.pop(alias, None)
+        result["draws"] = rows
+        _validate_draw_summary_parity(result, products, rows)
+    return result
+
+
+def _validated_projection_draw_rows(simulation):
+    supplied = []
+    for alias in _DRAW_PAYLOAD_ALIASES:
+        if alias not in simulation:
+            continue
+        raw = simulation[alias]
+        if (
+            not isinstance(raw, Sequence)
+            or isinstance(raw, (str, bytes, bytearray))
+        ):
+            raise MarketThresholdError(
+                f"projection draw payload {alias} must be a sequence"
+            )
+        supplied.append((alias, raw))
+
+    draw_count = simulation.get("draw_count")
+    if "draw_count" in simulation and (
+        type(draw_count) is not int or draw_count < 0
+    ):
+        raise MarketThresholdError(
+            "projection draw_count must be a nonnegative integer"
+        )
+    if not supplied:
+        return [], False
+
+    nonempty = [(alias, raw) for alias, raw in supplied if len(raw) > 0]
+    if len(nonempty) > 1:
+        raise MarketThresholdError(
+            "projection draw payload aliases are ambiguous"
+        )
+    selected_alias, selected = nonempty[0] if nonempty else supplied[0]
+    rows = [
+        _validated_projection_draw_row(row, index, selected_alias)
+        for index, row in enumerate(selected)
+    ]
+    if "draw_count" in simulation and draw_count != len(rows):
+        raise MarketThresholdError(
+            "projection draw payload length contradicts draw_count"
+        )
+    return rows, True
+
+
+def _validated_projection_draw_row(raw, index, alias):
+    if isinstance(raw, Mapping):
+        if set(raw) == set(_DRAW_SCORE_FIELDS):
+            values = [raw[field] for field in _DRAW_SCORE_FIELDS]
+        elif set(raw) == {"first_five", "full_game"}:
+            first = raw["first_five"]
+            full = raw["full_game"]
+            if (
+                not isinstance(first, Mapping)
+                or set(first) != {"home", "away"}
+                or not isinstance(full, Mapping)
+                or set(full) != {"home", "away"}
+            ):
+                raise MarketThresholdError(
+                    f"projection draw payload {alias}[{index}] is malformed"
+                )
+            values = [
+                first["home"],
+                first["away"],
+                full["home"],
+                full["away"],
+            ]
+        else:
+            raise MarketThresholdError(
+                f"projection draw payload {alias}[{index}] is malformed"
+            )
+    elif (
+        isinstance(raw, Sequence)
+        and not isinstance(raw, (str, bytes, bytearray))
+        and len(raw) == len(_DRAW_SCORE_FIELDS)
+    ):
+        values = list(raw)
+    else:
+        raise MarketThresholdError(
+            f"projection draw payload {alias}[{index}] is malformed"
+        )
+
+    if any(type(value) is not int or value < 0 for value in values):
+        raise MarketThresholdError(
+            f"projection draw payload {alias}[{index}] scores must be nonnegative integers"
+        )
+    return dict(zip(_DRAW_SCORE_FIELDS, values))
+
+
+def _validate_consumed_projection_summaries(simulation, products):
+    if "full_game_side" in products:
+        _strict_projection_probabilities(
+            simulation.get("winner_summary"),
+            "projection winner summary",
+        )
+    score_summary = simulation.get("score_summary")
+    for product_name in ("full_game_total", "first_five_total"):
+        if product_name not in products:
+            continue
+        if not isinstance(score_summary, Mapping):
+            raise MarketThresholdError(
+                f"projection {product_name} summary must be a mapping"
+            )
+        _strict_projection_mean_stddev(
+            score_summary.get(product_name),
+            f"projection {product_name} summary",
+        )
+    if "full_game_handicap" in products:
+        _strict_projection_margin_summary(simulation.get("margin_summary"))
+    if "first_five_handicap" in products:
+        first = simulation.get("first_five")
+        if not isinstance(first, Mapping):
+            raise MarketThresholdError(
+                "projection first_five summary must be a mapping"
+            )
+        for side in ("home", "away"):
+            _strict_projection_mean_stddev(
+                first.get(side),
+                f"projection first_five {side} summary",
+            )
+
+
+def _strict_projection_probabilities(raw, label):
+    if not isinstance(raw, Mapping):
+        raise MarketThresholdError(f"{label} must be a mapping")
+    fields = {
+        "home": "home_win_probability",
+        "away": "away_win_probability",
+        "tie": "tie_probability",
+    }
+    values = {
+        side: _strict_contract_probability(raw.get(field), f"{label} {side}")
+        for side, field in fields.items()
+    }
+    if abs(sum(values.values()) - 1.0) > _PUBLIC_PROBABILITY_TOLERANCE:
+        raise MarketThresholdError(f"{label} probabilities must sum to one")
+    return values
+
+
+def _strict_projection_mean_stddev(raw, label):
+    if not isinstance(raw, Mapping):
+        raise MarketThresholdError(f"{label} must be a mapping")
+    return {
+        "mean": _strict_finite_number(raw.get("mean"), f"{label} mean"),
+        "stddev": _strict_nonnegative_number(
+            raw.get("stddev"), f"{label} stddev"
+        ),
+    }
+
+
+def _strict_projection_margin_summary(raw):
+    label = "projection margin summary"
+    if not isinstance(raw, Mapping):
+        raise MarketThresholdError(f"{label} must be a mapping")
+    result = {
+        "mean": _strict_finite_number(raw.get("mean"), f"{label} mean")
+    }
+    direct = (raw.get("p10"), raw.get("p90"))
+    percentiles = raw.get("percentiles")
+    nested = (
+        (percentiles.get("p10"), percentiles.get("p90"))
+        if isinstance(percentiles, Mapping)
+        else (None, None)
+    )
+    if "p10" in raw or "p90" in raw:
+        spread = direct
+        source = "percentiles"
+    elif isinstance(percentiles, Mapping) and (
+        "p10" in percentiles or "p90" in percentiles
+    ):
+        spread = nested
+        source = "percentiles"
+    elif "stddev" in raw:
+        result["stddev"] = _strict_nonnegative_number(
+            raw["stddev"], f"{label} stddev"
+        )
+        result["spread_source"] = "stddev"
+        return result
+    else:
+        raise MarketThresholdError(
+            f"{label} must provide p10/p90 or stddev"
+        )
+    p10 = _strict_finite_number(spread[0], f"{label} p10")
+    p90 = _strict_finite_number(spread[1], f"{label} p90")
+    if p90 < p10:
+        raise MarketThresholdError(f"{label} p90 must not be below p10")
+    result.update(
+        {
+            "p10": p10,
+            "p90": p90,
+            "spread_source": source,
+        }
+    )
+    return result
+
+
+def _validate_draw_summary_parity(simulation, products, rows):
+    if not rows:
+        return
+    full_home = [row["full_home"] for row in rows]
+    full_away = [row["full_away"] for row in rows]
+    first_home = [row["first_home"] for row in rows]
+    first_away = [row["first_away"] for row in rows]
+
+    full_probabilities = _draw_probabilities(full_home, full_away)
+    first_probabilities = _draw_probabilities(first_home, first_away)
+    if "full_game_side" in products:
+        winner = _strict_projection_probabilities(
+            simulation.get("winner_summary"),
+            "projection winner summary",
+        )
+        _require_draw_parity(
+            winner,
+            full_probabilities,
+            "draw rows contradict projection winner summary",
+        )
+    for label, segment, expected in (
+        ("full_game", simulation.get("full_game"), full_probabilities),
+        ("first_five", simulation.get("first_five"), first_probabilities),
+    ):
+        if not isinstance(segment, Mapping):
+            raise MarketThresholdError(
+                f"projection {label} summary must be a mapping"
+            )
+        actual = {
+            side: _strict_contract_probability(
+                segment.get(
+                    "tie_probability"
+                    if side == "tie"
+                    else f"{side}_win_probability"
+                ),
+                f"projection {label} {side} probability",
+            )
+            for side in ("home", "away", "tie")
+        }
+        _require_draw_parity(
+            actual,
+            expected,
+            f"draw rows contradict projection {label} probabilities",
+        )
+
+    score_summary = simulation.get("score_summary")
+    if "full_game_total" in products:
+        actual = _strict_projection_mean_stddev(
+            score_summary.get("full_game_total"),
+            "projection full_game_total summary",
+        )
+        home_stats = _draw_score_stats(full_home)
+        away_stats = _draw_score_stats(full_away)
+        total_stats = _draw_score_stats(
+            [home + away for home, away in zip(full_home, full_away)]
+        )
+        total_stats["mean"] = _round(
+            home_stats["mean"] + away_stats["mean"]
+        )
+        _require_draw_parity(
+            actual,
+            total_stats,
+            "draw rows contradict projection full_game_total summary",
+        )
+    if "first_five_total" in products:
+        actual = _strict_projection_mean_stddev(
+            score_summary.get("first_five_total"),
+            "projection first_five_total summary",
+        )
+        _require_draw_parity(
+            actual,
+            _draw_score_stats(
+                [home + away for home, away in zip(first_home, first_away)]
+            ),
+            "draw rows contradict projection first_five_total summary",
+        )
+    if "full_game_handicap" in products:
+        actual = _strict_projection_margin_summary(
+            simulation.get("margin_summary")
+        )
+        margins = [home - away for home, away in zip(full_home, full_away)]
+        expected = {"mean": _round(sum(margins) / len(margins))}
+        if actual["spread_source"] == "percentiles":
+            expected.update(
+                {
+                    "p10": _draw_percentile(margins, 10),
+                    "p90": _draw_percentile(margins, 90),
+                }
+            )
+        else:
+            expected["stddev"] = _draw_score_stats(margins)["stddev"]
+        _require_draw_parity(
+            actual,
+            expected,
+            "draw rows contradict projection margin summary",
+        )
+    if "first_five_handicap" in products:
+        first = simulation["first_five"]
+        for side, values in (("home", first_home), ("away", first_away)):
+            actual = _strict_projection_mean_stddev(
+                first.get(side),
+                f"projection first_five {side} summary",
+            )
+            _require_draw_parity(
+                actual,
+                _draw_score_stats(values),
+                f"draw rows contradict projection first_five {side} summary",
+            )
+
+
+def _draw_probabilities(home, away):
+    count = len(home)
+    return {
+        "home": _round(
+            sum(left > right for left, right in zip(home, away)) / count
+        ),
+        "away": _round(
+            sum(left < right for left, right in zip(home, away)) / count
+        ),
+        "tie": _round(
+            sum(left == right for left, right in zip(home, away)) / count
+        ),
+    }
+
+
+def _draw_score_stats(values):
+    mean = sum(values) / len(values)
+    variance = sum((value - mean) ** 2 for value in values) / len(values)
+    return {"mean": _round(mean), "stddev": _round(math.sqrt(variance))}
+
+
+def _draw_percentile(values, percentile):
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * percentile / 100.0
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    if lower == upper:
+        return float(ordered[lower])
+    fraction = position - lower
+    return _round(
+        ordered[lower] + fraction * (ordered[upper] - ordered[lower])
+    )
+
+
+def _require_draw_parity(actual, expected, message):
+    for field, value in expected.items():
+        if field in actual and _round(actual[field]) != _round(value):
+            raise MarketThresholdError(message)
 
 
 def _validated_newcomer_projection(simulation, products):

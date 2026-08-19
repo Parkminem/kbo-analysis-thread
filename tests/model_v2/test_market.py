@@ -1819,6 +1819,365 @@ class MarketTranslationTest(unittest.TestCase):
                         context,
                     )
 
+    def test_integrated_market_rejects_lossy_draw_payload(self):
+        simulation = self.simulation.to_dict()
+        simulation["draw_count"] = 10000
+        simulation["draws"] = [
+            {
+                "first_home": 3,
+                "first_away": 1,
+                "full_home": 5,
+                "full_away": 3,
+            },
+            {
+                "first_home": 1,
+                "full_home": 3,
+                "full_away": 5,
+            },
+        ]
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy(),
+            "starter_sample": {
+                "home": {"outs": 18, "pitch_mix_opportunities": 80},
+                "away": {"outs": 180, "pitch_mix_opportunities": 900},
+            },
+        }
+        thresholds = {
+            "side": {"team_id": "LG"},
+            "full_game_total": 8.5,
+        }
+        evaluation = translate_thresholds(
+            simulation,
+            thresholds,
+            priority_context=context,
+        )
+        snapshot = market_module.normalize_thresholds(thresholds)
+        evaluation["threshold_snapshot"] = copy.deepcopy(thresholds)
+        evaluation["provenance"] = dict(snapshot.provenance)
+
+        self.assertIn(
+            {
+                "kind": "side",
+                "segment": "full_game",
+                "team_id": "LG",
+                "reason": "newcomer_starter_sample_gate",
+            },
+            evaluation["priority_blocks"],
+        )
+        self.assertIn(
+            {
+                "kind": "total",
+                "segment": "full_game",
+                "direction": "under",
+                "line": 8.5,
+                "reason": "newcomer_starter_sample_gate",
+            },
+            evaluation["priority_blocks"],
+        )
+        with self.assertRaisesRegex(
+            MarketThresholdError,
+            "projection draw payload",
+        ):
+            market_module.validated_integrated_market_evaluation(
+                evaluation,
+                simulation,
+                context,
+            )
+
+    def test_integrated_market_rejects_missing_total_spread(self):
+        simulation = self.simulation.to_dict()
+        simulation["score_summary"]["full_game_total"] = {"mean": 8.0}
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy(),
+            "starter_sample": {
+                "home": {"outs": 180, "pitch_mix_opportunities": 900},
+                "away": {"outs": 18, "pitch_mix_opportunities": 80},
+            },
+        }
+        thresholds = {
+            "side": {"team_id": "LG"},
+            "full_game_total": 8.5,
+        }
+        evaluation = translate_thresholds(
+            simulation,
+            thresholds,
+            priority_context=context,
+        )
+        snapshot = market_module.normalize_thresholds(thresholds)
+        evaluation["threshold_snapshot"] = copy.deepcopy(thresholds)
+        evaluation["provenance"] = dict(snapshot.provenance)
+
+        self.assertEqual(
+            evaluation["products"]["full_game_total"]["probabilities"],
+            {"under": 1.0, "over": 0.0, "push": 0.0},
+        )
+        self.assertIn(
+            {
+                "kind": "total",
+                "segment": "full_game",
+                "direction": "under",
+                "line": 8.5,
+                "reason": "newcomer_starter_sample_gate",
+            },
+            evaluation["priority_blocks"],
+        )
+        with self.assertRaisesRegex(
+            MarketThresholdError,
+            "projection full_game_total summary",
+        ):
+            market_module.validated_integrated_market_evaluation(
+                evaluation,
+                simulation,
+                context,
+            )
+
+    def test_integrated_market_rejects_malformed_consumed_summaries(self):
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy()
+        }
+        cases = (
+            (
+                "side winner",
+                {"side": {"team_id": "LG"}, "full_game_total": 8.5},
+                lambda projection: projection.__setitem__(
+                    "winner_summary",
+                    {
+                        "home_win_probability": 0.5,
+                        "away_win_probability": 0.5,
+                    },
+                ),
+                "projection winner summary",
+            ),
+            (
+                "full handicap spread",
+                {
+                    "full_game_total": 8.5,
+                    "full_game_handicap": {
+                        "team_id": "LG",
+                        "line": -1.5,
+                    },
+                },
+                lambda projection: projection.__setitem__(
+                    "margin_summary", {"mean": 1.0}
+                ),
+                "projection margin summary",
+            ),
+            (
+                "first handicap spread",
+                {
+                    "full_game_total": 8.5,
+                    "first_five_handicap": {
+                        "team_id": "LG",
+                        "line": -1.5,
+                    },
+                },
+                lambda projection: projection["first_five"].__setitem__(
+                    "home", {"mean": 2.0}
+                ),
+                "projection first_five home summary",
+            ),
+        )
+        for label, thresholds, mutate, message in cases:
+            with self.subTest(label=label):
+                evaluation = self.complete_legacy_evaluation(
+                    thresholds, context
+                )
+                projection = self.simulation.to_dict()
+                mutate(projection)
+
+                with self.assertRaisesRegex(
+                    MarketThresholdError,
+                    message,
+                ):
+                    market_module.validated_integrated_market_evaluation(
+                        evaluation,
+                        projection,
+                        context,
+                    )
+
+    def test_integrated_market_rejects_draw_summary_contradiction(self):
+        simulation = self.simulation.to_dict()
+        simulation["draw_count"] = 2
+        simulation["draws"] = [
+            (3, 1, 5, 3),
+            (1, 3, 3, 5),
+        ]
+        thresholds = {
+            "side": {"team_id": "LG"},
+            "full_game_total": 8.5,
+        }
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy()
+        }
+        evaluation = translate_thresholds(
+            simulation,
+            thresholds,
+            priority_context=context,
+        )
+        snapshot = market_module.normalize_thresholds(thresholds)
+        evaluation["threshold_snapshot"] = copy.deepcopy(thresholds)
+        evaluation["provenance"] = dict(snapshot.provenance)
+
+        with self.assertRaisesRegex(
+            MarketThresholdError,
+            "draw rows contradict projection winner summary",
+        ):
+            market_module.validated_integrated_market_evaluation(
+                evaluation,
+                simulation,
+                context,
+            )
+
+    def test_integrated_market_rejects_invalid_draw_contract_shapes(self):
+        thresholds = {
+            "side": {"team_id": "LG"},
+            "full_game_total": 8.5,
+        }
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy()
+        }
+        evaluation = self.complete_legacy_evaluation(thresholds, context)
+        valid_row = (3, 1, 5, 3)
+        cases = (
+            (
+                "ambiguous aliases",
+                {"draws": [valid_row], "draw_records": [valid_row]},
+            ),
+            ("non-sequence", {"draws": {"row": valid_row}}),
+            ("oversized tuple", {"draws": [(3, 1, 5, 3, 9)]}),
+            ("boolean score", {"draws": [(True, 1, 5, 3)]}),
+            ("fractional score", {"draws": [(3, 1.5, 5, 3)]}),
+            ("negative score", {"draws": [(3, 1, -1, 3)]}),
+            ("nonfinite score", {"draws": [(3, 1, float("inf"), 3)]}),
+            ("count mismatch", {"draw_count": 2, "draws": [valid_row]}),
+        )
+        for label, update in cases:
+            with self.subTest(label=label):
+                projection = self.simulation.to_dict()
+                projection.update(update)
+
+                with self.assertRaisesRegex(
+                    MarketThresholdError,
+                    "projection draw",
+                ):
+                    market_module.validated_integrated_market_evaluation(
+                        evaluation,
+                        projection,
+                        context,
+                    )
+
+    def test_integrated_market_accepts_each_lossless_draw_row_form(self):
+        flat_rows = [
+            {
+                "first_home": 3,
+                "first_away": 1,
+                "full_home": 5,
+                "full_away": 3,
+            },
+            {
+                "first_home": 1,
+                "first_away": 3,
+                "full_home": 3,
+                "full_away": 5,
+            },
+        ]
+        nested_rows = [
+            {
+                "first_five": {
+                    "home": row["first_home"],
+                    "away": row["first_away"],
+                },
+                "full_game": {
+                    "home": row["full_home"],
+                    "away": row["full_away"],
+                },
+            }
+            for row in flat_rows
+        ]
+        tuple_rows = [
+            (
+                row["first_home"],
+                row["first_away"],
+                row["full_home"],
+                row["full_away"],
+            )
+            for row in flat_rows
+        ]
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy()
+        }
+        thresholds = {
+            "side": {"team_id": "LG"},
+            "full_game_total": 8.5,
+        }
+        for label, alias, rows in (
+            ("flat mapping", "draws", flat_rows),
+            ("nested mapping", "draw_records", nested_rows),
+            ("four-item tuple", "simulated_draws", tuple_rows),
+        ):
+            with self.subTest(label=label):
+                projection = self.simulation.to_dict()
+                projection["draw_count"] = 2
+                projection[alias] = rows
+                projection["winner_summary"] = {
+                    "home_win_probability": 0.5,
+                    "away_win_probability": 0.5,
+                    "tie_probability": 0.0,
+                }
+                for segment in ("full_game", "first_five"):
+                    projection[segment]["home_win_probability"] = 0.5
+                    projection[segment]["away_win_probability"] = 0.5
+                    projection[segment]["tie_probability"] = 0.0
+                projection["score_summary"]["full_game_total"] = {
+                    "mean": 8.0,
+                    "stddev": 0.0,
+                }
+                evaluation = translate_thresholds(
+                    projection,
+                    thresholds,
+                    priority_context=context,
+                )
+                snapshot = market_module.normalize_thresholds(thresholds)
+                evaluation["threshold_snapshot"] = copy.deepcopy(thresholds)
+                evaluation["provenance"] = dict(snapshot.provenance)
+
+                validated = (
+                    market_module.validated_integrated_market_evaluation(
+                        evaluation,
+                        projection,
+                        context,
+                    )
+                )
+
+                self.assertEqual(validated, ())
+
+    def test_integrated_market_allows_draw_count_without_payload(self):
+        projection = self.simulation.to_dict()
+        self.assertEqual(projection["draw_count"], 10000)
+        self.assertFalse(
+            set(projection).intersection(
+                {"draws", "draw_records", "simulated_draws"}
+            )
+        )
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy()
+        }
+        evaluation = self.complete_legacy_evaluation(
+            {
+                "side": {"team_id": "LG"},
+                "full_game_total": 8.5,
+            },
+            context,
+        )
+
+        validated = market_module.validated_integrated_market_evaluation(
+            evaluation,
+            projection,
+            context,
+        )
+
+        self.assertEqual(validated, ())
+
     def _complete_public_side_evaluation(self, probabilities):
         simulation = self.simulation.to_dict()
         simulation["winner_summary"] = {

@@ -1137,6 +1137,64 @@ class ConfirmedReportTest(unittest.TestCase):
 
         self.assertEqual(self._priority_bytes(rendered), baseline)
 
+    def test_invalid_projection_inputs_preserve_v1_priority_bytes(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        cases = ("malformed draws", "missing total spread")
+        for label in cases:
+            with self.subTest(label=label):
+                v2 = deepcopy(self.v2)
+                self._set_newcomer_context(v2)
+                game = v2["games"][self.early_game]
+                projection = game["baseball_projection"]
+                if label == "malformed draws":
+                    projection["draw_count"] = 10000
+                    projection["draws"] = [
+                        {
+                            "first_home": 1,
+                            "first_away": 3,
+                            "full_home": 3,
+                            "full_away": 5,
+                        },
+                        {
+                            "first_home": 3,
+                            "full_home": 5,
+                            "full_away": 3,
+                        },
+                    ]
+                else:
+                    projection["score_summary"]["full_game_total"] = {
+                        "mean": 8.0
+                    }
+                market = self._install_producer_market(game)
+                reasons = {
+                    (row["kind"], row.get("segment"), row["reason"])
+                    for row in market["priority_blocks"]
+                }
+                self.assertIn(
+                    (
+                        "side",
+                        "full_game",
+                        "newcomer_starter_sample_gate",
+                    ),
+                    reasons,
+                )
+                self.assertIn(
+                    (
+                        "total",
+                        "full_game",
+                        "newcomer_starter_sample_gate",
+                    ),
+                    reasons,
+                )
+
+                rendered = render_confirmed_report(
+                    self.packet, self.v1, v2
+                )
+
+                self.assertEqual(self._priority_bytes(rendered), baseline)
+
     def test_causally_rejected_shadow_block_is_not_rendered(self):
         reason = "starter_survival_uncertainty_gate"
         label = "선발 생존 우위가 불확실해 우선순위 제외"
