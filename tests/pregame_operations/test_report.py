@@ -1272,6 +1272,92 @@ class ConfirmedReportTest(unittest.TestCase):
         self.assertEqual(self._priority_bytes(rendered), baseline)
         self.assertNotIn("소표본 선발의 이닝·구종 표본", rendered)
 
+    def test_expected_product_arithmetic_overflow_preserves_v1_priority_bytes(self):
+        v1 = deepcopy(self.v1)
+        categorical = v1[self.early_game]["categorical"]
+        categorical["side"] = "SSG"
+        categorical["run_line"] = {"team_id": "SSG", "line": 1.5}
+        for row in categorical["priority_scores"]:
+            if row["product"] == "full_game_side":
+                row["selection"] = "SSG 승"
+            elif row["product"] == "full_game_handicap":
+                row["selection"] = "SSG +1.5"
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, v1, self.v2)
+        )
+        v2 = deepcopy(self.v2)
+        self._set_newcomer_context(v2)
+        game = v2["games"][self.early_game]
+        game["priority_context"]["starter_sample"] = {
+            "home": {
+                "outs": 24,
+                "pitch_mix_opportunities": 80,
+                "exit_opportunities": 1,
+                "exit_history_available": True,
+            },
+            "away": {
+                "outs": 90,
+                "pitch_mix_opportunities": 320,
+                "exit_opportunities": 5,
+                "exit_history_available": True,
+            },
+        }
+        game["market_evaluation"]["threshold_snapshot"] = {
+            "side": {"team_id": "NC"},
+            "full_game_handicap": {"team_id": "NC", "line": -1.5},
+        }
+        projection = game["baseball_projection"]
+        rows = [(0, 0, 10**400, 10**400)] * 10000
+        projection.update(
+            {
+                "draw_count": len(rows),
+                "draws": rows,
+                "draw_hash": _canonical_draw_hash(rows),
+                "winner_summary": {
+                    "home_win_probability": 0.0,
+                    "away_win_probability": 0.0,
+                    "tie_probability": 1.0,
+                },
+                "margin_summary": {
+                    "mean": 0.0,
+                    "percentiles": {"p10": 0.0, "p90": 0.0},
+                },
+            }
+        )
+        for segment in ("full_game", "first_five"):
+            projection[segment].update(
+                {
+                    "home_win_probability": 0.0,
+                    "away_win_probability": 0.0,
+                    "tie_probability": 1.0,
+                }
+            )
+        market = self._install_producer_market(game)
+        self.assertIn(
+            {
+                "kind": "side",
+                "segment": "full_game",
+                "team_id": "SSG",
+                "reason": "newcomer_starter_sample_gate",
+            },
+            market["priority_blocks"],
+        )
+        self.assertIn(
+            {
+                "kind": "handicap",
+                "segment": "full_game",
+                "team_id": "SSG",
+                "line": 1.5,
+                "reason": "newcomer_starter_sample_gate",
+            },
+            market["priority_blocks"],
+        )
+
+        rendered = render_confirmed_report(self.packet, v1, v2)
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+        self.assertNotIn("소표본 선발의 이닝·구종 표본", rendered)
+
     def test_mismatched_draw_hash_preserves_v1_priority_bytes(self):
         baseline = self._priority_bytes(
             render_confirmed_report(self.packet, self.v1, self.v2)

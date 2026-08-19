@@ -136,6 +136,7 @@ _DRAW_SCORE_FIELDS = (
     "full_home",
     "full_away",
 )
+_VALIDATED_DRAW_ROWS_KEY = object()
 _STABLE_ID = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9._:-]*[A-Za-z0-9])?$"
 )
@@ -1080,9 +1081,14 @@ def _validated_integrated_market_envelope(market_evaluation, simulation):
         validated_simulation,
         products,
     )
-    expected_products = _public_products(
-        _construct_market_products(validated_simulation, snapshot)
-    )
+    try:
+        expected_products = _public_products(
+            _construct_market_products(validated_simulation, snapshot)
+        )
+    except ArithmeticError:
+        raise MarketThresholdError(
+            "integrated expected-product arithmetic is out of range"
+        ) from None
     if canonical_json_hash(products) != canonical_json_hash(
         expected_products
     ):
@@ -1485,6 +1491,7 @@ def _validated_integrated_projection_inputs(simulation, products):
         for alias in _DRAW_PAYLOAD_ALIASES:
             result.pop(alias, None)
         result["draws"] = rows
+        result[_VALIDATED_DRAW_ROWS_KEY] = tuple(rows)
         try:
             _validate_draw_summary_parity(result, products, rows)
         except ArithmeticError:
@@ -2860,6 +2867,9 @@ def _unavailable_products(snapshot, products=None):
 
 
 def _draw_rows(simulation):
+    validated = simulation.get(_VALIDATED_DRAW_ROWS_KEY)
+    if isinstance(validated, tuple):
+        return validated
     raw = simulation.get("draws") or simulation.get("draw_records") or simulation.get("simulated_draws")
     if not isinstance(raw, (list, tuple)):
         return []

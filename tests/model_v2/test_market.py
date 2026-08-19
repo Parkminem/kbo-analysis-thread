@@ -2457,6 +2457,59 @@ class MarketTranslationTest(unittest.TestCase):
                 context,
             )
 
+    def test_integrated_market_rejects_expected_product_arithmetic_overflow(self):
+        projection = self.simulation.to_dict()
+        rows = [(0, 0, 10**400, 10**400)] * 10000
+        projection["draw_count"] = len(rows)
+        projection["draws"] = rows
+        projection["draw_hash"] = canonical_draw_hash(rows)
+        projection["winner_summary"] = {
+            "home_win_probability": 0.0,
+            "away_win_probability": 0.0,
+            "tie_probability": 1.0,
+        }
+        for segment in ("full_game", "first_five"):
+            projection[segment].update(
+                {
+                    "home_win_probability": 0.0,
+                    "away_win_probability": 0.0,
+                    "tie_probability": 1.0,
+                }
+            )
+        projection["margin_summary"] = {
+            "mean": 0.0,
+            "percentiles": {"p10": 0.0, "p90": 0.0},
+        }
+        home_team = projection["full_game"]["home_team"]
+        thresholds = {
+            "side": {"team_id": home_team},
+            "full_game_handicap": {
+                "team_id": home_team,
+                "line": -1.5,
+            },
+        }
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy()
+        }
+        evaluation = translate_thresholds(
+            projection,
+            thresholds,
+            priority_context=context,
+        )
+        snapshot = market_module.normalize_thresholds(thresholds)
+        evaluation["threshold_snapshot"] = copy.deepcopy(thresholds)
+        evaluation["provenance"] = dict(snapshot.provenance)
+
+        with self.assertRaisesRegex(
+            MarketThresholdError,
+            "expected-product arithmetic",
+        ):
+            market_module.validated_integrated_market_evaluation(
+                evaluation,
+                projection,
+                context,
+            )
+
     def test_integrated_market_requires_exact_draw_derived_summaries(self):
         evaluation, projection, context = (
             self.complete_all_product_draw_evaluation()
