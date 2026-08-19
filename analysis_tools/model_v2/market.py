@@ -1372,11 +1372,15 @@ def _validate_public_side_product(product):
         "full_game_side conditional probabilities",
     )
     decisive = probabilities["home"] + probabilities["away"]
-    if decisive <= 0.0 or any(
-        abs(conditional[side] - probabilities[side] / decisive)
-        > _PUBLIC_PROBABILITY_TOLERANCE
-        for side in ("home", "away")
-    ):
+    if decisive <= 0.0:
+        contradicts = conditional != {"home": 0.5, "away": 0.5}
+    else:
+        contradicts = any(
+            abs(conditional[side] - probabilities[side] / decisive)
+            > _PUBLIC_PROBABILITY_TOLERANCE
+            for side in ("home", "away")
+        )
+    if contradicts:
         raise MarketThresholdError(
             "full_game_side conditional probabilities contradict raw probabilities"
         )
@@ -2521,7 +2525,12 @@ def _newcomer_block(kind, segment, *, direction=None, team_id=None, line=None):
 def _strict_nonnegative_number(value, label):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise MarketThresholdError(f"{label} must be numeric")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError:
+        raise MarketThresholdError(
+            f"{label} must be finite and nonnegative"
+        ) from None
     if not math.isfinite(result) or result < 0.0:
         raise MarketThresholdError(f"{label} must be finite and nonnegative")
     return result
@@ -2530,7 +2539,10 @@ def _strict_nonnegative_number(value, label):
 def _strict_finite_number(value, label):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise MarketThresholdError(f"{label} must be numeric")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError:
+        raise MarketThresholdError(f"{label} must be finite") from None
     if not math.isfinite(result):
         raise MarketThresholdError(f"{label} must be finite")
     return result
@@ -2671,7 +2683,11 @@ def _first_five_under_conflict(products, simulation, collapse):
     )
     opponent = "away" if direction == "home" else "home"
     score = _mapping(first.get(direction))
-    if collapse[opponent] < collapse[direction] or float(score.get("p75", 0.0)) < 4.0:
+    p75 = _strict_finite_number(
+        score.get("p75", 0.0),
+        "first-five selected score p75",
+    )
+    if collapse[opponent] < collapse[direction] or p75 < 4.0:
         return None
     return {
         "kind": "total",
@@ -2752,7 +2768,12 @@ def _strict_probability(value):
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise MarketThresholdError("side priority thresholds must be numeric")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError:
+        raise MarketThresholdError(
+            "side priority thresholds must be finite"
+        ) from None
     if not math.isfinite(result):
         raise MarketThresholdError("side priority thresholds must be finite")
     return result
@@ -2887,7 +2908,7 @@ def _text(value):
 def _number_or_none(value):
     try:
         result = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return result if math.isfinite(result) else None
 

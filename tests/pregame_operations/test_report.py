@@ -1208,6 +1208,27 @@ class ConfirmedReportTest(unittest.TestCase):
 
                 self.assertEqual(self._priority_bytes(rendered), baseline)
 
+    def test_numeric_overflow_preserves_v1_priority_bytes(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        v2 = deepcopy(self.v2)
+        self._set_newcomer_context(v2)
+        game = v2["games"][self.early_game]
+        market = self._install_producer_market(game)
+        self.assertIn(
+            self._newcomer_total_block(),
+            market["priority_blocks"],
+        )
+        game["baseball_projection"]["winner_summary"][
+            "home_win_probability"
+        ] = 10**400
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+        self.assertNotIn("소표본 선발의 이닝·구종 표본", rendered)
+
     def test_mismatched_draw_hash_preserves_v1_priority_bytes(self):
         baseline = self._priority_bytes(
             render_confirmed_report(self.packet, self.v1, self.v2)

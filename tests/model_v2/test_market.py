@@ -353,6 +353,105 @@ class MarketTranslationTest(unittest.TestCase):
         )
         self.assertAlmostEqual(conditional["home"] + conditional["away"], 1.0)
 
+    def test_integrated_market_accepts_all_tie_producer_fallback_only(self):
+        pregame = copy.deepcopy(self.pregame)
+        baseball = pregame["baseball_input"]
+        for side in ("home", "away"):
+            baseball[f"{side}_offense"]["first_five_runs"] = 0.0
+            baseball["bullpen"][side]["bridge_runs"] = 0.0
+            baseball["bullpen"][side]["late_runs"] = 0.0
+        simulation = simulate_game(pregame)
+        thresholds = {
+            "side": {"team_id": simulation["full_game"]["home_team"]},
+            "full_game_total": 8.5,
+        }
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy()
+        }
+        evaluation = translate_thresholds(
+            simulation,
+            thresholds,
+            priority_context=context,
+        )
+        snapshot = market_module.normalize_thresholds(thresholds)
+        evaluation["threshold_snapshot"] = copy.deepcopy(thresholds)
+        evaluation["provenance"] = dict(snapshot.provenance)
+        side = evaluation["products"]["full_game_side"]
+
+        self.assertEqual(
+            side["probabilities"],
+            {"home": 0.0, "away": 0.0, "tie": 1.0},
+        )
+        self.assertEqual(
+            side["conditional_probabilities"],
+            {"home": 0.5, "away": 0.5},
+        )
+        try:
+            validated = market_module.validated_integrated_market_evaluation(
+                evaluation,
+                simulation.to_dict(),
+                context,
+            )
+        except MarketThresholdError as error:
+            self.fail(f"all-tie producer fallback was rejected: {error}")
+        self.assertEqual(validated, ())
+
+        for conditional in (
+            {"home": 1.0, "away": 0.0},
+            {"home": 0.4, "away": 0.6},
+        ):
+            with self.subTest(conditional=conditional):
+                forged = copy.deepcopy(evaluation)
+                forged["products"]["full_game_side"][
+                    "conditional_probabilities"
+                ] = conditional
+
+                with self.assertRaisesRegex(
+                    MarketThresholdError,
+                    "conditional probabilities contradict raw probabilities",
+                ):
+                    market_module.validated_integrated_market_evaluation(
+                        forged,
+                        simulation.to_dict(),
+                        context,
+                    )
+
+    def test_numeric_conversion_overflow_fails_closed(self):
+        self.assertIsNone(market_module._number_or_none(10**400))
+
+        with self.assertRaises(MarketThresholdError):
+            market_module._strict_nonnegative_number(
+                10**400,
+                "overflow probability",
+            )
+        with self.assertRaises(MarketThresholdError):
+            market_module._strict_finite_number(
+                10**400,
+                "overflow summary",
+            )
+        with self.assertRaises(MarketThresholdError):
+            market_module._strict_probability(10**400)
+        with self.assertRaises(MarketThresholdError):
+            market_module._first_five_under_conflict(
+                {
+                    "first_five_total": {
+                        "probabilities": {
+                            "under": 0.6,
+                            "over": 0.4,
+                            "push": 0.0,
+                        }
+                    }
+                },
+                {
+                    "first_five": {
+                        "home_win_probability": 0.6,
+                        "away_win_probability": 0.4,
+                        "home": {"p75": 10**400},
+                    }
+                },
+                {"home": 0.2, "away": 0.2},
+            )
+
     def test_pending_calibration_blocks_side_and_linked_handicap_priorities(self):
         result = translate_thresholds(
             self.simulation,
