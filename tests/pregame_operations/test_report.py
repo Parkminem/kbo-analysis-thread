@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
+import json
 import unittest
 from unittest.mock import patch
 
@@ -8,6 +10,17 @@ from analysis_tools.model_v2 import market as market_module
 from analysis_tools.model_v2.comparison import compare_v1_v2
 from analysis_tools.pregame_pipeline import orchestrator as orchestrator_module
 from analysis_tools.pregame_operations.report import render_confirmed_report
+
+
+def _canonical_draw_hash(rows):
+    encoded = json.dumps(
+        [list(row) for row in rows],
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 class ConfirmedReportTest(unittest.TestCase):
@@ -1194,6 +1207,87 @@ class ConfirmedReportTest(unittest.TestCase):
                 )
 
                 self.assertEqual(self._priority_bytes(rendered), baseline)
+
+    def test_mismatched_draw_hash_preserves_v1_priority_bytes(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        v2 = deepcopy(self.v2)
+        self._set_newcomer_context(v2)
+        game = v2["games"][self.early_game]
+        projection = game["baseball_projection"]
+        producer_rows = [
+            *((2, 1, 4, 3) for _ in range(3600)),
+            *((2, 1, 5, 3) for _ in range(3600)),
+            *((2, 1, 5, 4) for _ in range(2400)),
+            *((2, 1, 6, 4) for _ in range(2400)),
+        ]
+        adversarial_rows = [
+            *((2, 1, 4, 2) for _ in range(1300)),
+            *((2, 1, 5, 3) for _ in range(5900)),
+            *((2, 1, 5, 4) for _ in range(4100)),
+            *((2, 1, 6, 5) for _ in range(700)),
+        ]
+        projection.update(
+            {
+                "draw_count": len(producer_rows),
+                "draws": producer_rows,
+                "draw_hash": _canonical_draw_hash(producer_rows),
+                "winner_summary": {
+                    "home_win_probability": 1.0,
+                    "away_win_probability": 0.0,
+                    "tie_probability": 0.0,
+                },
+                "score_summary": {
+                    "full_game_total": {"mean": 8.3, "stddev": 1.1}
+                },
+            }
+        )
+        for segment in ("full_game", "first_five"):
+            projection[segment].update(
+                {
+                    "home_win_probability": 1.0,
+                    "away_win_probability": 0.0,
+                    "tie_probability": 0.0,
+                }
+            )
+        market = self._install_producer_market(game)
+        self.assertIn(
+            self._newcomer_total_block(),
+            market["priority_blocks"],
+        )
+        self.assertEqual(
+            market["products"]["full_game_total"]["probabilities"],
+            {"under": 0.6, "over": 0.4, "push": 0.0},
+        )
+        self.assertNotEqual(
+            self._priority_bytes(
+                render_confirmed_report(self.packet, self.v1, v2)
+            ),
+            baseline,
+        )
+
+        projection["draws"] = adversarial_rows
+        self.assertNotEqual(
+            projection["draw_hash"],
+            _canonical_draw_hash(adversarial_rows),
+        )
+        adversarial_market = market_module.translate_thresholds(
+            projection,
+            game["market_evaluation"]["threshold_snapshot"],
+            priority_context=game["priority_context"],
+        )
+        self.assertEqual(
+            adversarial_market["products"]["full_game_total"][
+                "probabilities"
+            ],
+            market["products"]["full_game_total"]["probabilities"],
+        )
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+        self.assertNotIn("소표본 선발의 이닝·구종 표본", rendered)
 
     def test_causally_rejected_shadow_block_is_not_rendered(self):
         reason = "starter_survival_uncertainty_gate"

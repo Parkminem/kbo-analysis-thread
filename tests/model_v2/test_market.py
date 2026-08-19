@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -23,6 +24,41 @@ THRESHOLD_FIXTURE = ROOT / "fixtures" / "model_v2" / "market_thresholds.json"
 
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def canonical_draw_hash(rows):
+    records = []
+    for row in rows:
+        if isinstance(row, dict) and set(row) == {
+            "first_home",
+            "first_away",
+            "full_home",
+            "full_away",
+        }:
+            record = [
+                row["first_home"],
+                row["first_away"],
+                row["full_home"],
+                row["full_away"],
+            ]
+        elif isinstance(row, dict):
+            record = [
+                row["first_five"]["home"],
+                row["first_five"]["away"],
+                row["full_game"]["home"],
+                row["full_game"]["away"],
+            ]
+        else:
+            record = list(row)
+        records.append(record)
+    encoded = json.dumps(
+        records,
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def priority_guardrail_policy():
@@ -1997,11 +2033,12 @@ class MarketTranslationTest(unittest.TestCase):
 
     def test_integrated_market_rejects_draw_summary_contradiction(self):
         simulation = self.simulation.to_dict()
-        simulation["draw_count"] = 2
+        simulation["draw_count"] = 10000
         simulation["draws"] = [
-            (3, 1, 5, 3),
-            (1, 3, 3, 5),
+            *((3, 1, 5, 3) for _ in range(5000)),
+            *((1, 3, 3, 5) for _ in range(5000)),
         ]
+        simulation["draw_hash"] = canonical_draw_hash(simulation["draws"])
         thresholds = {
             "side": {"team_id": "LG"},
             "full_game_total": 8.5,
@@ -2049,7 +2086,14 @@ class MarketTranslationTest(unittest.TestCase):
             ("fractional score", {"draws": [(3, 1.5, 5, 3)]}),
             ("negative score", {"draws": [(3, 1, -1, 3)]}),
             ("nonfinite score", {"draws": [(3, 1, float("inf"), 3)]}),
-            ("count mismatch", {"draw_count": 2, "draws": [valid_row]}),
+            (
+                "count mismatch",
+                {
+                    "draw_count": 10000,
+                    "draws": [valid_row],
+                    "draw_hash": canonical_draw_hash([valid_row]),
+                },
+            ),
         )
         for label, update in cases:
             with self.subTest(label=label):
@@ -2067,7 +2111,7 @@ class MarketTranslationTest(unittest.TestCase):
                     )
 
     def test_integrated_market_accepts_each_lossless_draw_row_form(self):
-        flat_rows = [
+        flat_pair = [
             {
                 "first_home": 3,
                 "first_away": 1,
@@ -2081,6 +2125,7 @@ class MarketTranslationTest(unittest.TestCase):
                 "full_away": 5,
             },
         ]
+        flat_rows = flat_pair * 5000
         nested_rows = [
             {
                 "first_five": {
@@ -2117,8 +2162,9 @@ class MarketTranslationTest(unittest.TestCase):
         ):
             with self.subTest(label=label):
                 projection = self.simulation.to_dict()
-                projection["draw_count"] = 2
+                projection["draw_count"] = 10000
                 projection[alias] = rows
+                projection["draw_hash"] = canonical_draw_hash(rows)
                 projection["winner_summary"] = {
                     "home_win_probability": 0.5,
                     "away_win_probability": 0.5,
@@ -2150,6 +2196,119 @@ class MarketTranslationTest(unittest.TestCase):
                 )
 
                 self.assertEqual(validated, ())
+
+    def test_integrated_market_requires_canonical_draw_hash(self):
+        rows = [(3, 1, 5, 3)] * 10000
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy()
+        }
+        thresholds = {
+            "side": {"team_id": "LG"},
+            "full_game_total": 8.5,
+        }
+        base = self.simulation.to_dict()
+        base["draw_count"] = len(rows)
+        base["draws"] = rows
+        base["winner_summary"] = {
+            "home_win_probability": 1.0,
+            "away_win_probability": 0.0,
+            "tie_probability": 0.0,
+        }
+        for segment in ("full_game", "first_five"):
+            base[segment]["home_win_probability"] = 1.0
+            base[segment]["away_win_probability"] = 0.0
+            base[segment]["tie_probability"] = 0.0
+        base["score_summary"]["full_game_total"] = {
+            "mean": 8.0,
+            "stddev": 0.0,
+        }
+        cases = (
+            ("missing", None),
+            ("uppercase", canonical_draw_hash(rows).upper()),
+            ("prefixed", "sha256:" + canonical_draw_hash(rows)),
+            ("boolean", True),
+            ("mismatch", "0" * 64),
+        )
+        for label, draw_hash in cases:
+            with self.subTest(label=label):
+                projection = copy.deepcopy(base)
+                if draw_hash is None:
+                    projection.pop("draw_hash", None)
+                else:
+                    projection["draw_hash"] = draw_hash
+                evaluation = translate_thresholds(
+                    projection,
+                    thresholds,
+                    priority_context=context,
+                )
+                snapshot = market_module.normalize_thresholds(thresholds)
+                evaluation["threshold_snapshot"] = copy.deepcopy(thresholds)
+                evaluation["provenance"] = dict(snapshot.provenance)
+
+                with self.assertRaisesRegex(
+                    MarketThresholdError,
+                    "projection draw_hash",
+                ):
+                    market_module.validated_integrated_market_evaluation(
+                        evaluation,
+                        projection,
+                        context,
+                    )
+
+    def test_integrated_market_treats_falsy_draw_aliases_as_no_payload(self):
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy()
+        }
+        thresholds = {
+            "side": {"team_id": "LG"},
+            "full_game_total": 8.5,
+        }
+        evaluation = self.complete_legacy_evaluation(thresholds, context)
+        for label, empty in (
+            ("empty list", []),
+            ("empty tuple", ()),
+            ("none", None),
+            ("empty mapping", {}),
+        ):
+            with self.subTest(label=label):
+                projection = self.simulation.to_dict()
+                projection["draws"] = empty
+
+                validated = (
+                    market_module.validated_integrated_market_evaluation(
+                        evaluation,
+                        projection,
+                        context,
+                    )
+                )
+
+                self.assertEqual(validated, ())
+
+    def test_integrated_market_rejects_draw_count_below_model_minimum(self):
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy()
+        }
+        evaluation = self.complete_legacy_evaluation(
+            {
+                "side": {"team_id": "LG"},
+                "full_game_total": 8.5,
+            },
+            context,
+        )
+        for draw_count in (True, 10000.0, 0, 9999):
+            with self.subTest(draw_count=draw_count):
+                projection = self.simulation.to_dict()
+                projection["draw_count"] = draw_count
+
+                with self.assertRaisesRegex(
+                    MarketThresholdError,
+                    "projection draw_count",
+                ):
+                    market_module.validated_integrated_market_evaluation(
+                        evaluation,
+                        projection,
+                        context,
+                    )
 
     def test_integrated_market_allows_draw_count_without_payload(self):
         projection = self.simulation.to_dict()

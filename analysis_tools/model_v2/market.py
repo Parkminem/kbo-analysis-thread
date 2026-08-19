@@ -20,6 +20,7 @@ class MarketThresholdError(ValueError):
 
 
 _SUPPORTED_HANDICAP = {-1.5, 1.5}
+_MINIMUM_DRAW_COUNT = 10000
 _LEGACY_PRIORITY_GUARDRAIL_FIELDS = frozenset(
     {
         "minimum_bullpen_confidence",
@@ -1485,11 +1486,21 @@ def _validated_integrated_projection_inputs(simulation, products):
 
 
 def _validated_projection_draw_rows(simulation):
-    supplied = []
+    draw_count = simulation.get("draw_count")
+    if "draw_count" in simulation and (
+        type(draw_count) is not int or draw_count < _MINIMUM_DRAW_COUNT
+    ):
+        raise MarketThresholdError(
+            "projection draw_count must be an integer of at least 10000"
+        )
+
+    nonempty = []
     for alias in _DRAW_PAYLOAD_ALIASES:
         if alias not in simulation:
             continue
         raw = simulation[alias]
+        if not raw:
+            continue
         if (
             not isinstance(raw, Sequence)
             or isinstance(raw, (str, bytes, bytearray))
@@ -1497,33 +1508,51 @@ def _validated_projection_draw_rows(simulation):
             raise MarketThresholdError(
                 f"projection draw payload {alias} must be a sequence"
             )
-        supplied.append((alias, raw))
+        nonempty.append((alias, raw))
 
-    draw_count = simulation.get("draw_count")
-    if "draw_count" in simulation and (
-        type(draw_count) is not int or draw_count < 0
-    ):
-        raise MarketThresholdError(
-            "projection draw_count must be a nonnegative integer"
-        )
-    if not supplied:
+    if not nonempty:
         return [], False
-
-    nonempty = [(alias, raw) for alias, raw in supplied if len(raw) > 0]
     if len(nonempty) > 1:
         raise MarketThresholdError(
             "projection draw payload aliases are ambiguous"
         )
-    selected_alias, selected = nonempty[0] if nonempty else supplied[0]
+    selected_alias, selected = nonempty[0]
     rows = [
         _validated_projection_draw_row(row, index, selected_alias)
         for index, row in enumerate(selected)
     ]
+    if len(rows) < _MINIMUM_DRAW_COUNT:
+        raise MarketThresholdError(
+            "projection draw payload must contain at least 10000 rows"
+        )
     if "draw_count" in simulation and draw_count != len(rows):
         raise MarketThresholdError(
             "projection draw payload length contradicts draw_count"
         )
+    _validate_projection_draw_hash(simulation.get("draw_hash"), rows)
     return rows, True
+
+
+def _validate_projection_draw_hash(raw_hash, rows):
+    if (
+        type(raw_hash) is not str
+        or re.fullmatch(r"[0-9a-f]{64}", raw_hash) is None
+    ):
+        raise MarketThresholdError(
+            "projection draw_hash must be lowercase SHA-256 hex"
+        )
+    records = [[row[field] for field in _DRAW_SCORE_FIELDS] for row in rows]
+    encoded = json.dumps(
+        records,
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    if hashlib.sha256(encoded).hexdigest() != raw_hash:
+        raise MarketThresholdError(
+            "projection draw_hash does not match draw payload"
+        )
 
 
 def _validated_projection_draw_row(raw, index, alias):
