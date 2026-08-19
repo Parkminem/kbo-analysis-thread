@@ -1768,9 +1768,7 @@ def _validate_draw_summary_parity(simulation, products, rows):
         total_stats = _draw_score_stats(
             [home + away for home, away in zip(full_home, full_away)]
         )
-        total_stats["mean"] = _round(
-            home_stats["mean"] + away_stats["mean"]
-        )
+        total_stats["mean"] = home_stats["mean"] + away_stats["mean"]
         _require_draw_parity(
             actual,
             total_stats,

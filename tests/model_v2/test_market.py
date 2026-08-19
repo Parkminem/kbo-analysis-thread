@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from analysis_tools.model_v2 import market as market_module
+from analysis_tools.model_v2 import simulation as simulation_module
 from analysis_tools.model_v2.market import (
     MarketThresholdError,
     run_projection,
@@ -2395,6 +2396,84 @@ class MarketTranslationTest(unittest.TestCase):
                         hidden,
                         context,
                     )
+
+    def test_integrated_market_accepts_exact_producer_total_mean_float(self):
+        full_home = [4] * 6247 + [3] * 3753
+        full_away = [3] * 7254 + [2] * 2746
+        rows = [
+            (0, 0, home, away)
+            for home, away in zip(full_home, full_away)
+        ]
+        projection = self.simulation.to_dict()
+        projection["draw_count"] = len(rows)
+        projection["draws"] = rows
+        projection["draw_hash"] = canonical_draw_hash(rows)
+        projection["winner_summary"] = {
+            "home_win_probability": 0.8993,
+            "away_win_probability": 0.0,
+            "tie_probability": 0.1007,
+        }
+        projection["full_game"].update(
+            {
+                "home_win_probability": 0.8993,
+                "away_win_probability": 0.0,
+                "tie_probability": 0.1007,
+            }
+        )
+        projection["first_five"].update(
+            {
+                "home_win_probability": 0.0,
+                "away_win_probability": 0.0,
+                "tie_probability": 1.0,
+            }
+        )
+        home_summary = simulation_module._score_summary(full_home)
+        away_summary = simulation_module._score_summary(full_away)
+        total_summary = simulation_module._score_summary(
+            [home + away for home, away in zip(full_home, full_away)]
+        )
+        total_summary["mean"] = (
+            home_summary["mean"] + away_summary["mean"]
+        )
+        self.assertEqual(
+            repr(total_summary["mean"]),
+            "6.350099999999999",
+        )
+        projection["score_summary"].update(
+            {
+                "home": home_summary,
+                "away": away_summary,
+                "full_game_total": total_summary,
+            }
+        )
+        thresholds = {
+            "side": {
+                "team_id": projection["full_game"]["home_team"]
+            },
+            "full_game_total": 8.5,
+        }
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy()
+        }
+        evaluation = translate_thresholds(
+            projection,
+            thresholds,
+            priority_context=context,
+        )
+        snapshot = market_module.normalize_thresholds(thresholds)
+        evaluation["threshold_snapshot"] = copy.deepcopy(thresholds)
+        evaluation["provenance"] = dict(snapshot.provenance)
+
+        try:
+            validated = market_module.validated_integrated_market_evaluation(
+                evaluation,
+                projection,
+                context,
+            )
+        except MarketThresholdError as error:
+            self.fail(f"valid producer total mean was rejected: {error}")
+
+        self.assertEqual(validated, ())
 
     def test_integrated_market_requires_canonical_draw_hash(self):
         rows = [(3, 1, 5, 3)] * 10000
