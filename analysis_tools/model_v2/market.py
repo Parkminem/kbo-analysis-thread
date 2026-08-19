@@ -2033,9 +2033,11 @@ def _displayed_handicap_selection(product, segment):
 
 
 def _selected_product_side(product):
+    probabilities = _decision_probabilities(product, {"home", "away", "tie"})
+    if probabilities["home"] == probabilities["away"]:
+        return "home"
     if _probability_order_is_ambiguous(product, "home", "away"):
         return None
-    probabilities = _decision_probabilities(product, {"home", "away", "tie"})
     return "home" if probabilities["home"] >= probabilities["away"] else "away"
 
 

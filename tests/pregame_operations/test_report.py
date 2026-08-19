@@ -4,6 +4,7 @@ from copy import deepcopy
 import unittest
 from unittest.mock import patch
 
+from analysis_tools.model_v2 import market as market_module
 from analysis_tools.model_v2.comparison import compare_v1_v2
 from analysis_tools.pregame_pipeline import orchestrator as orchestrator_module
 from analysis_tools.pregame_operations.report import render_confirmed_report
@@ -385,6 +386,76 @@ class ConfirmedReportTest(unittest.TestCase):
                 self.assertIn(
                     "승패와 1.5 핸디캡 방향 충돌", limitations
                 )
+
+    def test_exact_side_tie_roundtrips_from_market_producer_to_report(self):
+        v2 = deepcopy(self.v2)
+        game = v2["games"][self.early_game]
+        self._use_legacy_guardrail_context(game)
+        game["priority_context"]["bullpen_confidence"]["away"] = 0.19
+        projection = deepcopy(game["baseball_projection"])
+        projection["score_summary"] = {
+            "full_game_total": {"mean": 8.5, "stddev": 1.0}
+        }
+        projection["draws"] = []
+        for index in range(100):
+            if index < 50:
+                full_home, full_away = 5, 3
+            elif index < 53:
+                full_home, full_away = 3, 5
+            else:
+                full_home, full_away = 4, 5
+            projection["draws"].append(
+                {
+                    "full_home": full_home,
+                    "full_away": full_away,
+                    "first_home": 3 if index < 50 else 1,
+                    "first_away": 1 if index < 50 else 3,
+                }
+            )
+        thresholds = deepcopy(
+            game["market_evaluation"]["threshold_snapshot"]
+        )
+        market = market_module.translate_thresholds(
+            projection,
+            thresholds,
+            priority_context=game["priority_context"],
+        )
+        snapshot = market_module.normalize_thresholds(thresholds)
+        market["threshold_snapshot"] = thresholds
+        market["provenance"] = dict(snapshot.provenance)
+        game["baseball_projection"] = projection
+        game["market_evaluation"] = market
+        game["comparison"] = compare_v1_v2(
+            self.v1[self.early_game], game
+        )
+        expected_legacy = (self._weak_under_block(),)
+
+        try:
+            validated = market_module.validated_integrated_market_evaluation(
+                market,
+                projection,
+                game["priority_context"],
+            )
+        except market_module.MarketThresholdError as error:
+            self.fail(f"producer exact side tie was rejected: {error}")
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+        priority = self._priority_bytes(rendered).decode("utf-8")
+
+        self.assertEqual(
+            market["products"]["full_game_side"]["probabilities"],
+            {"home": 0.5, "away": 0.5, "tie": 0.0},
+        )
+        self.assertIn(
+            {
+                "kind": "side",
+                "team_id": "SSG",
+                "reason": "side_priority_policy_missing",
+            },
+            market["priority_blocks"],
+        )
+        self.assertEqual(validated, expected_legacy)
+        self.assertNotIn("8.5 언더", priority)
+        self.assertIn("NC 승", priority)
 
     def test_comparison_conflict_requires_complete_valid_market_collection(self):
         baseline = self._priority_bytes(

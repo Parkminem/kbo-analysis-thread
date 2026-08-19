@@ -1618,6 +1618,81 @@ class MarketTranslationTest(unittest.TestCase):
 
         self.assertEqual(recomputed, expected)
 
+    def test_exact_public_side_tie_accepts_only_producer_home_block(self):
+        market, simulation, context = (
+            self._complete_exact_side_tie_evaluation()
+        )
+        expected_home_block = {
+            "kind": "side",
+            "team_id": "LG",
+            "reason": "side_priority_policy_missing",
+        }
+
+        self.assertEqual(
+            market["priority_blocks"],
+            [expected_home_block],
+        )
+        try:
+            validated = market_module.validated_integrated_market_evaluation(
+                market, simulation, context
+            )
+        except MarketThresholdError as error:
+            self.fail(f"producer exact side tie was rejected: {error}")
+        self.assertEqual(validated, ())
+
+        forged = copy.deepcopy(market)
+        forged["priority_blocks"][0]["team_id"] = "DOO"
+        with self.assertRaisesRegex(
+            MarketThresholdError,
+            "side priority block contradicts",
+        ):
+            market_module.validated_integrated_market_evaluation(
+                forged, simulation, context
+            )
+
+    def test_adjacent_public_side_probability_tick_remains_ambiguous(self):
+        market, simulation, context = (
+            self._complete_exact_side_tie_evaluation()
+        )
+        market["products"]["full_game_side"][
+            "probabilities"
+        ] = {
+            "home": 0.500001,
+            "away": 0.500000,
+            "tie": 0.0,
+        }
+
+        with self.assertRaisesRegex(
+            MarketThresholdError,
+            "side priority block contradicts",
+        ):
+            market_module.validated_integrated_market_evaluation(
+                market, simulation, context
+            )
+
+    def _complete_exact_side_tie_evaluation(self):
+        simulation = simulation_with_selections(
+            self.simulation.to_dict(),
+            full_home_wins=50,
+            first_home_wins=50,
+        )
+        thresholds = {
+            "side": {"team_id": "LG"},
+            "full_game_total": 8.5,
+        }
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy()
+        }
+        market = translate_thresholds(
+            simulation,
+            thresholds,
+            priority_context=context,
+        )
+        snapshot = market_module.normalize_thresholds(thresholds)
+        market["threshold_snapshot"] = copy.deepcopy(thresholds)
+        market["provenance"] = dict(snapshot.provenance)
+        return market, simulation, context
+
     def test_public_legacy_recomputation_requires_ordered_segment_participants(self):
         context = {
             "priority_guardrails": legacy_priority_guardrail_policy(),
