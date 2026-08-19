@@ -5,13 +5,16 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from analysis_tools.model_v2.sources import (
     NORMALIZED_SCHEMA_VERSION,
     NORMALIZER_REVISION,
     canonical_json_hash,
 )
+from analysis_tools.model_v2 import sources as source_module
 from tools.build_daily_v2_bundle import (
+    _history_candidate,
     _starter_profile,
     build_game_context_bundle,
     build_bullpen_profile,
@@ -91,7 +94,10 @@ class DailyReplayBundleTest(unittest.TestCase):
         path.write_text(
             json.dumps(
                 {
+                    "endpoint": "https://api-gw.sports.naver.com/game/record",
+                    "request_params": {"gameId": game_id},
                     "fetched_at": fetched_at,
+                    "http_metadata": {"status": 200},
                     "payload_hash": canonical_json_hash(raw_payload),
                     "normalized_schema_version": NORMALIZED_SCHEMA_VERSION,
                     "normalizer_revision": NORMALIZER_REVISION,
@@ -110,6 +116,112 @@ class DailyReplayBundleTest(unittest.TestCase):
             encoding="utf-8",
         )
         return path
+
+    def test_history_uses_canonical_reader_for_current_inline_envelope(self):
+        with TemporaryDirectory() as raw:
+            path = self._write_record(
+                Path(raw),
+                "snapshot",
+                "20260720-HH-KIA",
+                [self._pitcher("P1", "5.0")],
+                [self._pitcher("P2", "6.0")],
+            )
+
+            envelope = source_module.read_verified_source_envelope(path)
+            candidate = _history_candidate(path)
+            history = index_naver_pitcher_history([path], "2026-07-22")
+
+        self.assertEqual(candidate.fetched_at, envelope.fetched_at)
+        self.assertEqual(candidate.game_id, envelope.normalized[0]["game_id"])
+        self.assertEqual(candidate.boxes, envelope.payload["result"]["recordData"]["pitchersBoxscore"])
+        self.assertEqual(history["P1"]["exit_opportunities"], 1)
+
+    def test_history_uses_canonical_legacy_base_and_current_derivative(self):
+        with TemporaryDirectory() as raw:
+            path = self._write_record(
+                Path(raw),
+                "snapshot",
+                "20260720-HH-KIA",
+                [self._pitcher("P1", "5.0")],
+                [self._pitcher("P2", "6.0")],
+            )
+            current = json.loads(path.read_text(encoding="utf-8"))
+            rows = current["normalized"]
+            legacy = {
+                key: value
+                for key, value in current.items()
+                if key
+                not in {
+                    "normalized_hash",
+                    "normalized_schema_version",
+                    "normalizer_revision",
+                }
+            }
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            derivative_path = path.with_name(
+                f"{path.stem}.{NORMALIZER_REVISION}.json"
+            )
+            derivative_path.write_text(
+                json.dumps(
+                    {
+                        "payload_hash": current["payload_hash"],
+                        "normalized_schema_version": NORMALIZED_SCHEMA_VERSION,
+                        "normalizer_revision": NORMALIZER_REVISION,
+                        "rows": rows,
+                        "normalized_hash": current["normalized_hash"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            envelope = source_module.read_verified_source_envelope(path)
+            candidate = _history_candidate(path)
+            history = index_naver_pitcher_history([path], "2026-07-22")
+
+        self.assertEqual(envelope.quality_flags, ())
+        self.assertEqual(candidate.game_id, envelope.normalized[0]["game_id"])
+        self.assertEqual(history["P1"]["exit_opportunities"], 1)
+
+    def test_history_matches_canonical_duplicate_key_rejection(self):
+        with TemporaryDirectory() as raw:
+            path = self._write_record(
+                Path(raw),
+                "snapshot",
+                "20260720-HH-KIA",
+                [self._pitcher("P1", "5.0")],
+                [self._pitcher("P2", "6.0")],
+            )
+            encoded = path.read_text(encoding="utf-8")
+            path.write_text(
+                encoded[:-1] + ', "payload_hash": "sha256:' + "0" * 64 + '"}',
+                encoding="utf-8",
+            )
+
+            with self.assertRaises(source_module.SourceValidationError):
+                source_module.read_verified_source_envelope(path)
+            history = index_naver_pitcher_history([path], "2026-07-22")
+
+        self.assertEqual(history, {})
+
+    def test_history_matches_canonical_oversize_rejection(self):
+        with TemporaryDirectory() as raw:
+            path = self._write_record(
+                Path(raw),
+                "snapshot",
+                "20260720-HH-KIA",
+                [self._pitcher("P1", "5.0")],
+                [self._pitcher("P2", "6.0")],
+            )
+            limit = len(path.read_bytes()) - 1
+
+            with patch.object(source_module, "MAX_ENVELOPE_BYTES", limit):
+                with self.assertRaises(source_module.SourceValidationError):
+                    source_module.read_verified_source_envelope(path)
+                history = index_naver_pitcher_history(
+                    [path], "2026-07-22"
+                )
+
+        self.assertEqual(history, {})
 
     @staticmethod
     def _rehash_normalized(envelope):

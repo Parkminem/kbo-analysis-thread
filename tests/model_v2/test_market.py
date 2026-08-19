@@ -195,6 +195,13 @@ class MarketTranslationTest(unittest.TestCase):
         except MarketThresholdError as error:
             self.fail(f"approved legacy context was rejected: {error}")
 
+    def complete_legacy_evaluation(self, thresholds, priority_context):
+        evaluation = self.translate_legacy(thresholds, priority_context)
+        snapshot = market_module.normalize_thresholds(thresholds)
+        evaluation["threshold_snapshot"] = copy.deepcopy(thresholds)
+        evaluation["provenance"] = dict(snapshot.provenance)
+        return evaluation
+
     def test_rejects_any_handicap_other_than_exact_one_and_a_half(self):
         with self.assertRaises(MarketThresholdError):
             translate_thresholds(
@@ -487,11 +494,15 @@ class MarketTranslationTest(unittest.TestCase):
             result["priority_blocks"],
         )
 
-    def test_weak_under_gate_includes_exact_five_point_edge(self):
+    def test_public_weak_under_gate_includes_just_inside_five_point_edge(self):
         products = {
             "full_game_total": {
                 "line": 8.5,
-                "probabilities": {"under": 0.55, "over": 0.45, "push": 0.0}
+                "probabilities": {
+                    "under": 0.549999,
+                    "over": 0.450001,
+                    "push": 0.0,
+                }
             }
         }
         policy = {
@@ -1575,7 +1586,7 @@ class MarketTranslationTest(unittest.TestCase):
                 "away": {"outs": 180, "pitch_mix_opportunities": 900},
             },
         }
-        evaluation = self.translate_legacy(
+        evaluation = self.complete_legacy_evaluation(
             {
                 "side": {"team_id": "LG"},
                 "full_game_total": 6.5,
@@ -1612,7 +1623,7 @@ class MarketTranslationTest(unittest.TestCase):
             "priority_guardrails": legacy_priority_guardrail_policy(),
             "bullpen_confidence": {"home": 0.15, "away": 0.25},
         }
-        evaluation = self.translate_legacy(
+        evaluation = self.complete_legacy_evaluation(
             {
                 "full_game_total": 6.5,
                 "full_game_handicap": {
@@ -1640,12 +1651,155 @@ class MarketTranslationTest(unittest.TestCase):
                 context,
             )
 
+    def test_public_handicap_display_resolves_rounded_probability_tie(self):
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy(),
+            "starter_sample": {
+                "home": {"outs": 180, "pitch_mix_opportunities": 900},
+                "away": {"outs": 18, "pitch_mix_opportunities": 80},
+            },
+        }
+        evaluation = self.complete_legacy_evaluation(
+            {
+                "full_game_total": 8.5,
+                "full_game_handicap": {
+                    "team_id": "LG",
+                    "line": -1.5,
+                },
+            },
+            context,
+        )
+        handicap = evaluation["products"]["full_game_handicap"]
+        handicap["probabilities"] = {"cover": 0.5, "no_cover": 0.5}
+        handicap["displayed_selection"] = {
+            "team_id": "DOO",
+            "line": 1.5,
+            "selection_probability": 0.5000004,
+        }
+        evaluation["priorities"] = [
+            {
+                "kind": "handicap",
+                "team_id": "DOO",
+                "line": 1.5,
+                "probability": 0.5000004,
+            }
+        ]
+
+        recomputed = market_module.recompute_legacy_integrated_priority_blocks(
+            evaluation,
+            self.simulation.to_dict(),
+            context,
+        )
+
+        self.assertIn(
+            {
+                "kind": "handicap",
+                "segment": "full_game",
+                "team_id": "DOO",
+                "line": 1.5,
+                "reason": "newcomer_starter_sample_gate",
+            },
+            recomputed,
+        )
+
+        context["starter_sample"] = {
+            "home": {"outs": 18, "pitch_mix_opportunities": 80},
+            "away": {"outs": 180, "pitch_mix_opportunities": 900},
+        }
+        handicap["probabilities"] = {
+            "cover": 0.500001,
+            "no_cover": 0.499999,
+        }
+        handicap["displayed_selection"] = {
+            "team_id": "LG",
+            "line": -1.5,
+            "selection_probability": 0.5000006,
+        }
+        evaluation["priorities"] = [
+            {
+                "kind": "handicap",
+                "team_id": "LG",
+                "line": -1.5,
+                "probability": 0.5000006,
+            }
+        ]
+
+        just_away = market_module.recompute_legacy_integrated_priority_blocks(
+            evaluation,
+            self.simulation.to_dict(),
+            context,
+        )
+
+        self.assertIn(
+            {
+                "kind": "handicap",
+                "segment": "full_game",
+                "team_id": "LG",
+                "line": -1.5,
+                "reason": "newcomer_starter_sample_gate",
+            },
+            just_away,
+        )
+
+    def test_public_weak_under_recomputation_rejects_rounded_boundary(self):
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy(),
+            "bullpen_confidence": {"home": 0.15, "away": 0.25},
+        }
+        evaluation = self.complete_legacy_evaluation(
+            {
+                "side": {"team_id": "LG"},
+                "full_game_total": 8.5,
+            },
+            context,
+        )
+        total = evaluation["products"]["full_game_total"]
+        expected = {
+            "kind": "total",
+            "segment": "full_game",
+            "direction": "under",
+            "line": 8.5,
+            "reason": "weak_under_low_bullpen_confidence",
+        }
+
+        total["probabilities"] = {"under": 0.55, "over": 0.45, "push": 0.0}
+        ambiguous = market_module.recompute_legacy_integrated_priority_blocks(
+            evaluation,
+            self.simulation.to_dict(),
+            context,
+        )
+
+        total["probabilities"] = {
+            "under": 0.549999,
+            "over": 0.450001,
+            "push": 0.0,
+        }
+        authoritative = market_module.recompute_legacy_integrated_priority_blocks(
+            evaluation,
+            self.simulation.to_dict(),
+            context,
+        )
+        total["probabilities"] = {
+            "under": 0.500001,
+            "over": 0.499999,
+            "push": 0.0,
+        }
+        directional = market_module.recompute_legacy_integrated_priority_blocks(
+            evaluation,
+            self.simulation.to_dict(),
+            context,
+        )
+
+        self.assertNotIn(expected, ambiguous)
+        self.assertIn(expected, authoritative)
+        self.assertIn(expected, directional)
+
     def test_public_legacy_recomputation_binds_handicap_to_projection_teams(self):
         context = {
             "priority_guardrails": legacy_priority_guardrail_policy(),
             "bullpen_confidence": {"home": 0.15, "away": 0.25},
         }
-        evaluation = self.translate_legacy(
+        evaluation = self.complete_legacy_evaluation(
             {
                 "full_game_total": 6.5,
                 "full_game_handicap": {

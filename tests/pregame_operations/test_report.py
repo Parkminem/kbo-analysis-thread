@@ -408,9 +408,7 @@ class ConfirmedReportTest(unittest.TestCase):
         )
         v2 = deepcopy(self.v2)
         game = v2["games"][self.early_game]
-        game["market_evaluation"]["products"]["full_game_handicap"] = (
-            self._market_handicap(selected_team="NC")
-        )
+        self._set_market_handicap(game, selected_team="NC")
         self._bind_comparison_side_to_market(self.v1, game)
         game["comparison"]["products"]["full_game_handicap"] = (
             self._forged_comparison_handicap()
@@ -459,6 +457,48 @@ class ConfirmedReportTest(unittest.TestCase):
                 priority = self._priority_bytes(rendered).decode("utf-8")
 
                 self.assertNotIn(expected_filtered_selection, priority)
+
+    def test_comparison_conflict_requires_projection_participant_identity(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        cases = ("third participant", "swapped participants")
+        for label in cases:
+            with self.subTest(label=label):
+                v2 = deepcopy(self.v2)
+                self._set_market_bound_comparison_conflict(self.v1, v2)
+                game = v2["games"][self.early_game]
+                side = game["market_evaluation"]["products"][
+                    "full_game_side"
+                ]
+                handicap = game["market_evaluation"]["products"][
+                    "full_game_handicap"
+                ]
+                if label == "third participant":
+                    side["home_team"] = "THIRD"
+                    handicap["displayed_selection"].update(
+                        team_id="THIRD",
+                        line=1.5,
+                    )
+                else:
+                    side.update(
+                        home_team="NC",
+                        away_team="SSG",
+                        probabilities={
+                            "home": 0.60,
+                            "away": 0.30,
+                            "tie": 0.10,
+                        },
+                        conditional_probabilities={
+                            "home": 2.0 / 3.0,
+                            "away": 1.0 / 3.0,
+                        },
+                    )
+                self._bind_comparison_conflict_from_producer(self.v1, game)
+
+                rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+                self.assertEqual(self._priority_bytes(rendered), baseline)
 
     def test_injected_comparison_pair_without_handicap_product_preserves_v1_bytes(self):
         baseline = self._priority_bytes(
@@ -785,6 +825,64 @@ class ConfirmedReportTest(unittest.TestCase):
         game["market_evaluation"]["priority_blocks"] = [
             self._weak_under_block()
         ]
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+
+    def test_partial_or_unavailable_market_cannot_authorize_legacy_filter(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        for status in ("partial", "unavailable"):
+            with self.subTest(status=status):
+                v2 = deepcopy(self.v2)
+                self._set_weak_under_block(v2)
+                v2["games"][self.early_game]["market_evaluation"][
+                    "status"
+                ] = status
+
+                rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+                self.assertEqual(self._priority_bytes(rendered), baseline)
+
+    def test_inconsistent_market_unavailability_preserves_v1_bytes(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        v2 = deepcopy(self.v2)
+        self._set_weak_under_block(v2)
+        v2["games"][self.early_game]["market_evaluation"][
+            "unavailable_products"
+        ]["full_game_total"] = "full_game_total_threshold_missing"
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+
+    def test_missing_threshold_snapshot_preserves_v1_bytes(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        v2 = deepcopy(self.v2)
+        self._set_weak_under_block(v2)
+        del v2["games"][self.early_game]["market_evaluation"][
+            "threshold_snapshot"
+        ]
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+
+    def test_unsupported_guardrail_row_disables_all_legacy_filtering(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        v2 = deepcopy(self.v2)
+        self._set_weak_under_block(v2)
+        v2["games"][self.early_game]["market_evaluation"][
+            "priority_blocks"
+        ].append({"reason": "run_conversion_gate_failed"})
 
         rendered = render_confirmed_report(self.packet, self.v1, v2)
 
@@ -1638,9 +1736,21 @@ class ConfirmedReportTest(unittest.TestCase):
 
     def _set_market_bound_comparison_conflict(self, v1, v2):
         game = v2["games"][self.early_game]
-        game["market_evaluation"]["products"]["full_game_handicap"] = (
-            self._market_handicap(selected_team="SSG")
+        self._set_market_handicap(game, selected_team="SSG")
+        self._bind_comparison_conflict_from_producer(v1, game)
+
+    def _set_market_handicap(self, game, *, selected_team):
+        market = game["market_evaluation"]
+        market["products"]["full_game_handicap"] = self._market_handicap(
+            selected_team=selected_team
         )
+        market["threshold_snapshot"]["full_game_handicap"] = {
+            "team_id": "NC",
+            "line": -1.5,
+        }
+        market["unavailable_products"].pop("full_game_handicap", None)
+
+    def _bind_comparison_conflict_from_producer(self, v1, game):
         expected = compare_v1_v2(v1[self.early_game], game)
         self.assertEqual(
             expected["integrated_priority_blocks"],
@@ -1659,6 +1769,7 @@ class ConfirmedReportTest(unittest.TestCase):
 
     def _set_weak_under_block(self, v2):
         game = v2["games"][self.early_game]
+        self._use_legacy_guardrail_context(game)
         game["priority_context"]["bullpen_confidence"]["away"] = 0.19
         game["market_evaluation"]["priority_blocks"] = [
             self._weak_under_block()
@@ -1666,6 +1777,7 @@ class ConfirmedReportTest(unittest.TestCase):
 
     def _set_newcomer_context(self, v2):
         game = v2["games"][self.early_game]
+        self._use_legacy_guardrail_context(game)
         game["priority_context"]["starter_sample"] = {
             "away": {
                 "outs": 24,
@@ -1680,6 +1792,21 @@ class ConfirmedReportTest(unittest.TestCase):
                 "exit_history_available": True,
             },
         }
+
+    @staticmethod
+    def _use_legacy_guardrail_context(game):
+        policy = game["priority_context"]["priority_guardrails"]
+        game["priority_context"]["priority_guardrails"] = {
+            key: policy[key]
+            for key in (
+                "minimum_bullpen_confidence",
+                "weak_under_edge_ceiling",
+                "newcomer_max_outs",
+                "newcomer_max_pitch_mix_opportunities",
+            )
+        }
+        game["priority_context"].pop("starter_survival", None)
+        game["priority_context"].pop("bullpen_tail_risk", None)
 
     def _set_newcomer_side_block(self, v2):
         self._set_newcomer_context(v2)
@@ -1865,6 +1992,11 @@ class ConfirmedReportTest(unittest.TestCase):
             },
             "market_evaluation": {
                 "status": "available",
+                "provenance": {"side_team_id": away},
+                "threshold_snapshot": {
+                    "side": {"team_id": away},
+                    "full_game_total": 8.5,
+                },
                 "products": {
                     "full_game_side": {
                         "available": True,
@@ -1891,7 +2023,18 @@ class ConfirmedReportTest(unittest.TestCase):
                         },
                     },
                 },
+                "priorities": [],
                 "priority_blocks": [],
+                "unavailable_products": {
+                    "full_game_handicap": (
+                        "full_game_handicap_threshold_missing"
+                    ),
+                    "first_five_handicap": (
+                        "first_five_handicap_threshold_missing"
+                    ),
+                    "first_five_total": "first_five_total_threshold_missing",
+                },
+                "data_quality": [],
             },
             "comparison": {
                 "products": {

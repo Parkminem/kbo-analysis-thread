@@ -390,6 +390,111 @@ def canonical_json_hash(value: Any) -> str:
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
+def read_verified_source_envelope(path: str | os.PathLike[str]) -> RawEnvelope:
+    """Read one base snapshot and its approved adjacent normalized derivative."""
+
+    path = Path(path)
+    raw = _read_bounded_json(path, MAX_ENVELOPE_BYTES)
+    legacy_fields = {
+        "endpoint",
+        "request_params",
+        "fetched_at",
+        "http_metadata",
+        "payload_hash",
+        "payload",
+        "normalized",
+    }
+    verified_fields = legacy_fields | {"normalized_hash"}
+    current_fields = verified_fields | {
+        "normalized_schema_version",
+        "normalizer_revision",
+    }
+    if type(raw) is not dict or set(raw) not in (
+        legacy_fields,
+        verified_fields,
+        current_fields,
+    ):
+        raise SourceCacheError(
+            f"source snapshot has invalid envelope fields: {path}"
+        )
+    if not _SHA256.fullmatch(
+        raw["payload_hash"] if type(raw["payload_hash"]) is str else ""
+    ):
+        raise SourceCacheError(f"source snapshot has invalid payload hash: {path}")
+    if canonical_json_hash(raw["payload"]) != raw["payload_hash"]:
+        raise SourceCacheError(f"source snapshot payload hash mismatch: {path}")
+    try:
+        fetched_at = _parse_timestamp(raw["fetched_at"], require_kst=True)
+    except SourceValidationError as error:
+        raise SourceCacheError(str(error)) from error
+    if type(raw["normalized"]) is not list or len(raw["normalized"]) > MAX_ROWS:
+        raise SourceCacheError("source snapshot normalized rows are invalid")
+    quality_flags: tuple[str, ...] = ()
+    normalized_rows = raw["normalized"]
+    normalized_hash: str | None = raw.get("normalized_hash")
+    schema_version = raw.get("normalized_schema_version")
+    normalizer_revision = raw.get("normalizer_revision")
+    derivative_path = path.with_name(f"{path.stem}.{NORMALIZER_REVISION}.json")
+    if derivative_path.exists():
+        derivative = _read_bounded_json(derivative_path, MAX_ENVELOPE_BYTES)
+        expected_derivative_fields = {
+            "payload_hash",
+            "normalized_schema_version",
+            "normalizer_revision",
+            "rows",
+            "normalized_hash",
+        }
+        if type(derivative) is not dict or set(derivative) != expected_derivative_fields:
+            raise SourceCacheError(
+                f"normalized derivative fields are invalid: {derivative_path}"
+            )
+        if derivative["payload_hash"] != raw["payload_hash"]:
+            raise SourceCacheError(
+                f"normalized derivative payload hash mismatch: {derivative_path}"
+            )
+        normalized_rows = derivative["rows"]
+        normalized_hash = derivative["normalized_hash"]
+        schema_version = derivative["normalized_schema_version"]
+        normalizer_revision = derivative["normalizer_revision"]
+    if (
+        schema_version != NORMALIZED_SCHEMA_VERSION
+        or normalizer_revision != NORMALIZER_REVISION
+    ):
+        quality_flags = ("incompatible_normalized_semantics",)
+        normalized_hash = None
+        schema_version = None
+        normalizer_revision = None
+    else:
+        identity = {
+            "normalized_schema_version": schema_version,
+            "normalizer_revision": normalizer_revision,
+            "rows": normalized_rows,
+        }
+        if not _SHA256.fullmatch(
+            normalized_hash if type(normalized_hash) is str else ""
+        ):
+            raise SourceCacheError(
+                f"source snapshot has invalid normalized hash: {path}"
+            )
+        if canonical_json_hash(identity) != normalized_hash:
+            raise SourceCacheError(
+                f"source snapshot normalized hash mismatch: {path}"
+            )
+    return RawEnvelope(
+        endpoint=_text(raw["endpoint"], "endpoint"),
+        request_params=_freeze_json(raw["request_params"]),
+        fetched_at=fetched_at,
+        http_metadata=_freeze_json(raw["http_metadata"]),
+        payload_hash=raw["payload_hash"],
+        normalized_hash=normalized_hash,
+        normalized_schema_version=schema_version,
+        normalizer_revision=normalizer_revision,
+        payload=_freeze_json(raw["payload"]),
+        normalized=tuple(_freeze_json(row) for row in normalized_rows),
+        quality_flags=quality_flags,
+    )
+
+
 class SourceSnapshotCache:
     """Create-once snapshots under source/date/game/kind.json."""
 
@@ -539,69 +644,7 @@ class SourceSnapshotCache:
 
     def read(self, source: str, game_date: date, game_id: str, kind: str) -> RawEnvelope:
         path = self.path_for(source, game_date, game_id, kind)
-        raw = _read_bounded_json(path, MAX_ENVELOPE_BYTES)
-        legacy_fields = {"endpoint", "request_params", "fetched_at", "http_metadata", "payload_hash", "payload", "normalized"}
-        verified_fields = legacy_fields | {"normalized_hash"}
-        current_fields = verified_fields | {"normalized_schema_version", "normalizer_revision"}
-        if type(raw) is not dict or set(raw) not in (legacy_fields, verified_fields, current_fields):
-            raise SourceCacheError(f"source snapshot has invalid envelope fields: {path}")
-        if not _SHA256.fullmatch(raw["payload_hash"] if type(raw["payload_hash"]) is str else ""):
-            raise SourceCacheError(f"source snapshot has invalid payload hash: {path}")
-        if canonical_json_hash(raw["payload"]) != raw["payload_hash"]:
-            raise SourceCacheError(f"source snapshot payload hash mismatch: {path}")
-        try:
-            fetched_at = _parse_timestamp(raw["fetched_at"], require_kst=True)
-        except SourceValidationError as error:
-            raise SourceCacheError(str(error)) from error
-        if type(raw["normalized"]) is not list or len(raw["normalized"]) > MAX_ROWS:
-            raise SourceCacheError("source snapshot normalized rows are invalid")
-        quality_flags: tuple[str, ...] = ()
-        normalized_rows = raw["normalized"]
-        normalized_hash: str | None = raw.get("normalized_hash")
-        schema_version = raw.get("normalized_schema_version")
-        normalizer_revision = raw.get("normalizer_revision")
-        derivative_path = self.normalized_path_for(source, game_date, game_id, kind)
-        if derivative_path.exists():
-            derivative = _read_bounded_json(derivative_path, MAX_ENVELOPE_BYTES)
-            expected_derivative_fields = {
-                "payload_hash", "normalized_schema_version", "normalizer_revision", "rows", "normalized_hash",
-            }
-            if type(derivative) is not dict or set(derivative) != expected_derivative_fields:
-                raise SourceCacheError(f"normalized derivative fields are invalid: {derivative_path}")
-            if derivative["payload_hash"] != raw["payload_hash"]:
-                raise SourceCacheError(f"normalized derivative payload hash mismatch: {derivative_path}")
-            normalized_rows = derivative["rows"]
-            normalized_hash = derivative["normalized_hash"]
-            schema_version = derivative["normalized_schema_version"]
-            normalizer_revision = derivative["normalizer_revision"]
-        if schema_version != NORMALIZED_SCHEMA_VERSION or normalizer_revision != NORMALIZER_REVISION:
-            quality_flags = ("incompatible_normalized_semantics",)
-            normalized_hash = None
-            schema_version = None
-            normalizer_revision = None
-        else:
-            identity = {
-                "normalized_schema_version": schema_version,
-                "normalizer_revision": normalizer_revision,
-                "rows": normalized_rows,
-            }
-            if not _SHA256.fullmatch(normalized_hash if type(normalized_hash) is str else ""):
-                raise SourceCacheError(f"source snapshot has invalid normalized hash: {path}")
-            if canonical_json_hash(identity) != normalized_hash:
-                raise SourceCacheError(f"source snapshot normalized hash mismatch: {path}")
-        return RawEnvelope(
-            endpoint=_text(raw["endpoint"], "endpoint"),
-            request_params=_freeze_json(raw["request_params"]),
-            fetched_at=fetched_at,
-            http_metadata=_freeze_json(raw["http_metadata"]),
-            payload_hash=raw["payload_hash"],
-            normalized_hash=normalized_hash,
-            normalized_schema_version=schema_version,
-            normalizer_revision=normalizer_revision,
-            payload=_freeze_json(raw["payload"]),
-            normalized=tuple(_freeze_json(row) for row in normalized_rows),
-            quality_flags=quality_flags,
-        )
+        return read_verified_source_envelope(path)
 
 
 class NaverHttpClient:
@@ -3376,5 +3419,6 @@ __all__ = [
     "baseball_innings_to_outs", "inventory_session", "merge_source_evidence", "normalize_lineup",
     "normalize_preview", "normalize_record", "normalize_relay",
     "normalize_relay_pitch_events", "normalize_schedule",
-    "read_approved_exclusions", "reconstruct_historical_responses", "write_inventory",
+    "read_approved_exclusions", "read_verified_source_envelope",
+    "reconstruct_historical_responses", "write_inventory",
 ]

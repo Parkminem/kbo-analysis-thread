@@ -971,6 +971,29 @@ def _comparison_pair_has_causal_conflict(v2_game, comparison, v1_capture):
         for product in ("full_game_side", "full_game_handicap")
     ):
         return False
+    projection = v2_game.get("baseball_projection")
+    full_game = (
+        projection.get("full_game")
+        if isinstance(projection, Mapping)
+        else None
+    )
+    market_side = market_products.get("full_game_side")
+    if not isinstance(full_game, Mapping) or not isinstance(
+        market_side, Mapping
+    ):
+        return False
+    home_team = full_game.get("home_team")
+    away_team = full_game.get("away_team")
+    if (
+        type(home_team) is not str
+        or type(away_team) is not str
+        or home_team == away_team
+        or _SAFE_TEAM_ID.fullmatch(home_team) is None
+        or _SAFE_TEAM_ID.fullmatch(away_team) is None
+        or market_side.get("home_team") != home_team
+        or market_side.get("away_team") != away_team
+    ):
+        return False
     try:
         expected = compare_v1_v2(v1_capture, v2_game)
     except (ComparisonError, TypeError, ValueError):
@@ -998,6 +1021,13 @@ def _comparison_pair_has_causal_conflict(v2_game, comparison, v1_capture):
     expected_products = expected.get("products")
     if not isinstance(products, Mapping) or not isinstance(
         expected_products, Mapping
+    ):
+        return False
+    participants = {home_team, away_team}
+    if any(
+        not isinstance(products.get(product), Mapping)
+        or products[product].get("team_id") not in participants
+        for product in ("full_game_side", "full_game_handicap")
     ):
         return False
     try:

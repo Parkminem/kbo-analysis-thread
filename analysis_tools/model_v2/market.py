@@ -45,6 +45,7 @@ _POLICY_GUARDRAIL_EVIDENCE_FIELDS = frozenset(
 )
 _DECISION_PROBABILITIES_KEY = "_decision_probabilities"
 _DECISION_PROBABILITY_TOLERANCE = 1e-12
+_PUBLIC_ROUNDING_ERROR = 0.5e-6
 _HANDICAP_PROBABILITY_FIELDS = frozenset({"cover", "no_cover"})
 _TOTAL_PROBABILITY_FIELDS = frozenset({"under", "over", "push"})
 _DISPLAYED_HANDICAP_FIELDS = frozenset(
@@ -54,6 +55,25 @@ _LEGACY_INTEGRATED_GUARDRAIL_REASONS = frozenset(
     {
         "weak_under_low_bullpen_confidence",
         "newcomer_starter_sample_gate",
+    }
+)
+_GUARDRAIL_PRIORITY_BLOCK_REASONS = frozenset(
+    {
+        *_LEGACY_INTEGRATED_GUARDRAIL_REASONS,
+        "first_five_side_under_collapse_conflict",
+        "run_conversion_gate_failed",
+        "starter_survival_uncertainty_gate",
+        "weak_under_late_bullpen_tail_risk",
+    }
+)
+_SIDE_PRIORITY_BLOCK_REASONS = frozenset(
+    {
+        "side_no_tie_probability_below_calibrated_minimum",
+        "side_priority_calibration_pending",
+        "side_priority_policy_missing",
+        "side_win_probability_gap_below_calibrated_minimum",
+        "v1_v2_direction_agreement_missing",
+        "v1_v2_direction_disagreement",
     }
 )
 _KNOWN_PRIORITY_BLOCK_REASONS = frozenset(
@@ -919,40 +939,17 @@ def recompute_legacy_integrated_priority_blocks(
         raise MarketThresholdError("market evaluation must be a mapping")
     if not isinstance(baseball_projection, Mapping):
         raise MarketThresholdError("baseball projection must be a mapping")
-    context = _validated_guardrail_context(priority_context)
-    if context is None or context["policy"] is None:
-        return ()
-    products = _validated_public_guardrail_products(
-        market_evaluation.get("products")
-    )
-    simulation = _validated_newcomer_projection(
+    products, simulation = _validated_integrated_market_envelope(
+        market_evaluation,
         baseball_projection,
-        products,
     )
-    blocks = []
-    conflict = _weak_under_bullpen_conflict(
-        products,
-        context["policy"],
-        context["bullpen_confidence"],
-        context["bullpen_tail_risk"],
+    context = _validated_guardrail_context(priority_context)
+    approved = _approved_guardrail_blocks(products, simulation, context)
+    return tuple(
+        block
+        for block in approved
+        if block["reason"] in _LEGACY_INTEGRATED_GUARDRAIL_REASONS
     )
-    if (
-        conflict is not None
-        and conflict["reason"] in _LEGACY_INTEGRATED_GUARDRAIL_REASONS
-    ):
-        blocks.append(conflict)
-    if context["starter_sample"] is not None:
-        blocks.extend(
-            block
-            for block in _newcomer_sample_blocks(
-                products,
-                simulation,
-                context["policy"],
-                context["starter_sample"],
-            )
-            if block["reason"] in _LEGACY_INTEGRATED_GUARDRAIL_REASONS
-        )
-    return tuple(blocks)
 
 
 def validated_legacy_integrated_priority_blocks(
@@ -971,15 +968,40 @@ def validated_legacy_integrated_priority_blocks(
         or not all(isinstance(row, Mapping) for row in raw_rows)
     ):
         raise MarketThresholdError("market priority blocks must be a sequence")
+    raw_hashes = []
     for row in raw_rows:
         reason = row.get("reason")
         if type(reason) is not str or reason not in _KNOWN_PRIORITY_BLOCK_REASONS:
             raise MarketThresholdError("market priority block reason is unsupported")
+        raw_hashes.append(canonical_json_hash(row))
+    if len(raw_hashes) != len(set(raw_hashes)):
+        raise MarketThresholdError("market priority blocks must be duplicate-free")
 
-    approved = recompute_legacy_integrated_priority_blocks(
+    products, simulation = _validated_integrated_market_envelope(
         market_evaluation,
         baseball_projection,
-        priority_context,
+    )
+    context = _validated_guardrail_context(priority_context)
+    approved_guardrails = tuple(
+        _approved_guardrail_blocks(products, simulation, context)
+    )
+    supplied_guardrails = tuple(
+        row
+        for row in raw_rows
+        if row["reason"] in _GUARDRAIL_PRIORITY_BLOCK_REASONS
+    )
+    if _block_hash_set(supplied_guardrails) != _block_hash_set(
+        approved_guardrails
+    ):
+        raise MarketThresholdError(
+            "supplied guardrail priority blocks do not match the complete causal set"
+        )
+    _validate_non_guard_priority_blocks(raw_rows, products)
+
+    approved = tuple(
+        block
+        for block in approved_guardrails
+        if block["reason"] in _LEGACY_INTEGRATED_GUARDRAIL_REASONS
     )
     supplied = tuple(
         row
@@ -997,6 +1019,229 @@ def validated_legacy_integrated_priority_blocks(
             "supplied legacy priority blocks do not match the complete causal set"
         )
     return tuple(dict(row) for row in supplied)
+
+
+def _validated_integrated_market_envelope(market_evaluation, simulation):
+    if market_evaluation.get("status") != "available":
+        raise MarketThresholdError(
+            "integrated priority filtering requires available market status"
+        )
+    products = _validated_public_guardrail_products(
+        market_evaluation.get("products")
+    )
+    if len(products) < 2:
+        raise MarketThresholdError(
+            "available market must contain at least two products"
+        )
+    validated_simulation = _validated_newcomer_projection(
+        simulation,
+        products,
+    )
+    snapshot = _validated_market_threshold_snapshot(
+        market_evaluation.get("threshold_snapshot"),
+        validated_simulation,
+        products,
+    )
+    provenance = market_evaluation.get("provenance")
+    if not isinstance(provenance, Mapping) or dict(provenance) != dict(
+        snapshot.provenance
+    ):
+        raise MarketThresholdError(
+            "market provenance contradicts the threshold snapshot"
+        )
+    unavailable = market_evaluation.get("unavailable_products")
+    expected_unavailable = _unavailable_products(snapshot, products)
+    if not isinstance(unavailable, Mapping) or dict(unavailable) != expected_unavailable:
+        raise MarketThresholdError(
+            "market unavailable products contradict available products"
+        )
+    priorities = _validated_market_priorities(
+        market_evaluation.get("priorities"), products
+    )
+    expected_quality = (
+        []
+        if priorities or "total" in "".join(products)
+        else ["market_priority_unavailable"]
+    )
+    if market_evaluation.get("data_quality") != expected_quality:
+        raise MarketThresholdError(
+            "market data quality contradicts available products"
+        )
+    return products, validated_simulation
+
+
+def _validated_market_threshold_snapshot(raw, simulation, products):
+    if not isinstance(raw, Mapping):
+        raise MarketThresholdError("market threshold snapshot must be a mapping")
+    values = raw.get("thresholds", raw)
+    if not isinstance(values, Mapping):
+        raise MarketThresholdError("market threshold values must be a mapping")
+    try:
+        snapshot = normalize_thresholds(raw)
+    except (TypeError, ValueError) as error:
+        raise MarketThresholdError("market threshold snapshot is invalid") from error
+    _validate_snapshot(snapshot, simulation)
+
+    for name in ("full_game_total", "first_five_total"):
+        if name in values:
+            line = _strict_finite_number(values[name], f"{name} threshold")
+            if line <= 0.0:
+                raise MarketThresholdError(f"{name} threshold must be positive")
+    for name in ("full_game_handicap", "first_five_handicap"):
+        if name in values:
+            handicap = values[name]
+            if not isinstance(handicap, Mapping) or set(handicap) != {
+                "team_id",
+                "line",
+            }:
+                raise MarketThresholdError(
+                    f"{name} threshold fields do not match the approved contract"
+                )
+            _strict_finite_number(handicap["line"], f"{name} threshold line")
+
+    expected_products = set()
+    if snapshot.moneyline is not None or snapshot.provenance.get("side_team_id"):
+        expected_products.add("full_game_side")
+    for name in (
+        "full_game_handicap",
+        "first_five_handicap",
+        "full_game_total",
+        "first_five_total",
+    ):
+        if getattr(snapshot, name) is not None:
+            expected_products.add(name)
+    if set(products) != expected_products:
+        raise MarketThresholdError(
+            "market products contradict the threshold snapshot"
+        )
+
+    for name in ("full_game_total", "first_five_total"):
+        product = products.get(name)
+        if product is not None and product["line"] != getattr(snapshot, name):
+            raise MarketThresholdError(f"{name} line contradicts threshold snapshot")
+    for name in ("full_game_handicap", "first_five_handicap"):
+        product = products.get(name)
+        threshold = getattr(snapshot, name)
+        if product is not None and (
+            product["team_id"] != threshold["team_id"]
+            or product["line"] != float(threshold["line"])
+        ):
+            raise MarketThresholdError(
+                f"{name} selection contradicts threshold snapshot"
+            )
+    side_team = snapshot.provenance.get("side_team_id")
+    if side_team is not None:
+        full = simulation["full_game"]
+        if side_team not in {full["home_team"], full["away_team"]}:
+            raise MarketThresholdError(
+                "side threshold contradicts projection participants"
+            )
+    return snapshot
+
+
+def _validated_market_priorities(raw, products):
+    if (
+        not isinstance(raw, Sequence)
+        or isinstance(raw, (str, bytes, bytearray))
+        or not all(isinstance(row, Mapping) for row in raw)
+    ):
+        raise MarketThresholdError("market priorities must be a sequence")
+    hashes = [canonical_json_hash(row) for row in raw]
+    if len(hashes) != len(set(hashes)):
+        raise MarketThresholdError("market priorities must be duplicate-free")
+    side = products.get("full_game_side")
+    handicap = products.get("full_game_handicap")
+    for row in raw:
+        if row.get("kind") == "side" and set(row) == {
+            "kind",
+            "team_id",
+            "probability",
+            "raw_probability",
+        } and side is not None:
+            selected = _selected_product_side(side)
+            if selected is None:
+                raise MarketThresholdError("market side priority is ambiguous")
+            team_id = side[f"{selected}_team"]
+            expected = {
+                "kind": "side",
+                "team_id": team_id,
+                "probability": side["conditional_probabilities"][selected],
+                "raw_probability": side["probabilities"][selected],
+            }
+        elif row.get("kind") == "handicap" and set(row) == {
+            "kind",
+            "team_id",
+            "line",
+            "probability",
+        } and handicap is not None:
+            displayed = handicap["displayed_selection"]
+            expected = {
+                "kind": "handicap",
+                "team_id": displayed["team_id"],
+                "line": displayed["line"],
+                "probability": displayed["selection_probability"],
+            }
+        else:
+            raise MarketThresholdError("market priority row is unsupported")
+        if canonical_json_hash(row) != canonical_json_hash(expected):
+            raise MarketThresholdError("market priority row contradicts products")
+    return tuple(raw)
+
+
+def _block_hash_set(rows):
+    hashes = tuple(canonical_json_hash(row) for row in rows)
+    if len(hashes) != len(set(hashes)):
+        raise MarketThresholdError("priority block set must be duplicate-free")
+    return frozenset(hashes)
+
+
+def _validate_non_guard_priority_blocks(raw_rows, products):
+    rows = tuple(
+        row
+        for row in raw_rows
+        if row["reason"] not in _GUARDRAIL_PRIORITY_BLOCK_REASONS
+    )
+    side = products.get("full_game_side")
+    selected_side = _selected_product_side(side) if side is not None else None
+    selected_team = (
+        side[f"{selected_side}_team"]
+        if side is not None and selected_side is not None
+        else None
+    )
+    side_blocks = []
+    for row in rows:
+        reason = row["reason"]
+        if reason in _SIDE_PRIORITY_BLOCK_REASONS:
+            if (
+                set(row) != {"kind", "team_id", "reason"}
+                or row["kind"] != "side"
+                or selected_team is None
+                or row["team_id"] != selected_team
+            ):
+                raise MarketThresholdError(
+                    "side priority block contradicts the side product"
+                )
+            side_blocks.append(row)
+            continue
+        if reason != "linked_side_priority_ineligible":
+            raise MarketThresholdError("market priority block reason is unsupported")
+        handicap = products.get("full_game_handicap")
+        displayed = (
+            handicap.get("displayed_selection")
+            if isinstance(handicap, Mapping)
+            else None
+        )
+        if (
+            set(row) != {"kind", "team_id", "line", "reason"}
+            or row["kind"] != "handicap"
+            or not isinstance(displayed, Mapping)
+            or row["team_id"] != displayed["team_id"]
+            or row["line"] != displayed["line"]
+            or (side is not None and not side_blocks)
+        ):
+            raise MarketThresholdError(
+                "linked handicap block contradicts product eligibility"
+            )
 
 
 def _validated_public_guardrail_products(raw):
@@ -1087,24 +1332,36 @@ def _validate_public_handicap_product(name, product):
         displayed["selection_probability"],
         f"{name} displayed probability",
     )
-    expected_team = product["team_id"]
-    expected_line = line
-    if probabilities["cover"] < probabilities["no_cover"]:
-        expected_team = None
-        expected_line = -line
+    selects_stated_team = displayed_line == line
+    selected_probability = (
+        probabilities["cover"]
+        if selects_stated_team
+        else probabilities["no_cover"]
+    )
+    other_probability = (
+        probabilities["no_cover"]
+        if selects_stated_team
+        else probabilities["cover"]
+    )
     if (
         not _is_canonical_stable_id(displayed_team)
-        or displayed_line != expected_line
+        or displayed_line not in {line, -line}
+        or (selects_stated_team and displayed_team != product["team_id"])
+        or (not selects_stated_team and displayed_team == product["team_id"])
+        or selected_probability < other_probability
         or _round(displayed_probability)
-        != _round(max(probabilities.values()))
-        or (expected_team is not None and displayed_team != expected_team)
+        != _round(selected_probability)
+        or displayed_probability < 0.5
+        or (
+            probabilities["cover"] == probabilities["no_cover"]
+            and displayed_probability == 0.5
+            and not selects_stated_team
+        )
     ):
         raise MarketThresholdError(
             f"{name} displayed selection contradicts probabilities"
         )
-    normalized_display = dict(displayed)
-    normalized_display["selection_probability"] = max(probabilities.values())
-    product["displayed_selection"] = normalized_display
+    product["displayed_selection"] = dict(displayed)
 
 
 def _validate_public_total_product(name, product):
@@ -1186,16 +1443,7 @@ def _validated_newcomer_projection(simulation, products):
             raise MarketThresholdError(
                 f"{name} product contradicts projection participants"
             )
-        expected_team = product["team_id"]
-        if (
-            product["probabilities"]["cover"]
-            < product["probabilities"]["no_cover"]
-        ):
-            expected_team = next(iter(participants - {product["team_id"]}))
-        if displayed["team_id"] != expected_team:
-            raise MarketThresholdError(
-                f"{name} displayed selection contradicts projection participants"
-            )
+        _displayed_handicap_selection(product, segment)
     result.update(segments)
     return result
 
@@ -1430,9 +1678,14 @@ def _weak_under_bullpen_conflict(
         total, _TOTAL_PROBABILITY_FIELDS
     )
     under = probabilities["under"]
+    if _probability_order_is_ambiguous(total, "under", "over"):
+        return None
     if under <= probabilities["over"]:
         return None
-    if under > 0.5 + policy["weak_under_edge_ceiling"]:
+    upper_boundary = 0.5 + policy["weak_under_edge_ceiling"]
+    if _public_probability_near_boundary(total, "under", upper_boundary):
+        return None
+    if under > upper_boundary:
         return None
     low_confidence = confidence is not None and (
         min(confidence.values()) < policy["minimum_bullpen_confidence"]
@@ -1469,9 +1722,14 @@ def _starter_survival_blocks(
 
     side = products.get("full_game_side")
     side_probabilities = side["probabilities"] if side is not None else full
-    selected_full_side = _selected_probability_side(side_probabilities)
+    selected_full_side = (
+        _selected_product_side(side)
+        if side is not None
+        else _selected_probability_side(side_probabilities)
+    )
     if (
         full
+        and selected_full_side is not None
         and bullpen_tail_risk is not None
         and _fragile_starter_selection(
             selected_full_side, starter_survival, policy
@@ -1570,8 +1828,12 @@ def _newcomer_sample_blocks(products, simulation, policy, samples):
     full = _mapping(simulation.get("full_game"))
     side = products.get("full_game_side")
     side_probabilities = side["probabilities"] if side is not None else full
-    selected_full_side = _selected_probability_side(side_probabilities)
-    if full and selected_full_side in small:
+    selected_full_side = (
+        _selected_product_side(side)
+        if side is not None
+        else _selected_probability_side(side_probabilities)
+    )
+    if full and selected_full_side is not None and selected_full_side in small:
         blocks.append(
             _newcomer_block(
                 "side",
@@ -1612,7 +1874,10 @@ def _newcomer_sample_blocks(products, simulation, policy, samples):
         probabilities = _decision_probabilities(
             total, _TOTAL_PROBABILITY_FIELDS
         )
-        if probabilities["under"] > probabilities["over"]:
+        if (
+            not _probability_order_is_ambiguous(total, "under", "over")
+            and probabilities["under"] > probabilities["over"]
+        ):
             blocks.append(
                 _newcomer_block(
                     "total",
@@ -1642,9 +1907,8 @@ def _segment_team_id(segment, side):
 
 
 def _displayed_handicap_selection(product, segment):
-    expected = _computed_handicap_selection(product, segment)
     if "displayed_selection" not in product:
-        return expected
+        return _computed_handicap_selection(product, segment)
     raw = product["displayed_selection"]
     if not isinstance(raw, Mapping) or set(raw) != _DISPLAYED_HANDICAP_FIELDS:
         raise MarketThresholdError(
@@ -1666,17 +1930,66 @@ def _displayed_handicap_selection(product, segment):
         raise MarketThresholdError(
             "displayed handicap selection probability must be at least one half"
         )
-    if (
-        team_id.strip() != expected["team_id"]
-        or line != expected["line"]
-        or not _within_decision_tolerance(
-            selection_probability, expected["selection_probability"]
-        )
-    ):
+    home_team = segment["home_team"]
+    away_team = segment["away_team"]
+    stated_team = product["team_id"]
+    if stated_team not in {home_team, away_team}:
         raise MarketThresholdError(
-            "displayed handicap selection contradicts decision probabilities"
+            "displayed handicap selection contradicts projection participants"
         )
-    return expected
+    stated_line = float(product["line"])
+    expected_team = (
+        stated_team
+        if line == stated_line
+        else away_team if stated_team == home_team else home_team
+    )
+    if line not in {stated_line, -stated_line} or team_id.strip() != expected_team:
+        raise MarketThresholdError(
+            "displayed handicap selection contradicts projection participants"
+        )
+    if _DECISION_PROBABILITIES_KEY in product:
+        expected = _computed_handicap_selection(product, segment)
+        if (
+            team_id.strip() != expected["team_id"]
+            or line != expected["line"]
+            or not _within_decision_tolerance(
+                selection_probability, expected["selection_probability"]
+            )
+        ):
+            raise MarketThresholdError(
+                "displayed handicap selection contradicts decision probabilities"
+            )
+        return expected
+    return {
+        "side": "home" if expected_team == home_team else "away",
+        "team_id": expected_team,
+        "line": line,
+        "selection_probability": selection_probability,
+    }
+
+
+def _selected_product_side(product):
+    if _probability_order_is_ambiguous(product, "home", "away"):
+        return None
+    probabilities = _decision_probabilities(product, {"home", "away", "tie"})
+    return "home" if probabilities["home"] >= probabilities["away"] else "away"
+
+
+def _probability_order_is_ambiguous(product, left, right):
+    if _DECISION_PROBABILITIES_KEY in product:
+        return False
+    probabilities = product["probabilities"]
+    return abs(float(probabilities[left]) - float(probabilities[right])) <= (
+        2.0 * _PUBLIC_ROUNDING_ERROR
+    )
+
+
+def _public_probability_near_boundary(product, field, boundary):
+    if _DECISION_PROBABILITIES_KEY in product:
+        return False
+    return abs(float(product["probabilities"][field]) - float(boundary)) <= (
+        _PUBLIC_ROUNDING_ERROR
+    )
 
 
 def _computed_handicap_selection(product, segment):
@@ -1793,12 +2106,8 @@ def _conversion_gate_blocks(products, full, first, support):
     blocks = []
     side = products.get("full_game_side")
     if side is not None:
-        direction = (
-            "home"
-            if side["probabilities"]["home"] >= side["probabilities"]["away"]
-            else "away"
-        )
-        if not support[direction]:
+        direction = _selected_product_side(side)
+        if direction is not None and not support[direction]:
             blocks.append(_guardrail_block("side", "full_game"))
 
     handicap = products.get("full_game_handicap")
@@ -1835,7 +2144,10 @@ def _conversion_gate_blocks(products, full, first, support):
             probabilities = _decision_probabilities(
                 total, _TOTAL_PROBABILITY_FIELDS
             )
-            if probabilities["over"] > probabilities["under"]:
+            if (
+                not _probability_order_is_ambiguous(total, "over", "under")
+                and probabilities["over"] > probabilities["under"]
+            ):
                 blocks.append(_guardrail_block("total", segment))
     return blocks
 
@@ -1858,7 +2170,10 @@ def _first_five_under_conflict(products, simulation, collapse):
     if total is None:
         return None
     probabilities = _decision_probabilities(total, _TOTAL_PROBABILITY_FIELDS)
-    if probabilities["under"] <= probabilities["over"]:
+    if (
+        _probability_order_is_ambiguous(total, "under", "over")
+        or probabilities["under"] <= probabilities["over"]
+    ):
         return None
     first = _mapping(simulation.get("first_five"))
     direction = (
