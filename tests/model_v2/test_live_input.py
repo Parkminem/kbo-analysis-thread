@@ -34,7 +34,7 @@ from tests.model_v2.live_test_support import (
     fitted_priors,
     game,
     hitter_profiles,
-    live_config,
+    live_config as _base_live_config,
     repository_config,
     starter_prior_means,
     starter_profile,
@@ -43,6 +43,12 @@ from tests.model_v2.live_test_support import (
 
 
 FIRST_PITCH = "2026-07-21T18:30:00+09:00"
+
+
+def live_config():
+    config = _base_live_config()
+    config["bullpen_late_tail_variance_weight"] = 0.45
+    return config
 
 
 def _starter_projection(team_id="HOME"):
@@ -635,6 +641,90 @@ class LiveOffenseInputTest(unittest.TestCase):
             ]
         )
 
+    def test_three_day_cold_suppression_is_independent_by_metric_and_scope(self):
+        cycle = {
+            "overall": {
+                "season": {
+                    "traffic": {"rate": 0.300, "opportunities": 200},
+                    "damage": {"rate": 0.400, "opportunities": 200},
+                },
+                "older": {
+                    "days_ago": 14,
+                    "traffic": {"rate": 0.360, "opportunities": 40},
+                    "damage": {"rate": 0.340, "opportunities": 40},
+                },
+                "3_day": {
+                    "traffic": {"rate": 0.200, "opportunities": 20},
+                    "damage": {"rate": 0.300, "opportunities": 20},
+                },
+            },
+            "opposing_hand": {
+                "season": {
+                    "traffic": {"rate": 0.320, "opportunities": 100},
+                    "damage": {"rate": 0.420, "opportunities": 100},
+                },
+                "older": {
+                    "days_ago": 14,
+                    "traffic": {"rate": 0.240, "opportunities": 40},
+                    "damage": {"rate": 0.500, "opportunities": 40},
+                },
+                "3_day": {
+                    "traffic": {"rate": 0.220, "opportunities": 20},
+                    "damage": {"rate": 0.320, "opportunities": 20},
+                },
+            },
+        }
+
+        result = compile_offense(
+            final_lineup(),
+            hitter_profiles(),
+            {},
+            cycle,
+            fitted_priors(),
+            live_config(),
+        )
+
+        detail = result.detail["cycle"]
+        overall_traffic = detail["overall"]["traffic"]
+        overall_damage = detail["overall"]["damage"]
+        split_traffic = detail["opposing_hand"]["traffic"]
+        split_damage = detail["opposing_hand"]["damage"]
+        self.assertTrue(overall_traffic["three_day_cold_suppressed"])
+        self.assertFalse(overall_traffic["three_day_model_eligible"])
+        self.assertFalse(overall_damage["three_day_cold_suppressed"])
+        self.assertTrue(overall_damage["three_day_model_eligible"])
+        self.assertFalse(split_traffic["three_day_cold_suppressed"])
+        self.assertTrue(split_traffic["three_day_model_eligible"])
+        self.assertTrue(split_damage["three_day_cold_suppressed"])
+        self.assertFalse(split_damage["three_day_model_eligible"])
+        self.assertTrue(
+            all(
+                recency["three_day_sample_eligible"]
+                for recency in (
+                    overall_traffic,
+                    overall_damage,
+                    split_traffic,
+                    split_damage,
+                )
+            )
+        )
+
+    def test_missing_cycle_uses_neutral_three_day_guardrail_defaults(self):
+        result = compile_offense(
+            final_lineup(),
+            hitter_profiles(),
+            {},
+            {},
+            fitted_priors(),
+            live_config(),
+        )
+
+        for metric in ("traffic", "damage"):
+            recency = result.detail["cycle"]["overall"][metric]
+            self.assertFalse(recency["three_day_sample_eligible"])
+            self.assertFalse(recency["three_day_model_eligible"])
+            self.assertFalse(recency["three_day_cold_suppressed"])
+
     def test_cumulative_cycle_windows_use_each_plate_appearance_once(self):
         cycle = {
             "overall": {
@@ -1207,6 +1297,23 @@ class LiveOffenseInputTest(unittest.TestCase):
 
 
 class LiveBullpenInputTest(unittest.TestCase):
+    def test_compiles_incremental_late_tail_risk_from_low_leverage_exposure(self):
+        config = live_config()
+        config["bullpen_late_tail_variance_weight"] = 0.45
+
+        result = compile_bullpen(
+            bullpen_profile(), _starter_projection(), fitted_priors(), config
+        )
+
+        risk = result.simulation["late_tail_risk"]
+        self.assertEqual(risk, result.detail["low_leverage_exposure"])
+        self.assertGreaterEqual(risk, 0.0)
+        self.assertLessEqual(risk, 1.0)
+        self.assertEqual(
+            result.simulation["late_tail_sigma"],
+            config["bullpen_late_tail_variance_weight"] * risk,
+        )
+
     def test_core_unavailability_costs_more_than_noncore_workload(self):
         baseline = compile_bullpen(
             bullpen_profile(), _starter_projection(), fitted_priors(), live_config()
@@ -1522,6 +1629,82 @@ class LiveContextInputTest(unittest.TestCase):
 
 
 class CompiledLiveGameTest(unittest.TestCase):
+    def test_priority_context_preserves_exact_starter_survival_evidence(self):
+        def make_away_starter_sparse(evidence):
+            evidence["away"]["starter"]["profile"].update(
+                {
+                    "appearances": 1,
+                    "outs": 18,
+                    "batters_faced": 25,
+                    "hits": 5,
+                    "walks_hbp": 2,
+                    "home_runs": 1,
+                    "strikeouts": 6,
+                    "runs": 3,
+                    "pitch_mix_opportunities": 0,
+                    "pitch_mix": [],
+                }
+            )
+
+        result = compile_live_game(
+            game(),
+            _compiled_game_bundle(evidence_mutator=make_away_starter_sparse),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+
+        expected = {
+            side: {
+                "expected_outs": result.baseball_input[f"{side}_starter"][
+                    "expected_outs"
+                ],
+                "exit_before_5": result.baseball_input[f"{side}_starter"][
+                    "exit_before_5"
+                ],
+                "uncertainty": result.baseball_input[f"{side}_starter"][
+                    "uncertainty"
+                ],
+            }
+            for side in ("home", "away")
+        }
+
+        self.assertGreater(expected["away"]["uncertainty"], 1.0)
+        self.assertIn("starter_survival", result.priority_context)
+        self.assertEqual(
+            result.priority_context["starter_survival"],
+            expected,
+        )
+
+    def test_priority_context_preserves_exact_bullpen_tail_risk_evidence(self):
+        config = repository_config()
+
+        result = compile_live_game(
+            game(),
+            _compiled_game_bundle(),
+            fitted_priors(),
+            config,
+            "prospective",
+        )
+
+        weight = config.live.bullpen_late_tail_variance_weight
+        expected = {}
+        for side in ("home", "away"):
+            bullpen = result.baseball_input["bullpen"][side]
+            expected[side] = {
+                "risk": bullpen["late_tail_risk"],
+                "variance_weight": weight,
+                "effective_sigma": bullpen["late_tail_sigma"],
+            }
+            self.assertTrue(
+                all(math.isfinite(value) for value in expected[side].values())
+            )
+
+        self.assertEqual(
+            result.priority_context["bullpen_tail_risk"],
+            expected,
+        )
+
     def test_priority_context_preserves_conversion_and_starter_collapse_evidence(self):
         result = compile_live_game(
             game(),
@@ -1558,7 +1741,77 @@ class CompiledLiveGameTest(unittest.TestCase):
         for side in ("home", "away"):
             self.assertEqual(
                 set(result.priority_context["starter_sample"][side]),
-                {"outs", "pitch_mix_opportunities"},
+                {
+                    "outs",
+                    "pitch_mix_opportunities",
+                    "exit_opportunities",
+                    "exit_history_available",
+                },
+            )
+            self.assertEqual(
+                result.priority_context["starter_sample"][side],
+                {
+                    "outs": 198.0,
+                    "pitch_mix_opportunities": 960,
+                    "exit_opportunities": 0,
+                    "exit_history_available": False,
+                },
+            )
+
+    def test_source_backed_exit_history_changes_survival_without_uncertainty_drift(self):
+        def add_distinct_history(evidence):
+            evidence["away"]["starter"]["profile"].update(
+                {
+                    "exit_opportunities": 3,
+                    "exit_before_4": 0,
+                    "exit_before_5": 0,
+                    "exit_before_6": 1,
+                }
+            )
+            evidence["home"]["starter"]["profile"].update(
+                {
+                    "exit_opportunities": 3,
+                    "exit_before_4": 1,
+                    "exit_before_5": 2,
+                    "exit_before_6": 3,
+                }
+            )
+
+        legacy = compile_live_game(
+            game(),
+            _compiled_game_bundle(),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+        current = compile_live_game(
+            game(),
+            _compiled_game_bundle(evidence_mutator=add_distinct_history),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+
+        self.assertNotEqual(
+            current.priority_context["starter_survival"]["away"]["exit_before_5"],
+            current.priority_context["starter_survival"]["home"]["exit_before_5"],
+        )
+        for side in ("away", "home"):
+            self.assertEqual(
+                current.priority_context["starter_survival"][side]["uncertainty"],
+                legacy.priority_context["starter_survival"][side]["uncertainty"],
+            )
+            self.assertEqual(
+                current.priority_context["starter_sample"][side][
+                    "exit_opportunities"
+                ],
+                3,
+            )
+            self.assertIs(
+                current.priority_context["starter_sample"][side][
+                    "exit_history_available"
+                ],
+                True,
             )
 
     def test_synthetic_evidence_classification_is_preserved(self):

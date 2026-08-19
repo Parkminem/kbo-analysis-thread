@@ -18,7 +18,7 @@ from pydantic import ValidationError
 
 from .bullpen import fit_bullpen_model, normalize_reliever_role, project_bullpen
 from .context import GameContextInput, project_game_context
-from .features import build_recency_features
+from .features import build_recency_features, canonical_recency_label
 from .live_sources import (
     LiveSourceBundle,
     LiveSourceError,
@@ -208,6 +208,8 @@ def _compile_bullpen(
         + projection.team_penalty
         - (projection.late_quality - 0.5) * weight
     )
+    late_tail_risk = _bounded(projection.low_leverage_exposure)
+    late_tail_variance_weight = _bullpen_late_tail_variance_weight(config)
     simulation = {
         "bridge_runs": max(
             0.0, league_runs_per_inning * bridge_innings * bridge_factor
@@ -216,11 +218,19 @@ def _compile_bullpen(
             0.0, league_runs_per_inning * late_innings * late_factor
         ),
         "uncertainty": projection.uncertainty,
+        "late_tail_risk": late_tail_risk,
+        "late_tail_sigma": late_tail_variance_weight * late_tail_risk,
         "entry_band": entry_band_from_outs(expected_outs),
     }
     if not all(
         math.isfinite(float(simulation[name]))
-        for name in ("bridge_runs", "late_runs", "uncertainty")
+        for name in (
+            "bridge_runs",
+            "late_runs",
+            "uncertainty",
+            "late_tail_risk",
+            "late_tail_sigma",
+        )
     ):
         raise LiveInputError("compiled bullpen simulation must be finite")
     return CompiledComponent(
@@ -685,11 +695,24 @@ def _compile_live_game(
         },
         "context": context.simulation,
     }
+    late_tail_variance_weight = _bullpen_late_tail_variance_weight(live_config)
     priority_context = {
         "priority_guardrails": _priority_guardrail_policy(config),
         "run_conversion_gate": {
             "home": _run_conversion_gate(home_offense),
             "away": _run_conversion_gate(away_offense),
+        },
+        "bullpen_tail_risk": {
+            "home": {
+                "risk": home_bullpen.simulation["late_tail_risk"],
+                "variance_weight": late_tail_variance_weight,
+                "effective_sigma": home_bullpen.simulation["late_tail_sigma"],
+            },
+            "away": {
+                "risk": away_bullpen.simulation["late_tail_risk"],
+                "variance_weight": late_tail_variance_weight,
+                "effective_sigma": away_bullpen.simulation["late_tail_sigma"],
+            },
         },
         "bullpen_confidence": {
             "home": home_bullpen.confidence,
@@ -698,6 +721,18 @@ def _compile_live_game(
         "starter_sample": {
             "home": _starter_sample_evidence(home_starter_profile),
             "away": _starter_sample_evidence(away_starter_profile),
+        },
+        "starter_survival": {
+            "home": {
+                "expected_outs": home_starter.expected_outs,
+                "exit_before_5": home_starter.exit_before_5,
+                "uncertainty": home_starter.uncertainty,
+            },
+            "away": {
+                "expected_outs": away_starter.expected_outs,
+                "exit_before_5": away_starter.exit_before_5,
+                "uncertainty": away_starter.uncertainty,
+            },
         },
         "starter_collapse": {
             "home": home_starter.collapse_probability,
@@ -1813,6 +1848,14 @@ def _live_config(config: Any) -> Any:
     return config
 
 
+def _bullpen_late_tail_variance_weight(config: Any) -> float:
+    label = "bullpen_late_tail_variance_weight"
+    weight = _config_number(config, (label,), label, nonnegative=True)
+    if weight > 1.0:
+        raise LiveInputError(f"{label} must be between 0 and 1")
+    return weight
+
+
 def _priority_guardrail_policy(config: Any) -> dict[str, Any]:
     market = config.get("market") if isinstance(config, Mapping) else getattr(
         config, "market", None
@@ -2139,9 +2182,16 @@ def _starter_sample_evidence(profile: Mapping[str, Any]) -> dict[str, Any]:
         raise LiveInputError(
             "starter profile pitch_mix_opportunities must be nonnegative"
         )
+    exit_opportunities = profile.get("exit_opportunities", 0)
+    if type(exit_opportunities) is not int or exit_opportunities < 0:
+        raise LiveInputError(
+            "starter profile exit_opportunities must be nonnegative"
+        )
     return {
         "outs": outs,
         "pitch_mix_opportunities": pitch_mix,
+        "exit_opportunities": exit_opportunities,
+        "exit_history_available": exit_opportunities > 0,
     }
 
 
@@ -2619,22 +2669,9 @@ def _cumulative_cycle_difference(
 
 
 def _cycle_window_days(label: str) -> int | None:
-    normalized = label.lower().replace("-", "").replace("_", "").replace(" ", "")
-    aliases = {
-        "threeday": 3,
-        "threedays": 3,
-        "week": 7,
-        "weekly": 7,
-        "month": 30,
-        "monthly": 30,
-    }
-    if normalized in aliases:
-        return aliases[normalized]
-    for suffix in ("days", "day", "d"):
-        if normalized.endswith(suffix):
-            digits = normalized[: -len(suffix)]
-            return int(digits) if digits.isdigit() else None
-    return None
+    canonical = canonical_recency_label(label)
+    digits = canonical.removesuffix("day") if canonical.endswith("day") else ""
+    return int(digits) if digits.isdigit() else None
 
 
 def _cycle_rate_input(
@@ -2664,8 +2701,7 @@ def _has_cycle_metric(row: Mapping[str, Any], metric: str) -> bool:
 
 
 def _canonical_window_label(value: str) -> str:
-    days = _cycle_window_days(value)
-    return f"{days}day" if days is not None else value
+    return canonical_recency_label(value)
 
 
 def _season_opportunities(scope: Mapping[str, Any]) -> int:
@@ -2686,7 +2722,9 @@ def _empty_recency() -> dict[str, Any]:
         "opportunities": 0,
         "uncertainty": 1.0,
         "three_day_descriptive": None,
+        "three_day_sample_eligible": False,
         "three_day_model_eligible": False,
+        "three_day_cold_suppressed": False,
     }
 
 

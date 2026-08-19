@@ -481,26 +481,67 @@ def _project_live_starter(
     expected_strikeouts = min(expected_bf, predicted["strikeouts"])
     expected_runs = predicted["runs"]
 
-    exit_values = []
-    observed_exit_counts = []
-    for inning in EXIT_THRESHOLDS:
-        target = f"exit_before_{inning}"
-        raw_count = profile.get(target)
-        if raw_count is None:
-            raw_count = appearances * priors[target]
-        else:
-            observed_exit_counts.append(
-                _live_nonnegative_number(raw_count, f"profile.{target}")
-            )
-        count = _live_nonnegative_number(raw_count, f"profile.{target}")
-        if count > appearances:
+    exit_targets = tuple(
+        f"exit_before_{inning}" for inning in EXIT_THRESHOLDS
+    )
+    exit_count_fields = tuple(target in profile for target in exit_targets)
+    has_exit_opportunities = "exit_opportunities" in profile
+    if any(exit_count_fields) and not all(exit_count_fields):
+        raise StarterProjectionError(
+            "profile exit history fields must be provided together"
+        )
+    if has_exit_opportunities and not all(exit_count_fields):
+        raise StarterProjectionError(
+            "profile exit history fields must be provided together"
+        )
+    if not any(exit_count_fields) and not has_exit_opportunities:
+        exit_values = list(prior_exits)
+    elif not has_exit_opportunities:
+        legacy_counts = [
+            _live_nonnegative_number(profile[target], f"profile.{target}")
+            for target in exit_targets
+        ]
+        if any(count > appearances for count in legacy_counts):
             raise StarterProjectionError(
-                f"profile.{target} cannot exceed appearances"
+                "profile exit counts cannot exceed appearances"
             )
-        exit_values.append(posterior(target, count))
-    if observed_exit_counts != sorted(observed_exit_counts):
-        raise StarterProjectionError("profile exit counts must be monotonic")
-    exit_before_4, exit_before_5, exit_before_6 = _monotonic(exit_values)
+        if legacy_counts != sorted(legacy_counts):
+            raise StarterProjectionError("profile exit counts must be monotonic")
+        exit_values = [
+            posterior(target, count)
+            for target, count in zip(exit_targets, legacy_counts)
+        ]
+    else:
+        exit_opportunities = _live_nonnegative_integer(
+            profile["exit_opportunities"], "profile.exit_opportunities"
+        )
+        exit_counts = [
+            _live_nonnegative_integer(profile[target], f"profile.{target}")
+            for target in exit_targets
+        ]
+        if exit_opportunities > appearances:
+            raise StarterProjectionError(
+                "profile.exit_opportunities cannot exceed appearances"
+            )
+        if any(count > exit_opportunities for count in exit_counts):
+            raise StarterProjectionError(
+                "profile exit counts cannot exceed exit_opportunities"
+            )
+        if exit_counts != sorted(exit_counts):
+            raise StarterProjectionError("profile exit counts must be monotonic")
+        if exit_opportunities == 0:
+            exit_values = list(prior_exits)
+        else:
+            exit_values = [
+                _stable_count_posterior(
+                    observed_total=count,
+                    opportunities=float(exit_opportunities),
+                    prior_mean=priors[target],
+                    prior_strength=strength,
+                )
+                for target, count in zip(exit_targets, exit_counts)
+            ]
+    exit_before_4, exit_before_5, exit_before_6 = exit_values
 
     opponent_values = {
         "traffic_rate": _live_rate(
@@ -642,6 +683,12 @@ def _live_nonnegative_number(value: Any, name: str) -> float:
     if not math.isfinite(number) or number < 0:
         raise StarterProjectionError(f"{name} must be a finite nonnegative number")
     return number
+
+
+def _live_nonnegative_integer(value: Any, name: str) -> int:
+    if type(value) is not int or value < 0:
+        raise StarterProjectionError(f"{name} must be a nonnegative integer")
+    return value
 
 
 def _live_rate(value: Any, name: str) -> float:

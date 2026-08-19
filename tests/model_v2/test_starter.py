@@ -94,6 +94,169 @@ class StarterProjectionTest(unittest.TestCase):
         self.assertAlmostEqual(projection.expected_outs, (36 + 40 * 15) / 42)
         self.assertLessEqual(projection.exit_before_4, projection.exit_before_6)
 
+    def test_live_starter_uses_exit_opportunities_as_exit_denominator(self):
+        profile = starter_profile()
+        profile.update(
+            {
+                "appearances": 13,
+                "exit_opportunities": 3,
+                "exit_before_4": 0,
+                "exit_before_5": 1,
+                "exit_before_6": 2,
+            }
+        )
+        priors = starter_prior_means()
+
+        projection = project_live_starter(
+            profile,
+            priors,
+            40.0,
+            {"traffic_rate": 0.34, "damage_rate": 0.39},
+        )
+
+        self.assertEqual(
+            projection.exit_before_5,
+            (1 + 40 * priors["exit_before_5"]) / 43,
+        )
+
+    def test_legacy_exit_triple_uses_appearances_denominator(self):
+        profile = starter_profile()
+        profile.update(
+            {
+                "appearances": 12,
+                "exit_before_4": 1.5,
+                "exit_before_5": 2.5,
+                "exit_before_6": 4.0,
+            }
+        )
+        priors = starter_prior_means()
+
+        projection = project_live_starter(
+            profile,
+            priors,
+            40.0,
+            {"traffic_rate": 0.34, "damage_rate": 0.39},
+        )
+
+        self.assertEqual(
+            projection.exit_before_5,
+            0.24038461538461536,
+        )
+
+    def test_exit_history_does_not_change_count_targets_or_uncertainty(self):
+        legacy = starter_profile()
+        current = dict(legacy)
+        current.update(
+            {
+                "exit_opportunities": 3,
+                "exit_before_4": 0,
+                "exit_before_5": 1,
+                "exit_before_6": 2,
+            }
+        )
+        args = (
+            starter_prior_means(),
+            40.0,
+            {"traffic_rate": 0.34, "damage_rate": 0.39},
+        )
+
+        legacy_projection = project_live_starter(legacy, *args)
+        current_projection = project_live_starter(current, *args)
+
+        for field in (
+            "expected_outs",
+            "expected_batters_faced",
+            "expected_hits",
+            "expected_walks_hbp",
+            "expected_home_runs",
+            "expected_strikeouts",
+            "expected_runs",
+        ):
+            self.assertEqual(
+                getattr(current_projection, field),
+                getattr(legacy_projection, field),
+            )
+        self.assertEqual(current_projection.uncertainty, legacy_projection.uncertainty)
+
+    def test_missing_or_empty_exit_history_uses_exact_prior_probabilities(self):
+        priors = starter_prior_means()
+        legacy = starter_profile()
+        empty = dict(legacy)
+        empty.update(
+            {
+                "exit_opportunities": 0,
+                "exit_before_4": 0,
+                "exit_before_5": 0,
+                "exit_before_6": 0,
+            }
+        )
+
+        for profile in (legacy, empty):
+            with self.subTest(empty="exit_opportunities" in profile):
+                projection = project_live_starter(
+                    profile,
+                    priors,
+                    40.0,
+                    {"traffic_rate": 0.34, "damage_rate": 0.39},
+                )
+                self.assertEqual(projection.exit_before_4, priors["exit_before_4"])
+                self.assertEqual(projection.exit_before_5, priors["exit_before_5"])
+                self.assertEqual(projection.exit_before_6, priors["exit_before_6"])
+
+    def test_live_starter_rejects_incoherent_exit_history_contracts(self):
+        cases = {
+            "partial": {"exit_opportunities": 2, "exit_before_4": 0},
+            "partial legacy": {"exit_before_4": 0, "exit_before_5": 1},
+            "boolean": {
+                "exit_opportunities": True,
+                "exit_before_4": 0,
+                "exit_before_5": 1,
+                "exit_before_6": 1,
+            },
+            "non integer": {
+                "exit_opportunities": 2,
+                "exit_before_4": 0.0,
+                "exit_before_5": 1,
+                "exit_before_6": 1,
+            },
+            "negative": {
+                "exit_opportunities": -1,
+                "exit_before_4": 0,
+                "exit_before_5": 0,
+                "exit_before_6": 0,
+            },
+            "count above opportunities": {
+                "exit_opportunities": 2,
+                "exit_before_4": 0,
+                "exit_before_5": 1,
+                "exit_before_6": 3,
+            },
+            "opportunities above appearances": {
+                "exit_opportunities": 13,
+                "exit_before_4": 0,
+                "exit_before_5": 1,
+                "exit_before_6": 2,
+            },
+            "nonmonotonic": {
+                "exit_opportunities": 3,
+                "exit_before_4": 2,
+                "exit_before_5": 1,
+                "exit_before_6": 3,
+            },
+        }
+
+        for label, values in cases.items():
+            with self.subTest(label=label):
+                profile = starter_profile()
+                profile.update(values)
+                with self.assertRaises(StarterProjectionError):
+                    project_live_starter(
+                        profile,
+                        starter_prior_means(),
+                        40.0,
+                        {"traffic_rate": 0.34, "damage_rate": 0.39},
+                    )
+
     def test_live_starter_rejects_invalid_domain_inputs_cleanly(self):
         profile = starter_profile()
         profile["appearances"] = 0
@@ -219,6 +382,7 @@ class StarterProjectionTest(unittest.TestCase):
                 "exit_before_4": 0,
                 "exit_before_5": 6,
                 "exit_before_6": 12,
+                "exit_opportunities": 12,
             }
         )
 
@@ -235,7 +399,12 @@ class StarterProjectionTest(unittest.TestCase):
     def test_live_starter_rejects_nonmonotonic_exit_counts(self):
         profile = starter_profile()
         profile.update(
-            {"exit_before_4": 2, "exit_before_5": 1, "exit_before_6": 3}
+            {
+                "exit_opportunities": 3,
+                "exit_before_4": 2,
+                "exit_before_5": 1,
+                "exit_before_6": 3,
+            }
         )
 
         with self.assertRaisesRegex(StarterProjectionError, "exit counts"):

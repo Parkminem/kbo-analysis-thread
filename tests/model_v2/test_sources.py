@@ -31,6 +31,7 @@ from analysis_tools.model_v2.sources import (
     SourceSnapshotCache,
     SourceValidationError,
     UnsafeSourcePathError,
+    baseball_innings_to_outs,
     canonical_json_hash,
     inventory_session,
     merge_source_evidence,
@@ -87,6 +88,13 @@ class FakeTransport:
 class NaverNormalizerTest(unittest.TestCase):
     def setUp(self):
         self.schedule = normalize_schedule(fixture("naver_schedule.json"))[0]
+
+    def test_public_baseball_innings_parser_supports_decimal_and_unicode_fractions(self):
+        self.assertEqual(baseball_innings_to_outs("5.0"), 15)
+        self.assertEqual(baseball_innings_to_outs("5.1"), 16)
+        self.assertEqual(baseball_innings_to_outs("5.2"), 17)
+        self.assertEqual(baseball_innings_to_outs("3⅓"), 10)
+        self.assertEqual(baseball_innings_to_outs("3⅔"), 11)
 
     def test_schedule_normalizes_stable_identity_and_official_fields(self):
         game = self.schedule
@@ -837,6 +845,68 @@ class NaverNormalizerTest(unittest.TestCase):
 
 
 class SourceSnapshotCacheTest(unittest.TestCase):
+    def test_versioned_derivative_rows_require_an_exact_bounded_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = SourceSnapshotCache(
+                tmp,
+                clock=lambda: datetime(2026, 7, 9, 17, tzinfo=KST),
+            )
+            snapshot = cache.store(
+                source="naver",
+                game_date=date(2026, 7, 9),
+                game_id="_daily",
+                kind="schedule",
+                endpoint="https://example.test/schedule",
+                params={},
+                payload={"stable": True},
+                http_metadata={"status": 200},
+                normalized=(),
+            )
+            derivative_path = snapshot.path.with_name(
+                f"{snapshot.path.stem}.{sources.NORMALIZER_REVISION}.json"
+            )
+
+            def write_derivative(rows):
+                identity = {
+                    "normalized_schema_version": (
+                        sources.NORMALIZED_SCHEMA_VERSION
+                    ),
+                    "normalizer_revision": sources.NORMALIZER_REVISION,
+                    "rows": rows,
+                }
+                derivative_path.write_text(
+                    json.dumps(
+                        {
+                            "payload_hash": snapshot.payload_hash,
+                            **identity,
+                            "normalized_hash": canonical_json_hash(identity),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            write_derivative(list(range(sources.MAX_ROWS)))
+            boundary = cache.read(
+                "naver", date(2026, 7, 9), "_daily", "schedule"
+            )
+            self.assertEqual(len(boundary.normalized), sources.MAX_ROWS)
+
+            for invalid_rows in (
+                list(range(sources.MAX_ROWS + 1)),
+                {"not": "a list"},
+            ):
+                with self.subTest(row_type=type(invalid_rows).__name__):
+                    write_derivative(invalid_rows)
+                    with self.assertRaisesRegex(
+                        SourceCacheError, "derivative rows"
+                    ):
+                        cache.read(
+                            "naver",
+                            date(2026, 7, 9),
+                            "_daily",
+                            "schedule",
+                        )
+
     def test_normalized_semantic_revision_is_hashed_and_legacy_raw_can_upgrade_offline(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = SourceSnapshotCache(tmp, clock=lambda: datetime(2026, 7, 9, 17, tzinfo=KST))

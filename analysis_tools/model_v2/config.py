@@ -117,6 +117,10 @@ class PriorityGuardrailsConfig(StrictModel):
     weak_under_edge_ceiling: float = Field(gt=0.0, le=0.25)
     newcomer_max_outs: int = Field(ge=0, le=81)
     newcomer_max_pitch_mix_opportunities: int = Field(ge=0)
+    starter_survival_minimum_edge: float = Field(ge=0.0, le=1.0)
+    starter_uncertainty_threshold: float = Field(ge=0.0, le=4.0)
+    full_game_bullpen_tail_advantage: float = Field(ge=0.0, le=1.0)
+    late_bullpen_tail_risk_threshold: float = Field(ge=0.0, le=1.0)
 
 
 class MarketConfig(StrictModel):
@@ -153,6 +157,7 @@ class LiveConfig(StrictModel):
     bullpen_late_innings: float = Field(gt=0, le=5)
     bullpen_quality_run_weight: float = Field(ge=0, le=1)
     context_base_confidence: float = Field(ge=0, le=1)
+    bullpen_late_tail_variance_weight: float = Field(ge=0.0, le=1.0)
 
 
 class SensitivityConfig(StrictModel):

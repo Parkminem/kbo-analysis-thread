@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -804,11 +805,17 @@ class LivePipelineTest(unittest.TestCase):
         )
 
         self.assertEqual(
+            artifact["data_quality"]["classification"], "source-backed"
+        )
+        self.assertIsNot(artifact["data_quality"].get("synthetic"), True)
+        self.assertEqual(
             set(artifact["priority_context"]),
             {
                 "priority_guardrails",
                 "run_conversion_gate",
+                "bullpen_tail_risk",
                 "bullpen_confidence",
+                "starter_survival",
                 "starter_sample",
                 "starter_collapse",
             },
@@ -817,6 +824,58 @@ class LivePipelineTest(unittest.TestCase):
             set(artifact["priority_context"]["run_conversion_gate"]),
             {"home", "away"},
         )
+        bullpen_tail_risk = artifact["priority_context"]["bullpen_tail_risk"]
+        self.assertEqual(set(bullpen_tail_risk), {"home", "away"})
+        for side in ("home", "away"):
+            evidence = bullpen_tail_risk[side]
+            self.assertEqual(
+                set(evidence),
+                {"risk", "variance_weight", "effective_sigma"},
+            )
+            self.assertTrue(
+                all(math.isfinite(value) for value in evidence.values())
+            )
+            self.assertGreaterEqual(evidence["risk"], 0.0)
+            self.assertLessEqual(evidence["risk"], 1.0)
+            self.assertGreaterEqual(evidence["variance_weight"], 0.0)
+            self.assertLessEqual(evidence["variance_weight"], 1.0)
+            self.assertGreaterEqual(evidence["effective_sigma"], 0.0)
+            self.assertLessEqual(evidence["effective_sigma"], 1.0)
+            self.assertAlmostEqual(evidence["risk"], 0.21278323083333336)
+            self.assertAlmostEqual(evidence["variance_weight"], 0.45)
+            self.assertAlmostEqual(
+                evidence["effective_sigma"], 0.09575245387500002
+            )
+            self.assertAlmostEqual(
+                evidence["effective_sigma"],
+                evidence["variance_weight"] * evidence["risk"],
+            )
+        starter_survival = artifact["priority_context"]["starter_survival"]
+        self.assertEqual(set(starter_survival), {"home", "away"})
+        for side in ("home", "away"):
+            evidence = starter_survival[side]
+            self.assertEqual(
+                set(evidence),
+                {"expected_outs", "exit_before_5", "uncertainty"},
+            )
+            self.assertTrue(
+                all(
+                    isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and math.isfinite(value)
+                    for value in evidence.values()
+                )
+            )
+            self.assertGreaterEqual(evidence["expected_outs"], 0.0)
+            self.assertLessEqual(evidence["expected_outs"], 27.0)
+            self.assertGreaterEqual(evidence["exit_before_5"], 0.0)
+            self.assertLessEqual(evidence["exit_before_5"], 1.0)
+            self.assertGreaterEqual(evidence["uncertainty"], 0.0)
+            self.assertAlmostEqual(
+                evidence["expected_outs"], 15.346153846153847
+            )
+            self.assertAlmostEqual(evidence["exit_before_5"], 0.25)
+            self.assertAlmostEqual(evidence["uncertainty"], 0.7805269706572074)
 
     def test_replay_never_writes_shadow_enrollment(self):
         fixture = _SlateFixture(mode="replay", with_shadow_start=True)

@@ -15,6 +15,7 @@ import secrets
 import stat
 from typing import Any
 
+from .guardrail_labels import shadow_guardrail_reason_label
 from .live_input import LiveInputError
 
 
@@ -374,7 +375,9 @@ def _product_section(games):
             available = product.get("available") is True
             selection = _text(product.get("selection"), "이용 불가" if not available else "미제시")
             probability = _probability(product.get("selection_probability"))
-            limitations = _text_list(product.get("limitations")) or "없음"
+            limitations = (
+                _diagnostic_limitations(product.get("limitations")) or "없음"
+            )
             agreement = _AGREEMENT_LABELS.get(
                 _text(agreements.get(product_id), "unavailable"), "비교 불가"
             )
@@ -983,6 +986,19 @@ def _text_list(value):
     ):
         return ""
     return ", ".join(item.strip() for item in value if isinstance(item, str) and item.strip())
+
+
+def _diagnostic_limitations(value):
+    if not isinstance(value, Sequence) or isinstance(
+        value, (str, bytes, bytearray)
+    ):
+        return ""
+    labels = (
+        shadow_guardrail_reason_label(item.strip()) or item.strip()
+        for item in value
+        if isinstance(item, str) and item.strip()
+    )
+    return ", ".join(dict.fromkeys(labels))
 
 
 def _cell(value):

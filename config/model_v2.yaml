@@ -32,6 +32,10 @@ market:
     weak_under_edge_ceiling: 0.05
     newcomer_max_outs: 45
     newcomer_max_pitch_mix_opportunities: 200
+    starter_survival_minimum_edge: 0.08
+    starter_uncertainty_threshold: 0.35
+    full_game_bullpen_tail_advantage: 0.10
+    late_bullpen_tail_risk_threshold: 0.35
 training:
   audit_window:
     start: 2026-06-19
@@ -55,6 +59,7 @@ live:
   bullpen_late_innings: 1.8
   bullpen_quality_run_weight: 0.35
   context_base_confidence: 0.92
+  bullpen_late_tail_variance_weight: 0.45
 promotion:
   shadow_block_size: 30
   minimum_shadow_games: 100

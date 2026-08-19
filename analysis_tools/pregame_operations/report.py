@@ -9,6 +9,17 @@ from pathlib import Path
 import re
 from typing import Any
 
+from analysis_tools.model_v2.comparison import ComparisonError, compare_v1_v2
+from analysis_tools.model_v2.guardrail_labels import (
+    STARTER_SURVIVAL_UNCERTAINTY_REASON,
+    WEAK_UNDER_LATE_BULLPEN_TAIL_REASON,
+    shadow_guardrail_reason_label,
+)
+from analysis_tools.model_v2.market import (
+    MarketThresholdError,
+    validated_integrated_market_evaluation,
+)
+from analysis_tools.model_v2.sources import canonical_json_hash
 from analysis_tools.pregame_pipeline.prepared_cache import read_strict_json
 
 
@@ -39,24 +50,33 @@ _PRODUCT_ALIASES = {
 }
 _SIDE_PRODUCTS = frozenset({"full_game_side", "first_five_side"})
 _TIER_LABELS = {"core": "핵심", "bridge": "연결"}
-_INTEGRATED_GUARDRAIL_REASONS = {
-    "weak_under_low_bullpen_confidence",
-    "newcomer_starter_sample_gate",
+_INTEGRATED_COMPARISON_PRODUCTS = {
+    "side_handicap_family_conflict": frozenset(
+        {"full_game_side", "full_game_handicap"}
+    ),
 }
-_PRIORITY_GUARDRAIL_FIELDS = {
+_INTEGRATED_COMPARISON_BLOCK_FIELDS = frozenset({"product", "reason"})
+_LEGACY_PRIORITY_GUARDRAIL_FIELDS = {
     "minimum_bullpen_confidence",
     "weak_under_edge_ceiling",
     "newcomer_max_outs",
     "newcomer_max_pitch_mix_opportunities",
 }
+_CURRENT_PRIORITY_GUARDRAIL_FIELDS = _LEGACY_PRIORITY_GUARDRAIL_FIELDS | {
+    "starter_survival_minimum_edge",
+    "starter_uncertainty_threshold",
+    "full_game_bullpen_tail_advantage",
+    "late_bullpen_tail_risk_threshold",
+}
+_SAFE_TEAM_ID = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9._:-]*[A-Za-z0-9])?"
+)
 _FILTERED_REASON_LABELS = {
     "winning_side_conflict": "경기 단일 승리 방향과 충돌한 우선순위 제외",
     "side_handicap_family_conflict": "승패와 1.5 핸디캡 방향 충돌로 사이드 계열 우선순위 제외",
     "weak_under_low_bullpen_confidence": "낮은 불펜 신뢰도와 근소한 언더가 겹쳐 우선순위 제외",
     "newcomer_starter_sample_gate": "소표본 선발의 이닝·구종 표본이 모두 작아 우선순위 제외",
 }
-
-
 def render_confirmed_report(
     packet,
     v1_captures,
@@ -79,7 +99,9 @@ def render_confirmed_report(
     game_ids = tuple(game_id for game_id, _game in games)
     captures = _load_v1_captures(v1_captures, game_ids)
     v2_games = _load_v2_games(v2_result, game_ids)
-    priority_rows, filtered = _priority_rows(games, captures, v2_games)
+    priority_rows, filtered, validated_markets = _priority_rows(
+        games, captures, v2_games
+    )
 
     lines = [
         "# KBO 확정 라인업 정밀분석",
@@ -95,7 +117,12 @@ def render_confirmed_report(
     lines.extend(_priority_section(priority_rows))
     lines.extend(
         _limitations_section(
-            games, captures, v2_games, packet, filtered
+            games,
+            captures,
+            v2_games,
+            packet,
+            filtered,
+            validated_markets,
         )
     )
     return "\n".join(lines).rstrip() + "\n"
@@ -375,7 +402,14 @@ def _priority_section(rows):
     return lines
 
 
-def _limitations_section(games, captures, v2_games, packet, filtered):
+def _limitations_section(
+    games,
+    captures,
+    v2_games,
+    packet,
+    filtered,
+    validated_markets,
+):
     limitations = []
     raw = packet.get("data_limitations")
     if isinstance(raw, Sequence) and not isinstance(
@@ -415,6 +449,25 @@ def _limitations_section(games, captures, v2_games, packet, filtered):
                 limitations.append(
                     f"{game_id}: V1 5이닝 언더 편향 감사 표본 수집 중(우선순위 비차단)"
                 )
+        market = _mapping_or_empty(v2_game.get("market_evaluation"))
+        diagnostic_blocks = []
+        diagnostic_rows = (
+            _mapping_rows(market.get("priority_blocks"))
+            if game_id in validated_markets
+            else ()
+        )
+        for row in diagnostic_rows:
+            block = _normalize_shadow_diagnostic_block(v2_game, row, game_id)
+            if block is None:
+                continue
+            label = shadow_guardrail_reason_label(block["reason"])
+            if label is None or block in diagnostic_blocks:
+                continue
+            diagnostic_blocks.append(block)
+            limitations.append(
+                f"{game_id}: V2 진단 제한 - "
+                f"{_shadow_guardrail_scope(block)}: {label}"
+            )
     limitations.extend(
         f"{game_id} {product}: "
         f"{_FILTERED_REASON_LABELS.get(reason, reason)}"
@@ -524,17 +577,266 @@ def _validate_confirmed_v2_game(game, game_id):
         if isinstance(priority_context, Mapping)
         else None
     )
+    policy_fields = frozenset(policy) if isinstance(policy, Mapping) else None
     market = game.get("market_evaluation")
     blocks = market.get("priority_blocks") if isinstance(market, Mapping) else None
     if (
         not isinstance(policy, Mapping)
-        or set(policy) != _PRIORITY_GUARDRAIL_FIELDS
+        or policy_fields
+        not in {
+            frozenset(_LEGACY_PRIORITY_GUARDRAIL_FIELDS),
+            frozenset(_CURRENT_PRIORITY_GUARDRAIL_FIELDS),
+        }
         or not isinstance(blocks, Sequence)
         or isinstance(blocks, (str, bytes, bytearray))
     ):
         raise ValueError(
             f"confirmed report requires an executed priority guardrail contract: {game_id}"
         )
+    _validate_priority_guardrail_policy(policy, policy_fields, game_id)
+    _validate_bullpen_confidence(priority_context, game_id)
+    if policy_fields == frozenset(_LEGACY_PRIORITY_GUARDRAIL_FIELDS):
+        reasons = {
+            row.get("reason") for row in blocks if isinstance(row, Mapping)
+        }
+        if (
+            reasons
+            & {
+                STARTER_SURVIVAL_UNCERTAINTY_REASON,
+                WEAK_UNDER_LATE_BULLPEN_TAIL_REASON,
+            }
+            or "starter_survival" in priority_context
+            or "bullpen_tail_risk" in priority_context
+        ):
+            raise ValueError(
+                f"legacy priority guardrail contract cannot use current evidence: {game_id}"
+            )
+        return
+    for row in blocks:
+        if isinstance(row, Mapping):
+            _normalize_shadow_diagnostic_block(game, row, game_id)
+    _validate_shadow_guardrail_evidence(priority_context, game_id)
+
+
+def _normalize_shadow_diagnostic_block(game, row, game_id):
+    reason = row.get("reason")
+    if reason not in {
+        STARTER_SURVIVAL_UNCERTAINTY_REASON,
+        WEAK_UNDER_LATE_BULLPEN_TAIL_REASON,
+    }:
+        return None
+
+    if reason == STARTER_SURVIVAL_UNCERTAINTY_REASON:
+        kind = row.get("kind")
+        expected_fields = {
+            "reason",
+            "kind",
+            "segment",
+            "team_id",
+        }
+        if kind == "handicap":
+            expected_fields.add("line")
+        if (
+            set(row) != expected_fields
+            or kind not in {"side", "handicap"}
+            or row.get("segment")
+            not in ({"full_game", "first_five"} if kind == "side" else {"full_game"})
+            or not _valid_shadow_team_id(game, row.get("team_id"))
+        ):
+            raise ValueError(f"invalid shadow diagnostic block: {game_id}")
+        block = {
+            "reason": reason,
+            "kind": kind,
+            "segment": row["segment"],
+            "team_id": row["team_id"],
+        }
+        if kind == "handicap":
+            line = _finite(row["line"])
+            if line not in {-1.5, 1.5}:
+                raise ValueError(f"invalid shadow diagnostic block: {game_id}")
+            block["line"] = line
+        _validate_shadow_product_binding(game, block, game_id)
+        return block
+
+    if (
+        set(row) != {"reason", "kind", "segment", "direction", "line"}
+        or row.get("kind") != "total"
+        or row.get("segment") != "full_game"
+        or row.get("direction") != "under"
+    ):
+        raise ValueError(f"invalid shadow diagnostic block: {game_id}")
+    line = _finite(row["line"])
+    if line is None or line <= 0.0:
+        raise ValueError(f"invalid shadow diagnostic block: {game_id}")
+    block = {
+        "reason": reason,
+        "kind": "total",
+        "segment": "full_game",
+        "direction": "under",
+        "line": line,
+    }
+    _validate_shadow_product_binding(game, block, game_id)
+    return block
+
+
+def _validate_priority_guardrail_policy(policy, fields, game_id):
+    invalid = False
+    minimum_confidence = _finite(policy["minimum_bullpen_confidence"])
+    weak_edge = _finite(policy["weak_under_edge_ceiling"])
+    invalid |= minimum_confidence is None or not 0.0 <= minimum_confidence <= 1.0
+    invalid |= weak_edge is None or not 0.0 < weak_edge <= 0.25
+    invalid |= (
+        type(policy["newcomer_max_outs"]) is not int
+        or policy["newcomer_max_outs"] < 0
+    )
+    invalid |= (
+        type(policy["newcomer_max_pitch_mix_opportunities"]) is not int
+        or policy["newcomer_max_pitch_mix_opportunities"] < 0
+    )
+    if fields == frozenset(_CURRENT_PRIORITY_GUARDRAIL_FIELDS):
+        starter_edge = _finite(policy["starter_survival_minimum_edge"])
+        uncertainty = _finite(policy["starter_uncertainty_threshold"])
+        tail_advantage = _finite(policy["full_game_bullpen_tail_advantage"])
+        tail_risk = _finite(policy["late_bullpen_tail_risk_threshold"])
+        invalid |= starter_edge is None or not 0.0 <= starter_edge <= 1.0
+        invalid |= uncertainty is None or not 0.0 <= uncertainty <= 4.0
+        invalid |= tail_advantage is None or not 0.0 <= tail_advantage <= 1.0
+        invalid |= tail_risk is None or not 0.0 <= tail_risk <= 1.0
+    if invalid:
+        raise ValueError(
+            f"confirmed report requires an executed priority guardrail contract: {game_id}"
+        )
+
+
+def _validate_bullpen_confidence(priority_context, game_id):
+    if "bullpen_confidence" not in priority_context:
+        return
+    confidence = priority_context["bullpen_confidence"]
+    if not isinstance(confidence, Mapping) or set(confidence) != {"home", "away"}:
+        raise ValueError(f"invalid bullpen confidence: {game_id}")
+    values = [_finite(confidence[side]) for side in ("home", "away")]
+    if any(value is None or not 0.0 <= value <= 1.0 for value in values):
+        raise ValueError(f"invalid bullpen confidence: {game_id}")
+
+
+def _validate_shadow_product_binding(game, block, game_id):
+    product_name = _priority_block_product(block)
+    comparison = game.get("comparison")
+    products = (
+        comparison.get("products") if isinstance(comparison, Mapping) else None
+    )
+    product = products.get(product_name) if isinstance(products, Mapping) else None
+    limitations = product.get("limitations") if isinstance(product, Mapping) else None
+    if (
+        not isinstance(product, Mapping)
+        or product.get("available") is not True
+        or not isinstance(limitations, Sequence)
+        or isinstance(limitations, (str, bytes, bytearray))
+        or block["reason"] not in limitations
+        or not _shadow_block_matches_displayed_product(block, product)
+    ):
+        raise ValueError(f"invalid shadow diagnostic block: {game_id}")
+
+
+def _shadow_block_matches_displayed_product(block, product):
+    kind = block["kind"]
+    selection = product.get("selection")
+    if type(selection) is not str:
+        return False
+    if kind == "side":
+        suffix = "5이닝 승" if block["segment"] == "first_five" else "승"
+        return (
+            product.get("team_id") == block["team_id"]
+            and selection == f"{block['team_id']} {suffix}"
+        )
+    if kind == "handicap":
+        line = _finite(product.get("line"))
+        return (
+            product.get("team_id") == block["team_id"]
+            and line == block["line"]
+            and selection == f"{block['team_id']} {block['line']:+g}"
+        )
+    line = _finite(product.get("line"))
+    return line == block["line"] and selection == f"{block['line']:g} 언더"
+
+
+def _valid_shadow_team_id(game, team_id):
+    if (
+        type(team_id) is not str
+        or len(team_id) > 128
+        or _SAFE_TEAM_ID.fullmatch(team_id) is None
+    ):
+        return False
+    full_game = game.get("baseball_projection")
+    full_game = (
+        full_game.get("full_game") if isinstance(full_game, Mapping) else None
+    )
+    if not isinstance(full_game, Mapping):
+        return False
+    return team_id in {full_game.get("home_team"), full_game.get("away_team")}
+
+
+def _validate_shadow_guardrail_evidence(priority_context, game_id):
+    _validate_starter_survival_evidence(priority_context, game_id)
+    _validate_bullpen_tail_risk_evidence(priority_context, game_id)
+
+
+def _validate_starter_survival_evidence(priority_context, game_id):
+    evidence = priority_context.get("starter_survival")
+    if not isinstance(evidence, Mapping) or set(evidence) != {"home", "away"}:
+        raise ValueError(f"invalid starter survival evidence: {game_id}")
+    for side in ("home", "away"):
+        row = evidence[side]
+        if not isinstance(row, Mapping) or set(row) != {
+            "expected_outs",
+            "exit_before_5",
+            "uncertainty",
+        }:
+            raise ValueError(f"invalid starter survival evidence: {game_id}")
+        expected_outs = _finite(row["expected_outs"])
+        exit_before_5 = _finite(row["exit_before_5"])
+        uncertainty = _finite(row["uncertainty"])
+        if (
+            expected_outs is None
+            or not 0.0 <= expected_outs <= 27.0
+            or exit_before_5 is None
+            or not 0.0 <= exit_before_5 <= 1.0
+            or uncertainty is None
+            or uncertainty < 0.0
+        ):
+            raise ValueError(f"invalid starter survival evidence: {game_id}")
+
+
+def _validate_bullpen_tail_risk_evidence(priority_context, game_id):
+    evidence = priority_context.get("bullpen_tail_risk")
+    if not isinstance(evidence, Mapping) or set(evidence) != {"home", "away"}:
+        raise ValueError(f"invalid bullpen tail risk evidence: {game_id}")
+    for side in ("home", "away"):
+        row = evidence[side]
+        if not isinstance(row, Mapping) or set(row) != {
+            "risk",
+            "variance_weight",
+            "effective_sigma",
+        }:
+            raise ValueError(f"invalid bullpen tail risk evidence: {game_id}")
+        risk = _finite(row["risk"])
+        weight = _finite(row["variance_weight"])
+        sigma = _finite(row["effective_sigma"])
+        if (
+            risk is None
+            or not 0.0 <= risk <= 1.0
+            or weight is None
+            or not 0.0 <= weight <= 1.0
+            or sigma is None
+            or not 0.0 <= sigma <= 1.0
+            or not math.isclose(
+                sigma,
+                weight * risk,
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            )
+        ):
+            raise ValueError(f"invalid bullpen tail risk evidence: {game_id}")
 
 
 def _v1_products(capture, packet, game_id):
@@ -586,9 +888,14 @@ def _priority_rows(games, captures, v2_games):
     game_order = {game_id: index for index, (game_id, _game) in enumerate(games)}
     rows = []
     filtered = []
+    validated_markets = set()
     for game_id, _game in games:
         valid, rejected = _capture_priorities(captures[game_id])
-        blocks = _integrated_priority_blocks(v2_games[game_id])
+        blocks, market_is_valid = _integrated_priority_blocks(
+            v2_games[game_id], captures[game_id]
+        )
+        if market_is_valid:
+            validated_markets.add(game_id)
         for row in valid:
             matching = [
                 block
@@ -617,27 +924,137 @@ def _priority_rows(games, captures, v2_games):
             row["selection"],
         )
     )
-    return rows, tuple(filtered)
+    return rows, tuple(filtered), frozenset(validated_markets)
 
 
-def _integrated_priority_blocks(v2_game):
+def _integrated_priority_blocks(v2_game, v1_capture):
     blocked = {}
+    market = _mapping_or_empty(v2_game.get("market_evaluation"))
+    try:
+        legacy_rows = validated_integrated_market_evaluation(
+            market,
+            v2_game.get("baseball_projection"),
+            v2_game.get("priority_context"),
+        )
+    except (MarketThresholdError, TypeError, ValueError):
+        return blocked, False
+
     comparison = _mapping_or_empty(v2_game.get("comparison"))
-    for row in _mapping_rows(comparison.get("integrated_priority_blocks")):
-        product = row.get("product")
-        reason = row.get("reason")
-        if product in _PRODUCT_ORDER and isinstance(reason, str) and reason:
+    comparison_rows = comparison.get("integrated_priority_blocks")
+    for reason, expected_products in _INTEGRATED_COMPARISON_PRODUCTS.items():
+        if (
+            not isinstance(comparison_rows, Sequence)
+            or isinstance(comparison_rows, (str, bytes, bytearray))
+            or len(comparison_rows) != len(expected_products)
+            or not all(isinstance(row, Mapping) for row in comparison_rows)
+        ):
+            continue
+        if any(
+            set(row) != _INTEGRATED_COMPARISON_BLOCK_FIELDS
+            or type(row.get("product")) is not str
+            or type(row.get("reason")) is not str
+            or row["reason"] != reason
+            for row in comparison_rows
+        ):
+            continue
+        if {row["product"] for row in comparison_rows} != expected_products:
+            continue
+        if not _comparison_pair_has_causal_conflict(
+            v2_game,
+            comparison,
+            v1_capture,
+        ):
+            continue
+        for row in comparison_rows:
+            product = row["product"]
             blocked.setdefault(product, []).append(dict(row))
 
-    market = _mapping_or_empty(v2_game.get("market_evaluation"))
-    for row in _mapping_rows(market.get("priority_blocks")):
-        reason = row.get("reason")
-        if reason not in _INTEGRATED_GUARDRAIL_REASONS:
-            continue
+    for row in legacy_rows:
         product = _priority_block_product(row)
         if product is not None:
             blocked.setdefault(product, []).append(dict(row))
-    return blocked
+    return blocked, True
+
+
+def _comparison_pair_has_causal_conflict(v2_game, comparison, v1_capture):
+    market = v2_game.get("market_evaluation")
+    market_products = (
+        market.get("products") if isinstance(market, Mapping) else None
+    )
+    if not isinstance(market_products, Mapping) or not all(
+        product in market_products
+        for product in ("full_game_side", "full_game_handicap")
+    ):
+        return False
+    projection = v2_game.get("baseball_projection")
+    full_game = (
+        projection.get("full_game")
+        if isinstance(projection, Mapping)
+        else None
+    )
+    market_side = market_products.get("full_game_side")
+    if not isinstance(full_game, Mapping) or not isinstance(
+        market_side, Mapping
+    ):
+        return False
+    home_team = full_game.get("home_team")
+    away_team = full_game.get("away_team")
+    if (
+        type(home_team) is not str
+        or type(away_team) is not str
+        or home_team == away_team
+        or _SAFE_TEAM_ID.fullmatch(home_team) is None
+        or _SAFE_TEAM_ID.fullmatch(away_team) is None
+        or market_side.get("home_team") != home_team
+        or market_side.get("away_team") != away_team
+    ):
+        return False
+    try:
+        expected = compare_v1_v2(v1_capture, v2_game)
+    except (ComparisonError, TypeError, ValueError):
+        return False
+    expected_rows = expected.get("integrated_priority_blocks")
+    if (
+        not isinstance(expected_rows, Sequence)
+        or len(expected_rows) != 2
+        or {
+            canonical_json_hash(row)
+            for row in expected_rows
+        }
+        != {
+            canonical_json_hash(
+                {
+                    "product": product,
+                    "reason": "side_handicap_family_conflict",
+                }
+            )
+            for product in ("full_game_side", "full_game_handicap")
+        }
+    ):
+        return False
+    products = comparison.get("products")
+    expected_products = expected.get("products")
+    if not isinstance(products, Mapping) or not isinstance(
+        expected_products, Mapping
+    ):
+        return False
+    participants = {home_team, away_team}
+    if any(
+        not isinstance(products.get(product), Mapping)
+        or products[product].get("team_id") not in participants
+        for product in ("full_game_side", "full_game_handicap")
+    ):
+        return False
+    try:
+        return all(
+            isinstance(products.get(product), Mapping)
+            and isinstance(expected_products.get(product), Mapping)
+            and canonical_json_hash(products[product])
+            == canonical_json_hash(expected_products[product])
+            for product in ("full_game_side", "full_game_handicap")
+        )
+    except (TypeError, ValueError):
+        return False
 
 
 def _priority_block_matches(priority, block):
@@ -680,6 +1097,28 @@ def _priority_block_product(row):
         ("total", "full_game"): "full_game_total",
         ("total", "first_five"): "first_five_total",
     }.get((kind, segment))
+
+
+def _shadow_guardrail_scope(row):
+    product = _priority_block_product(row)
+    values = [_PRODUCT_LABELS.get(product, "상품 미확보")]
+    team_id = row.get("team_id")
+    if team_id is not None and str(team_id).strip():
+        values.append(f"팀 {str(team_id).strip()}")
+    direction = row.get("direction")
+    if direction is not None and str(direction).strip():
+        normalized = str(direction).strip()
+        values.append(
+            "방향 "
+            + {"under": "언더", "over": "오버"}.get(
+                normalized.casefold(), normalized
+            )
+        )
+    if "line" in row:
+        line = _finite(row.get("line"))
+        rendered = f"{line:g}" if line is not None else str(row.get("line"))
+        values.append(f"기준선 {rendered}")
+    return " · ".join(values)
 
 
 def _capture_priorities(capture):

@@ -94,6 +94,29 @@ def build_matchup_response(
     }
 
 
+def canonical_recency_label(label: str) -> str:
+    """Canonicalize named recency windows shared by feature and live inputs."""
+    if not isinstance(label, str):
+        raise TypeError("recency window labels must be strings")
+    normalized = label.lower().replace("-", "").replace("_", "").replace(" ", "")
+    aliases = {
+        "threeday": 3,
+        "threedays": 3,
+        "week": 7,
+        "weekly": 7,
+        "month": 30,
+        "monthly": 30,
+    }
+    days = aliases.get(normalized)
+    if days is None:
+        for suffix in ("days", "day", "d"):
+            if normalized.endswith(suffix):
+                digits = normalized[: -len(suffix)]
+                days = int(digits) if digits.isdigit() else None
+                break
+    return f"{days}day" if days is not None else label
+
+
 def build_recency_features(
     *,
     season: Mapping[str, Any] | float,
@@ -109,20 +132,60 @@ def build_recency_features(
     season_rate, season_opportunities = _rate_and_opportunities(season, "season")
     modeled: list[tuple[float, int, float]] = []
     descriptive_3day: dict[str, Any] | None = None
+    eligible_3day: tuple[float, int, float] | None = None
+    seen_labels: set[str] = set()
     for label, raw in windows.items():
+        canonical_label = canonical_recency_label(label)
+        if canonical_label in seen_labels:
+            raise ValueError("recency window labels must be unique")
+        seen_labels.add(canonical_label)
         rate, opportunities = _rate_and_opportunities(raw, label)
-        days_ago = _days_ago(label, raw)
-        if label.lower().replace("-", "") in {"3d", "3day", "3days"}:
-            eligible = opportunities >= minimum_opportunities
+        days_ago = _days_ago(canonical_label, raw)
+        if canonical_label == "3day":
+            sample_eligible = opportunities >= minimum_opportunities
             descriptive_3day = {
                 "rate": rate,
                 "opportunities": opportunities,
-                "model_eligible": eligible,
+                "model_eligible": sample_eligible,
             }
-            if not eligible:
-                continue
+            if sample_eligible:
+                decay = math.exp(-math.log(2.0) * days_ago / half_life_days)
+                eligible_3day = (rate, opportunities, decay)
+            continue
         decay = math.exp(-math.log(2.0) * days_ago / half_life_days)
         modeled.append((rate, opportunities, decay))
+
+    non_three_day_weight = sum(
+        opportunities * decay for _, opportunities, decay in modeled
+    )
+    non_three_day_rate = (
+        sum(rate * opportunities * decay for rate, opportunities, decay in modeled)
+        / non_three_day_weight
+        if non_three_day_weight
+        else None
+    )
+    three_day_cold_suppressed = bool(
+        eligible_3day
+        and eligible_3day[0] < season_rate
+        and (
+            non_three_day_rate is None
+            or non_three_day_rate >= season_rate
+            or math.isclose(
+                non_three_day_rate,
+                season_rate,
+                rel_tol=1e-12,
+                abs_tol=1e-15,
+            )
+        )
+    )
+    three_day_sample_eligible = eligible_3day is not None
+    three_day_model_eligible = (
+        three_day_sample_eligible and not three_day_cold_suppressed
+    )
+    if descriptive_3day is not None:
+        descriptive_3day["model_eligible"] = three_day_model_eligible
+    if three_day_model_eligible:
+        modeled.append(eligible_3day)
 
     weighted_opportunities = sum(opportunities * decay for _, opportunities, decay in modeled)
     if weighted_opportunities:
@@ -140,7 +203,9 @@ def build_recency_features(
         "opportunities": opportunities,
         "uncertainty": uncertainty,
         "three_day_descriptive": descriptive_3day,
-        "three_day_model_eligible": bool(descriptive_3day and descriptive_3day["model_eligible"]),
+        "three_day_sample_eligible": three_day_sample_eligible,
+        "three_day_model_eligible": three_day_model_eligible,
+        "three_day_cold_suppressed": three_day_cold_suppressed,
     }
 
 
