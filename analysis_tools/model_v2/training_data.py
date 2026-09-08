@@ -3313,15 +3313,26 @@ def _read_training_pointer(root_handle: RootHandle) -> tuple[str, str]:
 
 
 class _OpenedTrainingGeneration:
-    def __init__(self, root_handle: RootHandle, display_root: Path):
+    def __init__(
+        self,
+        root_handle: RootHandle,
+        display_root: Path,
+        *,
+        pointer_name: str = _CURRENT,
+    ):
         self.root_handle = root_handle
         self.root = display_root
         self.descriptors: list[int] = []
         self.files: dict[str, int] = {}
+        if pointer_name not in {_CURRENT, "current"}:
+            raise TrainingDataError("training pointer name is invalid")
+        self.pointer_name = pointer_name
         try:
             _verify_root_handle(root_handle)
             self.root_fd = root_handle.root_fd
-            current_fd = self._keep(_open_secure_regular_at(self.root_fd, _CURRENT))
+            current_fd = self._keep(
+                _open_secure_regular_at(self.root_fd, self.pointer_name)
+            )
             current_bytes = _read_open_descriptor(current_fd, MAX_HISTORY_BYTES)
             current = _json_from_bytes(current_bytes, "training CURRENT")
             if type(current) is not dict or set(current) != {"generation_id", "manifest_hash"}:
@@ -3334,7 +3345,7 @@ class _OpenedTrainingGeneration:
                 raise TrainingDataError("training CURRENT manifest hash is invalid")
             if current_bytes != _pointer_data(self.generation_id, self.manifest_hash):
                 raise TrainingDataError("training CURRENT must use canonical JSON encoding")
-            _verify_open_entry(self.root_fd, _CURRENT, current_fd)
+            _verify_open_entry(self.root_fd, self.pointer_name, current_fd)
 
             generations_fd = self._keep(_open_secure_directory_at(self.root_fd, "generations"))
             self.generation_fd = self._keep(
@@ -3488,6 +3499,24 @@ def read_training_dataset(
     path = Path(root)
     with _reader_lock(path) as root_handle:
         with _OpenedTrainingGeneration(root_handle, path) as opened:
+            return _read_training_dataset_opened(opened, expected_builder_commit)
+
+
+def read_training_dataset_from_pointer(
+    pointer: str | os.PathLike[str],
+    *,
+    expected_builder_commit: str | None = None,
+) -> TrainingDataset:
+    path = Path(pointer)
+    if path.name != "current":
+        raise TrainingDataError("calibration training pointer must be named current")
+    root = path.parent
+    with _reader_lock(root) as root_handle:
+        with _OpenedTrainingGeneration(
+            root_handle,
+            root,
+            pointer_name="current",
+        ) as opened:
             return _read_training_dataset_opened(opened, expected_builder_commit)
 
 
@@ -4117,5 +4146,6 @@ __all__ = [
     "FEATURE_SCHEMA_HASH", "BullpenSegmentRow", "NormalizedHandoffLabel", "NormalizedHistoricalGame", "RunExpectancyObservation",
     "StarterAppearanceRow", "TeamGameSegmentRow", "TrainingDataError", "TrainingDataset",
     "build_training_rows", "load_normalized_history", "parse_normalized_game", "read_training_dataset",
+    "read_training_dataset_from_pointer",
     "validate_training_rows", "write_training_dataset",
 ]

@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from analysis_tools.model_v2.calibration_data import (
     CALIBRATION_LOGICAL_SCHEMA_VERSION,
@@ -16,11 +17,14 @@ from analysis_tools.model_v2.calibration_data import (
     ConversionSupportTrainingRow,
     FirstFiveTrainingRow,
     HandoffTrainingRow,
+    HistoricalConversionEvidence,
     build_calibration_cohort,
     build_calibration_generation,
     calibration_row_from_dict,
     inspect_calibration_coverage,
-    _load_frozen_bridge_expectations,
+    _load_handoff_labels,
+    _load_frozen_publication_evidence,
+    _read_official_handoff_result,
     publish_calibration_generation,
     resolve_training_pointer,
     run_calibration_preflight,
@@ -37,6 +41,227 @@ from analysis_tools.model_v2.training_data import (
 KST = timezone(timedelta(hours=9))
 SOURCE_HASH = "sha256:" + "1" * 64
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "model_v2" / "historical_games.jsonl"
+
+
+def _json_bytes(value):
+    return (
+        json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        + "\n"
+    ).encode()
+
+
+def _write_frozen_conversion_publication(root: Path, game):
+    final = root / game.game_date.isoformat() / "final"
+    bundle = final / "v2-input"
+    bundle.mkdir(parents=True)
+    generated_at = game.scheduled_first_pitch - timedelta(minutes=30)
+    published_at = game.scheduled_first_pitch - timedelta(minutes=10)
+
+    def lineup(team_id):
+        return {
+            "team_id": team_id,
+            "status": "final",
+            "final_lineup": True,
+            "players": [
+                {
+                    "team_id": team_id,
+                    "player_id": f"{team_id}-{slot}",
+                    "name": f"Player {slot}",
+                    "position": "OF",
+                    "slot": slot,
+                }
+                for slot in range(1, 10)
+            ],
+        }
+
+    def hitter_side(team_id):
+        return {
+            "batting_cycle": {},
+            "bullpen": {},
+            "starter": {},
+            "hitters": {
+                "team_id": team_id,
+                "players": [
+                    {
+                        "team_id": team_id,
+                        "player_id": f"{team_id}-{slot}",
+                        "name": f"Player {slot}",
+                        "slot": slot,
+                        "expected_pa": 4.0,
+                        "observed_pa": 100,
+                        "source": "frozen fixture",
+                        "stabilization": {
+                            "method": "fixture",
+                            "prior_opportunities": 40,
+                        },
+                        "obp": 0.33,
+                        "bb_rate": 0.08,
+                        "contact_rate": 0.75,
+                        "slg": 0.41,
+                        "iso": 0.16,
+                        "xbh_rate": 0.10 + slot / 100,
+                        "hr_rate": 0.03,
+                        "speed": 0.60,
+                        "gdp_rate": 0.05,
+                        "cs_rate": 0.03,
+                        "runner_out_rate": 0.02,
+                    }
+                    for slot in range(1, 10)
+                ],
+            },
+        }
+
+    def visual_side(team_id):
+        return {
+            "team_id": team_id,
+            "players": [
+                {
+                    "player_id": f"{team_id}-{slot}",
+                    "source_player_code": f"{team_id}-{slot}",
+                    "pitch_avg": 0.25,
+                    "pitch_opportunities": 20 if slot <= 8 else 0,
+                    "velocity_avg": 0.26,
+                    "velocity_opportunities": 10 if slot <= 8 else 0,
+                }
+                for slot in range(1, 10)
+            ],
+        }
+
+    snapshot_game = {
+        "game_id": game.game_id,
+        "game_date": game.game_date.isoformat(),
+        "away_team_id": game.away_team_id,
+        "home_team_id": game.home_team_id,
+        "away_starter": {},
+        "home_starter": {},
+        "away_lineup": lineup(game.away_team_id),
+        "home_lineup": lineup(game.home_team_id),
+        "scheduled_first_pitch": game.scheduled_first_pitch.isoformat(),
+        "source_captured_at": generated_at.isoformat(),
+        "referenced_source_ids": [],
+        "venue_id": "fixture-venue",
+    }
+    snapshot = {
+        "schema_version": "kbo-pregame-snapshot.v1",
+        "game_date": game.game_date.isoformat(),
+        "phase": "FINAL",
+        "generated_at": generated_at.isoformat(),
+        "games": [snapshot_game],
+        "source_provenance": {},
+    }
+    baseball = {
+        "schema_version": "baseball-evidence-bundle.v1",
+        "game_date": game.game_date.isoformat(),
+        "games": [
+            {
+                "schema_version": "baseball-evidence.v1",
+                "game_id": game.game_id,
+                "away_team_id": game.away_team_id,
+                "home_team_id": game.home_team_id,
+                "away": hitter_side(game.away_team_id),
+                "home": hitter_side(game.home_team_id),
+            }
+        ],
+        "source_provenance": {},
+    }
+    visual = {
+        "schema_version": "visual-response-bundle.v1",
+        "game_date": game.game_date.isoformat(),
+        "games": [
+            {
+                "schema_version": "visual-response.v1",
+                "game_id": game.game_id,
+                "away_team_id": game.away_team_id,
+                "home_team_id": game.home_team_id,
+                "away": visual_side(game.away_team_id),
+                "home": visual_side(game.home_team_id),
+            }
+        ],
+        "source_provenance": {},
+    }
+    nested = {
+        "final-snapshot.json": snapshot,
+        "baseball-evidence.json": baseball,
+        "visual-response.json": visual,
+    }
+    for name, value in nested.items():
+        (bundle / name).write_bytes(_json_bytes(value))
+    (bundle / "SHA256SUMS").write_text(
+        "".join(
+            f"{hashlib.sha256((bundle / name).read_bytes()).hexdigest()}  {name}\n"
+            for name in sorted(nested)
+        ),
+        encoding="ascii",
+    )
+
+    input_contract = {
+        "run_id": "run-calibration-fixture",
+        "game_date": game.game_date.isoformat(),
+        "frozen_input_hash": "sha256:" + "c" * 64,
+        "source_tree_hash": "sha256:" + "d" * 64,
+        "v1_capture_hashes": {},
+        "fitted_artifact_hash": "sha256:" + "e" * 64,
+        "config_hash": "sha256:" + "f" * 64,
+    }
+    build_key = hashlib.sha256(_json_bytes(input_contract)).hexdigest()
+    pipeline = {
+        "schema_version": "pregame-pipeline-run.v1",
+        "status": "complete",
+        "run_id": input_contract["run_id"],
+        "game_date": game.game_date.isoformat(),
+        "staging_root": str(final),
+        "publication": {
+            "published_at": published_at.isoformat(),
+            "immutable_root": f"data/pregame/{game.game_date.isoformat()}/final",
+            "frozen_input_hash": input_contract["frozen_input_hash"],
+            "build_key": build_key,
+            "build_input_hash": "sha256:" + build_key,
+            "source_tree_hash": input_contract["source_tree_hash"],
+            "v1_capture_hashes": input_contract["v1_capture_hashes"],
+            "fitted_artifact_hash": input_contract["fitted_artifact_hash"],
+            "config_hash": input_contract["config_hash"],
+        },
+    }
+    (final / "pipeline-run.json").write_bytes(_json_bytes(pipeline))
+    artifact_files = [
+        path for path in final.rglob("*") if path.is_file()
+    ]
+    artifact_checksums = {
+        path.relative_to(final).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(artifact_files)
+    }
+    build = {
+        "schema_version": "pregame-publication-build.v1",
+        "build_key": build_key,
+        "inputs": input_contract,
+        "artifact_checksums": artifact_checksums,
+    }
+    (final / "PUBLICATION-BUILD.json").write_bytes(_json_bytes(build))
+    (final / "FINALIZED").write_bytes(
+        _json_bytes(
+            {
+                "schema_version": "pregame-final-marker.v1",
+                "run_id": input_contract["run_id"],
+                "game_date": game.game_date.isoformat(),
+                "published_at": published_at.isoformat(),
+            }
+        )
+    )
+    checksum_files = [
+        path
+        for path in final.rglob("*")
+        if path.is_file()
+        and not (path.parent == final and path.name in {"FINALIZED", "SHA256SUMS"})
+    ]
+    (final / "SHA256SUMS").write_text(
+        "".join(
+            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  "
+            f"{path.relative_to(final).as_posix()}\n"
+            for path in sorted(checksum_files)
+        ),
+        encoding="ascii",
+    )
+    return final
 
 
 def first_five_row(game_date=date(2025, 12, 31), **changes):
@@ -311,7 +536,35 @@ class CalibrationPublicationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "manifest fields"):
                 resolve_training_pointer(pointer_path)
 
-    def test_frozen_bridge_expectation_uses_only_pre_first_pitch_artifact(self):
+    def test_rehashed_source_manifest_cannot_fabricate_ledger_source_hashes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "training"
+            pointer_path = self._canonical_pointer(root)
+            pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+            manifest_path = (
+                root / "generations" / pointer["generation_id"]
+                / "training-manifest-v3.json"
+            )
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["source_hashes"] = sorted(
+                {*manifest["source_hashes"], "sha256:" + "f" * 64}
+            )
+            manifest_bytes = (
+                json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n"
+            ).encode()
+            manifest_path.write_bytes(manifest_bytes)
+            pointer["manifest_hash"] = (
+                "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()
+            )
+            pointer_path.write_text(
+                json.dumps(pointer, sort_keys=True, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(ValueError, "source hashes"):
+                resolve_training_pointer(pointer_path)
+
+    def test_arbitrary_json_is_not_accepted_as_frozen_evidence(self):
         game = next(game for game in self.games if game.game_id == "20260620-LG-HH")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -347,21 +600,131 @@ class CalibrationPublicationTest(unittest.TestCase):
             (root / "before.json").write_text(json.dumps(before), encoding="utf-8")
             (root / "after.json").write_text(json.dumps(after), encoding="utf-8")
 
-            expectations, source_hashes = _load_frozen_bridge_expectations(
-                root, (game,)
+            frozen = _load_frozen_publication_evidence(root, (game,))
+
+            self.assertEqual(frozen.bridge_expectations, {})
+            self.assertEqual(frozen.conversion_evidence, {})
+            self.assertEqual(frozen.source_sha256, ())
+            self.assertIn(
+                "missing_bound_frozen_publication",
+                frozen.exclusion_reasons[(game.game_id, game.away_team_id)],
             )
 
-            self.assertEqual(
-                expectations[(game.game_id, game.away_team_id)][0], 1.2
+    def test_bound_frozen_publication_builds_conversion_evidence(self):
+        game = next(game for game in self.games if game.game_id == "20240401-LG-HH")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _write_frozen_conversion_publication(root, game)
+
+            frozen = _load_frozen_publication_evidence(root, (game,))
+
+            evidence = frozen.conversion_evidence[(game.game_id, game.away_team_id)]
+            self.assertAlmostEqual(evidence.top_six_extra_base_hit_density, 0.135)
+            self.assertEqual(evidence.top_six_extra_base_hit_opportunities, 600)
+            self.assertEqual(evidence.top_six_connected_pairs, 5)
+            self.assertEqual(evidence.top_six_lineup_break_count, 0)
+            self.assertEqual(evidence.top_six_adjacency_opportunities, 5)
+            self.assertAlmostEqual(evidence.ground_ball_double_play_rate, 0.05)
+            self.assertEqual(evidence.ground_ball_double_play_opportunities, 900)
+            self.assertAlmostEqual(evidence.runner_advancement_rate, 0.57036)
+            self.assertEqual(evidence.runner_advancement_opportunities, 900)
+            self.assertEqual(evidence.visual_players, 8)
+            self.assertEqual(evidence.lineup_size, 9)
+            self.assertEqual(evidence.effective_plate_appearances, 900)
+            self.assertEqual(frozen.exclusion_reasons, {})
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
             )
-            self.assertEqual(
-                expectations[(game.game_id, game.away_team_id)][1],
-                game.scheduled_first_pitch - timedelta(hours=1),
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(sorted(
+                    set(pointer.manifest["source_hashes"])
+                    | set(frozen.source_sha256)
+                )),
+                historical_lineups=frozen.lineups,
+                historical_conversion_evidence=frozen.conversion_evidence,
+                conversion_exclusion_reasons=frozen.exclusion_reasons,
             )
-            self.assertEqual(
-                set(source_hashes),
-                set(expectations[(game.game_id, game.away_team_id)][2]),
+            row = next(
+                row
+                for row in generation.conversion_rows
+                if row.game_id == game.game_id
+                and row.batting_team_id == game.away_team_id
             )
+            self.assertTrue(row.eligible)
+
+    def test_tampered_frozen_publication_is_excluded(self):
+        game = next(game for game in self.games if game.game_id == "20240401-LG-HH")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            final = _write_frozen_conversion_publication(root, game)
+            path = final / "v2-input" / "baseball-evidence.json"
+            path.write_bytes(path.read_bytes() + b" ")
+
+            frozen = _load_frozen_publication_evidence(root, (game,))
+
+            self.assertEqual(frozen.conversion_evidence, {})
+            self.assertIn(
+                "invalid_bound_frozen_publication",
+                frozen.exclusion_reasons[(game.game_id, game.away_team_id)],
+            )
+
+    def test_exact_source_backed_conversion_evidence_can_make_a_row_eligible(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "canonical"
+            pointer = resolve_training_pointer(self._canonical_pointer(root))
+            game = next(
+                game for game in self.games if game.game_id == "20240401-LG-HH"
+            )
+            lineup = tuple(f"p{slot}" for slot in range(1, 10))
+            evidence = HistoricalConversionEvidence(
+                schema_version="historical-conversion-evidence.v1",
+                game_id=game.game_id,
+                game_date=game.game_date,
+                scheduled_first_pitch=game.scheduled_first_pitch,
+                batting_team_id=game.away_team_id,
+                lineup_player_ids=lineup,
+                source_sha256=(game.source_hashes[0],),
+                feature_as_of=game.scheduled_first_pitch - timedelta(minutes=30),
+                top_six_extra_base_hit_density=0.14,
+                top_six_extra_base_hit_opportunities=720,
+                top_six_connected_pairs=4,
+                top_six_lineup_break_count=1,
+                top_six_adjacency_opportunities=5,
+                ground_ball_double_play_rate=0.07,
+                ground_ball_double_play_opportunities=990,
+                runner_advancement_rate=0.62,
+                runner_advancement_opportunities=990,
+                visual_players=8,
+                lineup_size=9,
+                effective_plate_appearances=990,
+            )
+
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+                historical_conversion_evidence={
+                    (game.game_id, game.away_team_id): evidence,
+                },
+            )
+
+            row = next(
+                row
+                for row in generation.conversion_rows
+                if row.game_id == game.game_id
+                and row.batting_team_id == game.away_team_id
+            )
+            self.assertTrue(row.eligible)
+            self.assertEqual(row.lineup_player_ids, lineup)
+            self.assertEqual(row.top_six_extra_base_hit_opportunities, 720)
+            self.assertEqual(row.top_six_connected_pairs, 4)
+            self.assertEqual(row.top_six_lineup_break_count, 1)
+            self.assertEqual(row.visual_players, 8)
+            self.assertEqual(row.effective_plate_appearances, 990)
 
     def test_publication_is_immutable_deep_validated_and_updates_only_lowercase_current(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -418,6 +781,109 @@ class CalibrationPublicationTest(unittest.TestCase):
                 ).generation_id,
                 publication.generation_id,
             )
+
+    def test_publication_rejects_source_root_overlap_without_changing_current(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            canonical_root = root / "canonical"
+            pointer_path = self._canonical_pointer(canonical_root)
+            pointer_bytes = pointer_path.read_bytes()
+            pointer = resolve_training_pointer(pointer_path)
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+            alias = root / "canonical-alias"
+            alias.symlink_to(canonical_root, target_is_directory=True)
+
+            for output_root in (
+                canonical_root,
+                canonical_root / "calibration",
+                root,
+                alias / "calibration",
+            ):
+                with self.subTest(output_root=output_root):
+                    with self.assertRaisesRegex(ValueError, "source training root"):
+                        publish_calibration_generation(
+                            generation,
+                            output_root,
+                            builder_revision="b" * 40,
+                        )
+                    self.assertEqual(pointer_path.read_bytes(), pointer_bytes)
+
+    def test_deep_validation_rejects_base_row_after_validation_boundary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            canonical_root = root / "canonical"
+            pointer = resolve_training_pointer(self._canonical_pointer(canonical_root))
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+            output_root = root / "calibration"
+            publish_calibration_generation(
+                generation,
+                output_root,
+                builder_revision="b" * 40,
+            )
+            current_bytes = (output_root / "current").read_bytes()
+            invalid = replace(generation, base_dataset=self.dataset)
+
+            with self.assertRaisesRegex(ValueError, "calibration date boundaries"):
+                publish_calibration_generation(
+                    invalid,
+                    output_root,
+                    builder_revision="b" * 40,
+                )
+
+            self.assertEqual((output_root / "current").read_bytes(), current_bytes)
+
+    def test_deep_validation_rejects_calibration_row_after_validation_boundary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            canonical_root = root / "canonical"
+            pointer = resolve_training_pointer(self._canonical_pointer(canonical_root))
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+            source_row = generation.first_five_rows[0]
+            future_pitch = datetime(2026, 6, 20, 18, 30, tzinfo=KST)
+            future_row = replace(
+                source_row,
+                game_id="20260620-LG-HH",
+                game_date=date(2026, 6, 20),
+                scheduled_first_pitch=future_pitch,
+                feature_as_of=future_pitch - timedelta(hours=1),
+                label_as_of=future_pitch + timedelta(hours=5),
+            )
+            invalid = replace(
+                generation,
+                first_five_rows=tuple(sorted(
+                    (*generation.first_five_rows, future_row),
+                    key=lambda row: (
+                        row.game_date,
+                        row.game_id,
+                        type(row).__name__,
+                        row.team_id,
+                    ),
+                )),
+            )
+
+            with self.assertRaisesRegex(ValueError, "calibration date boundaries"):
+                publish_calibration_generation(
+                    invalid,
+                    root / "calibration",
+                    builder_revision="b" * 40,
+                )
+
+            self.assertFalse((root / "calibration" / "current").exists())
 
     def test_deep_validation_recomputes_coverage_and_family_statuses(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -582,6 +1048,163 @@ class CalibrationPublicationTest(unittest.TestCase):
             self.assertAlmostEqual(handoff.base_bridge_expected_runs, 0.2)
             self.assertEqual(handoff.feature_as_of, bullpen_row.feature_as_of)
 
+    def test_handoff_base_exposure_is_clamped_for_zero_out_starter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "canonical"
+            pointer = resolve_training_pointer(self._canonical_pointer(root))
+            target = next(game for game in self.games if game.game_id == "20240401-LG-HH")
+            games = tuple(
+                replace(
+                    target,
+                    pitchers=tuple(
+                        replace(pitcher, outs=0)
+                        if pitcher.team_id == "LG" and pitcher.starter
+                        else pitcher
+                        for pitcher in target.pitchers
+                    ),
+                )
+                if game.game_id == target.game_id
+                else game
+                for game in self.games
+            )
+            source_hash = target.source_hashes[0]
+
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+                handoff_labels={
+                    target.game_id: (
+                        NormalizedHandoffLabel("LG", 0, 3, 1, (source_hash,)),
+                    )
+                },
+                base_bridge_expectations={
+                    (target.game_id, "LG"): (
+                        1.2,
+                        target.scheduled_first_pitch - timedelta(hours=1),
+                        (source_hash,),
+                    )
+                },
+            )
+
+            handoff = next(
+                row
+                for row in generation.handoff_rows
+                if row.game_id == target.game_id and row.pitching_team_id == "LG"
+            )
+            self.assertAlmostEqual(handoff.base_bridge_expected_runs, 1.8)
+
+    def test_malformed_handoff_game_does_not_erase_valid_game(self):
+        source_games = [
+            game for game in self.games if game.game_id in {
+                "20240401-LG-HH", "20240402-HH-LG",
+            }
+        ]
+        games = tuple(
+            replace(
+                game,
+                pitchers=tuple(
+                    replace(pitcher, outs=14)
+                    if pitcher.starter and index == 0
+                    else pitcher
+                    for index, pitcher in enumerate(game.pitchers)
+                ),
+            )
+            for game in source_games
+        )
+        valid = games[0]
+        valid_starter = next(pitcher for pitcher in valid.pitchers if pitcher.starter)
+        label = NormalizedHandoffLabel(
+            valid_starter.team_id,
+            14,
+            1,
+            1,
+            (valid.source_hashes[0],),
+        )
+        official_hash = "sha256:" + "9" * 64
+
+        with patch(
+            "analysis_tools.model_v2.calibration_data._load_handoff_game",
+            side_effect=[((label,), (official_hash,)), ValueError("bad relay envelope")],
+        ):
+            evidence = _load_handoff_labels(
+                Path("unused-cache"),
+                games,
+                Path("unused-postgame"),
+            )
+
+        self.assertEqual(evidence.labels[valid.game_id], (label,))
+        self.assertIn(official_hash, evidence.source_sha256)
+        malformed = games[1]
+        malformed_team = next(
+            pitcher.team_id for pitcher in malformed.pitchers
+            if pitcher.starter and pitcher.outs < 15
+        )
+        self.assertEqual(
+            evidence.exclusion_reasons[(malformed.game_id, malformed_team)],
+            ("malformed_handoff_evidence",),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(Path(directory) / "canonical")
+            )
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(sorted(
+                    set(pointer.manifest["source_hashes"]) | {official_hash}
+                )),
+                handoff_labels=evidence.labels,
+                handoff_exclusion_reasons=evidence.exclusion_reasons,
+                base_bridge_expectations={
+                    (valid.game_id, valid_starter.team_id): (
+                        0.8,
+                        valid.scheduled_first_pitch - timedelta(hours=1),
+                        (valid.source_hashes[0],),
+                    )
+                },
+            )
+        valid_row = next(
+            row
+            for row in generation.handoff_rows
+            if row.game_id == valid.game_id
+            and row.pitching_team_id == valid_starter.team_id
+        )
+        malformed_row = next(
+            row
+            for row in generation.handoff_rows
+            if row.game_id == malformed.game_id
+            and row.pitching_team_id == malformed_team
+        )
+        self.assertTrue(valid_row.eligible)
+        self.assertFalse(malformed_row.eligible)
+        self.assertEqual(
+            malformed_row.exclusion_reasons,
+            ("malformed_handoff_evidence",),
+        )
+
+    def test_official_handoff_uses_canonical_latest_correction_reader(self):
+        game = next(game for game in self.games if game.game_id == "20240401-LG-HH")
+        with tempfile.TemporaryDirectory() as directory:
+            data_root = Path(directory) / "data"
+            postgame_root = data_root / "postgame"
+            postgame_root.mkdir(parents=True)
+            with patch(
+                "analysis_tools.model_v2.calibration_data.read_latest_artifact",
+                side_effect=FileNotFoundError,
+            ) as reader:
+                with self.assertRaisesRegex(ValueError, "official_postgame_missing"):
+                    _read_official_handoff_result(postgame_root, game)
+
+            reader.assert_called_once_with(
+                data_root,
+                "postgame",
+                game.game_id,
+                game_date=game.game_date,
+            )
+
     def test_missing_source_hashes_defer_every_affected_family_without_publication(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -612,19 +1235,50 @@ class CalibrationPublicationTest(unittest.TestCase):
             self.assertEqual(
                 set(report["family_statuses"].values()), {"deferred"}
             )
-            self.assertEqual(
-                report["family_missing_source_sha256"],
-                {
-                    family: report["missing_source_sha256"]
-                    for family in ("first_five", "handoff", "run_conversion")
-                },
+            missing = set(report["missing_source_sha256"])
+            self.assertTrue(report["family_missing_source_sha256"]["first_five"])
+            self.assertTrue(
+                report["family_missing_source_sha256"]["run_conversion"]
             )
+            self.assertEqual(
+                report["family_missing_source_sha256"]["handoff"],
+                [],
+            )
+            self.assertTrue(all(
+                set(values).issubset(missing)
+                for values in report["family_missing_source_sha256"].values()
+            ))
             self.assertFalse((output_root / "current").exists())
             self.assertEqual(pointer_path.read_bytes(), pointer_bytes)
             self.assertEqual(
                 report_path.read_bytes(),
                 (json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n").encode(),
             )
+
+    def test_preflight_report_cannot_target_canonical_training_current(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            canonical_root = root / "canonical"
+            pointer_path = self._canonical_pointer(canonical_root)
+            pointer_bytes = pointer_path.read_bytes()
+            source_cache = root / "sources"
+            frozen = root / "pregame"
+            postgame = root / "postgame"
+            for path in (source_cache, frozen, postgame):
+                path.mkdir()
+
+            with self.assertRaisesRegex(ValueError, "report path"):
+                run_calibration_preflight(
+                    training_pointer=pointer_path,
+                    source_cache=source_cache,
+                    frozen_pregame_root=frozen,
+                    official_postgame_root=postgame,
+                    output_generation_root=root / "calibration",
+                    output=pointer_path,
+                    builder_revision="b" * 40,
+                )
+
+            self.assertEqual(pointer_path.read_bytes(), pointer_bytes)
 
 
 if __name__ == "__main__":

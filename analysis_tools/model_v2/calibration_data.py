@@ -20,6 +20,15 @@ from typing import Any, Iterable, Mapping, Sequence
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from analysis_tools.model_v2.schemas import PostgameArtifact
+from analysis_tools.model_v2.snapshots import (
+    ArtifactConflictError,
+    ArtifactCorruptionError,
+    ArtifactRevisionMismatchError,
+    ArtifactSelectionCorruptionError,
+    UnsafeArtifactPathError,
+    read_latest_artifact,
+)
 from analysis_tools.model_v2.sources import (
     NORMALIZER_REVISION,
     SourceCacheError,
@@ -28,15 +37,23 @@ from analysis_tools.model_v2.sources import (
     read_verified_source_envelope,
 )
 from analysis_tools.model_v2.training_data import (
+    BullpenSegmentRow,
     NormalizedHandoffLabel,
     NormalizedHistoricalGame,
+    StarterAppearanceRow,
+    TeamGameSegmentRow,
     TrainingDataError,
     TrainingDataset,
     _deduplicate_terminal_states,
     _handoff_labels_from_cache,
     build_training_rows,
     load_normalized_source_cache,
+    read_training_dataset_from_pointer,
     write_training_dataset,
+)
+from analysis_tools.pregame_pipeline.publisher import (
+    verify_checksums,
+    verify_publication_binding,
 )
 
 
@@ -63,6 +80,13 @@ _CALIBRATION_FILES = MappingProxyType({
     "conversion-support-training": "conversion-support-training-v1.parquet",
 })
 _BASE_MANIFEST_COPY = "base-training-manifest-v3.json"
+
+
+def _in_calibration_partition(game_date: date) -> bool:
+    return (
+        INITIAL_TRAINING_WINDOW[0] <= game_date <= INITIAL_TRAINING_WINDOW[1]
+        or INITIAL_VALIDATION_WINDOW[0] <= game_date <= INITIAL_VALIDATION_WINDOW[1]
+    )
 
 
 def _canonical_bytes(value: Any) -> bytes:
@@ -92,6 +116,21 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"nonfinite JSON constant: {value}")
+
+
+def _validate_finite_json(value: Any) -> None:
+    if type(value) is float and not math.isfinite(value):
+        raise ValueError("JSON contains a nonfinite number")
+    if type(value) is dict:
+        for item in value.values():
+            _validate_finite_json(item)
+    elif type(value) is list:
+        for item in value:
+            _validate_finite_json(item)
+
+
 def _read_json(path: Path, label: str) -> tuple[dict[str, Any], bytes]:
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"{label} must be a regular file: {path}")
@@ -99,11 +138,16 @@ def _read_json(path: Path, label: str) -> tuple[dict[str, Any], bytes]:
     if len(data) > MAX_JSON_BYTES:
         raise ValueError(f"{label} exceeds size limit")
     try:
-        value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object)
+        value = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_json_constant,
+        )
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
         raise ValueError(f"{label} is invalid JSON: {error}") from error
     if type(value) is not dict:
         raise ValueError(f"{label} must contain an object")
+    _validate_finite_json(value)
     return value, data
 
 
@@ -384,6 +428,106 @@ class ConversionSupportTrainingRow(_CalibrationRow):
             raise ValueError("eligible conversion row requires complete source-backed evidence")
 
 
+@dataclass(frozen=True)
+class HistoricalConversionEvidence:
+    """Pregame-only aggregate evidence for one historical batting order."""
+
+    schema_version: str
+    game_id: str
+    game_date: date
+    scheduled_first_pitch: datetime
+    batting_team_id: str
+    lineup_player_ids: tuple[str, ...]
+    source_sha256: tuple[str, ...]
+    feature_as_of: datetime
+    top_six_extra_base_hit_density: float | None
+    top_six_extra_base_hit_opportunities: int | None
+    top_six_connected_pairs: int | None
+    top_six_lineup_break_count: int | None
+    top_six_adjacency_opportunities: int | None
+    ground_ball_double_play_rate: float | None
+    ground_ball_double_play_opportunities: int | None
+    runner_advancement_rate: float | None
+    runner_advancement_opportunities: int | None
+    visual_players: int | None
+    lineup_size: int | None
+    effective_plate_appearances: int | None
+
+    def __post_init__(self) -> None:
+        if self.schema_version != "historical-conversion-evidence.v1":
+            raise ValueError("historical conversion evidence schema_version is invalid")
+        if type(self.game_id) is not str or not _GAME_ID.fullmatch(self.game_id):
+            raise ValueError("historical conversion evidence game_id is invalid")
+        if type(self.game_date) is not date or type(self.game_date) is datetime:
+            raise ValueError("historical conversion evidence game_date is invalid")
+        first_pitch = _kst(
+            self.scheduled_first_pitch, "historical scheduled_first_pitch",
+        )
+        feature_as_of = _kst(
+            self.feature_as_of, "historical conversion feature_as_of",
+        )
+        if first_pitch.date() != self.game_date or feature_as_of >= first_pitch:
+            raise ValueError("historical conversion evidence timing is invalid")
+        _team(self.batting_team_id, "historical batting_team_id")
+        if (
+            type(self.lineup_player_ids) is not tuple
+            or len(self.lineup_player_ids) != 9
+            or len(set(self.lineup_player_ids)) != 9
+            or any(
+                type(value) is not str or not _SAFE_ID.fullmatch(value)
+                for value in self.lineup_player_ids
+            )
+        ):
+            raise ValueError("historical conversion lineup must contain nine stable IDs")
+        if (
+            type(self.source_sha256) is not tuple
+            or not self.source_sha256
+            or self.source_sha256 != tuple(sorted(set(self.source_sha256)))
+            or any(
+                type(value) is not str or not _SHA256.fullmatch(value)
+                for value in self.source_sha256
+            )
+        ):
+            raise ValueError("historical conversion source_sha256 is invalid")
+        for value, label in (
+            (self.top_six_extra_base_hit_density, "top_six_extra_base_hit_density"),
+            (self.ground_ball_double_play_rate, "ground_ball_double_play_rate"),
+            (self.runner_advancement_rate, "runner_advancement_rate"),
+        ):
+            parsed = _finite(value, label, optional=True)
+            if parsed is not None and not 0 <= parsed <= 1:
+                raise ValueError(f"{label} must be between zero and one")
+        for name in (
+            "top_six_extra_base_hit_opportunities",
+            "top_six_connected_pairs",
+            "top_six_lineup_break_count",
+            "top_six_adjacency_opportunities",
+            "ground_ball_double_play_opportunities",
+            "runner_advancement_opportunities",
+            "visual_players",
+            "lineup_size",
+            "effective_plate_appearances",
+        ):
+            _nonnegative_int(getattr(self, name), name, optional=True)
+        adjacency = (
+            self.top_six_connected_pairs,
+            self.top_six_lineup_break_count,
+            self.top_six_adjacency_opportunities,
+        )
+        if all(value is not None for value in adjacency) and (
+            adjacency[2] != 5 or adjacency[0] + adjacency[1] != adjacency[2]
+        ):
+            raise ValueError("historical top-six adjacency counts are inconsistent")
+        if self.lineup_size is not None and self.lineup_size != 9:
+            raise ValueError("historical lineup_size must be nine when observed")
+        if (
+            self.visual_players is not None
+            and self.lineup_size is not None
+            and self.visual_players > self.lineup_size
+        ):
+            raise ValueError("historical visual_players exceeds lineup_size")
+
+
 CalibrationTrainingRow = (
     FirstFiveTrainingRow | HandoffTrainingRow | ConversionSupportTrainingRow
 )
@@ -469,6 +613,7 @@ class VerifiedTrainingPointer:
     manifest_hash: str
     generation_path: Path
     manifest: Mapping[str, Any]
+    source_dataset: TrainingDataset
 
 
 _V3_MANIFEST_FIELDS = {
@@ -536,12 +681,17 @@ def resolve_training_pointer(pointer_path: str | os.PathLike[str]) -> VerifiedTr
         file_path = generation_path / filename
         if file_path.is_symlink() or not file_path.is_file() or _file_sha256(file_path) != digest:
             raise ValueError(f"training generation file hash mismatch: {filename}")
+    try:
+        source_dataset = read_training_dataset_from_pointer(path)
+    except TrainingDataError as error:
+        raise ValueError(f"training source generation failed deep validation: {error}") from error
     return VerifiedTrainingPointer(
         path,
         generation_id,
         manifest_hash,
         generation_path,
         MappingProxyType(dict(manifest)),
+        source_dataset,
     )
 
 
@@ -555,6 +705,7 @@ class CalibrationGeneration:
     handoff_rows: tuple[HandoffTrainingRow, ...]
     conversion_rows: tuple[ConversionSupportTrainingRow, ...]
     verified_source_sha256: tuple[str, ...] = ()
+    source_training_root: Path | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -580,6 +731,8 @@ class CalibrationGeneration:
             raise ValueError("verified_source_sha256 is invalid")
         if self.base_dataset is not None and type(self.base_dataset) is not TrainingDataset:
             raise ValueError("base_dataset must be a TrainingDataset when present")
+        if self.source_training_root is not None and not isinstance(self.source_training_root, Path):
+            raise ValueError("source_training_root must be a Path when present")
         for rows, row_type, label in (
             (self.first_five_rows, FirstFiveTrainingRow, "first_five_rows"),
             (self.handoff_rows, HandoffTrainingRow, "handoff_rows"),
@@ -962,16 +1115,33 @@ def build_calibration_generation(
     handoff_labels: Mapping[str, Sequence[NormalizedHandoffLabel]] | None = None,
     base_bridge_expectations: Mapping[tuple[str, str], tuple[float, datetime, tuple[str, ...]]] | None = None,
     historical_lineups: Mapping[tuple[str, str], tuple[tuple[str, ...], datetime, tuple[str, ...]]] | None = None,
+    historical_conversion_evidence: Mapping[
+        tuple[str, str], HistoricalConversionEvidence
+    ] | None = None,
+    handoff_exclusion_reasons: Mapping[
+        tuple[str, str], tuple[str, ...]
+    ] | None = None,
+    conversion_exclusion_reasons: Mapping[
+        tuple[str, str], tuple[str, ...]
+    ] | None = None,
 ) -> CalibrationGeneration:
-    def in_calibration_partition(game_date: date) -> bool:
-        return (
-            INITIAL_TRAINING_WINDOW[0] <= game_date <= INITIAL_TRAINING_WINDOW[1]
-            or INITIAL_VALIDATION_WINDOW[0] <= game_date <= INITIAL_VALIDATION_WINDOW[1]
-        )
-
     source_dataset = source_dataset.with_rows(
-        row for row in source_dataset.all_rows if in_calibration_partition(row.game_date)
+        row for row in source_dataset.all_rows if _in_calibration_partition(row.game_date)
     )
+    expected_source_dataset = source_pointer.source_dataset.with_rows(
+        row
+        for row in source_pointer.source_dataset.all_rows
+        if _in_calibration_partition(row.game_date)
+    )
+    if (
+        source_dataset.training_hash != expected_source_dataset.training_hash
+        or source_dataset.all_rows != expected_source_dataset.all_rows
+        or source_dataset.source_hash_ledger != expected_source_dataset.source_hash_ledger
+        or source_dataset.evidence_ledger != expected_source_dataset.evidence_ledger
+        or source_dataset.response_evidence_ledger
+        != expected_source_dataset.response_evidence_ledger
+    ):
+        raise ValueError("rebuilt training rows do not match verified source generation")
     verified = tuple(sorted(set(verified_source_sha256)))
     base_sources = {
         value
@@ -983,7 +1153,7 @@ def build_calibration_generation(
     games_by_id = {
         game.game_id: game
         for game in games
-        if in_calibration_partition(game.game_date)
+        if _in_calibration_partition(game.game_date)
     }
     team_rows = {
         (row.game_id, row.team_id, row.segment_id): row
@@ -1018,6 +1188,7 @@ def build_calibration_generation(
     handoff_rows: list[HandoffTrainingRow] = []
     handoff_labels = handoff_labels or {}
     base_bridge_expectations = base_bridge_expectations or {}
+    handoff_exclusion_reasons = handoff_exclusion_reasons or {}
     labels_by_side = {
         (game_id, label.team_id): label
         for game_id, labels in handoff_labels.items()
@@ -1048,7 +1219,10 @@ def build_calibration_generation(
                     tuple(sorted(set(game.source_hashes) | set(bullpen.source_hashes))),
                     bullpen.feature_as_of,
                     game.label_available_at,
-                    ("missing_handoff_relay_interval",),
+                    handoff_exclusion_reasons.get(
+                        (game_id, starter.team_id),
+                        ("missing_handoff_relay_interval",),
+                    ),
                     starter.team_id,
                     starter.outs,
                     None,
@@ -1062,8 +1236,18 @@ def build_calibration_generation(
             if bullpen is None:
                 continue
             base = base_bridge_expectations.get((game_id, label.team_id))
-            reasons: tuple[str, ...] = () if base is not None else ("missing_base_bridge_expectation",)
-            base_value = None if base is None else base[0] * ((15 - label.starter_outs) / 6.0)
+            reasons: tuple[str, ...] = (
+                ()
+                if base is not None
+                else handoff_exclusion_reasons.get(
+                    (game_id, label.team_id),
+                    ("missing_base_bridge_expectation",),
+                )
+            )
+            exposure = max(
+                0.0, min(1.5, (15 - label.starter_outs) / 6.0)
+            )
+            base_value = None if base is None else base[0] * exposure
             feature_as_of = (
                 bullpen.feature_as_of
                 if base is None
@@ -1090,19 +1274,69 @@ def build_calibration_generation(
 
     conversion_rows: list[ConversionSupportTrainingRow] = []
     historical_lineups = historical_lineups or {}
+    historical_conversion_evidence = historical_conversion_evidence or {}
+    conversion_exclusion_reasons = conversion_exclusion_reasons or {}
+    for key, evidence in historical_conversion_evidence.items():
+        if (
+            type(key) is not tuple
+            or len(key) != 2
+            or type(evidence) is not HistoricalConversionEvidence
+            or key != (evidence.game_id, evidence.batting_team_id)
+            or evidence.game_id not in games_by_id
+        ):
+            raise ValueError("historical conversion evidence identity is invalid")
+        game = games_by_id[evidence.game_id]
+        if (
+            evidence.game_date != game.game_date
+            or evidence.scheduled_first_pitch != game.scheduled_first_pitch
+            or evidence.batting_team_id
+            not in (game.away_team_id, game.home_team_id)
+        ):
+            raise ValueError("historical conversion evidence game binding is invalid")
+        if not set(evidence.source_sha256).issubset(set(verified)):
+            raise ValueError("historical conversion evidence source is unverified")
     for game_id, game in sorted(games_by_id.items()):
         for team_id in (game.away_team_id, game.home_team_id):
             full = team_rows.get((game_id, team_id, "full_game"))
             if full is None:
                 continue
+            evidence = historical_conversion_evidence.get((game_id, team_id))
             lineup = historical_lineups.get((game_id, team_id))
-            if lineup is None:
+            if evidence is not None:
+                lineup_ids = evidence.lineup_player_ids
+                if lineup is not None and lineup[0] != lineup_ids:
+                    raise ValueError("historical lineup and conversion evidence disagree")
+                feature_as_of = max(full.feature_as_of, evidence.feature_as_of)
+                source_hashes = tuple(sorted(
+                    set(full.source_hashes) | set(evidence.source_sha256)
+                ))
+                reasons = _conversion_missing_reasons(evidence)
+                values = (
+                    evidence.top_six_extra_base_hit_density,
+                    evidence.top_six_extra_base_hit_opportunities,
+                    evidence.top_six_connected_pairs,
+                    evidence.top_six_lineup_break_count,
+                    evidence.top_six_adjacency_opportunities,
+                    evidence.ground_ball_double_play_rate,
+                    evidence.ground_ball_double_play_opportunities,
+                    evidence.runner_advancement_rate,
+                    evidence.runner_advancement_opportunities,
+                    evidence.visual_players,
+                    evidence.lineup_size,
+                    evidence.effective_plate_appearances,
+                )
+            elif lineup is None:
                 lineup_ids: tuple[str, ...] = ()
                 feature_as_of = full.feature_as_of
                 source_hashes = full.source_hashes
-                reasons = ("missing_historical_lineup",)
+                reasons = conversion_exclusion_reasons.get(
+                    (game_id, team_id),
+                    ("missing_historical_lineup",),
+                )
+                values = (None,) * 12
             else:
                 lineup_ids, feature_as_of, lineup_sources = lineup
+                feature_as_of = max(full.feature_as_of, feature_as_of)
                 source_hashes = tuple(sorted(set(full.source_hashes) | set(lineup_sources)))
                 reasons = (
                     "missing_effective_plate_appearances",
@@ -1112,6 +1346,7 @@ def build_calibration_generation(
                     "missing_top_six_xbh",
                     "missing_visual_coverage",
                 )
+                values = (None, None, None, None, None, None, None, None, None, None, 9, None)
             conversion_rows.append(ConversionSupportTrainingRow(
                 "conversion-support-training-row.v1",
                 game_id,
@@ -1123,18 +1358,7 @@ def build_calibration_generation(
                 reasons,
                 team_id,
                 lineup_ids,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                9 if lineup is not None else None,
-                None,
+                *values,
             ))
     return CalibrationGeneration(
         source_pointer.generation_id,
@@ -1145,7 +1369,47 @@ def build_calibration_generation(
         tuple(sorted(handoff_rows, key=_row_sort_key)),
         tuple(sorted(conversion_rows, key=_row_sort_key)),
         verified,
+        source_pointer.pointer_path.parent.resolve(strict=True),
     )
+
+
+def _conversion_missing_reasons(
+    evidence: HistoricalConversionEvidence,
+) -> tuple[str, ...]:
+    reasons: list[str] = []
+    if (
+        evidence.top_six_extra_base_hit_density is None
+        or not evidence.top_six_extra_base_hit_opportunities
+    ):
+        reasons.append("missing_top_six_xbh")
+    if any(
+        value is None
+        for value in (
+            evidence.top_six_connected_pairs,
+            evidence.top_six_lineup_break_count,
+            evidence.top_six_adjacency_opportunities,
+        )
+    ):
+        reasons.append("missing_top_six_adjacency")
+    if (
+        evidence.ground_ball_double_play_rate is None
+        or not evidence.ground_ball_double_play_opportunities
+    ):
+        reasons.append("missing_ground_ball_double_play")
+    if (
+        evidence.runner_advancement_rate is None
+        or not evidence.runner_advancement_opportunities
+    ):
+        reasons.append("missing_runner_advancement")
+    if evidence.visual_players is None or evidence.visual_players <= 0:
+        reasons.append("missing_visual_coverage")
+    if (
+        evidence.lineup_size != 9
+        or evidence.effective_plate_appearances is None
+        or evidence.effective_plate_appearances <= 0
+    ):
+        reasons.append("missing_effective_plate_appearances")
+    return tuple(sorted(reasons))
 
 
 def _common_arrow_fields() -> list[pa.Field]:
@@ -1225,6 +1489,40 @@ class CalibrationPublication:
     manifest_path: Path
 
 
+def _validate_output_root_separation(
+    output_root: str | os.PathLike[str],
+    source_training_root: Path | None,
+) -> Path:
+    if source_training_root is None:
+        raise ValueError("calibration generation is missing its source training root")
+    output = Path(os.path.abspath(os.fspath(output_root)))
+    if output.is_symlink() or (output.exists() and not output.is_dir()):
+        raise ValueError("calibration output root must be a non-symlink directory")
+    resolved_output = output.resolve(strict=False)
+    resolved_source = source_training_root.resolve(strict=True)
+    if (
+        resolved_output == resolved_source
+        or resolved_output in resolved_source.parents
+        or resolved_source in resolved_output.parents
+    ):
+        raise ValueError("calibration output root must be separate from source training root")
+    return output
+
+
+def _validate_report_path_separation(
+    output: str | os.PathLike[str],
+    source_training_root: Path,
+) -> Path:
+    report_path = Path(os.path.abspath(os.fspath(output)))
+    if report_path.is_symlink():
+        raise ValueError("calibration report path must not be a symlink")
+    resolved_report = report_path.resolve(strict=False)
+    resolved_source = source_training_root.resolve(strict=True)
+    if resolved_report == resolved_source or resolved_source in resolved_report.parents:
+        raise ValueError("calibration report path must be outside source training root")
+    return report_path
+
+
 def publish_calibration_generation(
     generation: CalibrationGeneration,
     output_root: str | os.PathLike[str],
@@ -1246,9 +1544,10 @@ def publish_calibration_generation(
     if not (base_sources | row_sources).issubset(set(generation.verified_source_sha256)):
         raise ValueError("calibration generation includes unverified source records")
 
-    root = Path(output_root)
-    if root.is_symlink() or (root.exists() and not root.is_dir()):
-        raise ValueError("calibration output root must be a directory")
+    root = _validate_output_root_separation(
+        output_root,
+        generation.source_training_root,
+    )
     root.mkdir(parents=True, exist_ok=True)
     generations_root = root / "generations"
     generations_root.mkdir(exist_ok=True)
@@ -1490,7 +1789,13 @@ def validate_calibration_generation(
         table = pq.read_table(generation_path / filename, schema=schemas[family])
         if table.num_rows != manifest["row_counts"].get(family):
             raise ValueError("calibration table row count mismatch")
-        rows.extend(calibration_row_from_dict(value) for value in table.to_pylist())
+        family_rows = tuple(
+            calibration_row_from_dict(value) for value in table.to_pylist()
+        )
+        if any(not _in_calibration_partition(row.game_date) for row in family_rows):
+            raise ValueError("calibration row falls outside calibration date boundaries")
+        rows.extend(family_rows)
+    base_dates: list[date] = []
     for filename, expected_count in {
         **base_manifest.get("row_counts", {}),
         **base_manifest.get("ledger_counts", {}),
@@ -1498,8 +1803,27 @@ def validate_calibration_generation(
         parquet_name = f"{filename.replace('_', '-')}-v3.parquet"
         if parquet_name not in base_manifest["file_hashes"]:
             raise ValueError("rebuilt base Parquet mapping is invalid")
-        if pq.ParquetFile(generation_path / parquet_name).metadata.num_rows != expected_count:
+        parquet_path = generation_path / parquet_name
+        if pq.ParquetFile(parquet_path).metadata.num_rows != expected_count:
             raise ValueError("rebuilt base Parquet row count mismatch")
+        if filename in base_manifest.get("row_counts", {}):
+            table_dates = pq.read_table(parquet_path, columns=["game_date"])
+            dates = tuple(table_dates.column("game_date").to_pylist())
+            if any(
+                type(game_date) is not date
+                or not _in_calibration_partition(game_date)
+                for game_date in dates
+            ):
+                raise ValueError("rebuilt base row falls outside calibration date boundaries")
+            base_dates.extend(dates)
+    if not base_dates:
+        raise ValueError("rebuilt base training tables contain no dated rows")
+    declared_min = _parse_date(base_manifest.get("min_game_date"), "base min_game_date")
+    declared_max = _parse_date(base_manifest.get("max_game_date"), "base max_game_date")
+    if (min(base_dates), max(base_dates)) != (declared_min, declared_max):
+        raise ValueError("rebuilt base declared date range does not match its rows")
+    if any(not declared_min <= row.game_date <= declared_max for row in rows):
+        raise ValueError("calibration row falls outside rebuilt base declared date range")
     sources = sorted({
         *base_manifest.get("source_hashes", []),
         *(source for row in rows for source in row.source_sha256),
@@ -1557,166 +1881,690 @@ def _rebuilt_source_hashes(dataset: TrainingDataset) -> tuple[str, ...]:
     }))
 
 
+def _family_required_source_hashes(
+    dataset: TrainingDataset,
+) -> dict[str, tuple[str, ...]]:
+    first_five_rows = tuple(
+        row
+        for row in dataset.team_game_segments
+        if row.segment_id in {"first_five", "full_game"}
+    )
+    early_sides = {
+        (row.game_id, row.team_id)
+        for row in dataset.starter_appearances
+        if row.labels.outs < 15
+    }
+    handoff_rows = tuple(
+        row
+        for row in dataset.all_rows
+        if (
+            type(row) is StarterAppearanceRow
+            and (row.game_id, row.team_id) in early_sides
+        )
+        or (
+            type(row) is BullpenSegmentRow
+            and (row.game_id, row.team_id) in early_sides
+        )
+    )
+    conversion_rows = tuple(
+        row
+        for row in dataset.team_game_segments
+        if type(row) is TeamGameSegmentRow and row.segment_id == "full_game"
+    )
+    return {
+        "first_five": _rebuilt_source_hashes(dataset.with_rows(first_five_rows)),
+        "handoff": _rebuilt_source_hashes(dataset.with_rows(handoff_rows)),
+        "run_conversion": _rebuilt_source_hashes(
+            dataset.with_rows(conversion_rows)
+        ),
+    }
+
+
+@dataclass(frozen=True)
+class _HandoffEvidence:
+    labels: Mapping[str, tuple[NormalizedHandoffLabel, ...]]
+    exclusion_reasons: Mapping[tuple[str, str], tuple[str, ...]]
+    source_sha256: tuple[str, ...]
+
+
+class _HandoffEvidenceError(ValueError):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _artifact_store_root(postgame_root: Path, game_date: date) -> Path:
+    path = Path(os.path.abspath(os.fspath(postgame_root)))
+    if path.name == game_date.isoformat() and path.parent.name == "postgame":
+        return path.parent.parent
+    if path.name == "postgame":
+        return path.parent
+    return path
+
+
+def _read_official_handoff_result(
+    official_postgame_root: Path,
+    game: NormalizedHistoricalGame,
+):
+    try:
+        artifact, record = read_latest_artifact(
+            _artifact_store_root(official_postgame_root, game.game_date),
+            "postgame",
+            game.game_id,
+            game_date=game.game_date,
+        )
+    except FileNotFoundError as error:
+        raise _HandoffEvidenceError("official_postgame_missing") from error
+    except ArtifactRevisionMismatchError as error:
+        raise _HandoffEvidenceError("official_postgame_revision_mismatch") from error
+    except ArtifactSelectionCorruptionError as error:
+        raise _HandoffEvidenceError("official_postgame_selection_corrupt") from error
+    except ArtifactCorruptionError as error:
+        raise _HandoffEvidenceError("official_postgame_manifest_invalid") from error
+    except (UnsafeArtifactPathError, ArtifactConflictError) as error:
+        raise _HandoffEvidenceError("official_postgame_immutable_read_failed") from error
+    if not isinstance(artifact, PostgameArtifact):
+        raise _HandoffEvidenceError("official_postgame_invalid")
+    if (
+        artifact.game_id != game.game_id
+        or artifact.away_team.team_id != game.away_team_id
+        or artifact.home_team.team_id != game.home_team_id
+    ):
+        raise _HandoffEvidenceError("official_postgame_identity_mismatch")
+    if getattr(artifact.official_status, "value", artifact.official_status) != "FINAL":
+        raise _HandoffEvidenceError("official_postgame_not_final")
+    if artifact.first_five_score is None or artifact.final_score is None:
+        raise _HandoffEvidenceError("official_postgame_scores_missing")
+    segment_runs = {
+        (segment.team_id, segment.segment_id): segment.runs
+        for segment in game.team_segments
+    }
+    expected_scores = {
+        "first_five": (
+            segment_runs.get((game.away_team_id, "first_five")),
+            segment_runs.get((game.home_team_id, "first_five")),
+        ),
+        "full_game": (
+            segment_runs.get((game.away_team_id, "full_game")),
+            segment_runs.get((game.home_team_id, "full_game")),
+        ),
+    }
+    actual_scores = {
+        "first_five": (
+            artifact.first_five_score.away,
+            artifact.first_five_score.home,
+        ),
+        "full_game": (artifact.final_score.away, artifact.final_score.home),
+    }
+    if any(None in score for score in expected_scores.values()) or actual_scores != expected_scores:
+        raise _HandoffEvidenceError("official_postgame_score_mismatch")
+    official_starters = {line.team_id: line.outs for line in artifact.starter_lines}
+    normalized_starters = {
+        pitcher.team_id: pitcher.outs for pitcher in game.pitchers if pitcher.starter
+    }
+    if official_starters != normalized_starters:
+        raise _HandoffEvidenceError("official_postgame_starter_mismatch")
+    if not set(game.source_hashes).intersection(record.source_hashes):
+        raise _HandoffEvidenceError("official_postgame_source_mismatch")
+    return artifact, record
+
+
+def _load_handoff_game(
+    cache: SourceSnapshotCache,
+    game: NormalizedHistoricalGame,
+    official_postgame_root: Path,
+) -> tuple[tuple[NormalizedHandoffLabel, ...], tuple[str, ...]]:
+    record = cache.read("naver", game.game_date, game.game_id, "record")
+    if not record.normalized or not isinstance(record.normalized[0], Mapping):
+        raise _HandoffEvidenceError("malformed_handoff_record")
+    normalized_record = record.normalized[0]
+    batting_rows = normalized_record.get("team_batting", ())
+    max_inning = max(
+        (
+            len(row.get("inning_runs", ()))
+            for row in batting_rows
+            if isinstance(row, Mapping)
+        ),
+        default=0,
+    )
+    relay_rows: list[tuple[Mapping[str, Any], str]] = []
+    for inning in range(1, max_inning + 1):
+        page = cache.read(
+            "naver",
+            game.game_date,
+            game.game_id,
+            f"relay-inning-{inning:02d}",
+        )
+        relay_rows.extend(
+            (row, page.payload_hash)
+            for row in page.normalized
+            if isinstance(row, Mapping) and "game_id" in row
+        )
+    labels = _handoff_labels_from_cache(
+        game.game_id,
+        game.away_team_id,
+        game.home_team_id,
+        game.pitchers,
+        _deduplicate_terminal_states(relay_rows),
+    )
+    _artifact, official = _read_official_handoff_result(
+        official_postgame_root,
+        game,
+    )
+    official_sources = set(official.source_hashes)
+    if any(not set(label.source_sha256).issubset(official_sources) for label in labels):
+        raise _HandoffEvidenceError("official_postgame_source_mismatch")
+    authoritative_sources = tuple(sorted(official_sources | {official.revision}))
+    rebound = tuple(
+        NormalizedHandoffLabel(
+            label.team_id,
+            label.starter_outs,
+            label.bridge_outs,
+            label.official_bridge_runs,
+            tuple(sorted(set(label.source_sha256) | set(authoritative_sources))),
+        )
+        for label in labels
+    )
+    return rebound, authoritative_sources
+
+
 def _load_handoff_labels(
     source_cache: Path,
     games: Sequence[NormalizedHistoricalGame],
-) -> dict[str, tuple[NormalizedHandoffLabel, ...]]:
+    official_postgame_root: Path,
+) -> _HandoffEvidence:
     cache = SourceSnapshotCache(source_cache)
     result: dict[str, tuple[NormalizedHandoffLabel, ...]] = {}
+    exclusions: dict[tuple[str, str], tuple[str, ...]] = {}
+    sources: set[str] = set()
     for game in games:
-        record = cache.read("naver", game.game_date, game.game_id, "record")
-        normalized_record = record.normalized[0]
-        batting_rows = normalized_record.get("team_batting", ())
-        max_inning = max(
-            (len(row.get("inning_runs", ())) for row in batting_rows if isinstance(row, Mapping)),
-            default=0,
-        )
-        relay_rows: list[tuple[Mapping[str, Any], str]] = []
-        for inning in range(1, max_inning + 1):
-            page = cache.read(
-                "naver", game.game_date, game.game_id,
-                f"relay-inning-{inning:02d}",
+        early_teams = tuple(sorted(
+            pitcher.team_id
+            for pitcher in game.pitchers
+            if pitcher.starter and pitcher.outs < 15
+        ))
+        if not early_teams:
+            continue
+        try:
+            labels, game_sources = _load_handoff_game(
+                cache,
+                game,
+                official_postgame_root,
             )
-            relay_rows.extend(
-                (row, page.payload_hash)
-                for row in page.normalized
-                if isinstance(row, Mapping) and "game_id" in row
-            )
-        result[game.game_id] = _handoff_labels_from_cache(
-            game.game_id,
-            game.away_team_id,
-            game.home_team_id,
-            game.pitchers,
-            _deduplicate_terminal_states(relay_rows),
-        )
+            if {label.team_id for label in labels} != set(early_teams):
+                raise _HandoffEvidenceError("missing_handoff_relay_interval")
+            result[game.game_id] = labels
+            sources.update(game_sources)
+        except _HandoffEvidenceError as error:
+            for team_id in early_teams:
+                exclusions[(game.game_id, team_id)] = (error.reason,)
+        except (TrainingDataError, SourceCacheError, OSError, ValueError):
+            for team_id in early_teams:
+                exclusions[(game.game_id, team_id)] = ("malformed_handoff_evidence",)
+    return _HandoffEvidence(
+        MappingProxyType(dict(sorted(result.items()))),
+        MappingProxyType(dict(sorted(exclusions.items()))),
+        tuple(sorted(sources)),
+    )
+
+
+@dataclass(frozen=True)
+class _FrozenPublicationEvidence:
+    bridge_expectations: Mapping[
+        tuple[str, str], tuple[float, datetime, tuple[str, ...]]
+    ]
+    lineups: Mapping[
+        tuple[str, str], tuple[tuple[str, ...], datetime, tuple[str, ...]]
+    ]
+    conversion_evidence: Mapping[tuple[str, str], HistoricalConversionEvidence]
+    exclusion_reasons: Mapping[tuple[str, str], tuple[str, ...]]
+    handoff_exclusion_reasons: Mapping[tuple[str, str], tuple[str, ...]]
+    source_sha256: tuple[str, ...]
+
+
+_SNAPSHOT_FIELDS = {
+    "schema_version", "game_date", "phase", "generated_at", "games",
+    "source_provenance",
+}
+_SNAPSHOT_GAME_FIELDS = {
+    "game_id", "game_date", "away_team_id", "home_team_id",
+    "away_starter", "home_starter", "away_lineup", "home_lineup",
+    "scheduled_first_pitch", "source_captured_at", "referenced_source_ids",
+    "venue_id",
+}
+_LINEUP_FIELDS = {"team_id", "status", "final_lineup", "players"}
+_LINEUP_PLAYER_FIELDS = {"team_id", "player_id", "name", "position", "slot"}
+_EVIDENCE_BUNDLE_FIELDS = {"schema_version", "game_date", "games", "source_provenance"}
+_EVIDENCE_GAME_FIELDS = {
+    "schema_version", "game_id", "away_team_id", "home_team_id", "away", "home",
+}
+_BASEBALL_SIDE_FIELDS = {"batting_cycle", "bullpen", "hitters", "starter"}
+_HITTERS_FIELDS = {"team_id", "players"}
+_HITTER_REQUIRED_FIELDS = {
+    "team_id", "player_id", "name", "slot", "expected_pa", "observed_pa",
+    "source", "stabilization", "obp", "bb_rate", "contact_rate", "slg",
+    "iso", "xbh_rate", "hr_rate", "speed", "gdp_rate", "cs_rate",
+    "runner_out_rate",
+}
+_HITTER_OPTIONAL_FIELDS = {"lineup_slot", "missing_sample"}
+_VISUAL_SIDE_FIELDS = {"team_id", "players"}
+_VISUAL_REQUIRED_FIELDS = {
+    "player_id", "source_player_code", "pitch_avg", "pitch_opportunities",
+    "velocity_avg", "velocity_opportunities",
+}
+_VISUAL_OPTIONAL_FIELDS = {
+    "name", "slot", "opponent_starter_id", "pitch_types", "velocity_bands",
+}
+
+
+def _strict_object(
+    value: Any,
+    required: set[str],
+    label: str,
+    *,
+    optional: set[str] | None = None,
+) -> dict[str, Any]:
+    if type(value) is not dict:
+        raise ValueError(f"{label} must be an object")
+    optional = optional or set()
+    if not required.issubset(value) or not set(value).issubset(required | optional):
+        raise ValueError(f"{label} fields are invalid")
+    return value
+
+
+def _strict_list(value: Any, label: str) -> list[Any]:
+    if type(value) is not list or len(value) > 100:
+        raise ValueError(f"{label} must be a bounded list")
+    return value
+
+
+def _game_map(value: Any, label: str) -> dict[str, dict[str, Any]]:
+    result: dict[str, dict[str, Any]] = {}
+    for item in _strict_list(value, label):
+        row = _strict_object(item, _EVIDENCE_GAME_FIELDS, f"{label} row")
+        game_id = row.get("game_id")
+        if type(game_id) is not str or game_id in result:
+            raise ValueError(f"{label} game identity is invalid")
+        result[game_id] = row
     return result
 
 
-def _load_historical_lineups(
-    source_cache: Path,
-    games: Sequence[NormalizedHistoricalGame],
+def _weighted_profile_rate(
+    profiles: Sequence[Mapping[str, Any]],
+    field: str,
+) -> tuple[float | None, int | None]:
+    weighted = 0.0
+    total_weight = 0.0
+    opportunities = 0
+    for profile in profiles:
+        value = profile.get(field)
+        expected_pa = profile.get("expected_pa")
+        observed_pa = profile.get("observed_pa")
+        if (
+            type(value) not in (int, float)
+            or not math.isfinite(float(value))
+            or not 0 <= float(value) <= 1
+            or type(expected_pa) not in (int, float)
+            or not math.isfinite(float(expected_pa))
+            or float(expected_pa) <= 0
+            or type(observed_pa) is not int
+            or observed_pa < 0
+        ):
+            return None, None
+        weighted += float(value) * float(expected_pa)
+        total_weight += float(expected_pa)
+        opportunities += observed_pa
+    if total_weight <= 0 or opportunities <= 0:
+        return None, None
+    return weighted / total_weight, opportunities
+
+
+def _conversion_from_publication(
+    *,
+    game: NormalizedHistoricalGame,
+    side: str,
+    snapshot_game: Mapping[str, Any],
+    baseball_game: Mapping[str, Any],
+    visual_game: Mapping[str, Any],
+    feature_as_of: datetime,
+    source_sha256: tuple[str, ...],
 ) -> tuple[
-    dict[tuple[str, str], tuple[tuple[str, ...], datetime, tuple[str, ...]]],
-    tuple[str, ...],
+    tuple[tuple[str, ...], datetime, tuple[str, ...]],
+    HistoricalConversionEvidence,
 ]:
-    cache = SourceSnapshotCache(source_cache)
-    result: dict[tuple[str, str], tuple[tuple[str, ...], datetime, tuple[str, ...]]] = {}
-    sources: set[str] = set()
-    for game in games:
-        if not cache.exists("naver", game.game_date, game.game_id, "lineup"):
-            continue
-        try:
-            envelope = cache.read("naver", game.game_date, game.game_id, "lineup")
-        except SourceCacheError:
-            continue
-        if envelope.normalized_hash is None or envelope.fetched_at >= game.scheduled_first_pitch:
-            continue
-        by_team: dict[str, list[tuple[int, str]]] = {game.away_team_id: [], game.home_team_id: []}
-        valid = True
-        for row in envelope.normalized:
-            if not isinstance(row, Mapping):
-                valid = False
+    team_id = game.away_team_id if side == "away" else game.home_team_id
+    lineup = _strict_object(
+        snapshot_game[f"{side}_lineup"], _LINEUP_FIELDS, f"{side} final lineup",
+    )
+    if (
+        lineup["team_id"] != team_id
+        or lineup["status"] != "final"
+        or lineup["final_lineup"] is not True
+    ):
+        raise ValueError(f"{side} lineup is not strict final evidence")
+    lineup_rows = []
+    for item in _strict_list(lineup["players"], f"{side} lineup players"):
+        row = _strict_object(item, _LINEUP_PLAYER_FIELDS, f"{side} lineup player")
+        if row["team_id"] != team_id or type(row["slot"]) is not int:
+            raise ValueError(f"{side} lineup player identity is invalid")
+        lineup_rows.append(row)
+    if sorted(row["slot"] for row in lineup_rows) != list(range(1, 10)):
+        raise ValueError(f"{side} lineup must contain slots one through nine")
+    lineup_rows.sort(key=lambda row: row["slot"])
+    lineup_ids = tuple(row["player_id"] for row in lineup_rows)
+    if (
+        len(set(lineup_ids)) != 9
+        or any(type(value) is not str or not _SAFE_ID.fullmatch(value) for value in lineup_ids)
+    ):
+        raise ValueError(f"{side} lineup player IDs are invalid")
+
+    baseball_side = _strict_object(
+        baseball_game[side], _BASEBALL_SIDE_FIELDS, f"{side} baseball evidence",
+    )
+    hitters = _strict_object(
+        baseball_side["hitters"], _HITTERS_FIELDS, f"{side} hitter evidence",
+    )
+    if hitters["team_id"] != team_id:
+        raise ValueError(f"{side} hitter team identity mismatch")
+    profiles: dict[str, dict[str, Any]] = {}
+    for item in _strict_list(hitters["players"], f"{side} hitter profiles"):
+        profile = _strict_object(
+            item,
+            _HITTER_REQUIRED_FIELDS,
+            f"{side} hitter profile",
+            optional=_HITTER_OPTIONAL_FIELDS,
+        )
+        player_id = profile["player_id"]
+        if (
+            profile["team_id"] != team_id
+            or type(player_id) is not str
+            or player_id in profiles
+        ):
+            raise ValueError(f"{side} hitter profile identity is invalid")
+        profiles[player_id] = profile
+    ordered_profiles = [profiles.get(player_id) for player_id in lineup_ids]
+    complete_profiles = all(profile is not None for profile in ordered_profiles)
+    profile_rows = [profile for profile in ordered_profiles if profile is not None]
+    if complete_profiles and any(
+        profile["slot"] != slot
+        for slot, profile in enumerate(profile_rows, start=1)
+    ):
+        raise ValueError(f"{side} hitter profile order is invalid")
+
+    visual_side = _strict_object(
+        visual_game[side], _VISUAL_SIDE_FIELDS, f"{side} visual evidence",
+    )
+    if visual_side["team_id"] != team_id:
+        raise ValueError(f"{side} visual team identity mismatch")
+    visuals: dict[str, dict[str, Any]] = {}
+    for item in _strict_list(visual_side["players"], f"{side} visual players"):
+        visual = _strict_object(
+            item,
+            _VISUAL_REQUIRED_FIELDS,
+            f"{side} visual player",
+            optional=_VISUAL_OPTIONAL_FIELDS,
+        )
+        player_id = visual["player_id"]
+        if type(player_id) is not str or player_id in visuals:
+            raise ValueError(f"{side} visual player identity is invalid")
+        for name in ("pitch_opportunities", "velocity_opportunities"):
+            if type(visual[name]) is not int or visual[name] < 0:
+                raise ValueError(f"{side} visual opportunities are invalid")
+        visuals[player_id] = visual
+
+    if complete_profiles:
+        top_six_xbh, top_six_xbh_opportunities = _weighted_profile_rate(
+            profile_rows[:6], "xbh_rate",
+        )
+        gdp_rate, gdp_opportunities = _weighted_profile_rate(
+            profile_rows, "gdp_rate",
+        )
+        advancement_values: list[dict[str, Any]] = []
+        for profile in profile_rows:
+            speed = profile.get("speed")
+            runner_out = profile.get("runner_out_rate")
+            caught_stealing = profile.get("cs_rate")
+            if any(
+                type(value) not in (int, float)
+                or not math.isfinite(float(value))
+                or not 0 <= float(value) <= 1
+                for value in (speed, runner_out, caught_stealing)
+            ):
+                advancement_values = []
                 break
-            order = row.get("batting_order")
-            team_id = row.get("team_id")
-            player_id = row.get("source_player_id")
-            if order is None:
-                continue
-            if team_id not in by_team or type(order) is not int or not 1 <= order <= 9 or type(player_id) is not str:
-                valid = False
-                break
-            by_team[team_id].append((order, player_id))
-        if not valid:
-            continue
-        for team_id, rows in by_team.items():
-            if sorted(order for order, _ in rows) != list(range(1, 10)):
-                continue
-            player_ids = tuple(player_id for _, player_id in sorted(rows))
-            result[(game.game_id, team_id)] = (
-                player_ids, envelope.fetched_at, (envelope.payload_hash,),
-            )
-            sources.add(envelope.payload_hash)
-    return result, tuple(sorted(sources))
+            advancement_values.append({
+                **profile,
+                "runner_advancement": (
+                    float(speed) * (1.0 - float(runner_out))
+                    * (1.0 - float(caught_stealing))
+                ),
+            })
+        runner_rate, runner_opportunities = (
+            _weighted_profile_rate(advancement_values, "runner_advancement")
+            if advancement_values else (None, None)
+        )
+        observed_pa = [profile.get("observed_pa") for profile in profile_rows]
+        effective_pa = (
+            sum(observed_pa)
+            if all(type(value) is int and value >= 0 for value in observed_pa)
+            and sum(observed_pa) > 0
+            else None
+        )
+    else:
+        top_six_xbh = top_six_xbh_opportunities = None
+        gdp_rate = gdp_opportunities = None
+        runner_rate = runner_opportunities = None
+        effective_pa = None
+
+    visual_status: list[bool] = []
+    visual_complete = True
+    for player_id in lineup_ids:
+        visual = visuals.get(player_id)
+        if visual is None:
+            visual_complete = False
+            break
+        visual_status.append(
+            visual["pitch_opportunities"] > 0
+            and visual["velocity_opportunities"] > 0
+        )
+    if visual_complete:
+        connected_pairs = sum(
+            visual_status[index] and visual_status[index + 1]
+            for index in range(5)
+        )
+        lineup_breaks = 5 - connected_pairs
+        adjacency_opportunities = 5
+        visual_players = sum(visual_status)
+    else:
+        connected_pairs = lineup_breaks = adjacency_opportunities = None
+        visual_players = None
+
+    evidence = HistoricalConversionEvidence(
+        "historical-conversion-evidence.v1",
+        game.game_id,
+        game.game_date,
+        game.scheduled_first_pitch,
+        team_id,
+        lineup_ids,
+        source_sha256,
+        feature_as_of,
+        top_six_xbh,
+        top_six_xbh_opportunities,
+        connected_pairs,
+        lineup_breaks,
+        adjacency_opportunities,
+        gdp_rate,
+        gdp_opportunities,
+        runner_rate,
+        runner_opportunities,
+        visual_players,
+        9,
+        effective_pa,
+    )
+    return (lineup_ids, feature_as_of, source_sha256), evidence
 
 
-def _load_frozen_bridge_expectations(
+def _load_frozen_publication_evidence(
     frozen_root: Path,
     games: Sequence[NormalizedHistoricalGame],
-) -> tuple[
-    dict[tuple[str, str], tuple[float, datetime, tuple[str, ...]]],
-    tuple[str, ...],
-]:
-    """Read only identity-matched pre-first-pitch bridge means from frozen artifacts."""
-
-    games_by_id = {game.game_id: game for game in games}
-    selected: dict[
-        tuple[str, str], tuple[float, datetime, tuple[str, ...]]
+) -> _FrozenPublicationEvidence:
+    games_by_date: dict[date, list[NormalizedHistoricalGame]] = {}
+    for game in games:
+        games_by_date.setdefault(game.game_date, []).append(game)
+    lineups: dict[
+        tuple[str, str], tuple[tuple[str, ...], datetime, tuple[str, ...]]
     ] = {}
-    file_count = 0
-    for path in sorted(frozen_root.rglob("*.json")):
-        file_count += 1
-        if file_count > MAX_SOURCE_FILES:
-            raise ValueError("frozen pregame file count exceeds limit")
-        if path.is_symlink() or not path.is_file():
+    conversions: dict[tuple[str, str], HistoricalConversionEvidence] = {}
+    exclusions: dict[tuple[str, str], tuple[str, ...]] = {}
+    handoff_exclusions: dict[tuple[str, str], tuple[str, ...]] = {}
+    sources: set[str] = set()
+    for game_date, date_games in sorted(games_by_date.items()):
+        final = frozen_root / game_date.isoformat() / "final"
+        keys = [
+            (game.game_id, team_id)
+            for game in date_games
+            for team_id in (game.away_team_id, game.home_team_id)
+        ]
+        if final.is_symlink() or not final.is_dir():
+            for key in keys:
+                exclusions[key] = ("missing_bound_frozen_publication",)
+                handoff_exclusions[key] = ("missing_bound_frozen_handoff_evidence",)
             continue
         try:
-            raw, raw_bytes = _read_json(path, "frozen pregame artifact")
-        except (OSError, ValueError):
-            continue
-        game = games_by_id.get(raw.get("game_id"))
-        if game is None:
-            continue
-        try:
-            scheduled = _parse_timestamp(
-                raw.get("scheduled_first_pitch"), "scheduled_first_pitch",
+            marker, _marker_bytes = _read_json(final / "FINALIZED", "FINALIZED")
+            if (
+                not verify_checksums(final)
+                or not verify_publication_binding(
+                    final,
+                    run_id=marker.get("run_id"),
+                    game_date=game_date,
+                )
+            ):
+                raise ValueError("frozen publication binding is invalid")
+            bundle = final / "v2-input"
+            exact_paths = {
+                name: bundle / name
+                for name in (
+                    "final-snapshot.json",
+                    "baseball-evidence.json",
+                    "visual-response.json",
+                )
+            }
+            loaded = {
+                name: _read_json(path, f"frozen {name}")
+                for name, path in exact_paths.items()
+            }
+            for name, (raw, raw_bytes) in loaded.items():
+                if raw_bytes != _canonical_bytes(raw) + b"\n":
+                    raise ValueError(f"frozen {name} must use canonical JSON")
+            snapshot = _strict_object(
+                loaded["final-snapshot.json"][0],
+                _SNAPSHOT_FIELDS,
+                "final snapshot",
             )
-            generated_at = _parse_timestamp(raw.get("generated_at"), "generated_at")
-        except ValueError:
-            continue
-        if scheduled != game.scheduled_first_pitch or generated_at >= scheduled:
-            continue
-        identity = raw.get("identity_lock")
-        if not isinstance(identity, Mapping) or (
-            identity.get("game_date") != game.game_date.isoformat()
-            or identity.get("away_team_id") != game.away_team_id
-            or identity.get("home_team_id") != game.home_team_id
-        ):
-            continue
-        baseball = raw.get("baseball_input")
-        if not isinstance(baseball, Mapping) or (
-            baseball.get("away_team") != game.away_team_id
-            or baseball.get("home_team") != game.home_team_id
-        ):
-            continue
-        bullpens = baseball.get("bullpen")
-        if not isinstance(bullpens, Mapping):
-            continue
-        source_hash = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
-        for side, team_id in (
-            ("away", game.away_team_id),
-            ("home", game.home_team_id),
-        ):
-            bullpen = bullpens.get(side)
-            if not isinstance(bullpen, Mapping):
-                continue
-            try:
-                bridge_runs = _finite(bullpen.get("bridge_runs"), "bridge_runs")
-            except ValueError:
-                continue
-            assert bridge_runs is not None
-            if bridge_runs < 0:
-                continue
-            key = (game.game_id, team_id)
-            candidate = (bridge_runs, generated_at, (source_hash,))
-            existing = selected.get(key)
-            if existing is not None and existing[1] == generated_at and existing != candidate:
-                raise ValueError("conflicting frozen bridge artifacts share one timestamp")
-            if existing is None or generated_at > existing[1]:
-                selected[key] = candidate
-    sources = tuple(sorted({
-        source for _value, _as_of, hashes in selected.values() for source in hashes
-    }))
-    return selected, sources
+            baseball = _strict_object(
+                loaded["baseball-evidence.json"][0],
+                _EVIDENCE_BUNDLE_FIELDS,
+                "baseball evidence bundle",
+            )
+            visual = _strict_object(
+                loaded["visual-response.json"][0],
+                _EVIDENCE_BUNDLE_FIELDS,
+                "visual evidence bundle",
+            )
+            date_text = game_date.isoformat()
+            if (
+                snapshot["schema_version"] != "kbo-pregame-snapshot.v1"
+                or snapshot["game_date"] != date_text
+                or snapshot["phase"] != "FINAL"
+                or baseball["schema_version"] != "baseball-evidence-bundle.v1"
+                or baseball["game_date"] != date_text
+                or visual["schema_version"] != "visual-response-bundle.v1"
+                or visual["game_date"] != date_text
+            ):
+                raise ValueError("frozen publication bundle identity is invalid")
+            snapshot_rows: dict[str, dict[str, Any]] = {}
+            for item in _strict_list(snapshot["games"], "final snapshot games"):
+                row = _strict_object(item, _SNAPSHOT_GAME_FIELDS, "final snapshot game")
+                game_id = row["game_id"]
+                if type(game_id) is not str or game_id in snapshot_rows:
+                    raise ValueError("final snapshot game identity is invalid")
+                snapshot_rows[game_id] = row
+            baseball_rows = _game_map(baseball["games"], "baseball evidence games")
+            visual_rows = _game_map(visual["games"], "visual evidence games")
+            publication_sources = tuple(sorted({
+                _file_sha256(path)
+                for path in (
+                    *exact_paths.values(),
+                    bundle / "SHA256SUMS",
+                    final / "FINALIZED",
+                    final / "PUBLICATION-BUILD.json",
+                    final / "pipeline-run.json",
+                    final / "SHA256SUMS",
+                )
+            }))
+            generated_at = _parse_timestamp(snapshot["generated_at"], "generated_at")
+            published_at = _parse_timestamp(marker.get("published_at"), "published_at")
+            for game in date_games:
+                snapshot_game = snapshot_rows.get(game.game_id)
+                baseball_game = baseball_rows.get(game.game_id)
+                visual_game = visual_rows.get(game.game_id)
+                if snapshot_game is None or baseball_game is None or visual_game is None:
+                    raise ValueError("frozen publication game evidence is missing")
+                expected_identity = (
+                    game.game_id,
+                    game.away_team_id,
+                    game.home_team_id,
+                )
+                for row in (snapshot_game, baseball_game, visual_game):
+                    if (
+                        row.get("game_id"),
+                        row.get("away_team_id"),
+                        row.get("home_team_id"),
+                    ) != expected_identity:
+                        raise ValueError("frozen publication game identity mismatch")
+                captured_at = _parse_timestamp(
+                    snapshot_game["source_captured_at"], "source_captured_at",
+                )
+                scheduled = _parse_timestamp(
+                    snapshot_game["scheduled_first_pitch"], "scheduled_first_pitch",
+                )
+                if (
+                    snapshot_game["game_date"] != game.game_date.isoformat()
+                    or scheduled != game.scheduled_first_pitch
+                    or max(generated_at, captured_at, published_at) >= scheduled
+                ):
+                    raise ValueError("frozen publication timing identity mismatch")
+                feature_as_of = max(generated_at, captured_at, published_at)
+                for side in ("away", "home"):
+                    lineup_value, evidence = _conversion_from_publication(
+                        game=game,
+                        side=side,
+                        snapshot_game=snapshot_game,
+                        baseball_game=baseball_game,
+                        visual_game=visual_game,
+                        feature_as_of=feature_as_of,
+                        source_sha256=publication_sources,
+                    )
+                    key = (game.game_id, evidence.batting_team_id)
+                    lineups[key] = lineup_value
+                    conversions[key] = evidence
+                    handoff_exclusions[key] = ("missing_bound_frozen_handoff_evidence",)
+            sources.update(publication_sources)
+        except (OSError, UnicodeError, ValueError):
+            for key in keys:
+                lineups.pop(key, None)
+                conversions.pop(key, None)
+                exclusions[key] = ("invalid_bound_frozen_publication",)
+                handoff_exclusions[key] = ("invalid_bound_frozen_handoff_evidence",)
+    return _FrozenPublicationEvidence(
+        MappingProxyType({}),
+        MappingProxyType(dict(sorted(lineups.items()))),
+        MappingProxyType(dict(sorted(conversions.items()))),
+        MappingProxyType(dict(sorted(exclusions.items()))),
+        MappingProxyType(dict(sorted(handoff_exclusions.items()))),
+        tuple(sorted(sources)),
+    )
 
 
 def run_calibration_preflight(
@@ -1732,13 +2580,31 @@ def run_calibration_preflight(
     if not _COMMIT.fullmatch(builder_revision):
         raise ValueError("builder_revision must be a full Git SHA-1")
     pointer = resolve_training_pointer(training_pointer)
+    _validate_output_root_separation(
+        output_generation_root,
+        pointer.pointer_path.parent.resolve(strict=True),
+    )
+    output = _validate_report_path_separation(
+        output,
+        pointer.pointer_path.parent.resolve(strict=True),
+    )
     if not frozen_pregame_root.is_dir():
         raise ValueError("frozen pregame root must be a directory")
     if not official_postgame_root.is_dir():
         raise ValueError("official postgame root must be a directory")
     indexed = _index_verified_source_cache(source_cache)
-    expected = tuple(pointer.manifest["source_hashes"])
+    source_dataset = pointer.source_dataset.with_rows(
+        row
+        for row in pointer.source_dataset.all_rows
+        if _in_calibration_partition(row.game_date)
+    )
+    expected = _rebuilt_source_hashes(source_dataset)
     missing = tuple(sorted(set(expected) - set(indexed)))
+    family_required = _family_required_source_hashes(source_dataset)
+    family_missing = {
+        family: sorted(set(required) & set(missing))
+        for family, required in family_required.items()
+    }
     report: dict[str, Any] = {
         "schema_version": CALIBRATION_PREFLIGHT_SCHEMA,
         "status": "deferred",
@@ -1748,10 +2614,7 @@ def run_calibration_preflight(
         "source_manifest_hash": pointer.manifest_hash,
         "source_logical_schema_hash": pointer.manifest["logical_schema_hash"],
         "missing_source_sha256": list(missing),
-        "family_missing_source_sha256": {
-            family: list(missing)
-            for family in ("first_five", "handoff", "run_conversion")
-        },
+        "family_missing_source_sha256": family_missing,
         "family_statuses": {
             "first_five": "deferred",
             "handoff": "deferred",
@@ -1784,25 +2647,33 @@ def run_calibration_preflight(
     rebuilt_hashes = _rebuilt_source_hashes(dataset)
     if not set(rebuilt_hashes).issubset(set(expected)):
         raise ValueError("rebuilt rows do not match the verified v3 source-hash ledger")
-    try:
-        handoff_labels = _load_handoff_labels(source_cache, games)
-    except (TrainingDataError, SourceCacheError):
-        handoff_labels = {}
-    lineups, lineup_sources = _load_historical_lineups(source_cache, games)
-    base_bridge, frozen_sources = _load_frozen_bridge_expectations(
-        frozen_pregame_root, games,
+    handoff = _load_handoff_labels(
+        source_cache,
+        games,
+        official_postgame_root,
     )
+    frozen = _load_frozen_publication_evidence(frozen_pregame_root, games)
     verified = tuple(
-        sorted(set(expected) | set(lineup_sources) | set(frozen_sources))
+        sorted(
+            set(expected)
+            | set(handoff.source_sha256)
+            | set(frozen.source_sha256)
+        )
     )
     generation = build_calibration_generation(
         source_dataset=dataset,
         games=games,
         source_pointer=pointer,
         verified_source_sha256=verified,
-        handoff_labels=handoff_labels,
-        base_bridge_expectations=base_bridge,
-        historical_lineups=lineups,
+        handoff_labels=handoff.labels,
+        base_bridge_expectations=frozen.bridge_expectations,
+        historical_lineups=frozen.lineups,
+        historical_conversion_evidence=frozen.conversion_evidence,
+        handoff_exclusion_reasons={
+            **frozen.handoff_exclusion_reasons,
+            **handoff.exclusion_reasons,
+        },
+        conversion_exclusion_reasons=frozen.exclusion_reasons,
     )
     publication = publish_calibration_generation(
         generation,
@@ -1839,6 +2710,7 @@ __all__ = [
     "ConversionSupportTrainingRow",
     "FirstFiveTrainingRow",
     "HandoffTrainingRow",
+    "HistoricalConversionEvidence",
     "VerifiedTrainingPointer",
     "build_calibration_cohort",
     "build_calibration_generation",
