@@ -189,6 +189,12 @@ def _audit_field(audit: AuditArtifact, field: str) -> Any:
 def _markdown(data: Mapping[str, Any]) -> str:
     grades = data.get("grade_counts", {})
     unscorable = data.get("unscorable_components", {})
+    monitor_envelope = data.get("first_five_total_monitor", {})
+    authoritative_monitor = (
+        monitor_envelope.get("groups", {})
+        if isinstance(monitor_envelope, Mapping)
+        else {}
+    )
     monitor = data.get("v1_first_five_under_monitor", {})
     lines = [
         "# KBO Model V2 Audit Summary",
@@ -199,15 +205,61 @@ def _markdown(data: Mapping[str, Any]) -> str:
         f"A games: {grades.get('A', 0)}",
         f"B games: {grades.get('B', 0)}",
         f"C games: {grades.get('C', 0)}",
+        "",
+        "## Authoritative First-Five Total Monitor",
+        "",
         (
-            "V1 first-five under monitor: "
-            f"{monitor.get('eligible_n', 0)}/"
-            f"{monitor.get('minimum_sample_size', 30)} eligible"
+            "| Model | Direction | Sample | Direction share | Hit rate | "
+            "Mean predicted F5 | Mean actual F5 | Signed error | MAE | "
+            "Predicted F5/full | Actual F5/full | Brier |"
         ),
-        "",
-        "## Unscorable Components",
-        "",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
+    metric_names = (
+        "sample_size",
+        "direction_share",
+        "hit_rate",
+        "mean_predicted_first_five_total",
+        "mean_actual_first_five_total",
+        "signed_error",
+        "mae",
+        "predicted_first_five_to_full_share",
+        "actual_first_five_to_full_share",
+        "brier",
+    )
+    for model in ("v1", "v2"):
+        model_summary = (
+            authoritative_monitor.get(model, {})
+            if isinstance(authoritative_monitor, Mapping)
+            else {}
+        )
+        for direction in ("over", "under", "all"):
+            group = (
+                model_summary.get(direction, {})
+                if isinstance(model_summary, Mapping)
+                else {}
+            )
+            cells = [_monitor_metric_cell(group, name) for name in metric_names]
+            lines.append(
+                f"| {model.upper()} | {direction} | "
+                + " | ".join(cells)
+                + " |"
+            )
+    lines.extend(
+        [
+            "",
+            "## Deprecated Compatibility Monitor",
+            "",
+            (
+                "Deprecated compatibility only - V1 first-five under monitor: "
+                f"{monitor.get('eligible_n', 0)}/"
+                f"{monitor.get('minimum_sample_size', 30)} eligible"
+            ),
+            "",
+            "## Unscorable Components",
+            "",
+        ]
+    )
     lines.extend(f"- {name}: {count}" for name, count in sorted(unscorable.items()))
     lines.extend(("", "## Games", "", "| game_id | status | grade | score | exclusions |", "| --- | --- | --- | ---: | --- |"))
     for game in data.get("games", ()):
@@ -217,6 +269,23 @@ def _markdown(data: Mapping[str, Any]) -> str:
             f"| {', '.join(game.get('exclusion_reasons', ())) or '-'} |"
         )
     return "\n".join(lines) + "\n"
+
+
+def _monitor_metric_cell(group: object, metric_name: str) -> str:
+    metric = group.get(metric_name) if isinstance(group, Mapping) else None
+    if not isinstance(metric, Mapping):
+        return "-"
+    value = metric.get("value")
+    rendered = (
+        f"{'-' if value is None else value} "
+        f"(n={metric.get('eligible_n', 0)}, excluded={metric.get('excluded_n', 0)})"
+    )
+    reasons = metric.get("reasons")
+    if isinstance(reasons, Mapping) and reasons:
+        rendered += "; " + ", ".join(
+            f"{reason}:{count}" for reason, count in reasons.items()
+        )
+    return rendered
 
 
 def _v1_first_five_under_monitor(

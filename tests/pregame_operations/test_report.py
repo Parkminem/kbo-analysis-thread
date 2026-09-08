@@ -282,6 +282,96 @@ class ConfirmedReportTest(unittest.TestCase):
             "5이닝 득점 교정 검증 중이라 통합 우선순위 제외", rendered
         )
 
+    def test_partial_first_five_only_market_keeps_mandatory_quarantine(self):
+        v2 = deepcopy(self.v2)
+        game = v2["games"][self.late_game]
+        game["baseball_projection"]["score_summary"]["first_five_total"] = {
+            "mean": 5.1,
+            "stddev": 1.0,
+        }
+        policy = game["priority_context"]["priority_guardrails"]
+        game["priority_context"] = {
+            "priority_guardrails": {
+                key: policy[key]
+                for key in (
+                    "minimum_bullpen_confidence",
+                    "weak_under_edge_ceiling",
+                    "newcomer_max_outs",
+                    "newcomer_max_pitch_mix_opportunities",
+                )
+            }
+        }
+        thresholds = {"first_five_total": 4.5}
+        market = market_module.translate_thresholds(
+            game["baseball_projection"],
+            thresholds,
+            priority_context=game["priority_context"],
+        )
+        self.assertEqual(market["status"], "partial")
+        snapshot = market_module.normalize_thresholds(thresholds)
+        market["threshold_snapshot"] = thresholds
+        market["provenance"] = dict(snapshot.provenance)
+        game["market_evaluation"] = market
+        game["comparison"] = compare_v1_v2(self.v1[self.late_game], game)
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+        product_table = rendered.split("## 상품별 통합표", 1)[1].split(
+            "## 구종·구속 대응", 1
+        )[0]
+        priority = rendered.split("## 통합 우선순위", 1)[1].split(
+            "## 제한 사항", 1
+        )[0]
+
+        self.assertIn("4.5 오버", product_table)
+        self.assertNotIn("4.5 오버", priority)
+        self.assertIn(
+            "5이닝 득점 교정 검증 중이라 통합 우선순위 제외", rendered
+        )
+
+    def test_first_five_quarantine_coexists_with_side_family_conflict(self):
+        v1 = deepcopy(self.v1)
+        v1[self.early_game]["categorical"]["priority_scores"].append(
+            {
+                "product": "first_five_total",
+                "selection": "5.5 오버",
+                "score": 85,
+            }
+        )
+        v2 = deepcopy(self.v2)
+        self._set_market_bound_comparison_conflict(v1, v2)
+        game = v2["games"][self.early_game]
+        game["baseball_projection"]["score_summary"]["first_five_total"] = {
+            "mean": 5.1,
+            "stddev": 1.0,
+        }
+        thresholds = deepcopy(game["market_evaluation"]["threshold_snapshot"])
+        thresholds["first_five_total"] = 4.5
+        market = market_module.translate_thresholds(
+            game["baseball_projection"],
+            thresholds,
+            priority_context=game["priority_context"],
+        )
+        snapshot = market_module.normalize_thresholds(thresholds)
+        market["threshold_snapshot"] = thresholds
+        market["provenance"] = dict(snapshot.provenance)
+        game["market_evaluation"] = market
+        game["comparison"] = compare_v1_v2(v1[self.early_game], game)
+        self.assertEqual(len(game["comparison"]["integrated_priority_blocks"]), 3)
+
+        rendered = render_confirmed_report(self.packet, v1, v2)
+        priority = rendered.split("## 통합 우선순위", 1)[1].split(
+            "## 제한 사항", 1
+        )[0]
+
+        self.assertNotIn("NC 승", priority)
+        self.assertNotIn("NC -1.5", priority)
+        self.assertNotIn("5.5 오버", priority)
+        self.assertIn("8.5 언더", priority)
+        self.assertIn("승패와 1.5 핸디캡 방향 충돌", rendered)
+        self.assertIn(
+            "5이닝 득점 교정 검증 중이라 통합 우선순위 제외", rendered
+        )
+
     def test_v2_empty_selection_renders_unavailable_with_probability(self):
         v2 = deepcopy(self.v2)
         products = v2["games"][self.early_game]["comparison"]["products"]

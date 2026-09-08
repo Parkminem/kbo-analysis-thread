@@ -207,12 +207,26 @@ class ReportTest(unittest.TestCase):
                 {"games": [], "first_five_monitor_rows": [row]}, directory
             )
             rendered = json.loads(paths.summary_json.read_text(encoding="utf-8"))
+            markdown = paths.summary_markdown.read_text(encoding="utf-8")
 
         monitor = rendered["first_five_total_monitor"]
         self.assertEqual(
             monitor["groups"]["v1"]["under"]["hit_rate"]["value"], 1.0
         )
         self.assertIn("v1_first_five_under_monitor", rendered)
+        self.assertIn("## Authoritative First-Five Total Monitor", markdown)
+        for model in ("V1", "V2"):
+            for direction in ("over", "under", "all"):
+                self.assertIn(f"| {model} | {direction} |", markdown)
+        self.assertIn(
+            "| V1 | under | 1.0 (n=1, excluded=0) | "
+            "1.0 (n=1, excluded=0) | 1.0 (n=1, excluded=0) |",
+            markdown,
+        )
+        self.assertIn(
+            "Deprecated compatibility only - V1 first-five under monitor:",
+            markdown,
+        )
 
     def test_reports_do_not_label_unattributed_first_five_under_as_v1(self):
         reference = validate_reference_statistics(REFERENCE)

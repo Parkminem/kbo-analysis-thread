@@ -134,6 +134,8 @@ class ImmutableMonitorFixture:
             "schema_version": "v2-live-game.v1",
             "game_id": GAME_ID,
             "game_date": GAME_DATE,
+            "scheduled_first_pitch": FIRST_PITCH,
+            "stored_at": "2026-07-14T17:15:00+09:00",
             "status": "projected",
             "baseball_projection": {
                 "score_summary": {
@@ -306,6 +308,58 @@ class FirstFiveMonitorRowTest(unittest.TestCase):
             with self.subTest(reason=reason):
                 self.assertEqual(result["eligible_n"], 0)
                 self.assertGreater(result["reasons"].get(reason, 0), 0)
+
+    def test_requires_source_first_pitch_and_pre_pitch_source_timestamps(self):
+        cases = (
+            (
+                "v1 missing first pitch",
+                lambda fixture: fixture.v1.pop("scheduled_first_pitch"),
+                "source_scheduled_first_pitch_missing",
+            ),
+            (
+                "v2 missing first pitch",
+                lambda fixture: fixture.v2.pop("scheduled_first_pitch"),
+                "source_scheduled_first_pitch_missing",
+            ),
+            (
+                "v2 mismatched first pitch",
+                lambda fixture: fixture.v2.update(
+                    scheduled_first_pitch="2026-07-14T18:31:00+09:00"
+                ),
+                "source_scheduled_first_pitch_mismatch",
+            ),
+            (
+                "v1 missing source timestamp",
+                lambda fixture: fixture.v1.pop("generated_at"),
+                "source_timestamp_missing",
+            ),
+            (
+                "v2 missing source timestamp",
+                lambda fixture: fixture.v2.pop("stored_at"),
+                "source_timestamp_missing",
+            ),
+            (
+                "v1 generated at first pitch",
+                lambda fixture: fixture.v1.update(generated_at=FIRST_PITCH),
+                "post_first_pitch_source",
+            ),
+            (
+                "v2 stored at first pitch",
+                lambda fixture: fixture.v2.update(stored_at=FIRST_PITCH),
+                "post_first_pitch_source",
+            ),
+        )
+        for name, mutate, expected_reason in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                fixture = ImmutableMonitorFixture(directory)
+                mutate(fixture)
+                fixture.write()
+
+                result = build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+                self.assertEqual(result["reasons"].get(expected_reason), 1)
 
 
 class DirectionAwareMonitorTest(unittest.TestCase):

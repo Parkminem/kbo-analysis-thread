@@ -989,19 +989,23 @@ def _integrated_priority_blocks(v2_game, v1_capture):
         if (
             not isinstance(comparison_rows, Sequence)
             or isinstance(comparison_rows, (str, bytes, bytearray))
-            or len(comparison_rows) != len(expected_products)
             or not all(isinstance(row, Mapping) for row in comparison_rows)
         ):
+            continue
+        family_rows = [
+            row for row in comparison_rows if row.get("reason") == reason
+        ]
+        if len(family_rows) != len(expected_products):
             continue
         if any(
             set(row) != _INTEGRATED_COMPARISON_BLOCK_FIELDS
             or type(row.get("product")) is not str
             or type(row.get("reason")) is not str
             or row["reason"] != reason
-            for row in comparison_rows
+            for row in family_rows
         ):
             continue
-        if {row["product"] for row in comparison_rows} != expected_products:
+        if {row["product"] for row in family_rows} != expected_products:
             continue
         if not _comparison_pair_has_causal_conflict(
             v2_game,
@@ -1009,7 +1013,7 @@ def _integrated_priority_blocks(v2_game, v1_capture):
             v1_capture,
         ):
             continue
-        for row in comparison_rows:
+        for row in family_rows:
             product = row["product"]
             blocked.setdefault(product, []).append(dict(row))
 
@@ -1067,12 +1071,23 @@ def _comparison_pair_has_causal_conflict(v2_game, comparison, v1_capture):
     except (ComparisonError, TypeError, ValueError):
         return False
     expected_rows = expected.get("integrated_priority_blocks")
+    expected_family_rows = (
+        [
+            row
+            for row in expected_rows
+            if isinstance(row, Mapping)
+            and row.get("reason") == "side_handicap_family_conflict"
+        ]
+        if isinstance(expected_rows, Sequence)
+        and not isinstance(expected_rows, (str, bytes, bytearray))
+        else None
+    )
     if (
-        not isinstance(expected_rows, Sequence)
-        or len(expected_rows) != 2
+        expected_family_rows is None
+        or len(expected_family_rows) != 2
         or {
             canonical_json_hash(row)
-            for row in expected_rows
+            for row in expected_family_rows
         }
         != {
             canonical_json_hash(

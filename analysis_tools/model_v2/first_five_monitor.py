@@ -440,11 +440,9 @@ def _artifact_identity_reason(artifact, schedule, model):
     for field in ("game_id", "game_date"):
         if artifact.get(field) != schedule[field]:
             return "identity_mismatch"
-    if (
-        "scheduled_first_pitch" in artifact
-        and artifact.get("scheduled_first_pitch") != schedule["scheduled_first_pitch_raw"]
-    ):
-        return "identity_mismatch"
+    timing_reason = _artifact_timing_reason(artifact, schedule)
+    if timing_reason is not None:
+        return timing_reason
     if model == "v1":
         if (
             artifact.get("away_team_id") != schedule["away_team_id"]
@@ -465,6 +463,28 @@ def _artifact_identity_reason(artifact, schedule, model):
             or segment.get("home_team") != schedule["home_team_id"]
         ):
             return "identity_mismatch"
+    return None
+
+
+def _artifact_timing_reason(artifact, schedule):
+    if "scheduled_first_pitch" not in artifact:
+        return "source_scheduled_first_pitch_missing"
+    if artifact.get("scheduled_first_pitch") != schedule["scheduled_first_pitch_raw"]:
+        return "source_scheduled_first_pitch_mismatch"
+
+    timestamp_fields = tuple(
+        field for field in ("generated_at", "stored_at") if field in artifact
+    )
+    if not timestamp_fields:
+        return "source_timestamp_missing"
+    try:
+        source_timestamps = tuple(
+            _aware_datetime(artifact[field], field) for field in timestamp_fields
+        )
+    except FirstFiveMonitorError:
+        return "source_timestamp_invalid"
+    if any(timestamp >= schedule["scheduled_first_pitch"] for timestamp in source_timestamps):
+        return "post_first_pitch_source"
     return None
 
 
