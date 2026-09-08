@@ -130,13 +130,13 @@ def build_parser() -> argparse.ArgumentParser:
         "calibration-preflight",
         help="verify calibration coverage and publish an isolated training generation",
     )
-    calibration_preflight.add_argument("--config", type=Path, required=True)
     calibration_preflight.add_argument("--training-pointer", type=Path, required=True)
     calibration_preflight.add_argument("--source-cache", type=Path, required=True)
     calibration_preflight.add_argument("--frozen-pregame-root", type=Path, required=True)
     calibration_preflight.add_argument("--official-postgame-root", type=Path, required=True)
     calibration_preflight.add_argument("--output-generation-root", type=Path, required=True)
     calibration_preflight.add_argument("--output", type=Path, required=True)
+    calibration_preflight.add_argument("--builder-revision", required=True)
 
     manifest = commands.add_parser("build-manifest", help="build the locked audit candidate manifest")
     _date_arguments(manifest)
@@ -449,16 +449,6 @@ def _build_training_data(args: argparse.Namespace, start: date, end: date) -> in
 
 
 def _calibration_preflight(args: argparse.Namespace) -> int:
-    load_config(args.config)
-    revision = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=Path(__file__).resolve().parents[2],
-        text=True,
-        capture_output=True,
-        check=True,
-    ).stdout.strip()
-    if len(revision) != 40:
-        raise TrainingDataError("cannot determine calibration builder revision")
     report = run_calibration_preflight(
         training_pointer=args.training_pointer,
         source_cache=args.source_cache,
@@ -466,7 +456,7 @@ def _calibration_preflight(args: argparse.Namespace) -> int:
         official_postgame_root=args.official_postgame_root,
         output_generation_root=args.output_generation_root,
         output=args.output,
-        builder_revision=revision,
+        builder_revision=args.builder_revision,
     )
     print(json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     return EXIT_OK if report["status"] == "ready" else EXIT_NOT_READY

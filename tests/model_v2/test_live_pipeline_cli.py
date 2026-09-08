@@ -2134,26 +2134,33 @@ class LivePipelineCliTest(unittest.TestCase):
         with patch(
             "analysis_tools.model_v2.cli.run_calibration_preflight",
             return_value=expected,
-        ) as preflight:
+        ) as preflight, patch(
+            "analysis_tools.model_v2.cli.load_config",
+        ) as load_config, patch(
+            "analysis_tools.model_v2.cli.subprocess.run",
+        ) as subprocess_run:
             code, summary, error = self._run_cli(
                 "calibration-preflight",
-                "--config", "config/model_v2.yaml",
                 "--training-pointer", "data/training/current",
                 "--source-cache", "cache/model-v2-sources",
                 "--frozen-pregame-root", "data/pregame",
                 "--official-postgame-root", "data/postgame",
                 "--output-generation-root", "/tmp/calibration-training",
                 "--output", "/tmp/calibration-preflight.json",
+                "--builder-revision", "b" * 40,
             )
 
         self.assertEqual((code, error), (4, ""))
         self.assertEqual(summary, expected)
+        load_config.assert_not_called()
+        subprocess_run.assert_not_called()
         arguments = preflight.call_args.kwargs
         self.assertEqual(arguments["training_pointer"], Path("data/training/current"))
         self.assertEqual(arguments["source_cache"], Path("cache/model-v2-sources"))
         self.assertEqual(
             arguments["output_generation_root"], Path("/tmp/calibration-training")
         )
+        self.assertEqual(arguments["builder_revision"], "b" * 40)
 
 
 if __name__ == "__main__":
