@@ -3,6 +3,7 @@ import hashlib
 import json
 import multiprocessing
 import os
+import shutil
 import tempfile
 import threading
 import unittest
@@ -242,8 +243,48 @@ class ArtifactStoreTest(unittest.TestCase):
             stored.path.unlink()
             stored.path.symlink_to(outside)
 
-            with self.assertRaises(UnsafeArtifactPathError):
+            with self.assertRaises(ArtifactCorruptionError):
                 read_latest_artifact(root, "postgame", artifact.game_id)
+
+    def test_read_latest_artifact_distinguishes_absent_record_from_lost_selection(self):
+        artifact = PostgameArtifact.model_validate(minimal_postgame_payload())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_store(root).write("postgame", artifact)
+
+            with self.assertRaises(FileNotFoundError):
+                read_latest_artifact(root, "postgame", "20260714-DOO-KT")
+
+        for missing in ("file", "date directory", "kind directory"):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                stored = self.make_store(root).write("postgame", artifact)
+                if missing == "file":
+                    stored.path.unlink()
+                elif missing == "date directory":
+                    shutil.rmtree(stored.path.parent)
+                else:
+                    shutil.rmtree(root / "postgame")
+
+                with self.assertRaises(ArtifactCorruptionError):
+                    read_latest_artifact(root, "postgame", artifact.game_id)
+
+    def test_read_latest_artifact_rejects_oversize_before_reading_bytes(self):
+        artifact = PostgameArtifact.model_validate(minimal_postgame_payload())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stored = self.make_store(root).write("postgame", artifact)
+            with stored.path.open("r+b") as handle:
+                handle.truncate(16 * 1024 * 1024 + 1)
+
+            with mock.patch.object(
+                snapshots,
+                "_read_all_at",
+                side_effect=AssertionError("oversize artifact bytes were read"),
+            ) as read_all:
+                with self.assertRaises(ArtifactCorruptionError):
+                    read_latest_artifact(root, "postgame", artifact.game_id)
+            read_all.assert_not_called()
 
     def test_read_latest_artifact_rejects_noncanonical_manifest(self):
         artifact = PostgameArtifact.model_validate(minimal_postgame_payload())

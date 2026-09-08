@@ -5,14 +5,17 @@ import hashlib
 from io import StringIO
 import json
 import math
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 from analysis_tools.model_v2.first_five_monitor import (
     FirstFiveMonitorError,
     build_first_five_monitor_rows,
     first_five_total_monitor,
+    load_first_five_monitor_build,
     validate_first_five_monitor_row,
 )
 from analysis_tools.model_v2.schemas import PostgameArtifact
@@ -94,6 +97,19 @@ def _row(
         "actual_first_five_total": actual_first,
         "actual_full_game_total": actual_full,
         "official_result_sha256": "sha256:" + "b" * 64,
+    }
+
+
+def _build_envelope():
+    rows = [_row("v1", "over"), _row("v2", "over")]
+    return {
+        "schema_version": "first-five-monitor-build.v1",
+        "candidate_n": 2,
+        "eligible_n": 2,
+        "excluded_n": 0,
+        "reasons": {},
+        "exclusions": [],
+        "rows": rows,
     }
 
 
@@ -474,8 +490,20 @@ class FirstFiveMonitorRowTest(unittest.TestCase):
 
         self.assertEqual(result["eligible_n"], 0)
         self.assertEqual(
-            result["reasons"], {"official_result_immutable_read_failed": 2}
+            result["reasons"], {"official_result_corrupt": 2}
         )
+
+    def test_manifest_selected_postgame_disappearance_is_corrupt_not_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            fixture.stored_postgame.path.unlink()
+
+            result = build_first_five_monitor_rows(
+                fixture.final_root, fixture.postgame_root
+            )
+
+        self.assertEqual(result["eligible_n"], 0)
+        self.assertEqual(result["reasons"], {"official_result_corrupt": 2})
 
     def test_requires_v1_source_first_pitch_and_pre_pitch_source_timestamp(self):
         cases = (
@@ -605,6 +633,55 @@ class FirstFiveMonitorRowTest(unittest.TestCase):
                 payload["rows"][0]["official_result_sha256"],
                 fixture.stored_postgame.revision,
             )
+
+    def test_load_build_rejects_symlink_and_hard_link_sources(self):
+        build = _build_envelope()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "target.json"
+            target.write_bytes(_json_bytes(build))
+            sources = {
+                "symlink": root / "symlink.json",
+                "hard link": root / "hard-link.json",
+            }
+            sources["symlink"].symlink_to(target)
+            os.link(target, sources["hard link"])
+
+            for name, source in sources.items():
+                with self.subTest(name=name), self.assertRaises(
+                    FirstFiveMonitorError
+                ):
+                    load_first_five_monitor_build(source)
+
+    def test_load_build_reads_retained_descriptor_during_path_swap(self):
+        build = _build_envelope()
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "monitor-build.json"
+            moved = Path(directory) / "monitor-build.original.json"
+            source.write_bytes(_json_bytes(build))
+            original_read = os.read
+            swapped = False
+
+            def swap_path(fd, size):
+                nonlocal swapped
+                if not swapped:
+                    swapped = True
+                    source.rename(moved)
+                    source.write_bytes(b'{}\n')
+                return original_read(fd, size)
+
+            with mock.patch.object(
+                Path,
+                "read_bytes",
+                side_effect=AssertionError("build path was reopened"),
+            ), mock.patch("os.read", side_effect=swap_path):
+                try:
+                    loaded = load_first_five_monitor_build(source)
+                except FirstFiveMonitorError:
+                    pass
+                else:
+                    self.assertEqual(loaded, build)
+            self.assertTrue(swapped)
 
 
 class DirectionAwareMonitorTest(unittest.TestCase):

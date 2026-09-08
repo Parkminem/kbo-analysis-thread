@@ -8,8 +8,10 @@ from datetime import date, datetime
 import hashlib
 import json
 import math
+import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 from typing import Any
 
 from analysis_tools.model_v2.schemas import PostgameArtifact
@@ -17,6 +19,7 @@ from analysis_tools.model_v2.snapshots import (
     ArtifactConflictError,
     ArtifactCorruptionError,
     ArtifactRevisionMismatchError,
+    ArtifactSelectionCorruptionError,
     UnsafeArtifactPathError,
     read_latest_artifact,
 )
@@ -268,20 +271,79 @@ def load_first_five_monitor_build(path: str | Path) -> dict[str, Any]:
     """Load one bounded strict-JSON monitor build envelope."""
 
     source = Path(path)
+    flags = os.O_RDONLY
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
     try:
-        if source.is_symlink() or not source.is_file():
+        fd = os.open(source, flags)
+    except OSError as error:
+        raise FirstFiveMonitorError(
+            "first-five monitor build cannot be opened safely"
+        ) from error
+    try:
+        raw = _read_monitor_build_fd(fd)
+    finally:
+        os.close(fd)
+    return validate_first_five_monitor_build(
+        _json_object(raw, "first-five monitor build")
+    )
+
+
+def _read_monitor_build_fd(fd: int) -> bytes:
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
             raise FirstFiveMonitorError(
-                "first-five monitor build must be a regular non-symlink file"
+                "first-five monitor build must be a single-link regular file"
             )
-        if source.stat().st_size > _MAX_BUILD_BYTES:
-            raise FirstFiveMonitorError("first-five monitor build exceeds size limit")
-        raw = source.read_bytes()
+        if before.st_size > _MAX_BUILD_BYTES:
+            raise FirstFiveMonitorError(
+                "first-five monitor build exceeds size limit"
+            )
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65_536, _MAX_BUILD_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > _MAX_BUILD_BYTES:
+                raise FirstFiveMonitorError(
+                    "first-five monitor build exceeds size limit"
+                )
+        after = os.fstat(fd)
+    except FirstFiveMonitorError:
+        raise
     except OSError as error:
         raise FirstFiveMonitorError(
             "first-five monitor build cannot be read"
         ) from error
-    return validate_first_five_monitor_build(
-        _json_object(raw, "first-five monitor build")
+    raw = b"".join(chunks)
+    if len(raw) != before.st_size or (
+        _monitor_file_signature(before) != _monitor_file_signature(after)
+    ):
+        raise FirstFiveMonitorError(
+            "first-five monitor build changed while being read"
+        )
+    return raw
+
+
+def _monitor_file_signature(
+    file_stat: os.stat_result,
+) -> tuple[int, int, int, int, int, int, int]:
+    return (
+        file_stat.st_dev,
+        file_stat.st_ino,
+        file_stat.st_mode,
+        file_stat.st_nlink,
+        file_stat.st_size,
+        file_stat.st_mtime_ns,
+        file_stat.st_ctime_ns,
     )
 
 
@@ -732,6 +794,8 @@ def _official_result(postgame_root, schedule):
         )
     except ArtifactRevisionMismatchError:
         return None, None, "official_result_hash_mismatch"
+    except ArtifactSelectionCorruptionError:
+        return None, None, "official_result_corrupt"
     except FileNotFoundError:
         return None, None, "official_result_missing"
     except (UnsafeArtifactPathError, ArtifactConflictError):

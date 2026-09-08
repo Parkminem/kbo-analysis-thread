@@ -55,6 +55,7 @@ _MAX_MANIFEST_ROWS = 100_000
 _MAX_MANIFEST_LINE_BYTES = 64 * 1024
 _MAX_SOURCE_HASHES = 512
 _MANIFEST_READ_CHUNK = 64 * 1024
+_MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
 
 
 class ArtifactStoreError(Exception):
@@ -71,6 +72,10 @@ class ArtifactCorruptionError(ValueError, ArtifactStoreError):
 
 class ArtifactRevisionMismatchError(ArtifactCorruptionError):
     """Manifest-selected artifact bytes do not match their recorded revision."""
+
+
+class ArtifactSelectionCorruptionError(ArtifactCorruptionError):
+    """A manifest-selected artifact location or file is no longer trustworthy."""
 
 
 class UnsafeArtifactPathError(ValueError, ArtifactStoreError):
@@ -651,31 +656,51 @@ def read_latest_artifact(
                     "manifest game date contradicts requested game date"
                 )
 
-            kind_directory = _open_existing_child_directory(root_binding, kind)
-            stack.callback(os.close, kind_directory.fd)
             date_name = record.game_date.isoformat()
-            date_directory = _open_existing_child_directory(
-                kind_directory, date_name
-            )
-            stack.callback(os.close, date_directory.fd)
-            chain = _DirectoryChain(
-                root=root_binding,
-                kind=kind_directory,
-                kind_name=kind,
-                date=date_directory,
-                date_name=date_name,
-            )
             expected_prefix = f"{kind}/{date_name}/"
             if not record.path.startswith(expected_prefix):
                 raise ArtifactCorruptionError(
                     "manifest-selected artifact path is inconsistent"
                 )
-            artifact_binding = _open_existing_artifact(
-                chain, record.path.removeprefix(expected_prefix)
-            )
+            try:
+                kind_directory = _open_existing_child_directory(root_binding, kind)
+                stack.callback(os.close, kind_directory.fd)
+                date_directory = _open_existing_child_directory(
+                    kind_directory, date_name
+                )
+                stack.callback(os.close, date_directory.fd)
+                chain = _DirectoryChain(
+                    root=root_binding,
+                    kind=kind_directory,
+                    kind_name=kind,
+                    date=date_directory,
+                    date_name=date_name,
+                )
+                artifact_binding = _open_existing_artifact(
+                    chain, record.path.removeprefix(expected_prefix)
+                )
+            except (
+                FileNotFoundError,
+                UnsafeArtifactPathError,
+                ArtifactConflictError,
+                ArtifactCorruptionError,
+                OSError,
+            ) as error:
+                raise ArtifactSelectionCorruptionError(
+                    "manifest-selected artifact cannot be opened safely"
+                ) from error
             stack.callback(artifact_binding.close)
             manifest.validate()
-            artifact_binding.validate(chain)
+            try:
+                artifact_binding.validate(chain)
+            except (
+                ArtifactConflictError,
+                UnsafeArtifactPathError,
+                OSError,
+            ) as error:
+                raise ArtifactSelectionCorruptionError(
+                    "manifest-selected artifact changed while opening"
+                ) from error
 
             if _revision(artifact_binding.data) != record.revision:
                 raise ArtifactRevisionMismatchError(
@@ -690,15 +715,24 @@ def read_latest_artifact(
                     kind,
                 )
             except ManualRecoveryRequiredError as error:
-                raise ArtifactCorruptionError(
+                raise ArtifactSelectionCorruptionError(
                     "manifest-selected artifact is invalid"
                 ) from error
             if _source_hashes(artifact) != record.source_hashes:
-                raise ArtifactCorruptionError(
+                raise ArtifactSelectionCorruptionError(
                     "manifest source hashes contradict selected artifact"
                 )
             manifest.validate()
-            artifact_binding.validate(chain)
+            try:
+                artifact_binding.validate(chain)
+            except (
+                ArtifactConflictError,
+                UnsafeArtifactPathError,
+                OSError,
+            ) as error:
+                raise ArtifactSelectionCorruptionError(
+                    "manifest-selected artifact changed while reading"
+                ) from error
 
             return artifact, StoredArtifact(
                 kind=record.kind,
@@ -1341,9 +1375,14 @@ def _open_readonly_nofollow(directory_fd: int, name: str) -> int:
 
 def _read_stable_fd(fd: int) -> bytes:
     before = os.fstat(fd)
-    data = _read_all_at(fd)
+    if before.st_size > _MAX_ARTIFACT_BYTES:
+        raise ArtifactCorruptionError("artifact exceeds byte limit")
+    data = _read_all_at(fd, max_bytes=_MAX_ARTIFACT_BYTES)
     after = os.fstat(fd)
-    if _stat_signature(before) != _stat_signature(after):
+    if (
+        len(data) != before.st_size
+        or _stat_signature(before) != _stat_signature(after)
+    ):
         raise ArtifactConflictError("file changed while its bytes were read")
     return data
 
@@ -1730,14 +1769,18 @@ def _write_all(fd: int, data: bytes) -> None:
         remaining = remaining[written:]
 
 
-def _read_all_at(fd: int) -> bytes:
+def _read_all_at(fd: int, *, max_bytes: int = _MAX_ARTIFACT_BYTES) -> bytes:
     os.lseek(fd, 0, os.SEEK_SET)
     chunks = []
+    total = 0
     while True:
-        chunk = os.read(fd, 65_536)
+        chunk = os.read(fd, min(65_536, max_bytes + 1 - total))
         if not chunk:
             return b"".join(chunks)
         chunks.append(chunk)
+        total += len(chunk)
+        if total > max_bytes:
+            raise ArtifactCorruptionError("artifact exceeds byte limit")
 
 
 def _pread_bytes(fd: int, size: int, offset: int) -> bytes:
@@ -1807,6 +1850,7 @@ __all__ = [
     "ArtifactConflictError",
     "ArtifactCorruptionError",
     "ArtifactRevisionMismatchError",
+    "ArtifactSelectionCorruptionError",
     "ArtifactStore",
     "ArtifactStoreError",
     "ManualRecoveryRequiredError",
