@@ -1072,13 +1072,16 @@ def validated_legacy_integrated_priority_blocks(
 
 
 def _validated_integrated_market_envelope(market_evaluation, simulation):
+    if market_evaluation.get("status") != "available":
+        raise MarketThresholdError(
+            "integrated priority filtering requires available market status"
+        )
     products = _validated_public_guardrail_products(
         market_evaluation.get("products")
     )
-    expected_status = "available" if len(products) >= 2 else "partial"
-    if market_evaluation.get("status") != expected_status:
+    if len(products) < 2:
         raise MarketThresholdError(
-            "market status must match the validated product count"
+            "available market must contain at least two products"
         )
     validated_inputs = _validated_integrated_projection_inputs(
         simulation, products

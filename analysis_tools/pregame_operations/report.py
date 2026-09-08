@@ -18,6 +18,8 @@ from analysis_tools.model_v2.guardrail_labels import (
 )
 from analysis_tools.model_v2.market import (
     MarketThresholdError,
+    normalize_thresholds,
+    translate_thresholds,
     validated_integrated_market_evaluation,
 )
 from analysis_tools.model_v2.sources import canonical_json_hash
@@ -981,7 +983,14 @@ def _integrated_priority_blocks(v2_game, v1_capture):
             v2_game.get("priority_context"),
         )
     except (MarketThresholdError, TypeError, ValueError):
-        return blocked, False
+        partial_block = _verified_partial_first_five_quarantine(
+            market,
+            v2_game.get("baseball_projection"),
+        )
+        if partial_block is None:
+            return blocked, False
+        blocked["first_five_total"] = [partial_block]
+        return blocked, True
 
     comparison = _mapping_or_empty(v2_game.get("comparison"))
     comparison_rows = comparison.get("integrated_priority_blocks")
@@ -1031,6 +1040,53 @@ def _integrated_priority_blocks(v2_game, v1_capture):
         ):
             blocked.setdefault("first_five_total", []).append(dict(row))
     return blocked, True
+
+
+def _verified_partial_first_five_quarantine(market, baseball_projection):
+    expected_block = {
+        "kind": "total",
+        "segment": "first_five",
+        "reason": FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON,
+    }
+    products = market.get("products")
+    if (
+        market.get("status") != "partial"
+        or not isinstance(products, Mapping)
+        or set(products) != {"first_five_total"}
+        or market.get("priority_blocks") != [expected_block]
+    ):
+        return None
+
+    threshold_snapshot = market.get("threshold_snapshot")
+    try:
+        normalized = normalize_thresholds(threshold_snapshot)
+        expected_market = translate_thresholds(
+            baseball_projection,
+            threshold_snapshot,
+            priority_context=None,
+        )
+        if any(
+            canonical_json_hash(market.get(field))
+            != canonical_json_hash(expected_market.get(field))
+            for field in (
+                "status",
+                "products",
+                "priorities",
+                "priority_blocks",
+                "unavailable_products",
+                "data_quality",
+            )
+        ):
+            return None
+    except (MarketThresholdError, TypeError, ValueError):
+        return None
+
+    provenance = market.get("provenance")
+    if not isinstance(provenance, Mapping) or dict(provenance) != dict(
+        normalized.provenance
+    ):
+        return None
+    return dict(expected_block)
 
 
 def _comparison_pair_has_causal_conflict(v2_game, comparison, v1_capture):

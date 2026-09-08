@@ -134,8 +134,6 @@ class ImmutableMonitorFixture:
             "schema_version": "v2-live-game.v1",
             "game_id": GAME_ID,
             "game_date": GAME_DATE,
-            "scheduled_first_pitch": FIRST_PITCH,
-            "stored_at": "2026-07-14T17:15:00+09:00",
             "status": "projected",
             "baseball_projection": {
                 "score_summary": {
@@ -199,6 +197,9 @@ class FirstFiveMonitorRowTest(unittest.TestCase):
     def test_builds_exact_v2_row_and_counts_categorical_only_v1(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = ImmutableMonitorFixture(directory)
+            self.assertNotIn("scheduled_first_pitch", fixture.v2)
+            self.assertNotIn("generated_at", fixture.v2)
+            self.assertNotIn("stored_at", fixture.v2)
 
             result = build_first_five_monitor_rows(
                 fixture.final_root, fixture.postgame_root
@@ -309,7 +310,7 @@ class FirstFiveMonitorRowTest(unittest.TestCase):
                 self.assertEqual(result["eligible_n"], 0)
                 self.assertGreater(result["reasons"].get(reason, 0), 0)
 
-    def test_requires_source_first_pitch_and_pre_pitch_source_timestamps(self):
+    def test_requires_v1_source_first_pitch_and_pre_pitch_source_timestamp(self):
         cases = (
             (
                 "v1 missing first pitch",
@@ -317,35 +318,13 @@ class FirstFiveMonitorRowTest(unittest.TestCase):
                 "source_scheduled_first_pitch_missing",
             ),
             (
-                "v2 missing first pitch",
-                lambda fixture: fixture.v2.pop("scheduled_first_pitch"),
-                "source_scheduled_first_pitch_missing",
-            ),
-            (
-                "v2 mismatched first pitch",
-                lambda fixture: fixture.v2.update(
-                    scheduled_first_pitch="2026-07-14T18:31:00+09:00"
-                ),
-                "source_scheduled_first_pitch_mismatch",
-            ),
-            (
                 "v1 missing source timestamp",
                 lambda fixture: fixture.v1.pop("generated_at"),
                 "source_timestamp_missing",
             ),
             (
-                "v2 missing source timestamp",
-                lambda fixture: fixture.v2.pop("stored_at"),
-                "source_timestamp_missing",
-            ),
-            (
                 "v1 generated at first pitch",
                 lambda fixture: fixture.v1.update(generated_at=FIRST_PITCH),
-                "post_first_pitch_source",
-            ),
-            (
-                "v2 stored at first pitch",
-                lambda fixture: fixture.v2.update(stored_at=FIRST_PITCH),
                 "post_first_pitch_source",
             ),
         )

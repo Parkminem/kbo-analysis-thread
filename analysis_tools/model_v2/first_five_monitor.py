@@ -440,10 +440,10 @@ def _artifact_identity_reason(artifact, schedule, model):
     for field in ("game_id", "game_date"):
         if artifact.get(field) != schedule[field]:
             return "identity_mismatch"
-    timing_reason = _artifact_timing_reason(artifact, schedule)
-    if timing_reason is not None:
-        return timing_reason
     if model == "v1":
+        timing_reason = _artifact_timing_reason(artifact, schedule)
+        if timing_reason is not None:
+            return timing_reason
         if (
             artifact.get("away_team_id") != schedule["away_team_id"]
             or artifact.get("home_team_id") != schedule["home_team_id"]

@@ -283,6 +283,14 @@ class ConfirmedReportTest(unittest.TestCase):
         )
 
     def test_partial_first_five_only_market_keeps_mandatory_quarantine(self):
+        v1 = deepcopy(self.v1)
+        v1[self.late_game]["categorical"]["priority_scores"].append(
+            {
+                "product": "full_game_total",
+                "selection": "9.5 언더",
+                "score": 80,
+            }
+        )
         v2 = deepcopy(self.v2)
         game = v2["games"][self.late_game]
         game["baseball_projection"]["score_summary"]["first_five_total"] = {
@@ -312,9 +320,9 @@ class ConfirmedReportTest(unittest.TestCase):
         market["threshold_snapshot"] = thresholds
         market["provenance"] = dict(snapshot.provenance)
         game["market_evaluation"] = market
-        game["comparison"] = compare_v1_v2(self.v1[self.late_game], game)
+        game["comparison"] = compare_v1_v2(v1[self.late_game], game)
 
-        rendered = render_confirmed_report(self.packet, self.v1, v2)
+        rendered = render_confirmed_report(self.packet, v1, v2)
         product_table = rendered.split("## 상품별 통합표", 1)[1].split(
             "## 구종·구속 대응", 1
         )[0]
@@ -324,9 +332,41 @@ class ConfirmedReportTest(unittest.TestCase):
 
         self.assertIn("4.5 오버", product_table)
         self.assertNotIn("4.5 오버", priority)
+        self.assertIn("9.5 언더", priority)
         self.assertIn(
             "5이닝 득점 교정 검증 중이라 통합 우선순위 제외", rendered
         )
+
+    def test_partial_full_game_total_cannot_authorize_legacy_filtering(self):
+        baseline = self._priority_bytes(
+            render_confirmed_report(self.packet, self.v1, self.v2)
+        )
+        v2 = deepcopy(self.v2)
+        game = v2["games"][self.early_game]
+        self._use_legacy_guardrail_context(game)
+        game["priority_context"]["bullpen_confidence"]["away"] = 0.19
+        thresholds = {"full_game_total": 8.5}
+        market = market_module.translate_thresholds(
+            game["baseball_projection"],
+            thresholds,
+            priority_context=game["priority_context"],
+        )
+        self.assertEqual(market["status"], "partial")
+        self.assertEqual(set(market["products"]), {"full_game_total"})
+        self.assertEqual(market["priority_blocks"], [self._weak_under_block()])
+        snapshot = market_module.normalize_thresholds(thresholds)
+        market["threshold_snapshot"] = thresholds
+        market["provenance"] = dict(snapshot.provenance)
+        game["market_evaluation"] = market
+        game["comparison"] = compare_v1_v2(self.v1[self.early_game], game)
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+        product_table = rendered.split("## 상품별 통합표", 1)[1].split(
+            "## 구종·구속 대응", 1
+        )[0]
+
+        self.assertIn("8.5 언더", product_table)
+        self.assertEqual(self._priority_bytes(rendered), baseline)
 
     def test_first_five_quarantine_coexists_with_side_family_conflict(self):
         v1 = deepcopy(self.v1)
