@@ -1,0 +1,773 @@
+"""Immutable first-five total monitor rows and denominator-aware aggregates."""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from datetime import date, datetime
+import hashlib
+import json
+import math
+from pathlib import Path, PurePosixPath
+import re
+from typing import Any
+
+from analysis_tools.model_v2.schemas import PostgameArtifact
+
+
+class FirstFiveMonitorError(ValueError):
+    """A first-five monitor artifact does not satisfy its strict contract."""
+
+
+_ROW_FIELDS = frozenset(
+    {
+        "schema_version",
+        "game_id",
+        "game_date",
+        "model",
+        "pregame_artifact_sha256",
+        "market_line",
+        "over_probability",
+        "under_probability",
+        "push_probability",
+        "selected_direction",
+        "predicted_first_five_total",
+        "predicted_full_game_total",
+        "actual_first_five_total",
+        "actual_full_game_total",
+        "official_result_sha256",
+    }
+)
+_V1_MONITOR_FIELDS = frozenset(
+    {
+        "market_line",
+        "over_probability",
+        "under_probability",
+        "push_probability",
+        "predicted_first_five_total",
+        "predicted_full_game_total",
+    }
+)
+_SHA256 = re.compile(r"sha256:[0-9a-f]{64}")
+_STABLE_ID = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._:-]*[A-Za-z0-9])?")
+_PROBABILITY_TOLERANCE = 2e-6
+
+
+def validate_first_five_monitor_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and copy one exact ``first-five-monitor-row.v1`` object."""
+
+    if not isinstance(row, Mapping) or set(row) != _ROW_FIELDS:
+        raise FirstFiveMonitorError("first-five monitor row fields are invalid")
+    value = dict(row)
+    if value["schema_version"] != "first-five-monitor-row.v1":
+        raise FirstFiveMonitorError("first-five monitor row schema is unsupported")
+    if type(value["model"]) is not str or value["model"] not in {"v1", "v2"}:
+        raise FirstFiveMonitorError("first-five monitor model is unsupported")
+    _validate_game_identity(value["game_id"], value["game_date"])
+    for field in ("pregame_artifact_sha256", "official_result_sha256"):
+        if type(value[field]) is not str or _SHA256.fullmatch(value[field]) is None:
+            raise FirstFiveMonitorError(f"{field} must be a canonical SHA-256")
+
+    for field in (
+        "predicted_first_five_total",
+        "predicted_full_game_total",
+        "actual_first_five_total",
+        "actual_full_game_total",
+    ):
+        _finite_nonnegative(value[field], field)
+
+    market_fields = (
+        "market_line",
+        "over_probability",
+        "under_probability",
+        "push_probability",
+    )
+    market_values = tuple(value[field] for field in market_fields)
+    if all(item is None for item in market_values):
+        if value["selected_direction"] is not None:
+            raise FirstFiveMonitorError("missing market line cannot select a direction")
+        return value
+    if any(item is None for item in market_values):
+        raise FirstFiveMonitorError("market line and probabilities must be all set or all null")
+
+    _finite_nonnegative(value["market_line"], "market_line")
+    probabilities = tuple(value[field] for field in market_fields[1:])
+    for field, probability in zip(market_fields[1:], probabilities):
+        number = _strict_number(probability, field)
+        if not 0.0 <= number <= 1.0:
+            raise FirstFiveMonitorError(f"{field} must be between zero and one")
+    if abs(sum(float(item) for item in probabilities) - 1.0) > _PROBABILITY_TOLERANCE:
+        raise FirstFiveMonitorError("market probabilities must sum to one")
+
+    expected = _selected_direction(
+        float(value["over_probability"]), float(value["under_probability"])
+    )
+    if value["selected_direction"] != expected:
+        raise FirstFiveMonitorError("selected direction contradicts market probabilities")
+    return value
+
+
+def build_first_five_monitor_rows(
+    final_root: str | Path,
+    postgame_root: str | Path,
+) -> dict[str, Any]:
+    """Build monitor rows from one immutable final publication and official results."""
+
+    final_root = Path(final_root)
+    postgame_root = Path(postgame_root)
+    checksums = _checksum_manifest(final_root / "SHA256SUMS")
+    snapshot_bytes, _snapshot_hash, snapshot_reason = _verified_file(
+        final_root,
+        "final-snapshot.json",
+        checksums,
+        missing_reason="final_snapshot_missing",
+    )
+    if snapshot_reason is not None:
+        raise FirstFiveMonitorError(snapshot_reason)
+    snapshot = _json_object(snapshot_bytes, "final snapshot")
+    schedules = _schedules(snapshot, final_root)
+    _verify_remaining_checksums(final_root, checksums, schedules)
+    published_at = _published_at(final_root / "FINALIZED", snapshot, final_root)
+
+    rows: list[dict[str, Any]] = []
+    reasons: Counter[str] = Counter()
+    for schedule in schedules:
+        common_reason = None
+        if published_at >= schedule["scheduled_first_pitch"]:
+            common_reason = "post_first_pitch_artifact"
+        postgame = None
+        official_hash = None
+        if common_reason is None:
+            postgame, official_hash, common_reason = _official_result(
+                postgame_root, schedule
+            )
+
+        for model in ("v1", "v2"):
+            if common_reason is not None:
+                reasons[common_reason] += 1
+                continue
+            assert postgame is not None and official_hash is not None
+            row, reason = _model_row(
+                model,
+                final_root,
+                checksums,
+                schedule,
+                postgame,
+                official_hash,
+            )
+            if reason is not None:
+                reasons[reason] += 1
+            else:
+                assert row is not None
+                rows.append(row)
+
+    candidate_n = len(schedules) * 2
+    return {
+        "schema_version": "first-five-monitor-build.v1",
+        "candidate_n": candidate_n,
+        "eligible_n": len(rows),
+        "excluded_n": candidate_n - len(rows),
+        "reasons": dict(sorted(reasons.items())),
+        "rows": rows,
+    }
+
+
+def first_five_total_monitor(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Aggregate first-five score and market diagnostics by model and direction."""
+
+    if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes, bytearray)):
+        raise FirstFiveMonitorError("first-five monitor rows must be a sequence")
+    validated = [validate_first_five_monitor_row(row) for row in rows]
+    groups: dict[str, dict[str, dict[str, Any]]] = {}
+    for model in ("v1", "v2"):
+        model_rows = [row for row in validated if row["model"] == model]
+        groups[model] = {}
+        for direction in ("over", "under", "all"):
+            group_rows = (
+                model_rows
+                if direction == "all"
+                else [
+                    row
+                    for row in model_rows
+                    if row["selected_direction"] == direction
+                ]
+            )
+            groups[model][direction] = _monitor_group(
+                model_rows, group_rows, direction
+            )
+    return {
+        "schema_version": "first_five_total_monitor.v1",
+        "groups": groups,
+    }
+
+
+def _monitor_group(model_rows, rows, direction):
+    selected = [row for row in model_rows if row["selected_direction"] is not None]
+    direction_reasons = Counter(
+        _direction_exclusion_reason(row)
+        for row in model_rows
+        if row["selected_direction"] is None
+    )
+    direction_n = (
+        len(selected)
+        if direction == "all"
+        else sum(row["selected_direction"] == direction for row in selected)
+    )
+    direction_value = direction_n / len(selected) if selected else None
+
+    hit_values = []
+    brier_values = []
+    market_reasons: Counter[str] = Counter()
+    for row in rows:
+        exclusion = _market_metric_exclusion(row)
+        if exclusion is not None:
+            market_reasons[exclusion] += 1
+            continue
+        selected_direction = row["selected_direction"]
+        actual = float(row["actual_first_five_total"])
+        line = float(row["market_line"])
+        hit = actual > line if selected_direction == "over" else actual < line
+        hit_values.append(float(hit))
+        probability = float(row[f"{selected_direction}_probability"])
+        brier_values.append((probability - float(hit)) ** 2)
+
+    predicted_shares = []
+    predicted_share_reasons: Counter[str] = Counter()
+    actual_shares = []
+    actual_share_reasons: Counter[str] = Counter()
+    for row in rows:
+        predicted_full = float(row["predicted_full_game_total"])
+        if predicted_full > 0.0:
+            predicted_shares.append(
+                float(row["predicted_first_five_total"]) / predicted_full
+            )
+        else:
+            predicted_share_reasons["zero_predicted_full_game_total"] += 1
+        actual_full = float(row["actual_full_game_total"])
+        if actual_full > 0.0:
+            actual_shares.append(float(row["actual_first_five_total"]) / actual_full)
+        else:
+            actual_share_reasons["zero_actual_full_game_total"] += 1
+
+    predicted = [float(row["predicted_first_five_total"]) for row in rows]
+    actual = [float(row["actual_first_five_total"]) for row in rows]
+    errors = [one - two for one, two in zip(predicted, actual)]
+    return {
+        "sample_size": _metric(float(len(rows)), len(rows), 0),
+        "direction_share": _metric(
+            direction_value,
+            len(selected),
+            len(model_rows) - len(selected),
+            direction_reasons,
+        ),
+        "hit_rate": _metric(
+            _mean(hit_values), len(hit_values), len(rows) - len(hit_values), market_reasons
+        ),
+        "mean_predicted_first_five_total": _metric(
+            _mean(predicted), len(predicted), 0
+        ),
+        "mean_actual_first_five_total": _metric(_mean(actual), len(actual), 0),
+        "signed_error": _metric(_mean(errors), len(errors), 0),
+        "mae": _metric(
+            _mean([abs(value) for value in errors]), len(errors), 0
+        ),
+        "predicted_first_five_to_full_share": _metric(
+            _mean(predicted_shares),
+            len(predicted_shares),
+            len(rows) - len(predicted_shares),
+            predicted_share_reasons,
+        ),
+        "actual_first_five_to_full_share": _metric(
+            _mean(actual_shares),
+            len(actual_shares),
+            len(rows) - len(actual_shares),
+            actual_share_reasons,
+        ),
+        "brier": _metric(
+            _mean(brier_values),
+            len(brier_values),
+            len(rows) - len(brier_values),
+            market_reasons,
+        ),
+    }
+
+
+def _model_row(model, final_root, checksums, schedule, postgame, official_hash):
+    relative = (
+        f"sources/v1/{schedule['game_id']}.json"
+        if model == "v1"
+        else (
+            f"derived/v2-output/{schedule['game_date']}/"
+            f"{schedule['game_id']}.json"
+        )
+    )
+    raw, source_hash, reason = _verified_file(
+        final_root,
+        relative,
+        checksums,
+        missing_reason=f"{model}_artifact_missing",
+    )
+    if reason is not None:
+        return None, reason
+    try:
+        artifact = _json_object(raw, f"{model} artifact")
+    except FirstFiveMonitorError:
+        return None, f"{model}_artifact_invalid"
+    identity_reason = _artifact_identity_reason(artifact, schedule, model)
+    if identity_reason is not None:
+        return None, identity_reason
+    try:
+        market, predicted_first, predicted_full = (
+            _v1_values(artifact) if model == "v1" else _v2_values(artifact)
+        )
+    except _CandidateError as error:
+        return None, error.reason
+
+    line, over, under, push = market
+    row = {
+        "schema_version": "first-five-monitor-row.v1",
+        "game_id": schedule["game_id"],
+        "game_date": schedule["game_date"],
+        "model": model,
+        "pregame_artifact_sha256": source_hash,
+        "market_line": line,
+        "over_probability": over,
+        "under_probability": under,
+        "push_probability": push,
+        "selected_direction": (
+            None if line is None else _selected_direction(float(over), float(under))
+        ),
+        "predicted_first_five_total": predicted_first,
+        "predicted_full_game_total": predicted_full,
+        "actual_first_five_total": (
+            postgame.first_five_score.home + postgame.first_five_score.away
+        ),
+        "actual_full_game_total": postgame.final_score.home + postgame.final_score.away,
+        "official_result_sha256": official_hash,
+    }
+    try:
+        return validate_first_five_monitor_row(row), None
+    except FirstFiveMonitorError:
+        return None, f"{model}_monitor_fields_invalid"
+
+
+def _v1_values(artifact):
+    direct_present = "first_five_monitor" in artifact
+    numeric = artifact.get("numeric")
+    nested_present = isinstance(numeric, Mapping) and "first_five_monitor" in numeric
+    if not direct_present and not nested_present:
+        raise _CandidateError("v1_required_fields_missing")
+    if direct_present and nested_present:
+        raise _CandidateError("v1_required_fields_invalid")
+    monitor = (
+        artifact["first_five_monitor"]
+        if direct_present
+        else numeric["first_five_monitor"]
+    )
+    if not isinstance(monitor, Mapping):
+        raise _CandidateError("v1_required_fields_invalid")
+    if not _V1_MONITOR_FIELDS.issubset(monitor):
+        raise _CandidateError("v1_required_fields_missing")
+    if set(monitor) != _V1_MONITOR_FIELDS:
+        raise _CandidateError("v1_required_fields_invalid")
+    values = tuple(monitor[field] for field in (
+        "market_line",
+        "over_probability",
+        "under_probability",
+        "push_probability",
+        "predicted_first_five_total",
+        "predicted_full_game_total",
+    ))
+    if any(not _is_finite_nonnegative(value) for value in values):
+        raise _CandidateError("v1_required_fields_invalid")
+    probabilities = values[1:4]
+    if (
+        any(float(value) > 1.0 for value in probabilities)
+        or abs(sum(float(value) for value in probabilities) - 1.0)
+        > _PROBABILITY_TOLERANCE
+    ):
+        raise _CandidateError("v1_required_fields_invalid")
+    return values[:4], values[4], values[5]
+
+
+def _v2_values(artifact):
+    baseball = artifact.get("baseball_projection")
+    score_summary = baseball.get("score_summary") if isinstance(baseball, Mapping) else None
+    first = score_summary.get("first_five_total") if isinstance(score_summary, Mapping) else None
+    full = score_summary.get("full_game_total") if isinstance(score_summary, Mapping) else None
+    if not isinstance(first, Mapping) or not isinstance(full, Mapping):
+        raise _CandidateError("v2_required_fields_missing")
+    predicted_first = first.get("mean")
+    predicted_full = full.get("mean")
+    if not _is_finite_nonnegative(predicted_first) or not _is_finite_nonnegative(predicted_full):
+        raise _CandidateError("nonfinite_projection")
+
+    market_evaluation = artifact.get("market_evaluation")
+    products = (
+        market_evaluation.get("products")
+        if isinstance(market_evaluation, Mapping)
+        else None
+    )
+    product = products.get("first_five_total") if isinstance(products, Mapping) else None
+    if product is None or (isinstance(product, Mapping) and product.get("available") is False):
+        market = (None, None, None, None)
+    else:
+        if not isinstance(product, Mapping) or product.get("available") is not True:
+            raise _CandidateError("v2_market_fields_invalid")
+        probabilities = product.get("probabilities")
+        if not isinstance(probabilities, Mapping) or set(probabilities) != {
+            "over", "under", "push"
+        }:
+            raise _CandidateError("v2_market_fields_invalid")
+        market = (
+            product.get("line"),
+            probabilities["over"],
+            probabilities["under"],
+            probabilities["push"],
+        )
+        if any(not _is_finite_nonnegative(value) for value in market):
+            raise _CandidateError("v2_market_fields_invalid")
+        if (
+            any(float(value) > 1.0 for value in market[1:])
+            or abs(sum(float(value) for value in market[1:]) - 1.0)
+            > _PROBABILITY_TOLERANCE
+        ):
+            raise _CandidateError("v2_market_fields_invalid")
+    return market, predicted_first, predicted_full
+
+
+def _artifact_identity_reason(artifact, schedule, model):
+    for field in ("game_id", "game_date"):
+        if artifact.get(field) != schedule[field]:
+            return "identity_mismatch"
+    if (
+        "scheduled_first_pitch" in artifact
+        and artifact.get("scheduled_first_pitch") != schedule["scheduled_first_pitch_raw"]
+    ):
+        return "identity_mismatch"
+    if model == "v1":
+        if (
+            artifact.get("away_team_id") != schedule["away_team_id"]
+            or artifact.get("home_team_id") != schedule["home_team_id"]
+        ):
+            return "identity_mismatch"
+        return None
+
+    baseball = artifact.get("baseball_projection")
+    if not isinstance(baseball, Mapping):
+        return "v2_required_fields_missing"
+    for segment_name in ("full_game", "first_five"):
+        segment = baseball.get(segment_name)
+        if not isinstance(segment, Mapping):
+            return "v2_required_fields_missing"
+        if (
+            segment.get("away_team") != schedule["away_team_id"]
+            or segment.get("home_team") != schedule["home_team_id"]
+        ):
+            return "identity_mismatch"
+    return None
+
+
+def _official_result(postgame_root, schedule):
+    if postgame_root.name != schedule["game_date"]:
+        return None, None, "identity_mismatch"
+    path = postgame_root / f"{schedule['game_id']}.json"
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None, None, "official_result_missing"
+    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+    try:
+        postgame = PostgameArtifact.model_validate_json(raw)
+    except (TypeError, ValueError):
+        return None, None, "official_result_invalid"
+    if postgame.game_id != schedule["game_id"] or (
+        postgame.away_team.team_id != schedule["away_team_id"]
+        or postgame.home_team.team_id != schedule["home_team_id"]
+    ):
+        return None, None, "identity_mismatch"
+    if getattr(postgame.official_status, "value", postgame.official_status) != "FINAL":
+        return None, None, "official_result_not_final"
+    innings = {line.inning: line for line in postgame.inning_scores}
+    if (
+        postgame.final_score is None
+        or postgame.first_five_score is None
+        or any(
+            inning not in innings or innings[inning].home is None
+            for inning in range(1, 6)
+        )
+    ):
+        return None, None, "missing_official_innings"
+    return postgame, digest, None
+
+
+def _schedules(snapshot, final_root):
+    if snapshot.get("schema_version") != "kbo-pregame-snapshot.v1":
+        raise FirstFiveMonitorError("final snapshot schema is unsupported")
+    game_date = snapshot.get("game_date")
+    _iso_date(game_date)
+    if final_root.parent.name != game_date:
+        raise FirstFiveMonitorError("final snapshot date does not match its path")
+    games = snapshot.get("games")
+    if not isinstance(games, Sequence) or isinstance(games, (str, bytes, bytearray)):
+        raise FirstFiveMonitorError("final snapshot games must be a sequence")
+    schedules = []
+    seen = set()
+    for game in games:
+        if not isinstance(game, Mapping):
+            raise FirstFiveMonitorError("final snapshot game must be an object")
+        if game.get("game_date") != game_date:
+            raise FirstFiveMonitorError("schedule game date is inconsistent")
+        game_id = game.get("game_id")
+        _validate_game_identity(game_id, game_date)
+        if game_id in seen:
+            raise FirstFiveMonitorError("schedule game IDs must be unique")
+        seen.add(game_id)
+        away = _stable_text(game.get("away_team_id"), "away_team_id")
+        home = _stable_text(game.get("home_team_id"), "home_team_id")
+        if away == home:
+            raise FirstFiveMonitorError("schedule teams must differ")
+        first_pitch_raw = game.get("scheduled_first_pitch")
+        first_pitch = _aware_datetime(first_pitch_raw, "scheduled_first_pitch")
+        if first_pitch.date().isoformat() != game_date:
+            raise FirstFiveMonitorError("scheduled first pitch date is inconsistent")
+        schedules.append(
+            {
+                "game_id": game_id,
+                "game_date": game_date,
+                "away_team_id": away,
+                "home_team_id": home,
+                "scheduled_first_pitch": first_pitch,
+                "scheduled_first_pitch_raw": first_pitch_raw,
+            }
+        )
+    return schedules
+
+
+def _published_at(path, snapshot, final_root):
+    try:
+        marker = _json_object(path.read_bytes(), "final marker")
+    except OSError as error:
+        raise FirstFiveMonitorError("final_marker_missing") from error
+    if set(marker) != {"schema_version", "run_id", "game_date", "published_at"}:
+        raise FirstFiveMonitorError("final_marker_invalid")
+    if (
+        marker.get("schema_version") != "pregame-final-marker.v1"
+        or type(marker.get("run_id")) is not str
+        or not marker["run_id"]
+        or marker.get("game_date") != snapshot.get("game_date")
+        or final_root.parent.name != marker.get("game_date")
+    ):
+        raise FirstFiveMonitorError("final_marker_invalid")
+    return _aware_datetime(marker.get("published_at"), "published_at")
+
+
+def _checksum_manifest(path):
+    try:
+        lines = path.read_text(encoding="ascii").splitlines()
+    except OSError as error:
+        raise FirstFiveMonitorError("checksum_manifest_missing") from error
+    checksums = {}
+    for line in lines:
+        try:
+            digest, relative = line.split("  ", 1)
+        except ValueError as error:
+            raise FirstFiveMonitorError("checksum_manifest_invalid") from error
+        relative_path = PurePosixPath(relative)
+        if (
+            len(digest) != 64
+            or any(character not in "0123456789abcdef" for character in digest)
+            or not relative
+            or relative_path.is_absolute()
+            or ".." in relative_path.parts
+            or relative in checksums
+        ):
+            raise FirstFiveMonitorError("checksum_manifest_invalid")
+        checksums[relative] = digest
+    if not checksums:
+        raise FirstFiveMonitorError("checksum_manifest_invalid")
+    return checksums
+
+
+def _verified_file(root, relative, checksums, *, missing_reason):
+    path = root.joinpath(*PurePosixPath(relative).parts)
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None, None, missing_reason
+        raw = path.read_bytes()
+    except OSError:
+        return None, None, missing_reason
+    if relative not in checksums:
+        return None, None, "pregame_artifact_checksum_missing"
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != checksums[relative]:
+        return None, None, "pregame_artifact_hash_mismatch"
+    return raw, "sha256:" + digest, None
+
+
+def _verify_remaining_checksums(root, checksums, schedules):
+    candidate_paths = {
+        path
+        for schedule in schedules
+        for path in (
+            f"sources/v1/{schedule['game_id']}.json",
+            (
+                f"derived/v2-output/{schedule['game_date']}/"
+                f"{schedule['game_id']}.json"
+            ),
+        )
+    }
+    deferred = candidate_paths | {"final-snapshot.json"}
+    actual = set()
+    try:
+        for path in root.rglob("*"):
+            if path.is_symlink():
+                raise FirstFiveMonitorError("pregame publication contains a symlink")
+            if path.is_file() and path.name not in {"SHA256SUMS", "FINALIZED"}:
+                actual.add(path.relative_to(root).as_posix())
+    except OSError as error:
+        raise FirstFiveMonitorError("pregame publication cannot be verified") from error
+    if (actual ^ set(checksums)) - deferred:
+        raise FirstFiveMonitorError("checksum_manifest_invalid")
+    for relative in sorted((actual & set(checksums)) - deferred):
+        digest = hashlib.sha256(
+            root.joinpath(*PurePosixPath(relative).parts).read_bytes()
+        ).hexdigest()
+        if digest != checksums[relative]:
+            raise FirstFiveMonitorError("pregame_bundle_hash_mismatch")
+
+
+def _json_object(raw, label):
+    def object_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise FirstFiveMonitorError(f"{label} contains duplicate keys")
+            result[key] = value
+        return result
+
+    def reject_constant(value):
+        raise FirstFiveMonitorError(f"{label} contains nonfinite JSON: {value}")
+
+    try:
+        value = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=object_pairs,
+            parse_constant=reject_constant,
+        )
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise FirstFiveMonitorError(f"{label} is not strict JSON") from error
+    if not isinstance(value, dict):
+        raise FirstFiveMonitorError(f"{label} must be an object")
+    return value
+
+
+def _market_metric_exclusion(row):
+    if row["market_line"] is None:
+        return "market_line_unavailable"
+    if row["selected_direction"] is None:
+        return "direction_tied"
+    if float(row["actual_first_five_total"]) == float(row["market_line"]):
+        return "push"
+    return None
+
+
+def _direction_exclusion_reason(row):
+    return (
+        "market_line_unavailable"
+        if row["market_line"] is None
+        else "direction_tied"
+    )
+
+
+def _selected_direction(over, under):
+    if over == under:
+        return None
+    return "over" if over > under else "under"
+
+
+def _metric(value, eligible_n, excluded_n, reasons=()):
+    normalized = (
+        dict(sorted(reasons.items()))
+        if isinstance(reasons, Mapping)
+        else dict(sorted(Counter(reasons).items()))
+    )
+    return {
+        "value": None if value is None else round(float(value), 6),
+        "eligible_n": eligible_n,
+        "excluded_n": excluded_n,
+        "reasons": normalized,
+    }
+
+
+def _mean(values):
+    return sum(values) / len(values) if values else None
+
+
+def _validate_game_identity(game_id, game_date):
+    _stable_text(game_id, "game_id")
+    _iso_date(game_date)
+
+
+def _iso_date(value):
+    if type(value) is not str:
+        raise FirstFiveMonitorError("game_date must be an ISO date")
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError as error:
+        raise FirstFiveMonitorError("game_date must be an ISO date") from error
+    if parsed.isoformat() != value:
+        raise FirstFiveMonitorError("game_date must be canonical")
+    return parsed
+
+
+def _aware_datetime(value, label):
+    if type(value) is not str:
+        raise FirstFiveMonitorError(f"{label} must be an ISO timestamp")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise FirstFiveMonitorError(f"{label} must be an ISO timestamp") from error
+    if parsed.utcoffset() is None:
+        raise FirstFiveMonitorError(f"{label} must include a UTC offset")
+    return parsed
+
+
+def _stable_text(value, label):
+    if type(value) is not str or _STABLE_ID.fullmatch(value) is None:
+        raise FirstFiveMonitorError(f"{label} must be a stable identifier")
+    return value
+
+
+def _strict_number(value, label):
+    if type(value) not in (int, float) or not math.isfinite(float(value)):
+        raise FirstFiveMonitorError(f"{label} must be finite numeric")
+    return float(value)
+
+
+def _finite_nonnegative(value, label):
+    number = _strict_number(value, label)
+    if number < 0.0:
+        raise FirstFiveMonitorError(f"{label} must be nonnegative")
+    return number
+
+
+def _is_finite_nonnegative(value):
+    return (
+        type(value) in (int, float)
+        and math.isfinite(float(value))
+        and float(value) >= 0.0
+    )
+
+
+class _CandidateError(Exception):
+    def __init__(self, reason):
+        self.reason = reason
+
+
+__all__ = [
+    "FirstFiveMonitorError",
+    "build_first_five_monitor_rows",
+    "first_five_total_monitor",
+    "validate_first_five_monitor_row",
+]

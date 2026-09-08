@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from analysis_tools.model_v2.baselines import build_non_market_baseline
+from analysis_tools.model_v2.first_five_monitor import first_five_total_monitor
 from analysis_tools.model_v2.sources import canonical_json_hash
 
 
@@ -134,7 +135,11 @@ def load_evaluation_games(path: str | Path) -> list[dict[str, Any]]:
     return records
 
 
-def evaluate_games(games: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+def evaluate_games(
+    games: Iterable[Mapping[str, Any]],
+    *,
+    first_five_monitor_rows: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
     """Evaluate V2 and eligible V1 fields without fabricating missing values."""
 
     records = [game for game in games]
@@ -257,6 +262,9 @@ def evaluate_games(games: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
             if game.get("v2", {}).get("script_grade")
         ).items())),
         "market_results": market_results,
+        "first_five_total_monitor": first_five_total_monitor(
+            first_five_monitor_rows
+        ),
         "game_results": [
             {
                 "game_id": game.get("game_id"),

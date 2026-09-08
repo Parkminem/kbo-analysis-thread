@@ -485,6 +485,44 @@ class MarketTranslationTest(unittest.TestCase):
             result["priority_blocks"],
         )
 
+    def test_first_five_total_is_always_quarantined_without_changing_product(self):
+        thresholds = {
+            "full_game_total": 8.5,
+            "first_five_total": 4.5,
+        }
+
+        result = translate_thresholds(
+            self.simulation,
+            thresholds,
+            priority_context={
+                "first_five_calibration": {
+                    "status": "shadow_monitoring",
+                    "approved": True,
+                }
+            },
+        )
+        baseline = translate_thresholds(
+            self.simulation,
+            {"first_five_total": 4.5},
+        )
+
+        self.assertEqual(
+            result["products"]["first_five_total"],
+            baseline["products"]["first_five_total"],
+        )
+        self.assertIn(
+            {
+                "kind": "total",
+                "segment": "first_five",
+                "reason": "first_five_total_calibration_pending",
+            },
+            result["priority_blocks"],
+        )
+        self.assertEqual(
+            set(result["products"]["first_five_total"]["probabilities"]),
+            {"over", "under", "push"},
+        )
+
     def test_pending_calibration_blocks_handicap_priority_without_side_threshold(self):
         result = translate_thresholds(
             self.simulation,

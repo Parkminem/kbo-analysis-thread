@@ -11,6 +11,7 @@ from typing import Any
 
 from analysis_tools.model_v2.comparison import ComparisonError, compare_v1_v2
 from analysis_tools.model_v2.guardrail_labels import (
+    FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON,
     STARTER_SURVIVAL_UNCERTAINTY_REASON,
     WEAK_UNDER_LATE_BULLPEN_TAIL_REASON,
     shadow_guardrail_reason_label,
@@ -72,6 +73,11 @@ _SAFE_TEAM_ID = re.compile(
     r"[A-Za-z0-9](?:[A-Za-z0-9._:-]*[A-Za-z0-9])?"
 )
 _FILTERED_REASON_LABELS = {
+    FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON: (
+        shadow_guardrail_reason_label(
+            FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON
+        )
+    ),
     "winning_side_conflict": "경기 단일 승리 방향과 충돌한 우선순위 제외",
     "side_handicap_family_conflict": "승패와 1.5 핸디캡 방향 충돌로 사이드 계열 우선순위 제외",
     "weak_under_low_bullpen_confidence": "낮은 불펜 신뢰도와 근소한 언더가 겹쳐 우선순위 제외",
@@ -621,10 +627,48 @@ def _validate_confirmed_v2_game(game, game_id):
 def _normalize_shadow_diagnostic_block(game, row, game_id):
     reason = row.get("reason")
     if reason not in {
+        FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON,
         STARTER_SURVIVAL_UNCERTAINTY_REASON,
         WEAK_UNDER_LATE_BULLPEN_TAIL_REASON,
     }:
         return None
+
+    if reason == FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON:
+        if (
+            set(row) != {"reason", "kind", "segment"}
+            or row.get("kind") != "total"
+            or row.get("segment") != "first_five"
+        ):
+            raise ValueError(f"invalid shadow diagnostic block: {game_id}")
+        comparison = game.get("comparison")
+        products = (
+            comparison.get("products")
+            if isinstance(comparison, Mapping)
+            else None
+        )
+        product = (
+            products.get("first_five_total")
+            if isinstance(products, Mapping)
+            else None
+        )
+        limitations = (
+            product.get("limitations")
+            if isinstance(product, Mapping)
+            else None
+        )
+        if (
+            not isinstance(product, Mapping)
+            or product.get("available") is not True
+            or not isinstance(limitations, Sequence)
+            or isinstance(limitations, (str, bytes, bytearray))
+            or reason not in limitations
+        ):
+            raise ValueError(f"invalid shadow diagnostic block: {game_id}")
+        return {
+            "reason": reason,
+            "kind": "total",
+            "segment": "first_five",
+        }
 
     if reason == STARTER_SURVIVAL_UNCERTAINTY_REASON:
         kind = row.get("kind")
@@ -973,6 +1017,15 @@ def _integrated_priority_blocks(v2_game, v1_capture):
         product = _priority_block_product(row)
         if product is not None:
             blocked.setdefault(product, []).append(dict(row))
+    for row in _mapping_rows(market.get("priority_blocks")):
+        if (
+            set(row) == {"kind", "segment", "reason"}
+            and row.get("kind") == "total"
+            and row.get("segment") == "first_five"
+            and row.get("reason")
+            == FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON
+        ):
+            blocked.setdefault("first_five_total", []).append(dict(row))
     return blocked, True
 
 

@@ -12,6 +12,9 @@ from pathlib import Path
 import re
 from typing import Any
 
+from analysis_tools.model_v2.guardrail_labels import (
+    FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON,
+)
 from analysis_tools.model_v2.simulation import simulate_game
 
 
@@ -62,6 +65,7 @@ _LEGACY_INTEGRATED_GUARDRAIL_REASONS = frozenset(
 _GUARDRAIL_PRIORITY_BLOCK_REASONS = frozenset(
     {
         *_LEGACY_INTEGRATED_GUARDRAIL_REASONS,
+        FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON,
         "first_five_side_under_collapse_conflict",
         "run_conversion_gate_failed",
         "starter_survival_uncertainty_gate",
@@ -81,6 +85,7 @@ _SIDE_PRIORITY_BLOCK_REASONS = frozenset(
 _KNOWN_PRIORITY_BLOCK_REASONS = frozenset(
     {
         *_LEGACY_INTEGRATED_GUARDRAIL_REASONS,
+        FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON,
         "first_five_side_under_collapse_conflict",
         "linked_side_priority_ineligible",
         "run_conversion_gate_failed",
@@ -899,9 +904,17 @@ def _validated_guardrail_context(context):
 
 
 def _approved_guardrail_blocks(products, simulation, context):
-    if context is None:
-        return []
     blocks = []
+    if "first_five_total" in products:
+        blocks.append(
+            {
+                "kind": "total",
+                "segment": "first_five",
+                "reason": FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON,
+            }
+        )
+    if context is None:
+        return blocks
     conversion = context["conversion"]
     if conversion is not None:
         full = _mapping(simulation.get("full_game"))

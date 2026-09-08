@@ -6,6 +6,10 @@ from collections.abc import Mapping
 import math
 from typing import Any
 
+from analysis_tools.model_v2.guardrail_labels import (
+    FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON,
+)
+
 
 class ComparisonError(ValueError):
     """A comparison input cannot be translated without changing its meaning."""
@@ -55,6 +59,7 @@ def compare_v1_v2(v1: Mapping | None, v2: Mapping) -> dict:
         v2, baseball, market, home_team, away_team
     )
     _apply_market_limitations(products, market)
+    _apply_first_five_total_quarantine(products)
     v1_priorities, v1_directions = _v1_priorities(v1, home_team, away_team)
     agreements = {
         name: _agreement(v1_directions.get(name), v2_directions.get(name))
@@ -78,28 +83,42 @@ def compare_v1_v2(v1: Mapping | None, v2: Mapping) -> dict:
         "v1_final_priority": v1_priorities,
         "v2_diagnostic_priority": diagnostic,
         "integrated_priority_blocks": _integrated_priority_blocks(
-            agreements, v1_directions, v2_directions
+            agreements, v1_directions, v2_directions, products
         ),
         "monitoring": _monitoring_rows(v1_directions),
     }
 
 
-def _integrated_priority_blocks(agreements, v1_directions, v2_directions):
+def _integrated_priority_blocks(
+    agreements, v1_directions, v2_directions, products
+):
+    blocks = []
     v1_handicap = v1_directions.get("full_game_handicap")
     v2_handicap = v2_directions.get("full_game_handicap")
-    if not (
+    if (
         agreements.get("full_game_side") == "agree"
         and agreements.get("full_game_handicap") == "disagree"
         and _handicap_teams_conflict(v1_handicap, v2_handicap)
     ):
-        return []
-    return [
-        {
-            "product": product,
-            "reason": "side_handicap_family_conflict",
-        }
-        for product in ("full_game_side", "full_game_handicap")
-    ]
+        blocks.extend(
+            {
+                "product": product,
+                "reason": "side_handicap_family_conflict",
+            }
+            for product in ("full_game_side", "full_game_handicap")
+        )
+    first_five = products.get("first_five_total", {})
+    if (
+        "first_five_total" in v1_directions
+        and first_five.get("available") is True
+    ):
+        blocks.append(
+            {
+                "product": "first_five_total",
+                "reason": FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON,
+            }
+        )
+    return blocks
 
 
 def _handicap_teams_conflict(v1_direction, v2_direction):
@@ -684,13 +703,24 @@ def _apply_market_limitations(products: dict[str, dict[str, Any]], market: Mappi
         for product_name in blocked_products:
             if not _block_matches_product(block, products[product_name]):
                 continue
-            products[product_name]["limitations"].append(reason)
-            products[product_name]["_diagnostic_blocked"] = True
+            if reason not in products[product_name]["limitations"]:
+                products[product_name]["limitations"].append(reason)
+            if reason != FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON:
+                products[product_name]["_diagnostic_blocked"] = True
 
     unavailable = _market_unavailable_products(market)
     for name, reason in unavailable.items():
         if name in products and not products[name]["available"]:
             products[name]["limitations"].append(reason)
+
+
+def _apply_first_five_total_quarantine(products):
+    product = products.get("first_five_total")
+    if not isinstance(product, Mapping) or product.get("available") is not True:
+        return
+    limitations = product["limitations"]
+    if FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON not in limitations:
+        limitations.append(FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON)
 
 
 def _block_products(block: Mapping) -> list[str]:

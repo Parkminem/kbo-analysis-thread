@@ -247,6 +247,41 @@ class ConfirmedReportTest(unittest.TestCase):
             text,
         )
 
+    def test_first_five_total_stays_visible_but_is_filtered_from_priority(self):
+        v2 = deepcopy(self.v2)
+        game = v2["games"][self.late_game]
+        game["baseball_projection"]["score_summary"]["first_five_total"] = {
+            "mean": 5.1,
+            "stddev": 1.0,
+        }
+        thresholds = deepcopy(game["market_evaluation"]["threshold_snapshot"])
+        thresholds["first_five_total"] = 4.5
+        market = market_module.translate_thresholds(
+            game["baseball_projection"],
+            thresholds,
+            priority_context=game["priority_context"],
+        )
+        snapshot = market_module.normalize_thresholds(thresholds)
+        market["threshold_snapshot"] = thresholds
+        market["provenance"] = dict(snapshot.provenance)
+        game["market_evaluation"] = market
+        game["comparison"] = compare_v1_v2(self.v1[self.late_game], game)
+
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+        product_table = rendered.split("## 상품별 통합표", 1)[1].split(
+            "## 구종·구속 대응", 1
+        )[0]
+        priority = rendered.split("## 통합 우선순위", 1)[1].split(
+            "## 제한 사항", 1
+        )[0]
+
+        self.assertIn("4.5 오버", product_table)
+        self.assertRegex(product_table, r"\d{2}\.\d%")
+        self.assertNotIn("4.5 오버", priority)
+        self.assertIn(
+            "5이닝 득점 교정 검증 중이라 통합 우선순위 제외", rendered
+        )
+
     def test_v2_empty_selection_renders_unavailable_with_probability(self):
         v2 = deepcopy(self.v2)
         products = v2["games"][self.early_game]["comparison"]["products"]

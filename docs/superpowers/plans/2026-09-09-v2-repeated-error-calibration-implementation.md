@@ -98,6 +98,7 @@ If a coverage or acceptance floor is not met, do not fabricate or commit that fi
 - Create: `tests/model_v2/test_first_five_monitor.py`
 - Modify: `analysis_tools/model_v2/evaluate.py`
 - Modify: `analysis_tools/model_v2/report.py`
+- Modify: `analysis_tools/model_v2/live_report.py`
 - Modify: `analysis_tools/model_v2/guardrail_labels.py`
 - Modify: `analysis_tools/model_v2/comparison.py`
 - Modify: `analysis_tools/model_v2/market.py`
@@ -121,9 +122,9 @@ Require exactly `schema_version`, `game_id`, `game_date`, `model`, `pregame_arti
 
 Cover V1 over, V1 under, V2 over, V2 under, all selected directions, pushes, missing line, missing innings, tied probability, and zero full-game-total denominator. Assert every metric has independent `eligible_n`, `excluded_n`, and reason counts. An exact over/under probability tie produces `selected_direction: null` and is excluded only from directional metrics.
 
-- [ ] **Step 3: Write two failing priority-isolation tests**
+- [ ] **Step 3: Write a failing priority-isolation test**
 
-With a valid calibration artifact but no matching acceptance/approval manifest, assert a first-five total keeps its public probability and diagnostic rank but is absent from integrated priority. With a missing, stale, or malformed artifact, assert the v2 writer emits `diagnostic_only`, hides the public F5 probability, preserves the internal legacy diagnostic, and leaves full-game products byte-identical.
+Before lifecycle-aware v2 writers exist, assert every displayed first-five total keeps its public probability and diagnostic rank but is absent from integrated priority with `first_five_total_calibration_pending`. The missing, stale, or malformed artifact writer contract is tested and implemented once in Task 8, where `v2-live-game.v2` and lifecycle validation are introduced; do not duplicate or weaken that contract here.
 
 - [ ] **Step 4: Run the focused tests and observe the legacy under-only behavior**
 
@@ -133,7 +134,7 @@ Expected: FAIL on the missing row builder, direction-aware monitor, and quaranti
 
 - [ ] **Step 5: Implement the row builder and authoritative monitor**
 
-Read only the immutable artifact named by `data/pregame/YYYY-MM-DD/final/` and the official result manifest under `data/postgame/YYYY-MM-DD/`. Join by game ID and verify date, ordered teams, and first pitch. Add `first_five_total_monitor(rows)` and retain `v1_first_five_under_monitor` only as a deprecated read-only compatibility projection. Brier uses the selected event probability, pushes are excluded, and scoring share is computed only when official full-game total is positive.
+Read only the immutable artifact named by `data/pregame/YYYY-MM-DD/final/` and the strict normalized official `PostgameArtifact` under `data/postgame/YYYY-MM-DD/`. Join through the final snapshot schedule row by game ID and verify date, ordered teams, and first pitch. Build V2 rows from exact machine-readable projection fields. Build V1 rows only when the frozen capture contains every required numeric projection and probability field; older categorical-only V1 captures are counted with explicit exclusion reasons and are never reconstructed from prose. Add `first_five_total_monitor(rows)` and retain `v1_first_five_under_monitor` only as a deprecated read-only compatibility projection. Brier uses the selected event probability, pushes are excluded, and scoring share is computed only when official full-game total is positive.
 
 - [ ] **Step 6: Add quarantine reasons to both report paths**
 
@@ -153,6 +154,7 @@ Commit:
 git add analysis_tools/model_v2/first_five_monitor.py \
   analysis_tools/model_v2/evaluate.py \
   analysis_tools/model_v2/report.py \
+  analysis_tools/model_v2/live_report.py \
   analysis_tools/model_v2/guardrail_labels.py \
   analysis_tools/model_v2/comparison.py \
   analysis_tools/model_v2/market.py \

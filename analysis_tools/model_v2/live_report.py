@@ -15,7 +15,10 @@ import secrets
 import stat
 from typing import Any
 
-from .guardrail_labels import shadow_guardrail_reason_label
+from .guardrail_labels import (
+    FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON,
+    shadow_guardrail_reason_label,
+)
 from .live_input import LiveInputError
 
 
@@ -994,11 +997,17 @@ def _diagnostic_limitations(value):
     ):
         return ""
     labels = (
-        shadow_guardrail_reason_label(item.strip()) or item.strip()
+        _diagnostic_limitation_label(item.strip())
         for item in value
         if isinstance(item, str) and item.strip()
     )
     return ", ".join(dict.fromkeys(labels))
+
+
+def _diagnostic_limitation_label(reason):
+    if reason == FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON:
+        return shadow_guardrail_reason_label(reason)
+    return shadow_guardrail_reason_label(reason) or reason
 
 
 def _cell(value):

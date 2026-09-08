@@ -7,6 +7,9 @@ from types import MappingProxyType
 
 STARTER_SURVIVAL_UNCERTAINTY_REASON = "starter_survival_uncertainty_gate"
 WEAK_UNDER_LATE_BULLPEN_TAIL_REASON = "weak_under_late_bullpen_tail_risk"
+FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON = (
+    "first_five_total_calibration_pending"
+)
 
 SHADOW_GUARDRAIL_REASON_LABELS = MappingProxyType(
     {
@@ -15,6 +18,9 @@ SHADOW_GUARDRAIL_REASON_LABELS = MappingProxyType(
         ),
         WEAK_UNDER_LATE_BULLPEN_TAIL_REASON: (
             "후반 불펜 꼬리 위험과 근소한 언더가 겹쳐 우선순위 제외"
+        ),
+        FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON: (
+            "5이닝 득점 교정 검증 중이라 통합 우선순위 제외"
         ),
     }
 )

@@ -12,6 +12,10 @@ from typing import Any
 
 from analysis_tools.model_v2.backfill import BackfillError, BackfillSummary, load_manifest
 from analysis_tools.model_v2.evaluate import v1_first_five_under_monitor
+from analysis_tools.model_v2.first_five_monitor import (
+    first_five_total_monitor,
+    validate_first_five_monitor_row,
+)
 from analysis_tools.model_v2.schemas import AuditArtifact, PostgameArtifact, PregameArtifact
 from analysis_tools.model_v2.sources import canonical_json_hash
 
@@ -27,11 +31,27 @@ class ReportPaths:
 def write_audit_reports(
     summary: BackfillSummary | Mapping[str, Any],
     output_dir: str | Path,
+    *,
+    first_five_monitor_rows: Sequence[Mapping[str, Any]] | None = None,
 ) -> ReportPaths:
     """Write all four Task 11 reports from hash/path-only backfill data."""
 
     data = summary.to_dict() if isinstance(summary, BackfillSummary) else dict(summary)
-    data["v1_first_five_under_monitor"] = _v1_first_five_under_monitor(data)
+    monitor_rows = (
+        data.get("first_five_monitor_rows", ())
+        if first_five_monitor_rows is None
+        else first_five_monitor_rows
+    )
+    data["first_five_total_monitor"] = first_five_total_monitor(monitor_rows)
+    compatibility_rows = (
+        monitor_rows
+        if first_five_monitor_rows is not None
+        or "first_five_monitor_rows" in data
+        else None
+    )
+    data["v1_first_five_under_monitor"] = _v1_first_five_under_monitor(
+        data, compatibility_rows
+    )
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     summary_json = output_dir / "audit-summary.json"
@@ -199,7 +219,35 @@ def _markdown(data: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _v1_first_five_under_monitor(data: Mapping[str, Any]) -> dict[str, Any]:
+def _v1_first_five_under_monitor(
+    data: Mapping[str, Any],
+    monitor_rows: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    if monitor_rows is not None:
+        records = []
+        for raw in monitor_rows:
+            row = validate_first_five_monitor_row(raw)
+            if row["model"] != "v1" or row["selected_direction"] != "under":
+                continue
+            if row["market_line"] is None:
+                continue
+            actual = float(row["actual_first_five_total"])
+            line = float(row["market_line"])
+            if actual == line:
+                continue
+            records.append(
+                {
+                    "game_id": row["game_id"],
+                    "result": "WIN" if actual < line else "LOSS",
+                }
+            )
+        monitor = v1_first_five_under_monitor(
+            record["result"] == "WIN" for record in records
+        )
+        monitor["games"] = records
+        monitor["unavailable_audits"] = 0
+        return monitor
+
     records = []
     unavailable_audits = 0
     for game in data.get("games", ()):

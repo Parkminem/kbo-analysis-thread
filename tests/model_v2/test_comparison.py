@@ -182,6 +182,42 @@ class ComparisonTest(unittest.TestCase):
             },
         )
 
+    def test_first_five_quarantine_preserves_public_product_and_diagnostic_rank(self):
+        projection = full_projection()
+        before = copy.deepcopy(projection["products"]["first_five_total"])
+
+        compared = compare_v1_v2(
+            {
+                "game_id": "20260721-AWAY-HOME-01",
+                "away_team_id": "AWAY",
+                "home_team_id": "HOME",
+                "categorical": {
+                    "totals": {"first_five": "over"},
+                    "priority_scores": [],
+                },
+            },
+            projection,
+        )
+
+        product = compared["products"]["first_five_total"]
+        self.assertEqual(projection["products"]["first_five_total"], before)
+        self.assertEqual(product["selection"], "4.5 오버")
+        self.assertEqual(product["selection_probability"], 0.51)
+        self.assertIn(
+            "first_five_total_calibration_pending", product["limitations"]
+        )
+        self.assertIn(
+            "first_five_total",
+            [row["product"] for row in compared["v2_diagnostic_priority"]],
+        )
+        self.assertIn(
+            {
+                "product": "first_five_total",
+                "reason": "first_five_total_calibration_pending",
+            },
+            compared["integrated_priority_blocks"],
+        )
+
     def test_unrounded_handicap_display_and_block_stay_aligned_end_to_end(self):
         pregame = json.loads(SIMULATION_FIXTURE.read_text(encoding="utf-8"))
         simulation = simulate_game(pregame).to_dict()

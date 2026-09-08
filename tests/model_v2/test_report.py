@@ -12,6 +12,7 @@ from analysis_tools.model_v2.report import (
     audit_consistency_errors,
     write_audit_reports,
 )
+from analysis_tools.model_v2.live_report import render_live_game_report
 
 from tests.model_v2.test_audit import _postgame, _pregame
 
@@ -23,6 +24,33 @@ CONFIG = ROOT / "config" / "model_v2.yaml"
 
 
 class ReportTest(unittest.TestCase):
+    def test_standalone_report_translates_first_five_quarantine_reason(self):
+        report = render_live_game_report(
+            {
+                "game_id": "20260714-LG-KT",
+                "status": "projected",
+                "comparison": {
+                    "products": {
+                        "first_five_total": {
+                            "available": True,
+                            "selection": "4.5 오버",
+                            "selection_probability": 0.55,
+                            "limitations": [
+                                "first_five_total_calibration_pending"
+                            ],
+                        }
+                    },
+                    "agreements": {"first_five_total": "agree"},
+                    "v1_final_priority": [],
+                    "v2_diagnostic_priority": [],
+                },
+            }
+        )
+
+        self.assertIn(
+            "5이닝 득점 교정 검증 중이라 통합 우선순위 제외", report
+        )
+
     def test_reports_keep_grade_counts_independent_of_market_results(self):
         reference = validate_reference_statistics(REFERENCE)
         config = load_config(CONFIG)
@@ -155,6 +183,36 @@ class ReportTest(unittest.TestCase):
                 "V1 first-five under monitor: 1/30 eligible",
                 paths.summary_markdown.read_text(encoding="utf-8"),
             )
+
+    def test_reports_authoritative_direction_aware_monitor_rows(self):
+        row = {
+            "schema_version": "first-five-monitor-row.v1",
+            "game_id": "20260714-LG-KT",
+            "game_date": "2026-07-14",
+            "model": "v1",
+            "pregame_artifact_sha256": "sha256:" + "a" * 64,
+            "market_line": 4.5,
+            "over_probability": 0.3,
+            "under_probability": 0.7,
+            "push_probability": 0.0,
+            "selected_direction": "under",
+            "predicted_first_five_total": 4.0,
+            "predicted_full_game_total": 8.0,
+            "actual_first_five_total": 3,
+            "actual_full_game_total": 7,
+            "official_result_sha256": "sha256:" + "b" * 64,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            paths = write_audit_reports(
+                {"games": [], "first_five_monitor_rows": [row]}, directory
+            )
+            rendered = json.loads(paths.summary_json.read_text(encoding="utf-8"))
+
+        monitor = rendered["first_five_total_monitor"]
+        self.assertEqual(
+            monitor["groups"]["v1"]["under"]["hit_rate"]["value"], 1.0
+        )
+        self.assertIn("v1_first_five_under_monitor", rendered)
 
     def test_reports_do_not_label_unattributed_first_five_under_as_v1(self):
         reference = validate_reference_statistics(REFERENCE)
