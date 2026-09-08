@@ -9,7 +9,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import FrozenInstanceError
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -20,7 +20,13 @@ from analysis_tools.model_v2.schemas import (
     PostgameArtifact,
     PregameArtifact,
 )
-from analysis_tools.model_v2.snapshots import ArtifactStore
+from analysis_tools.model_v2.snapshots import (
+    ArtifactCorruptionError,
+    ArtifactRevisionMismatchError,
+    ArtifactStore,
+    UnsafeArtifactPathError,
+    read_latest_artifact,
+)
 from tests.model_v2.test_schemas import (
     HASH_A,
     HASH_B,
@@ -189,6 +195,67 @@ class ArtifactStoreTest(unittest.TestCase):
             rows = manifest_rows(root, "pregame")
             self.assertEqual(len(rows), 2)
             self.assertEqual(rows[1]["original_revision"], first.revision)
+
+    def test_read_latest_artifact_selects_last_manifest_correction(self):
+        original = PostgameArtifact.model_validate(minimal_postgame_payload())
+        first_correction = original.model_copy(
+            update={"model_version": "kbo-v2.0.1"}
+        )
+        latest_correction = original.model_copy(
+            update={"model_version": "kbo-v2.0.2"}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = self.make_store(root)
+            canonical = store.write("postgame", original)
+            store.write("postgame", first_correction, correction=True)
+            latest = store.write("postgame", latest_correction, correction=True)
+
+            artifact, record = read_latest_artifact(
+                root,
+                "postgame",
+                original.game_id,
+                game_date=date(2026, 7, 14),
+            )
+
+            self.assertEqual(artifact, latest_correction)
+            self.assertEqual(record, latest)
+            self.assertEqual(record.original_revision, canonical.revision)
+
+    def test_read_latest_artifact_rejects_tampered_selected_bytes(self):
+        artifact = PostgameArtifact.model_validate(minimal_postgame_payload())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stored = self.make_store(root).write("postgame", artifact)
+            stored.path.write_bytes(stored.path.read_bytes() + b" ")
+
+            with self.assertRaises(ArtifactRevisionMismatchError):
+                read_latest_artifact(root, "postgame", artifact.game_id)
+
+    def test_read_latest_artifact_rejects_symlink_selected_file(self):
+        artifact = PostgameArtifact.model_validate(minimal_postgame_payload())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stored = self.make_store(root).write("postgame", artifact)
+            outside = root / "outside.json"
+            outside.write_bytes(stored.path.read_bytes())
+            stored.path.unlink()
+            stored.path.symlink_to(outside)
+
+            with self.assertRaises(UnsafeArtifactPathError):
+                read_latest_artifact(root, "postgame", artifact.game_id)
+
+    def test_read_latest_artifact_rejects_noncanonical_manifest(self):
+        artifact = PostgameArtifact.model_validate(minimal_postgame_payload())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_store(root).write("postgame", artifact)
+            manifest = root / "manifests" / "postgame.jsonl"
+            row = json.loads(manifest.read_text(encoding="utf-8"))
+            manifest.write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+            with self.assertRaises(ArtifactCorruptionError):
+                read_latest_artifact(root, "postgame", artifact.game_id)
 
     def test_manifest_canonical_revision_controls_missing_file_repair(self):
         artifact = PregameArtifact.model_validate(minimal_pregame_payload())

@@ -69,6 +69,10 @@ class ArtifactCorruptionError(ValueError, ArtifactStoreError):
     """Persisted artifact-store state is malformed or internally inconsistent."""
 
 
+class ArtifactRevisionMismatchError(ArtifactCorruptionError):
+    """Manifest-selected artifact bytes do not match their recorded revision."""
+
+
 class UnsafeArtifactPathError(ValueError, ArtifactStoreError):
     """A requested or persisted path cannot be traversed safely."""
 
@@ -138,8 +142,14 @@ class _ArtifactBinding:
 
 @dataclass(frozen=True)
 class _IndexedRecord:
+    kind: str
+    game_id: str
+    game_date: date
     path: str
     revision: str
+    correction: bool
+    original_revision: str | None
+    source_hashes: tuple[str, ...]
     identity_digest: bytes
     stored_at: datetime
 
@@ -167,9 +177,15 @@ class _ManifestIndex:
     canonical_by_game: dict[tuple[str, str], _CanonicalRecord] = field(
         default_factory=dict
     )
+    latest_by_game: dict[tuple[str, str], _IndexedRecord] = field(
+        default_factory=dict
+    )
 
     def canonical(self, kind: str, game_id: str) -> _CanonicalRecord | None:
         return self.canonical_by_game.get((kind, game_id))
+
+    def latest(self, kind: str, game_id: str) -> _IndexedRecord | None:
+        return self.latest_by_game.get((kind, game_id))
 
     def matching_stored_at(self, desired: dict[str, object]) -> datetime | None:
         path = desired["path"]
@@ -205,12 +221,16 @@ class _ManifestIndex:
         game_id = row["game_id"]
         game_date = row["game_date"]
         correction = row["correction"]
+        original_revision = row["original_revision"]
+        source_hashes = row["source_hashes"]
         assert isinstance(path, str)
         assert isinstance(revision, str)
         assert isinstance(stored_at, str)
         assert isinstance(game_id, str)
         assert isinstance(game_date, str)
         assert isinstance(correction, bool)
+        assert original_revision is None or isinstance(original_revision, str)
+        assert isinstance(source_hashes, list)
         if path in self.by_path or revision in self.by_revision:
             raise ArtifactConflictError(
                 "manifest contains duplicate conflicting records"
@@ -233,8 +253,14 @@ class _ManifestIndex:
                 "manifest contains multiple canonical rows for one game identity"
             )
         return _IndexedRecord(
+            kind=self.kind,
+            game_id=game_id,
+            game_date=date.fromisoformat(game_date),
             path=path,
             revision=revision,
+            correction=correction,
+            original_revision=original_revision,
+            source_hashes=tuple(source_hashes),
             identity_digest=_manifest_identity_digest(row),
             stored_at=datetime.fromisoformat(stored_at),
         )
@@ -256,6 +282,7 @@ class _ManifestIndex:
                 revision=record.revision,
                 stored_at=record.stored_at,
             )
+        self.latest_by_game[(self.kind, record.game_id)] = record
         self.row_count += 1
         self.byte_size += encoded_size
 
@@ -594,6 +621,98 @@ class ArtifactStore:
         return value
 
 
+def read_latest_artifact(
+    root: str | os.PathLike[str],
+    kind: str,
+    game_id: str,
+    *,
+    game_date: date | None = None,
+) -> tuple[GameArtifact, StoredArtifact]:
+    """Read the latest manifest-selected immutable artifact for one game."""
+
+    artifact_type = _artifact_type(kind)
+    _validate_segment(game_id, "game_id")
+    if game_date is not None and type(game_date) is not date:
+        raise TypeError("game_date must be a date")
+    store_root = Path(os.path.abspath(os.fspath(root)))
+
+    with ExitStack() as stack:
+        root_binding = _open_existing_root(store_root)
+        stack.callback(os.close, root_binding.fd)
+        with _locked_read_manifest(root_binding, kind) as manifest:
+            index = manifest.read_index(kind)
+            record = index.latest(kind, game_id)
+            if record is None:
+                raise FileNotFoundError(
+                    f"manifest has no {kind} artifact for {game_id}"
+                )
+            if game_date is not None and record.game_date != game_date:
+                raise ArtifactCorruptionError(
+                    "manifest game date contradicts requested game date"
+                )
+
+            kind_directory = _open_existing_child_directory(root_binding, kind)
+            stack.callback(os.close, kind_directory.fd)
+            date_name = record.game_date.isoformat()
+            date_directory = _open_existing_child_directory(
+                kind_directory, date_name
+            )
+            stack.callback(os.close, date_directory.fd)
+            chain = _DirectoryChain(
+                root=root_binding,
+                kind=kind_directory,
+                kind_name=kind,
+                date=date_directory,
+                date_name=date_name,
+            )
+            expected_prefix = f"{kind}/{date_name}/"
+            if not record.path.startswith(expected_prefix):
+                raise ArtifactCorruptionError(
+                    "manifest-selected artifact path is inconsistent"
+                )
+            artifact_binding = _open_existing_artifact(
+                chain, record.path.removeprefix(expected_prefix)
+            )
+            stack.callback(artifact_binding.close)
+            manifest.validate()
+            artifact_binding.validate(chain)
+
+            if _revision(artifact_binding.data) != record.revision:
+                raise ArtifactRevisionMismatchError(
+                    "manifest-selected artifact revision does not match bytes"
+                )
+            try:
+                artifact = _validate_canonical_artifact(
+                    artifact_binding.data,
+                    artifact_type,
+                    game_id,
+                    record.game_date,
+                    kind,
+                )
+            except ManualRecoveryRequiredError as error:
+                raise ArtifactCorruptionError(
+                    "manifest-selected artifact is invalid"
+                ) from error
+            if _source_hashes(artifact) != record.source_hashes:
+                raise ArtifactCorruptionError(
+                    "manifest source hashes contradict selected artifact"
+                )
+            manifest.validate()
+            artifact_binding.validate(chain)
+
+            return artifact, StoredArtifact(
+                kind=record.kind,
+                game_id=record.game_id,
+                game_date=record.game_date,
+                path=store_root.joinpath(*record.path.split("/")),
+                revision=record.revision,
+                correction=record.correction,
+                original_revision=record.original_revision,
+                source_hashes=record.source_hashes,
+                stored_at=record.stored_at,
+            )
+
+
 def _artifact_type(kind: str) -> ArtifactType:
     _validate_segment(kind, "kind")
     if kind not in _KIND_TYPES:
@@ -724,6 +843,38 @@ def _open_root(root: Path) -> _DirectoryBinding:
         raise
 
 
+def _open_existing_root(root: Path) -> _DirectoryBinding:
+    try:
+        path_stat = root.lstat()
+    except OSError as error:
+        raise UnsafeArtifactPathError(
+            "artifact store root is unavailable"
+        ) from error
+    if not stat.S_ISDIR(path_stat.st_mode) or stat.S_ISLNK(path_stat.st_mode):
+        raise UnsafeArtifactPathError(
+            "artifact store root must be a real directory"
+        )
+    try:
+        fd = os.open(root, _directory_flags())
+    except OSError as error:
+        raise UnsafeArtifactPathError(
+            "artifact store root cannot be opened safely"
+        ) from error
+    try:
+        opened = os.fstat(fd)
+        if (
+            not stat.S_ISDIR(opened.st_mode)
+            or _identity(opened) != _identity(path_stat)
+        ):
+            raise ArtifactConflictError(
+                "artifact store root changed while opening"
+            )
+        return _DirectoryBinding(fd=fd, path=root, identity=_identity(opened))
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _open_child_directory(
     parent: _DirectoryBinding,
     name: str,
@@ -752,6 +903,36 @@ def _open_child_directory(
             raise UnsafeArtifactPathError(f"store directory {name!r} is unsafe")
         if created:
             _fsync_directory(parent.fd)
+        return _DirectoryBinding(
+            fd=fd,
+            path=parent.path / name,
+            identity=_identity(opened),
+        )
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _open_existing_child_directory(
+    parent: _DirectoryBinding,
+    name: str,
+) -> _DirectoryBinding:
+    _validate_segment(name, "directory")
+    try:
+        fd = os.open(name, _directory_flags(), dir_fd=parent.fd)
+    except OSError as error:
+        raise UnsafeArtifactPathError(
+            f"store directory {name!r} cannot be opened safely"
+        ) from error
+    try:
+        opened = os.fstat(fd)
+        path_stat = os.stat(name, dir_fd=parent.fd, follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(opened.st_mode)
+            or stat.S_ISLNK(path_stat.st_mode)
+            or _identity(opened) != _identity(path_stat)
+        ):
+            raise UnsafeArtifactPathError(f"store directory {name!r} is unsafe")
         return _DirectoryBinding(
             fd=fd,
             path=parent.path / name,
@@ -867,6 +1048,33 @@ def _locked_manifest(
                 )
             cleanup_error.add_note(f"cleanup stage: {stage}")
             raise cleanup_error
+
+
+@contextmanager
+def _locked_read_manifest(
+    root: _DirectoryBinding,
+    kind: str,
+) -> Iterator[_ManifestBinding]:
+    with ExitStack() as stack:
+        manifests = _open_existing_child_directory(root, "manifests")
+        stack.callback(os.close, manifests.fd)
+        name = f"{kind}.jsonl"
+        manifest_fd = _open_readonly_nofollow(manifests.fd, name)
+        stack.callback(os.close, manifest_fd)
+        fcntl.flock(manifest_fd, fcntl.LOCK_SH)
+        binding = _ManifestBinding(
+            root=root,
+            directory=manifests,
+            fd=manifest_fd,
+            name=name,
+            identity=_identity(os.fstat(manifest_fd)),
+        )
+        try:
+            binding.validate()
+            yield binding
+            binding.validate()
+        finally:
+            fcntl.flock(manifest_fd, fcntl.LOCK_UN)
 
 
 def _open_manifest(directory_fd: int, name: str) -> int:
@@ -1598,9 +1806,11 @@ def _fsync_directory(fd: int) -> None:
 __all__ = [
     "ArtifactConflictError",
     "ArtifactCorruptionError",
+    "ArtifactRevisionMismatchError",
     "ArtifactStore",
     "ArtifactStoreError",
     "ManualRecoveryRequiredError",
     "StoredArtifact",
     "UnsafeArtifactPathError",
+    "read_latest_artifact",
 ]

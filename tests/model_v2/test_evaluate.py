@@ -22,6 +22,42 @@ FIXTURE = Path(__file__).parents[1] / "fixtures" / "model_v2" / "evaluation_game
 HISTORY = Path(__file__).parents[1] / "fixtures" / "model_v2" / "historical_games.jsonl"
 
 
+def _first_five_build():
+    row = {
+        "schema_version": "first-five-monitor-row.v1",
+        "game_id": "20260714-LG-KT",
+        "game_date": "2026-07-14",
+        "model": "v2",
+        "pregame_artifact_sha256": "sha256:" + "a" * 64,
+        "market_line": 4.5,
+        "over_probability": 0.6,
+        "under_probability": 0.4,
+        "push_probability": 0.0,
+        "selected_direction": "over",
+        "predicted_first_five_total": 5.1,
+        "predicted_full_game_total": 8.9,
+        "actual_first_five_total": 6,
+        "actual_full_game_total": 9,
+        "official_result_sha256": "sha256:" + "b" * 64,
+    }
+    return {
+        "schema_version": "first-five-monitor-build.v1",
+        "candidate_n": 2,
+        "eligible_n": 1,
+        "excluded_n": 1,
+        "reasons": {"v1_required_fields_missing": 1},
+        "exclusions": [
+            {
+                "game_id": row["game_id"],
+                "game_date": row["game_date"],
+                "model": "v1",
+                "reason": "v1_required_fields_missing",
+            }
+        ],
+        "rows": [row],
+    }
+
+
 class MetricPrimitiveTest(unittest.TestCase):
     def test_mae_and_brier_are_hand_computable(self):
         self.assertAlmostEqual(mean_absolute_error([4.0, 2.0], [5, 0]), 1.5)
@@ -180,6 +216,40 @@ class EvaluationContractTest(unittest.TestCase):
 
             self.assertEqual(code, 0)
             self.assertEqual(json.loads(output.read_text(encoding="utf-8"))["denominators"]["candidate_n"], 3)
+
+    def test_evaluate_command_accepts_full_first_five_build_envelope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "evaluation.json"
+            build_path = root / "first-five-build.json"
+            build_path.write_text(
+                json.dumps(_first_five_build()), encoding="utf-8"
+            )
+            with redirect_stdout(StringIO()):
+                code = main(
+                    [
+                        "evaluate",
+                        "--predictions",
+                        str(FIXTURE),
+                        "--postgame",
+                        str(FIXTURE),
+                        "--v1",
+                        str(FIXTURE),
+                        "--enrollment",
+                        str(FIXTURE),
+                        "--first-five-monitor-build",
+                        str(build_path),
+                        "--output",
+                        str(output),
+                    ]
+                )
+
+            self.assertEqual(code, 0)
+            report = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(
+                report["first_five_total_monitor"]["source_build"]["reasons"],
+                {"v1_required_fields_missing": 1},
+            )
 
     def test_fit_reads_published_training_dataset_and_records_validation_window(self):
         with tempfile.TemporaryDirectory() as tmp:

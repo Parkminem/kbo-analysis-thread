@@ -37,6 +37,11 @@ from analysis_tools.model_v2.market import (
 )
 from analysis_tools.model_v2.config import load_config
 from analysis_tools.model_v2.evaluate import evaluate_games, load_evaluation_games
+from analysis_tools.model_v2.first_five_monitor import (
+    build_first_five_monitor_rows,
+    load_first_five_monitor_build,
+    validate_first_five_monitor_build,
+)
 from analysis_tools.model_v2.fit import fit_model, load_training_rows, serialize_fitted_artifact
 from analysis_tools.model_v2.live_input import LiveInputError
 from analysis_tools.model_v2.live_pipeline import project_live_slate
@@ -139,6 +144,15 @@ def build_parser() -> argparse.ArgumentParser:
     report = commands.add_parser("report-audit", help="write audit summary and CSV reports")
     report.add_argument("--summary", type=Path, required=True)
     report.add_argument("--output-root", type=Path, default=Path("reports/model_v2"))
+    report.add_argument("--first-five-monitor-build", type=Path)
+
+    first_five_monitor = commands.add_parser(
+        "build-first-five-monitor",
+        help="build the immutable first-five calibration monitor input",
+    )
+    first_five_monitor.add_argument("--final-root", type=Path, required=True)
+    first_five_monitor.add_argument("--artifact-root", type=Path, required=True)
+    first_five_monitor.add_argument("--output", type=Path, required=True)
 
     validate_audit_parser = commands.add_parser("validate-audit", help="validate audit artifacts and consistency")
     validate_audit_parser.add_argument("--manifest", type=Path, required=True)
@@ -192,6 +206,7 @@ def build_parser() -> argparse.ArgumentParser:
     evaluation.add_argument("--postgame", type=Path, required=True)
     evaluation.add_argument("--v1", type=Path, required=True)
     evaluation.add_argument("--enrollment", type=Path, required=True)
+    evaluation.add_argument("--first-five-monitor-build", type=Path)
     evaluation.add_argument("--output", type=Path, required=True)
 
     shadow = commands.add_parser("start-shadow", help="write one immutable shadow epoch anchor")
@@ -262,6 +277,8 @@ def main(argv: list[str] | None = None) -> int:
             return _fit(args)
         if args.command == "evaluate":
             return _evaluate(args)
+        if args.command == "build-first-five-monitor":
+            return _build_first_five_monitor(args)
         if args.command == "start-shadow":
             return _start_shadow(args)
         if args.command == "capture-v1":
@@ -460,8 +477,37 @@ def _report_audit(args: argparse.Namespace) -> int:
         summary = json.loads(args.summary.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise BackfillError(f"cannot read backfill summary: {args.summary}") from error
-    paths = write_audit_reports(summary, args.output_root)
+    monitor_build = (
+        load_first_five_monitor_build(args.first_five_monitor_build)
+        if args.first_five_monitor_build is not None
+        else None
+    )
+    paths = write_audit_reports(
+        summary,
+        args.output_root,
+        first_five_monitor_rows=monitor_build,
+    )
     print(json.dumps({"summary": str(paths.summary_json), "games": str(paths.games_csv)}, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK
+
+
+def _build_first_five_monitor(args: argparse.Namespace) -> int:
+    build = validate_first_five_monitor_build(
+        build_first_five_monitor_rows(args.final_root, args.artifact_root)
+    )
+    write_inventory(args.output, build)
+    print(
+        json.dumps(
+            {
+                "candidate_n": build["candidate_n"],
+                "eligible_n": build["eligible_n"],
+                "excluded_n": build["excluded_n"],
+                "output": str(args.output),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    )
     return EXIT_OK
 
 
@@ -1048,7 +1094,12 @@ def _enroll_shadow(args: argparse.Namespace) -> int:
 def _evaluate(args: argparse.Namespace) -> int:
     _load_evaluation_input(args.enrollment)
     games = _merge_evaluation_inputs(args.predictions, args.postgame, args.v1)
-    report = evaluate_games(games)
+    monitor_build = (
+        load_first_five_monitor_build(args.first_five_monitor_build)
+        if args.first_five_monitor_build is not None
+        else ()
+    )
+    report = evaluate_games(games, first_five_monitor_rows=monitor_build)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(
         json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2) + "\n",

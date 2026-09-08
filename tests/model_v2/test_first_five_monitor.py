@@ -1,5 +1,8 @@
 from copy import deepcopy
+from contextlib import redirect_stdout
+from datetime import datetime
 import hashlib
+from io import StringIO
 import json
 import math
 from pathlib import Path
@@ -13,6 +16,8 @@ from analysis_tools.model_v2.first_five_monitor import (
     validate_first_five_monitor_row,
 )
 from analysis_tools.model_v2.schemas import PostgameArtifact
+from analysis_tools.model_v2.snapshots import ArtifactStore
+from analysis_tools.model_v2.cli import main
 from tests.model_v2.test_schemas import minimal_postgame_payload
 
 
@@ -98,9 +103,8 @@ class ImmutableMonitorFixture:
         self.final_root = (
             self.root / "data" / "pregame" / GAME_DATE / "final"
         )
-        self.postgame_root = self.root / "data" / "postgame" / GAME_DATE
+        self.artifact_root = self.root / "artifacts"
         self.final_root.mkdir(parents=True)
-        self.postgame_root.mkdir(parents=True)
         (self.final_root / "sources" / "v1").mkdir(parents=True)
         self.v2_root = (
             self.final_root / "derived" / "v2-output" / GAME_DATE
@@ -233,12 +237,17 @@ class ImmutableMonitorFixture:
             "\n".join(checksum_lines) + "\n", encoding="ascii"
         )
         artifact = PostgameArtifact.model_validate(self.postgame)
-        postgame_bytes = artifact.model_dump_json().encode("utf-8")
-        (self.postgame_root / f"{GAME_ID}.json").write_bytes(postgame_bytes)
-        (self.postgame_root / "SHA256SUMS").write_text(
-            f"{hashlib.sha256(postgame_bytes).hexdigest()}  {GAME_ID}.json\n",
-            encoding="ascii",
+        store = ArtifactStore(
+            self.artifact_root,
+            clock=lambda: datetime.fromisoformat("2026-07-14T23:00:00+09:00"),
         )
+        try:
+            self.stored_postgame = store.write("postgame", artifact)
+        except FileExistsError:
+            self.stored_postgame = store.write(
+                "postgame", artifact, correction=True
+            )
+        self.postgame_root = self.artifact_root
 
 
 class FirstFiveMonitorRowTest(unittest.TestCase):
@@ -252,6 +261,10 @@ class FirstFiveMonitorRowTest(unittest.TestCase):
 
             result = build_first_five_monitor_rows(
                 fixture.final_root, fixture.postgame_root
+            )
+            date_result = build_first_five_monitor_rows(
+                fixture.final_root,
+                fixture.artifact_root / "postgame" / GAME_DATE,
             )
 
         self.assertEqual(result["schema_version"], "first-five-monitor-build.v1")
@@ -307,6 +320,25 @@ class FirstFiveMonitorRowTest(unittest.TestCase):
                 "reasons": {"v1_required_fields_missing": 1},
                 "exclusions": result["exclusions"],
             },
+        )
+
+        self.assertEqual(date_result, result)
+
+    def test_builder_uses_latest_manifest_recorded_postgame_correction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            fixture.postgame["model_version"] = "kbo-v2.0.1"
+            fixture.write()
+
+            result = build_first_five_monitor_rows(
+                fixture.final_root, fixture.artifact_root
+            )
+
+        self.assertTrue(fixture.stored_postgame.correction)
+        self.assertEqual(result["eligible_n"], 1)
+        self.assertEqual(
+            result["rows"][0]["official_result_sha256"],
+            fixture.stored_postgame.revision,
         )
 
     def test_strict_row_rejects_unknown_partial_invalid_and_nonfinite_values(self):
@@ -407,10 +439,10 @@ class FirstFiveMonitorRowTest(unittest.TestCase):
                     fixture.final_root, fixture.postgame_root
                 )
 
-    def test_postgame_artifact_requires_checksum_bound_exact_bytes(self):
+    def test_postgame_artifact_requires_manifest_revision_bound_exact_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = ImmutableMonitorFixture(directory)
-            path = fixture.postgame_root / f"{GAME_ID}.json"
+            path = fixture.stored_postgame.path
             path.write_bytes(path.read_bytes() + b" ")
 
             result = build_first_five_monitor_rows(
@@ -430,7 +462,7 @@ class FirstFiveMonitorRowTest(unittest.TestCase):
     def test_postgame_artifact_symlink_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = ImmutableMonitorFixture(directory)
-            path = fixture.postgame_root / f"{GAME_ID}.json"
+            path = fixture.stored_postgame.path
             outside = fixture.root / "outside-postgame.json"
             outside.write_bytes(path.read_bytes())
             path.unlink()
@@ -480,6 +512,99 @@ class FirstFiveMonitorRowTest(unittest.TestCase):
 
         with self.assertRaisesRegex(FirstFiveMonitorError, "duplicate"):
             first_five_total_monitor([row, deepcopy(row)])
+
+    def test_build_envelope_requires_exact_v1_v2_attribution_per_game(self):
+        rows = [
+            _row("v1", "over", suffix="-1"),
+            _row("v2", "over", suffix="-2"),
+        ]
+        build = {
+            "schema_version": "first-five-monitor-build.v1",
+            "candidate_n": 2,
+            "eligible_n": 2,
+            "excluded_n": 0,
+            "reasons": {},
+            "exclusions": [],
+            "rows": rows,
+        }
+
+        with self.assertRaisesRegex(FirstFiveMonitorError, "attribution"):
+            first_five_total_monitor(build)
+
+    def test_build_envelope_requires_shared_official_outcome_per_game(self):
+        v1 = _row("v1", "over")
+        cases = {
+            "hash": {
+                **_row("v2", "over"),
+                "official_result_sha256": "sha256:" + "c" * 64,
+            },
+            "first five": {
+                **_row("v2", "over"),
+                "actual_first_five_total": 5,
+            },
+            "full game": {
+                **_row("v2", "over"),
+                "actual_full_game_total": 9,
+            },
+        }
+        for name, v2 in cases.items():
+            build = {
+                "schema_version": "first-five-monitor-build.v1",
+                "candidate_n": 2,
+                "eligible_n": 2,
+                "excluded_n": 0,
+                "reasons": {},
+                "exclusions": [],
+                "rows": [v1, v2],
+            }
+            with self.subTest(name=name), self.assertRaisesRegex(
+                FirstFiveMonitorError, "official outcome"
+            ):
+                first_five_total_monitor(build)
+
+    def test_monitor_rejects_aggregate_overflow(self):
+        rows = [
+            _row(
+                "v2",
+                "over",
+                predicted_first=1e308,
+                predicted_full=1e308,
+                actual_first=0,
+                actual_full=0,
+                suffix=f"-{index}",
+            )
+            for index in range(2)
+        ]
+
+        with self.assertRaisesRegex(FirstFiveMonitorError, "aggregate"):
+            first_five_total_monitor(rows)
+
+    def test_build_command_writes_canonical_envelope_from_artifact_store(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            output = Path(directory) / "monitor-build.json"
+            with redirect_stdout(StringIO()):
+                code = main(
+                    [
+                        "build-first-five-monitor",
+                        "--final-root",
+                        str(fixture.final_root),
+                        "--artifact-root",
+                        str(fixture.artifact_root),
+                        "--output",
+                        str(output),
+                    ]
+                )
+
+            self.assertEqual(code, 0)
+            payload = json.loads(output.read_text(encoding="utf-8"))
+            expected = _json_bytes(payload)
+            self.assertEqual(output.read_bytes(), expected)
+            self.assertEqual(payload["eligible_n"], 1)
+            self.assertEqual(
+                payload["rows"][0]["official_result_sha256"],
+                fixture.stored_postgame.revision,
+            )
 
 
 class DirectionAwareMonitorTest(unittest.TestCase):

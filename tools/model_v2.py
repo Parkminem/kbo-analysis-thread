@@ -14,6 +14,7 @@ from analysis_tools.model_v2.cli import main
 
 COMMANDS = (
     "build-manifest",
+    "build-first-five-monitor",
     "cache-sources",
     "preflight-sources",
     "build-training-data",

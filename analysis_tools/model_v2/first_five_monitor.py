@@ -8,13 +8,18 @@ from datetime import date, datetime
 import hashlib
 import json
 import math
-import os
 from pathlib import Path, PurePosixPath
 import re
-import stat
 from typing import Any
 
 from analysis_tools.model_v2.schemas import PostgameArtifact
+from analysis_tools.model_v2.snapshots import (
+    ArtifactConflictError,
+    ArtifactCorruptionError,
+    ArtifactRevisionMismatchError,
+    UnsafeArtifactPathError,
+    read_latest_artifact,
+)
 from analysis_tools.pregame_pipeline.publisher import (
     verify_checksums,
     verify_publication_binding,
@@ -57,6 +62,7 @@ _V1_MONITOR_FIELDS = frozenset(
 _SHA256 = re.compile(r"sha256:[0-9a-f]{64}")
 _STABLE_ID = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._:-]*[A-Za-z0-9])?")
 _PROBABILITY_TOLERANCE = 2e-6
+_MAX_BUILD_BYTES = 64 * 1024 * 1024
 _BUILD_FIELDS = frozenset(
     {
         "schema_version",
@@ -240,6 +246,45 @@ def first_five_total_monitor(
     return result
 
 
+def validate_first_five_monitor_build(
+    build: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Validate and copy one strict monitor build envelope."""
+
+    rows, source_build = _validated_build_envelope(build)
+    assert source_build is not None
+    return {
+        "schema_version": source_build["schema_version"],
+        "candidate_n": source_build["candidate_n"],
+        "eligible_n": source_build["eligible_n"],
+        "excluded_n": source_build["excluded_n"],
+        "reasons": source_build["reasons"],
+        "exclusions": source_build["exclusions"],
+        "rows": rows,
+    }
+
+
+def load_first_five_monitor_build(path: str | Path) -> dict[str, Any]:
+    """Load one bounded strict-JSON monitor build envelope."""
+
+    source = Path(path)
+    try:
+        if source.is_symlink() or not source.is_file():
+            raise FirstFiveMonitorError(
+                "first-five monitor build must be a regular non-symlink file"
+            )
+        if source.stat().st_size > _MAX_BUILD_BYTES:
+            raise FirstFiveMonitorError("first-five monitor build exceeds size limit")
+        raw = source.read_bytes()
+    except OSError as error:
+        raise FirstFiveMonitorError(
+            "first-five monitor build cannot be read"
+        ) from error
+    return validate_first_five_monitor_build(
+        _json_object(raw, "first-five monitor build")
+    )
+
+
 def _validated_monitor_input(rows):
     if isinstance(rows, Mapping):
         return _validated_build_envelope(rows)
@@ -300,6 +345,35 @@ def _validated_build_envelope(build):
         raise FirstFiveMonitorError(
             "first-five monitor build candidate attribution is incomplete"
         )
+    candidates_by_game: dict[tuple[str, str], set[str]] = {}
+    for game_date, game_id, model in eligible_keys | excluded_keys:
+        candidates_by_game.setdefault((game_date, game_id), set()).add(model)
+    if any(models != {"v1", "v2"} for models in candidates_by_game.values()):
+        raise FirstFiveMonitorError(
+            "first-five monitor build candidate attribution must contain "
+            "exactly one V1 and one V2 candidate per game"
+        )
+
+    eligible_by_game: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in validated:
+        eligible_by_game.setdefault(
+            (row["game_date"], row["game_id"]), []
+        ).append(row)
+    for game_rows in eligible_by_game.values():
+        if len(game_rows) != 2:
+            continue
+        official_outcomes = {
+            (
+                row["official_result_sha256"],
+                float(row["actual_first_five_total"]),
+                float(row["actual_full_game_total"]),
+            )
+            for row in game_rows
+        }
+        if len(official_outcomes) != 1:
+            raise FirstFiveMonitorError(
+                "same-game monitor rows must share one official outcome"
+            )
 
     raw_reasons = build.get("reasons")
     if not isinstance(raw_reasons, Mapping):
@@ -649,17 +723,24 @@ def _artifact_timing_reason(artifact, schedule):
 
 
 def _official_result(postgame_root, schedule):
-    if postgame_root.name != schedule["game_date"]:
-        return None, None, "identity_mismatch"
-    relative = f"{schedule['game_id']}.json"
-    raw, reason = _verified_postgame_bytes(postgame_root, relative)
-    if reason is not None:
-        return None, None, reason
-    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
     try:
-        postgame = PostgameArtifact.model_validate_json(raw)
-    except (TypeError, ValueError):
+        artifact, record = read_latest_artifact(
+            _artifact_store_root(postgame_root, schedule["game_date"]),
+            "postgame",
+            schedule["game_id"],
+            game_date=_iso_date(schedule["game_date"]),
+        )
+    except ArtifactRevisionMismatchError:
+        return None, None, "official_result_hash_mismatch"
+    except FileNotFoundError:
+        return None, None, "official_result_missing"
+    except (UnsafeArtifactPathError, ArtifactConflictError):
+        return None, None, "official_result_immutable_read_failed"
+    except ArtifactCorruptionError:
+        return None, None, "official_result_manifest_invalid"
+    if not isinstance(artifact, PostgameArtifact):
         return None, None, "official_result_invalid"
+    postgame = artifact
     if postgame.game_id != schedule["game_id"] or (
         postgame.away_team.team_id != schedule["away_team_id"]
         or postgame.home_team.team_id != schedule["home_team_id"]
@@ -677,86 +758,14 @@ def _official_result(postgame_root, schedule):
         )
     ):
         return None, None, "missing_official_innings"
-    return postgame, digest, None
+    return postgame, record.revision, None
 
 
-def _verified_postgame_bytes(postgame_root, relative):
-    directory_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
-    try:
-        directory_fd = os.open(postgame_root, directory_flags)
-    except OSError:
-        return None, "official_result_immutable_read_failed"
-    try:
-        try:
-            manifest = _read_regular_at(directory_fd, "SHA256SUMS")
-        except OSError:
-            return None, "official_result_checksum_missing"
-        expected, reason = _postgame_checksum(manifest, relative)
-        if reason is not None:
-            return None, reason
-        try:
-            raw = _read_regular_at(directory_fd, relative)
-        except OSError:
-            return None, "official_result_immutable_read_failed"
-    finally:
-        os.close(directory_fd)
-
-    if hashlib.sha256(raw).hexdigest() != expected:
-        return None, "official_result_hash_mismatch"
-    return raw, None
-
-
-def _read_regular_at(directory_fd, relative):
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
-    file_fd = os.open(relative, flags, dir_fd=directory_fd)
-    try:
-        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
-            raise OSError("publication member is not a regular file")
-        chunks = []
-        while True:
-            chunk = os.read(file_fd, 1024 * 1024)
-            if not chunk:
-                return b"".join(chunks)
-            chunks.append(chunk)
-    finally:
-        os.close(file_fd)
-
-
-def _postgame_checksum(raw, relative):
-    try:
-        lines = raw.decode("ascii").splitlines()
-    except UnicodeError:
-        return None, "official_result_checksum_invalid"
-    checksums = {}
-    for line in lines:
-        try:
-            digest, name = line.split("  ", 1)
-        except ValueError:
-            return None, "official_result_checksum_invalid"
-        path = PurePosixPath(name)
-        if (
-            len(digest) != 64
-            or any(character not in "0123456789abcdef" for character in digest)
-            or not name
-            or path.is_absolute()
-            or ".." in path.parts
-            or name in checksums
-        ):
-            return None, "official_result_checksum_invalid"
-        checksums[name] = digest
-    if relative not in checksums:
-        return None, "official_result_checksum_missing"
-    return checksums[relative], None
+def _artifact_store_root(postgame_root, game_date):
+    path = Path(postgame_root).absolute()
+    if path.name == game_date and path.parent.name == "postgame":
+        return path.parent.parent
+    return path
 
 
 def _schedules(snapshot, final_root):
@@ -960,8 +969,15 @@ def _metric(value, eligible_n, excluded_n, reasons=()):
         if isinstance(reasons, Mapping)
         else dict(sorted(Counter(reasons).items()))
     )
+    if value is None:
+        rendered_value = None
+    else:
+        rendered_value = float(value)
+        if not math.isfinite(rendered_value):
+            raise FirstFiveMonitorError("first-five monitor aggregate is nonfinite")
+        rendered_value = round(rendered_value, 6)
     return {
-        "value": None if value is None else round(float(value), 6),
+        "value": rendered_value,
         "eligible_n": eligible_n,
         "excluded_n": excluded_n,
         "reasons": normalized,
@@ -969,7 +985,17 @@ def _metric(value, eligible_n, excluded_n, reasons=()):
 
 
 def _mean(values):
-    return sum(values) / len(values) if values else None
+    if not values:
+        return None
+    try:
+        value = math.fsum(values) / len(values)
+    except (OverflowError, ValueError) as error:
+        raise FirstFiveMonitorError(
+            "first-five monitor aggregate overflow"
+        ) from error
+    if not math.isfinite(value):
+        raise FirstFiveMonitorError("first-five monitor aggregate is nonfinite")
+    return value
 
 
 def _validate_game_identity(game_id, game_date):
@@ -1037,5 +1063,7 @@ __all__ = [
     "FirstFiveMonitorError",
     "build_first_five_monitor_rows",
     "first_five_total_monitor",
+    "load_first_five_monitor_build",
+    "validate_first_five_monitor_build",
     "validate_first_five_monitor_row",
 ]

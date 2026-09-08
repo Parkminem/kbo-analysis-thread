@@ -1,4 +1,6 @@
 from copy import deepcopy
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 import json
 import tempfile
@@ -6,6 +8,7 @@ import unittest
 
 from analysis_tools.model_v2.audit import grade_game
 from analysis_tools.model_v2.backfill import backfill_audit
+from analysis_tools.model_v2.cli import main
 from analysis_tools.model_v2.config import load_config
 from analysis_tools.model_v2.reference_stats import validate_reference_statistics
 from analysis_tools.model_v2.report import (
@@ -23,7 +26,76 @@ REFERENCE = ROOT / "data" / "fitted" / "reference-stats-v1.json"
 CONFIG = ROOT / "config" / "model_v2.yaml"
 
 
+def _first_five_build():
+    row = {
+        "schema_version": "first-five-monitor-row.v1",
+        "game_id": "20260714-LG-KT",
+        "game_date": "2026-07-14",
+        "model": "v1",
+        "pregame_artifact_sha256": "sha256:" + "a" * 64,
+        "market_line": 4.5,
+        "over_probability": 0.3,
+        "under_probability": 0.7,
+        "push_probability": 0.0,
+        "selected_direction": "under",
+        "predicted_first_five_total": 4.0,
+        "predicted_full_game_total": 8.0,
+        "actual_first_five_total": 3,
+        "actual_full_game_total": 7,
+        "official_result_sha256": "sha256:" + "b" * 64,
+    }
+    return {
+        "schema_version": "first-five-monitor-build.v1",
+        "candidate_n": 2,
+        "eligible_n": 1,
+        "excluded_n": 1,
+        "reasons": {"v2_required_fields_missing": 1},
+        "exclusions": [
+            {
+                "game_id": row["game_id"],
+                "game_date": row["game_date"],
+                "model": "v2",
+                "reason": "v2_required_fields_missing",
+            }
+        ],
+        "rows": [row],
+    }
+
+
 class ReportTest(unittest.TestCase):
+    def test_report_audit_command_accepts_full_first_five_build_envelope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary_path = root / "backfill-summary.json"
+            build_path = root / "first-five-build.json"
+            report_root = root / "reports"
+            summary_path.write_text(json.dumps({"games": []}), encoding="utf-8")
+            build_path.write_text(
+                json.dumps(_first_five_build()), encoding="utf-8"
+            )
+
+            with redirect_stdout(StringIO()):
+                code = main(
+                    [
+                        "report-audit",
+                        "--summary",
+                        str(summary_path),
+                        "--first-five-monitor-build",
+                        str(build_path),
+                        "--output-root",
+                        str(report_root),
+                    ]
+                )
+
+            self.assertEqual(code, 0)
+            report = json.loads(
+                (report_root / "audit-summary.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                report["first_five_total_monitor"]["source_build"]["reasons"],
+                {"v2_required_fields_missing": 1},
+            )
+
     def test_standalone_report_translates_first_five_quarantine_reason(self):
         report = render_live_game_report(
             {

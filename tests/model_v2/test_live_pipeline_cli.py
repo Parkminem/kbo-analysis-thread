@@ -428,7 +428,7 @@ class LiveReportTest(unittest.TestCase):
                 )
                 self.assertEqual(
                     artifact["comparison"]["products"][product]["limitations"],
-                    [reason, reason, unknown],
+                    [reason, unknown],
                 )
                 self.assertEqual(
                     [
@@ -467,6 +467,9 @@ class LiveReportTest(unittest.TestCase):
                 ),
                 "weak_under_late_bullpen_tail_risk": (
                     "후반 불펜 꼬리 위험과 근소한 언더가 겹쳐 우선순위 제외"
+                ),
+                "first_five_total_calibration_pending": (
+                    "5이닝 득점 교정 검증 중이라 통합 우선순위 제외"
                 ),
             },
         )
@@ -2120,6 +2123,7 @@ class LivePipelineCliTest(unittest.TestCase):
 
     def test_repository_command_registry_includes_project_slate(self):
         self.assertIn("project-slate", COMMANDS)
+        self.assertIn("build-first-five-monitor", COMMANDS)
 
 
 if __name__ == "__main__":
