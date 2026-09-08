@@ -143,6 +143,15 @@ class NormalizedBullpen:
 
 
 @dataclass(frozen=True)
+class NormalizedHandoffLabel:
+    team_id: str
+    starter_outs: int
+    bridge_outs: int
+    official_bridge_runs: int
+    source_sha256: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class NormalizedPitchEvent:
     game_id: str
     source_event_id: str
@@ -1592,6 +1601,112 @@ def _bullpens_from_cache(
             raise TrainingDataError(f"{game_id}: bullpen segment outs exceed official relief exposure")
         leverage = max((row.leverage_band for row in pitchers if row.source_player_id in reliever_ids), key={"low": 0, "medium": 1, "high": 2}.get, default="low")
         result.append(NormalizedBullpen(pitching_team, outs, runs, tuple(sorted(roles.items())), leverage))
+    return tuple(result)
+
+
+def _handoff_labels_from_cache(
+    game_id: str,
+    away: str,
+    home: str,
+    pitchers: Sequence[NormalizedPitcher],
+    relay_rows: Sequence[tuple[Mapping[str, Any], str]],
+) -> tuple[NormalizedHandoffLabel, ...]:
+    """Label the early bridge from first relief pitch through its exact stop."""
+
+    pitchers_by_team: dict[str, list[NormalizedPitcher]] = defaultdict(list)
+    for pitcher in pitchers:
+        pitchers_by_team[pitcher.team_id].append(pitcher)
+    result: list[NormalizedHandoffLabel] = []
+    for pitching_team, batting_team, half in (
+        (away, home, "bottom"),
+        (home, away, "top"),
+    ):
+        team_pitchers = pitchers_by_team.get(pitching_team, [])
+        if not team_pitchers:
+            continue
+        starters = [pitcher for pitcher in team_pitchers if pitcher.starter]
+        if len(starters) != 1:
+            raise TrainingDataError(f"{game_id}: handoff starter is unresolved")
+        starter = starters[0]
+        if starter.outs >= 15:
+            continue
+        reliever_ids = {
+            pitcher.source_player_id for pitcher in team_pitchers if not pitcher.starter
+        }
+        side_rows = [
+            (row, source_hash)
+            for row, source_hash in relay_rows
+            if row.get("half") == half
+            and row.get("batting_team_id") == batting_team
+            and 1 <= int(row.get("inning", 0)) <= 5
+        ]
+        start_index = next(
+            (
+                index
+                for index, (row, _source_hash) in enumerate(side_rows)
+                if row.get("option_type") == 1
+                and row.get("pitcher_id") in reliever_ids
+            ),
+            None,
+        )
+        if start_index is None:
+            raise TrainingDataError(f"{game_id}: first relief pitch is unavailable")
+
+        start_row = side_rows[start_index][0]
+        start_team_outs = (
+            (int(start_row["inning"]) - 1) * 3 + int(start_row["outs"])
+        )
+        if start_team_outs != starter.outs:
+            raise TrainingDataError(
+                f"{game_id}: first relief pitch disagrees with starter outs"
+            )
+        score_field = "away_score" if batting_team == away else "home_score"
+        baseline_score = start_row.get(score_field)
+        baseline_source_hash = None
+        for row, source_hash in reversed(side_rows[:start_index]):
+            candidate = row.get(score_field)
+            if type(candidate) is int:
+                baseline_score = candidate
+                baseline_source_hash = source_hash
+                break
+        if type(baseline_score) is not int:
+            raise TrainingDataError(f"{game_id}: handoff score baseline is unavailable")
+
+        stop_outs = min(3, 15 - starter.outs)
+        previous_team_outs = starter.outs
+        previous_score = baseline_score
+        bridge_outs = 0
+        bridge_runs = 0
+        source_hashes = (
+            set() if baseline_source_hash is None else {baseline_source_hash}
+        )
+        for row, source_hash in side_rows[start_index:]:
+            team_outs = (int(row["inning"]) - 1) * 3 + int(row["outs"])
+            score = row.get(score_field)
+            if (
+                type(score) is not int
+                or team_outs < previous_team_outs
+                or score < previous_score
+            ):
+                raise TrainingDataError(f"{game_id}: ordered handoff state is invalid")
+            bridge_outs = team_outs - starter.outs
+            bridge_runs = score - baseline_score
+            source_hashes.add(source_hash)
+            previous_team_outs = team_outs
+            previous_score = score
+            if bridge_outs >= stop_outs or team_outs >= 15:
+                break
+        if bridge_outs != stop_outs:
+            raise TrainingDataError(f"{game_id}: handoff stop boundary is unavailable")
+        result.append(
+            NormalizedHandoffLabel(
+                pitching_team,
+                starter.outs,
+                bridge_outs,
+                bridge_runs,
+                tuple(sorted(source_hashes)),
+            )
+        )
     return tuple(result)
 
 
@@ -3999,7 +4114,7 @@ def _fsync_directory(path: Path) -> None:
 
 
 __all__ = [
-    "FEATURE_SCHEMA_HASH", "BullpenSegmentRow", "NormalizedHistoricalGame", "RunExpectancyObservation",
+    "FEATURE_SCHEMA_HASH", "BullpenSegmentRow", "NormalizedHandoffLabel", "NormalizedHistoricalGame", "RunExpectancyObservation",
     "StarterAppearanceRow", "TeamGameSegmentRow", "TrainingDataError", "TrainingDataset",
     "build_training_rows", "load_normalized_history", "parse_normalized_game", "read_training_dataset",
     "validate_training_rows", "write_training_dataset",

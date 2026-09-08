@@ -19,6 +19,7 @@ from analysis_tools.model_v2.training_data import (
     NormalizedPitcher,
     TrainingDataError,
     _bullpens_from_cache,
+    _handoff_labels_from_cache,
     _reconcile_terminal_hits,
     _re_observations,
     _segments_from_cache,
@@ -521,6 +522,102 @@ class CanonicalTrainingRowsTest(unittest.TestCase):
 
 
 class TrainingPublicationTest(unittest.TestCase):
+    def test_handoff_label_starts_at_first_relief_pitch_and_includes_inherited_runs(self):
+        def pitcher(player, starter, outs):
+            return NormalizedPitcher(
+                "LG", player, player, starter, outs, max(outs, 1), 10, 0, 0, 0, 0,
+                outs, 0, None if starter else 5, 0, "starter" if starter else "long",
+                ("rotation",) if starter else ("official-entry-inning-5",), "low",
+            )
+
+        baseline_hash = "sha256:" + "a" * 64
+        source_hash = "sha256:" + "b" * 64
+        common = {
+            "game_id": "20240401-LG-HH", "inning": 5, "half": "bottom",
+            "batting_team_id": "HH", "batter_id": "hitter", "event_at": None,
+            "away_score": 0, "pitcher_id": "reliever",
+        }
+        relay = (
+            ({**common, "source_event_id": "5-bottom-09", "relay_block_id": "change",
+              "option_type": 2, "pitcher_id": "reliever", "outs": 0,
+              "bases": [True, True, False], "home_score": 0, "outcome": None}, baseline_hash),
+            ({**common, "source_event_id": "5-bottom-10", "relay_block_id": "pa1",
+              "option_type": 1, "outs": 0, "bases": [True, True, False],
+              "home_score": 0, "outcome": None}, source_hash),
+            ({**common, "source_event_id": "5-bottom-11", "relay_block_id": "runner",
+              "option_type": 24, "outs": 0, "bases": [True, False, False],
+              "home_score": 1, "outcome": None}, source_hash),
+            ({**common, "source_event_id": "5-bottom-20", "relay_block_id": "pa2",
+              "option_type": 13, "outs": 1, "bases": [True, False, False],
+              "home_score": 1, "outcome": "out"}, source_hash),
+            ({**common, "source_event_id": "5-bottom-30", "relay_block_id": "pa3",
+              "option_type": 13, "outs": 2, "bases": [False, False, False],
+              "home_score": 2, "outcome": "out"}, source_hash),
+            ({**common, "source_event_id": "5-bottom-40", "relay_block_id": "pa4",
+              "option_type": 13, "outs": 3, "bases": [False, False, False],
+              "home_score": 2, "outcome": "out"}, source_hash),
+            ({**common, "source_event_id": "6-bottom-10", "relay_block_id": "late",
+              "option_type": 13, "inning": 6, "outs": 0,
+              "bases": [False, False, False], "home_score": 3,
+              "outcome": "home_run"}, source_hash),
+        )
+
+        labels = _handoff_labels_from_cache(
+            "20240401-LG-HH", "LG", "HH",
+            (pitcher("starter", True, 12), pitcher("reliever", False, 3)),
+            relay,
+        )
+
+        self.assertEqual(len(labels), 1)
+        self.assertEqual(
+            (labels[0].team_id, labels[0].starter_outs, labels[0].bridge_outs,
+             labels[0].official_bridge_runs, labels[0].source_sha256),
+            ("LG", 12, 3, 2, (baseline_hash, source_hash)),
+        )
+
+    def test_handoff_label_stops_at_team_out_15_and_excludes_non_early_starters(self):
+        def pitcher(player, starter, outs):
+            return NormalizedPitcher(
+                "LG", player, player, starter, outs, max(outs, 1), 10, 0, 0, 0, 0,
+                outs, 0, None if starter else 5, 0, "starter" if starter else "long",
+                ("rotation",) if starter else ("official-entry-inning-5",), "low",
+            )
+
+        source_hash = "sha256:" + "c" * 64
+        common = {
+            "game_id": "20240401-LG-HH", "inning": 5, "half": "bottom",
+            "batting_team_id": "HH", "batter_id": "hitter", "event_at": None,
+            "away_score": 0, "pitcher_id": "reliever",
+            "bases": [False, False, False],
+        }
+        relay = (
+            ({**common, "source_event_id": "5-bottom-10", "relay_block_id": "pitch",
+              "option_type": 1, "outs": 1, "home_score": 0, "outcome": None}, source_hash),
+            ({**common, "source_event_id": "5-bottom-20", "relay_block_id": "score",
+              "option_type": 13, "outs": 1, "home_score": 1,
+              "outcome": "single"}, source_hash),
+            ({**common, "source_event_id": "5-bottom-30", "relay_block_id": "out",
+              "option_type": 13, "outs": 2, "home_score": 1,
+              "outcome": "out"}, source_hash),
+            ({**common, "source_event_id": "5-bottom-40", "relay_block_id": "out2",
+              "option_type": 13, "outs": 3, "home_score": 1,
+              "outcome": "out"}, source_hash),
+        )
+
+        early = _handoff_labels_from_cache(
+            "20240401-LG-HH", "LG", "HH",
+            (pitcher("starter", True, 13), pitcher("reliever", False, 2)), relay,
+        )
+        complete = _handoff_labels_from_cache(
+            "20240401-LG-HH", "LG", "HH",
+            (pitcher("starter", True, 15), pitcher("reliever", False, 1)), relay,
+        )
+
+        self.assertEqual(
+            (early[0].bridge_outs, early[0].official_bridge_runs), (2, 1)
+        )
+        self.assertEqual(complete, ())
+
     def test_re24_uses_runner_state_changes_between_plate_appearances(self):
         source_hash = "sha256:" + "a" * 64
 

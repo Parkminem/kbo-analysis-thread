@@ -18,6 +18,7 @@ COMMANDS = (
     "cache-sources",
     "preflight-sources",
     "build-training-data",
+    "calibration-preflight",
     "build-reference-stats",
     "validate-reference-stats",
     "backfill",

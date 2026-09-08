@@ -2124,6 +2124,36 @@ class LivePipelineCliTest(unittest.TestCase):
     def test_repository_command_registry_includes_project_slate(self):
         self.assertIn("project-slate", COMMANDS)
         self.assertIn("build-first-five-monitor", COMMANDS)
+        self.assertIn("calibration-preflight", COMMANDS)
+
+    def test_calibration_preflight_cli_forwards_explicit_roots(self):
+        expected = {
+            "schema_version": "calibration-preflight.v1",
+            "status": "deferred",
+        }
+        with patch(
+            "analysis_tools.model_v2.cli.run_calibration_preflight",
+            return_value=expected,
+        ) as preflight:
+            code, summary, error = self._run_cli(
+                "calibration-preflight",
+                "--config", "config/model_v2.yaml",
+                "--training-pointer", "data/training/current",
+                "--source-cache", "cache/model-v2-sources",
+                "--frozen-pregame-root", "data/pregame",
+                "--official-postgame-root", "data/postgame",
+                "--output-generation-root", "/tmp/calibration-training",
+                "--output", "/tmp/calibration-preflight.json",
+            )
+
+        self.assertEqual((code, error), (4, ""))
+        self.assertEqual(summary, expected)
+        arguments = preflight.call_args.kwargs
+        self.assertEqual(arguments["training_pointer"], Path("data/training/current"))
+        self.assertEqual(arguments["source_cache"], Path("cache/model-v2-sources"))
+        self.assertEqual(
+            arguments["output_generation_root"], Path("/tmp/calibration-training")
+        )
 
 
 if __name__ == "__main__":

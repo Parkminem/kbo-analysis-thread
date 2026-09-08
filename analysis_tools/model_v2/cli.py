@@ -36,6 +36,7 @@ from analysis_tools.model_v2.market import (
     write_threshold_snapshot,
 )
 from analysis_tools.model_v2.config import load_config
+from analysis_tools.model_v2.calibration_data import run_calibration_preflight
 from analysis_tools.model_v2.evaluate import evaluate_games, load_evaluation_games
 from analysis_tools.model_v2.first_five_monitor import (
     build_first_five_monitor_rows,
@@ -124,6 +125,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     validate_training.add_argument("path", type=Path)
     validate_training.add_argument("--expected-builder-commit")
+
+    calibration_preflight = commands.add_parser(
+        "calibration-preflight",
+        help="verify calibration coverage and publish an isolated training generation",
+    )
+    calibration_preflight.add_argument("--config", type=Path, required=True)
+    calibration_preflight.add_argument("--training-pointer", type=Path, required=True)
+    calibration_preflight.add_argument("--source-cache", type=Path, required=True)
+    calibration_preflight.add_argument("--frozen-pregame-root", type=Path, required=True)
+    calibration_preflight.add_argument("--official-postgame-root", type=Path, required=True)
+    calibration_preflight.add_argument("--output-generation-root", type=Path, required=True)
+    calibration_preflight.add_argument("--output", type=Path, required=True)
 
     manifest = commands.add_parser("build-manifest", help="build the locked audit candidate manifest")
     _date_arguments(manifest)
@@ -298,6 +311,8 @@ def main(argv: list[str] | None = None) -> int:
             return _build_reference_stats(args)
         if args.command == "validate-training-data":
             return _validate_training_data(args)
+        if args.command == "calibration-preflight":
+            return _calibration_preflight(args)
         if args.command == "build-manifest":
             return _build_manifest(args)
         if args.command == "backfill":
@@ -431,6 +446,30 @@ def _build_training_data(args: argparse.Namespace, start: date, end: date) -> in
         "training_hash": dataset.training_hash,
     }, sort_keys=True, separators=(",", ":")))
     return EXIT_OK
+
+
+def _calibration_preflight(args: argparse.Namespace) -> int:
+    load_config(args.config)
+    revision = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=Path(__file__).resolve().parents[2],
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout.strip()
+    if len(revision) != 40:
+        raise TrainingDataError("cannot determine calibration builder revision")
+    report = run_calibration_preflight(
+        training_pointer=args.training_pointer,
+        source_cache=args.source_cache,
+        frozen_pregame_root=args.frozen_pregame_root,
+        official_postgame_root=args.official_postgame_root,
+        output_generation_root=args.output_generation_root,
+        output=args.output,
+        builder_revision=revision,
+    )
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK if report["status"] == "ready" else EXIT_NOT_READY
 
 
 def _build_manifest(args: argparse.Namespace) -> int:
