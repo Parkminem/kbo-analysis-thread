@@ -368,6 +368,56 @@ class ConfirmedReportTest(unittest.TestCase):
         self.assertIn("8.5 언더", product_table)
         self.assertEqual(self._priority_bytes(rendered), baseline)
 
+    def test_partial_first_five_grants_only_mandatory_coexisting_block(self):
+        v1 = deepcopy(self.v1)
+        priorities = v1[self.late_game]["categorical"]["priority_scores"]
+        priorities.extend(
+            (
+                {
+                    "product": "first_five_side",
+                    "selection": "KT 5이닝 승",
+                    "score": 80,
+                },
+                {
+                    "product": "full_game_total",
+                    "selection": "9.5 언더",
+                    "score": 79,
+                },
+            )
+        )
+        v2 = deepcopy(self.v2)
+        game = v2["games"][self.late_game]
+        game["baseball_projection"]["score_summary"]["first_five_total"] = {
+            "mean": 5.1,
+            "stddev": 1.0,
+        }
+        self._use_legacy_guardrail_context(game)
+        game["priority_context"]["run_conversion_gate"] = {
+            "home": {"supported": False},
+            "away": {"supported": False},
+        }
+        thresholds = {"first_five_total": 4.5}
+        market = market_module.translate_thresholds(
+            game["baseball_projection"],
+            thresholds,
+            priority_context=game["priority_context"],
+        )
+        reasons = [row["reason"] for row in market["priority_blocks"]]
+        self.assertIn("first_five_total_calibration_pending", reasons)
+        self.assertIn("run_conversion_gate_failed", reasons)
+        snapshot = market_module.normalize_thresholds(thresholds)
+        market["threshold_snapshot"] = thresholds
+        market["provenance"] = dict(snapshot.provenance)
+        game["market_evaluation"] = market
+        game["comparison"] = compare_v1_v2(v1[self.late_game], game)
+
+        rendered = render_confirmed_report(self.packet, v1, v2)
+        priority = self._priority_bytes(rendered).decode("utf-8")
+
+        self.assertNotIn("4.5 오버", priority)
+        self.assertIn("KT 5이닝 승", priority)
+        self.assertIn("9.5 언더", priority)
+
     def test_first_five_quarantine_coexists_with_side_family_conflict(self):
         v1 = deepcopy(self.v1)
         v1[self.early_game]["categorical"]["priority_scores"].append(

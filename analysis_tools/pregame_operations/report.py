@@ -986,6 +986,7 @@ def _integrated_priority_blocks(v2_game, v1_capture):
         partial_block = _verified_partial_first_five_quarantine(
             market,
             v2_game.get("baseball_projection"),
+            v2_game.get("priority_context"),
         )
         if partial_block is None:
             return blocked, False
@@ -1042,7 +1043,9 @@ def _integrated_priority_blocks(v2_game, v1_capture):
     return blocked, True
 
 
-def _verified_partial_first_five_quarantine(market, baseball_projection):
+def _verified_partial_first_five_quarantine(
+    market, baseball_projection, priority_context
+):
     expected_block = {
         "kind": "total",
         "segment": "first_five",
@@ -1053,7 +1056,6 @@ def _verified_partial_first_five_quarantine(market, baseball_projection):
         market.get("status") != "partial"
         or not isinstance(products, Mapping)
         or set(products) != {"first_five_total"}
-        or market.get("priority_blocks") != [expected_block]
     ):
         return None
 
@@ -1063,7 +1065,7 @@ def _verified_partial_first_five_quarantine(market, baseball_projection):
         expected_market = translate_thresholds(
             baseball_projection,
             threshold_snapshot,
-            priority_context=None,
+            priority_context=priority_context,
         )
         if any(
             canonical_json_hash(market.get(field))
@@ -1085,6 +1087,9 @@ def _verified_partial_first_five_quarantine(market, baseball_projection):
     if not isinstance(provenance, Mapping) or dict(provenance) != dict(
         normalized.provenance
     ):
+        return None
+    blocks = market.get("priority_blocks")
+    if not isinstance(blocks, list) or blocks.count(expected_block) != 1:
         return None
     return dict(expected_block)
 

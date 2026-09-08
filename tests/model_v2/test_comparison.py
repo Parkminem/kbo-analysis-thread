@@ -552,6 +552,33 @@ class ComparisonTest(unittest.TestCase):
             compared["products"]["full_game_total"]["limitations"],
         )
 
+    def test_first_five_quarantine_reason_does_not_exempt_full_game_total(self):
+        projection = full_projection()
+        projection["market_evaluation"] = {
+            "status": "available",
+            "priority_blocks": [
+                {
+                    "product": "full_game_total",
+                    "reason": "first_five_total_calibration_pending",
+                }
+            ],
+        }
+
+        compared = compare_v1_v2(None, projection)
+
+        self.assertIn(
+            "first_five_total_calibration_pending",
+            compared["products"]["full_game_total"]["limitations"],
+        )
+        self.assertNotIn(
+            "full_game_total",
+            {row["product"] for row in compared["v2_diagnostic_priority"]},
+        )
+        self.assertIn(
+            "first_five_total",
+            {row["product"] for row in compared["v2_diagnostic_priority"]},
+        )
+
     def test_priority_blocks_reject_unknown_or_unsupported_segments(self):
         cases = (
             {"kind": "side", "segment": "first5"},

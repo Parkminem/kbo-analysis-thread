@@ -32,7 +32,9 @@ def write_audit_reports(
     summary: BackfillSummary | Mapping[str, Any],
     output_dir: str | Path,
     *,
-    first_five_monitor_rows: Sequence[Mapping[str, Any]] | None = None,
+    first_five_monitor_rows: (
+        Sequence[Mapping[str, Any]] | Mapping[str, Any] | None
+    ) = None,
 ) -> ReportPaths:
     """Write all four Task 11 reports from hash/path-only backfill data."""
 
@@ -43,8 +45,13 @@ def write_audit_reports(
         else first_five_monitor_rows
     )
     data["first_five_total_monitor"] = first_five_total_monitor(monitor_rows)
+    compatibility_input = (
+        monitor_rows.get("rows", ())
+        if isinstance(monitor_rows, Mapping)
+        else monitor_rows
+    )
     compatibility_rows = (
-        monitor_rows
+        compatibility_input
         if first_five_monitor_rows is not None
         or "first_five_monitor_rows" in data
         else None
@@ -208,13 +215,45 @@ def _markdown(data: Mapping[str, Any]) -> str:
         "",
         "## Authoritative First-Five Total Monitor",
         "",
-        (
+    ]
+    source_build = (
+        monitor_envelope.get("source_build")
+        if isinstance(monitor_envelope, Mapping)
+        else None
+    )
+    if isinstance(source_build, Mapping):
+        lines.extend(
+            [
+                (
+                    "Source build: "
+                    f"{source_build.get('candidate_n', 0)} candidates, "
+                    f"{source_build.get('eligible_n', 0)} eligible, "
+                    f"{source_build.get('excluded_n', 0)} excluded"
+                ),
+                "Source exclusion reasons: "
+                + _monitor_reasons(source_build.get("reasons")),
+                "",
+            ]
+        )
+        exclusions = source_build.get("exclusions")
+        if isinstance(exclusions, Sequence) and exclusions:
+            lines.extend(
+                f"- {row['game_date']} {row['game_id']} {str(row['model']).upper()}: "
+                f"{row['reason']}"
+                for row in exclusions
+                if isinstance(row, Mapping)
+            )
+            lines.append("")
+    lines.extend(
+        [
+            (
             "| Model | Direction | Sample | Direction share | Hit rate | "
             "Mean predicted F5 | Mean actual F5 | Signed error | MAE | "
             "Predicted F5/full | Actual F5/full | Brier |"
-        ),
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
-    ]
+            ),
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    )
     metric_names = (
         "sample_size",
         "direction_share",
@@ -286,6 +325,12 @@ def _monitor_metric_cell(group: object, metric_name: str) -> str:
             f"{reason}:{count}" for reason, count in reasons.items()
         )
     return rendered
+
+
+def _monitor_reasons(value: object) -> str:
+    if not isinstance(value, Mapping) or not value:
+        return "none"
+    return ", ".join(f"{reason}={count}" for reason, count in value.items())
 
 
 def _v1_first_five_under_monitor(

@@ -202,9 +202,25 @@ class ReportTest(unittest.TestCase):
             "actual_full_game_total": 7,
             "official_result_sha256": "sha256:" + "b" * 64,
         }
+        build = {
+            "schema_version": "first-five-monitor-build.v1",
+            "candidate_n": 2,
+            "eligible_n": 1,
+            "excluded_n": 1,
+            "reasons": {"v2_required_fields_missing": 1},
+            "exclusions": [
+                {
+                    "game_id": row["game_id"],
+                    "game_date": row["game_date"],
+                    "model": "v2",
+                    "reason": "v2_required_fields_missing",
+                }
+            ],
+            "rows": [row],
+        }
         with tempfile.TemporaryDirectory() as directory:
             paths = write_audit_reports(
-                {"games": [], "first_five_monitor_rows": [row]}, directory
+                {"games": [], "first_five_monitor_rows": build}, directory
             )
             rendered = json.loads(paths.summary_json.read_text(encoding="utf-8"))
             markdown = paths.summary_markdown.read_text(encoding="utf-8")
@@ -227,6 +243,13 @@ class ReportTest(unittest.TestCase):
             "Deprecated compatibility only - V1 first-five under monitor:",
             markdown,
         )
+        self.assertEqual(
+            monitor["source_build"]["exclusions"], build["exclusions"]
+        )
+        self.assertIn(
+            "Source build: 2 candidates, 1 eligible, 1 excluded", markdown
+        )
+        self.assertIn("Source exclusion reasons: v2_required_fields_missing=1", markdown)
 
     def test_reports_do_not_label_unattributed_first_five_under_as_v1(self):
         reference = validate_reference_statistics(REFERENCE)

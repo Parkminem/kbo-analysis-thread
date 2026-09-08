@@ -138,7 +138,7 @@ def load_evaluation_games(path: str | Path) -> list[dict[str, Any]]:
 def evaluate_games(
     games: Iterable[Mapping[str, Any]],
     *,
-    first_five_monitor_rows: Sequence[Mapping[str, Any]] = (),
+    first_five_monitor_rows: Sequence[Mapping[str, Any]] | Mapping[str, Any] = (),
 ) -> dict[str, Any]:
     """Evaluate V2 and eligible V1 fields without fabricating missing values."""
 

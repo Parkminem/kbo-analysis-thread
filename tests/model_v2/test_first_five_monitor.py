@@ -123,7 +123,6 @@ class ImmutableMonitorFixture:
         self.v1 = {
             "schema_version": "v1-capture.v1",
             "game_id": GAME_ID,
-            "game_date": GAME_DATE,
             "scheduled_first_pitch": FIRST_PITCH,
             "away_team_id": "LG",
             "home_team_id": "KT",
@@ -170,6 +169,52 @@ class ImmutableMonitorFixture:
             path = self.final_root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(_json_bytes(value))
+
+        input_contract = {
+            "run_id": "run-1",
+            "game_date": GAME_DATE,
+            "frozen_input_hash": "sha256:" + "c" * 64,
+            "source_tree_hash": "sha256:" + "d" * 64,
+            "v1_capture_hashes": {
+                GAME_ID: _sha256((self.final_root / f"sources/v1/{GAME_ID}.json").read_bytes())
+            },
+            "fitted_artifact_hash": "sha256:" + "e" * 64,
+            "config_hash": "sha256:" + "f" * 64,
+        }
+        build_key = hashlib.sha256(_json_bytes(input_contract)).hexdigest()
+        pipeline = {
+            "schema_version": "pregame-pipeline-run.v1",
+            "status": "complete",
+            "run_id": "run-1",
+            "game_date": GAME_DATE,
+            "staging_root": str(self.final_root),
+            "publication": {
+                "published_at": published_at,
+                "immutable_root": f"data/pregame/{GAME_DATE}/final",
+                "frozen_input_hash": input_contract["frozen_input_hash"],
+                "build_key": build_key,
+                "build_input_hash": _sha256(_json_bytes(input_contract)),
+                "source_tree_hash": input_contract["source_tree_hash"],
+                "v1_capture_hashes": input_contract["v1_capture_hashes"],
+                "fitted_artifact_hash": input_contract["fitted_artifact_hash"],
+                "config_hash": input_contract["config_hash"],
+            },
+        }
+        files["pipeline-run.json"] = pipeline
+        (self.final_root / "pipeline-run.json").write_bytes(_json_bytes(pipeline))
+        artifact_checksums = {
+            relative: hashlib.sha256((self.final_root / relative).read_bytes()).hexdigest()
+            for relative in sorted(files)
+        }
+        build_marker = {
+            "schema_version": "pregame-publication-build.v1",
+            "build_key": build_key,
+            "inputs": input_contract,
+            "artifact_checksums": artifact_checksums,
+        }
+        (self.final_root / "PUBLICATION-BUILD.json").write_bytes(
+            _json_bytes(build_marker)
+        )
         (self.final_root / "FINALIZED").write_bytes(
             _json_bytes(
                 {
@@ -181,15 +226,18 @@ class ImmutableMonitorFixture:
             )
         )
         checksum_lines = []
-        for relative in sorted(files):
+        for relative in sorted((*files, "PUBLICATION-BUILD.json")):
             digest = hashlib.sha256((self.final_root / relative).read_bytes()).hexdigest()
             checksum_lines.append(f"{digest}  {relative}")
         (self.final_root / "SHA256SUMS").write_text(
             "\n".join(checksum_lines) + "\n", encoding="ascii"
         )
         artifact = PostgameArtifact.model_validate(self.postgame)
-        (self.postgame_root / f"{GAME_ID}.json").write_text(
-            artifact.model_dump_json(), encoding="utf-8"
+        postgame_bytes = artifact.model_dump_json().encode("utf-8")
+        (self.postgame_root / f"{GAME_ID}.json").write_bytes(postgame_bytes)
+        (self.postgame_root / "SHA256SUMS").write_text(
+            f"{hashlib.sha256(postgame_bytes).hexdigest()}  {GAME_ID}.json\n",
+            encoding="ascii",
         )
 
 
@@ -197,6 +245,7 @@ class FirstFiveMonitorRowTest(unittest.TestCase):
     def test_builds_exact_v2_row_and_counts_categorical_only_v1(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = ImmutableMonitorFixture(directory)
+            self.assertNotIn("game_date", fixture.v1)
             self.assertNotIn("scheduled_first_pitch", fixture.v2)
             self.assertNotIn("generated_at", fixture.v2)
             self.assertNotIn("stored_at", fixture.v2)
@@ -210,6 +259,17 @@ class FirstFiveMonitorRowTest(unittest.TestCase):
         self.assertEqual(result["eligible_n"], 1)
         self.assertEqual(result["excluded_n"], 1)
         self.assertEqual(result["reasons"], {"v1_required_fields_missing": 1})
+        self.assertEqual(
+            result["exclusions"],
+            [
+                {
+                    "game_id": GAME_ID,
+                    "game_date": GAME_DATE,
+                    "model": "v1",
+                    "reason": "v1_required_fields_missing",
+                }
+            ],
+        )
         self.assertEqual(len(result["rows"]), 1)
         row = result["rows"][0]
         self.assertEqual(set(row), ROW_FIELDS)
@@ -236,6 +296,19 @@ class FirstFiveMonitorRowTest(unittest.TestCase):
         self.assertRegex(row["pregame_artifact_sha256"], r"^sha256:[0-9a-f]{64}$")
         self.assertRegex(row["official_result_sha256"], r"^sha256:[0-9a-f]{64}$")
 
+        monitor = first_five_total_monitor(result)
+        self.assertEqual(
+            monitor["source_build"],
+            {
+                "schema_version": "first-five-monitor-build.v1",
+                "candidate_n": 2,
+                "eligible_n": 1,
+                "excluded_n": 1,
+                "reasons": {"v1_required_fields_missing": 1},
+                "exclusions": result["exclusions"],
+            },
+        )
+
     def test_strict_row_rejects_unknown_partial_invalid_and_nonfinite_values(self):
         valid = _row("v2", "over")
         cases = {
@@ -246,6 +319,14 @@ class FirstFiveMonitorRowTest(unittest.TestCase):
             "probability sum": {**valid, "push_probability": 0.1},
             "wrong direction": {**valid, "selected_direction": "under"},
             "nonfinite": {**valid, "predicted_first_five_total": math.inf},
+            "predicted first exceeds full": {
+                **valid,
+                "predicted_first_five_total": 9.1,
+            },
+            "actual first exceeds full": {
+                **valid,
+                "actual_first_five_total": 9,
+            },
         }
         for name, row in cases.items():
             with self.subTest(name=name), self.assertRaises(FirstFiveMonitorError):
@@ -301,14 +382,68 @@ class FirstFiveMonitorRowTest(unittest.TestCase):
             fixture = ImmutableMonitorFixture(directory)
             path = fixture.v2_root / f"{GAME_ID}.json"
             path.write_bytes(path.read_bytes() + b" ")
-            cases["pregame_artifact_hash_mismatch"] = build_first_five_monitor_rows(
-                fixture.final_root, fixture.postgame_root
-            )
+            with self.assertRaisesRegex(FirstFiveMonitorError, "publication"):
+                build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
 
         for reason, result in cases.items():
             with self.subTest(reason=reason):
                 self.assertEqual(result["eligible_n"], 0)
                 self.assertGreater(result["reasons"].get(reason, 0), 0)
+
+    def test_rejects_finalized_timestamp_tampering_against_pipeline_binding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            marker_path = fixture.final_root / "FINALIZED"
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+            marker["published_at"] = "2026-07-14T17:31:00+09:00"
+            marker_path.write_bytes(_json_bytes(marker))
+
+            with self.assertRaisesRegex(
+                FirstFiveMonitorError, "publication_binding_invalid"
+            ):
+                build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+    def test_postgame_artifact_requires_checksum_bound_exact_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            path = fixture.postgame_root / f"{GAME_ID}.json"
+            path.write_bytes(path.read_bytes() + b" ")
+
+            result = build_first_five_monitor_rows(
+                fixture.final_root, fixture.postgame_root
+            )
+
+        self.assertEqual(result["eligible_n"], 0)
+        self.assertEqual(result["reasons"], {"official_result_hash_mismatch": 2})
+        self.assertEqual(
+            {(row["model"], row["reason"]) for row in result["exclusions"]},
+            {
+                ("v1", "official_result_hash_mismatch"),
+                ("v2", "official_result_hash_mismatch"),
+            },
+        )
+
+    def test_postgame_artifact_symlink_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            path = fixture.postgame_root / f"{GAME_ID}.json"
+            outside = fixture.root / "outside-postgame.json"
+            outside.write_bytes(path.read_bytes())
+            path.unlink()
+            path.symlink_to(outside)
+
+            result = build_first_five_monitor_rows(
+                fixture.final_root, fixture.postgame_root
+            )
+
+        self.assertEqual(result["eligible_n"], 0)
+        self.assertEqual(
+            result["reasons"], {"official_result_immutable_read_failed": 2}
+        )
 
     def test_requires_v1_source_first_pitch_and_pre_pitch_source_timestamp(self):
         cases = (
@@ -339,6 +474,12 @@ class FirstFiveMonitorRowTest(unittest.TestCase):
                 )
 
                 self.assertEqual(result["reasons"].get(expected_reason), 1)
+
+    def test_monitor_rejects_duplicate_game_model_identity(self):
+        row = _row("v2", "over")
+
+        with self.assertRaisesRegex(FirstFiveMonitorError, "duplicate"):
+            first_five_total_monitor([row, deepcopy(row)])
 
 
 class DirectionAwareMonitorTest(unittest.TestCase):

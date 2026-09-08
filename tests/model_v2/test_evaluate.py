@@ -109,7 +109,24 @@ class EvaluationContractTest(unittest.TestCase):
             "official_result_sha256": "sha256:" + "b" * 64,
         }
 
-        report = evaluate_games([], first_five_monitor_rows=[row])
+        build = {
+            "schema_version": "first-five-monitor-build.v1",
+            "candidate_n": 2,
+            "eligible_n": 1,
+            "excluded_n": 1,
+            "reasons": {"v1_required_fields_missing": 1},
+            "exclusions": [
+                {
+                    "game_id": row["game_id"],
+                    "game_date": row["game_date"],
+                    "model": "v1",
+                    "reason": "v1_required_fields_missing",
+                }
+            ],
+            "rows": [row],
+        }
+
+        report = evaluate_games([], first_five_monitor_rows=build)
 
         monitor = report["first_five_total_monitor"]
         self.assertEqual(
@@ -118,6 +135,11 @@ class EvaluationContractTest(unittest.TestCase):
         self.assertEqual(
             monitor["groups"]["v2"]["over"]["hit_rate"]["value"], 1.0
         )
+        self.assertEqual(
+            monitor["source_build"]["reasons"],
+            {"v1_required_fields_missing": 1},
+        )
+        self.assertEqual(monitor["source_build"]["excluded_n"], 1)
         self.assertIn("v1_first_five_under", report["market_results"])
 
     def test_fit_and_evaluate_commands_are_registered(self):

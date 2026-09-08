@@ -705,7 +705,10 @@ def _apply_market_limitations(products: dict[str, dict[str, Any]], market: Mappi
                 continue
             if reason not in products[product_name]["limitations"]:
                 products[product_name]["limitations"].append(reason)
-            if reason != FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON:
+            if not (
+                product_name == "first_five_total"
+                and reason == FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON
+            ):
                 products[product_name]["_diagnostic_blocked"] = True
 
     unavailable = _market_unavailable_products(market)

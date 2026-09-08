@@ -8,11 +8,17 @@ from datetime import date, datetime
 import hashlib
 import json
 import math
+import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 from typing import Any
 
 from analysis_tools.model_v2.schemas import PostgameArtifact
+from analysis_tools.pregame_pipeline.publisher import (
+    verify_checksums,
+    verify_publication_binding,
+)
 
 
 class FirstFiveMonitorError(ValueError):
@@ -51,6 +57,18 @@ _V1_MONITOR_FIELDS = frozenset(
 _SHA256 = re.compile(r"sha256:[0-9a-f]{64}")
 _STABLE_ID = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._:-]*[A-Za-z0-9])?")
 _PROBABILITY_TOLERANCE = 2e-6
+_BUILD_FIELDS = frozenset(
+    {
+        "schema_version",
+        "candidate_n",
+        "eligible_n",
+        "excluded_n",
+        "reasons",
+        "exclusions",
+        "rows",
+    }
+)
+_EXCLUSION_FIELDS = frozenset({"game_id", "game_date", "model", "reason"})
 
 
 def validate_first_five_monitor_row(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -75,6 +93,18 @@ def validate_first_five_monitor_row(row: Mapping[str, Any]) -> dict[str, Any]:
         "actual_full_game_total",
     ):
         _finite_nonnegative(value[field], field)
+    if float(value["predicted_first_five_total"]) > float(
+        value["predicted_full_game_total"]
+    ):
+        raise FirstFiveMonitorError(
+            "predicted first-five total cannot exceed predicted full-game total"
+        )
+    if float(value["actual_first_five_total"]) > float(
+        value["actual_full_game_total"]
+    ):
+        raise FirstFiveMonitorError(
+            "actual first-five total cannot exceed actual full-game total"
+        )
 
     market_fields = (
         "market_line",
@@ -115,6 +145,8 @@ def build_first_five_monitor_rows(
 
     final_root = Path(final_root)
     postgame_root = Path(postgame_root)
+    if not verify_checksums(final_root):
+        raise FirstFiveMonitorError("publication_checksums_invalid")
     checksums = _checksum_manifest(final_root / "SHA256SUMS")
     snapshot_bytes, _snapshot_hash, snapshot_reason = _verified_file(
         final_root,
@@ -130,6 +162,7 @@ def build_first_five_monitor_rows(
     published_at = _published_at(final_root / "FINALIZED", snapshot, final_root)
 
     rows: list[dict[str, Any]] = []
+    exclusions: list[dict[str, str]] = []
     reasons: Counter[str] = Counter()
     for schedule in schedules:
         common_reason = None
@@ -145,6 +178,7 @@ def build_first_five_monitor_rows(
         for model in ("v1", "v2"):
             if common_reason is not None:
                 reasons[common_reason] += 1
+                exclusions.append(_exclusion(schedule, model, common_reason))
                 continue
             assert postgame is not None and official_hash is not None
             row, reason = _model_row(
@@ -157,6 +191,7 @@ def build_first_five_monitor_rows(
             )
             if reason is not None:
                 reasons[reason] += 1
+                exclusions.append(_exclusion(schedule, model, reason))
             else:
                 assert row is not None
                 rows.append(row)
@@ -168,16 +203,17 @@ def build_first_five_monitor_rows(
         "eligible_n": len(rows),
         "excluded_n": candidate_n - len(rows),
         "reasons": dict(sorted(reasons.items())),
+        "exclusions": exclusions,
         "rows": rows,
     }
 
 
-def first_five_total_monitor(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def first_five_total_monitor(
+    rows: Sequence[Mapping[str, Any]] | Mapping[str, Any],
+) -> dict[str, Any]:
     """Aggregate first-five score and market diagnostics by model and direction."""
 
-    if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes, bytearray)):
-        raise FirstFiveMonitorError("first-five monitor rows must be a sequence")
-    validated = [validate_first_five_monitor_row(row) for row in rows]
+    validated, source_build = _validated_monitor_input(rows)
     groups: dict[str, dict[str, dict[str, Any]]] = {}
     for model in ("v1", "v2"):
         model_rows = [row for row in validated if row["model"] == model]
@@ -195,9 +231,126 @@ def first_five_total_monitor(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any
             groups[model][direction] = _monitor_group(
                 model_rows, group_rows, direction
             )
-    return {
+    result = {
         "schema_version": "first_five_total_monitor.v1",
         "groups": groups,
+    }
+    if source_build is not None:
+        result["source_build"] = source_build
+    return result
+
+
+def _validated_monitor_input(rows):
+    if isinstance(rows, Mapping):
+        return _validated_build_envelope(rows)
+    if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes, bytearray)):
+        raise FirstFiveMonitorError(
+            "first-five monitor input must be rows or a build envelope"
+        )
+    validated = [validate_first_five_monitor_row(row) for row in rows]
+    _reject_duplicate_candidate_rows(validated)
+    return validated, None
+
+
+def _validated_build_envelope(build):
+    if set(build) != _BUILD_FIELDS:
+        raise FirstFiveMonitorError("first-five monitor build fields are invalid")
+    if build.get("schema_version") != "first-five-monitor-build.v1":
+        raise FirstFiveMonitorError("first-five monitor build schema is unsupported")
+
+    counts = {}
+    for field in ("candidate_n", "eligible_n", "excluded_n"):
+        value = build.get(field)
+        if type(value) is not int or value < 0:
+            raise FirstFiveMonitorError(f"first-five monitor build {field} is invalid")
+        counts[field] = value
+    if counts["candidate_n"] != counts["eligible_n"] + counts["excluded_n"]:
+        raise FirstFiveMonitorError("first-five monitor build counts are inconsistent")
+
+    raw_rows = build.get("rows")
+    if not isinstance(raw_rows, Sequence) or isinstance(
+        raw_rows, (str, bytes, bytearray)
+    ):
+        raise FirstFiveMonitorError("first-five monitor build rows are invalid")
+    validated = [validate_first_five_monitor_row(row) for row in raw_rows]
+    _reject_duplicate_candidate_rows(validated)
+    if len(validated) != counts["eligible_n"]:
+        raise FirstFiveMonitorError("first-five monitor build eligible count is invalid")
+
+    raw_exclusions = build.get("exclusions")
+    if not isinstance(raw_exclusions, Sequence) or isinstance(
+        raw_exclusions, (str, bytes, bytearray)
+    ):
+        raise FirstFiveMonitorError("first-five monitor build exclusions are invalid")
+    exclusions = [_validated_exclusion(row) for row in raw_exclusions]
+    if len(exclusions) != counts["excluded_n"]:
+        raise FirstFiveMonitorError("first-five monitor build excluded count is invalid")
+
+    eligible_keys = {
+        (row["game_date"], row["game_id"], row["model"]) for row in validated
+    }
+    excluded_keys = {
+        (row["game_date"], row["game_id"], row["model"]) for row in exclusions
+    }
+    if len(excluded_keys) != len(exclusions) or eligible_keys & excluded_keys:
+        raise FirstFiveMonitorError(
+            "first-five monitor build candidate attribution is duplicated"
+        )
+    if len(eligible_keys | excluded_keys) != counts["candidate_n"]:
+        raise FirstFiveMonitorError(
+            "first-five monitor build candidate attribution is incomplete"
+        )
+
+    raw_reasons = build.get("reasons")
+    if not isinstance(raw_reasons, Mapping):
+        raise FirstFiveMonitorError("first-five monitor build reasons are invalid")
+    reasons = {}
+    for reason, count in raw_reasons.items():
+        _reason_code(reason)
+        if type(count) is not int or count <= 0:
+            raise FirstFiveMonitorError("first-five monitor build reason count is invalid")
+        reasons[reason] = count
+    expected_reasons = dict(sorted(Counter(row["reason"] for row in exclusions).items()))
+    if dict(sorted(reasons.items())) != expected_reasons:
+        raise FirstFiveMonitorError("first-five monitor build reasons are inconsistent")
+
+    source_build = {
+        "schema_version": build["schema_version"],
+        **counts,
+        "reasons": expected_reasons,
+        "exclusions": exclusions,
+    }
+    return validated, source_build
+
+
+def _validated_exclusion(row):
+    if not isinstance(row, Mapping) or set(row) != _EXCLUSION_FIELDS:
+        raise FirstFiveMonitorError("first-five monitor exclusion fields are invalid")
+    value = dict(row)
+    _validate_game_identity(value["game_id"], value["game_date"])
+    if type(value["model"]) is not str or value["model"] not in {"v1", "v2"}:
+        raise FirstFiveMonitorError("first-five monitor exclusion model is invalid")
+    _reason_code(value["reason"])
+    return value
+
+
+def _reason_code(value):
+    if type(value) is not str or _STABLE_ID.fullmatch(value) is None:
+        raise FirstFiveMonitorError("first-five monitor exclusion reason is invalid")
+
+
+def _reject_duplicate_candidate_rows(rows):
+    keys = [(row["game_date"], row["game_id"], row["model"]) for row in rows]
+    if len(keys) != len(set(keys)):
+        raise FirstFiveMonitorError("duplicate first-five monitor candidate row")
+
+
+def _exclusion(schedule, model, reason):
+    return {
+        "game_id": schedule["game_id"],
+        "game_date": schedule["game_date"],
+        "model": model,
+        "reason": reason,
     }
 
 
@@ -437,10 +590,14 @@ def _v2_values(artifact):
 
 
 def _artifact_identity_reason(artifact, schedule, model):
-    for field in ("game_id", "game_date"):
-        if artifact.get(field) != schedule[field]:
-            return "identity_mismatch"
+    if artifact.get("game_id") != schedule["game_id"]:
+        return "identity_mismatch"
     if model == "v1":
+        if (
+            "game_date" in artifact
+            and artifact.get("game_date") != schedule["game_date"]
+        ):
+            return "identity_mismatch"
         timing_reason = _artifact_timing_reason(artifact, schedule)
         if timing_reason is not None:
             return timing_reason
@@ -450,6 +607,9 @@ def _artifact_identity_reason(artifact, schedule, model):
         ):
             return "identity_mismatch"
         return None
+
+    if artifact.get("game_date") != schedule["game_date"]:
+        return "identity_mismatch"
 
     baseball = artifact.get("baseball_projection")
     if not isinstance(baseball, Mapping):
@@ -491,11 +651,10 @@ def _artifact_timing_reason(artifact, schedule):
 def _official_result(postgame_root, schedule):
     if postgame_root.name != schedule["game_date"]:
         return None, None, "identity_mismatch"
-    path = postgame_root / f"{schedule['game_id']}.json"
-    try:
-        raw = path.read_bytes()
-    except OSError:
-        return None, None, "official_result_missing"
+    relative = f"{schedule['game_id']}.json"
+    raw, reason = _verified_postgame_bytes(postgame_root, relative)
+    if reason is not None:
+        return None, None, reason
     digest = "sha256:" + hashlib.sha256(raw).hexdigest()
     try:
         postgame = PostgameArtifact.model_validate_json(raw)
@@ -519,6 +678,85 @@ def _official_result(postgame_root, schedule):
     ):
         return None, None, "missing_official_innings"
     return postgame, digest, None
+
+
+def _verified_postgame_bytes(postgame_root, relative):
+    directory_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        directory_fd = os.open(postgame_root, directory_flags)
+    except OSError:
+        return None, "official_result_immutable_read_failed"
+    try:
+        try:
+            manifest = _read_regular_at(directory_fd, "SHA256SUMS")
+        except OSError:
+            return None, "official_result_checksum_missing"
+        expected, reason = _postgame_checksum(manifest, relative)
+        if reason is not None:
+            return None, reason
+        try:
+            raw = _read_regular_at(directory_fd, relative)
+        except OSError:
+            return None, "official_result_immutable_read_failed"
+    finally:
+        os.close(directory_fd)
+
+    if hashlib.sha256(raw).hexdigest() != expected:
+        return None, "official_result_hash_mismatch"
+    return raw, None
+
+
+def _read_regular_at(directory_fd, relative):
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    file_fd = os.open(relative, flags, dir_fd=directory_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+            raise OSError("publication member is not a regular file")
+        chunks = []
+        while True:
+            chunk = os.read(file_fd, 1024 * 1024)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+    finally:
+        os.close(file_fd)
+
+
+def _postgame_checksum(raw, relative):
+    try:
+        lines = raw.decode("ascii").splitlines()
+    except UnicodeError:
+        return None, "official_result_checksum_invalid"
+    checksums = {}
+    for line in lines:
+        try:
+            digest, name = line.split("  ", 1)
+        except ValueError:
+            return None, "official_result_checksum_invalid"
+        path = PurePosixPath(name)
+        if (
+            len(digest) != 64
+            or any(character not in "0123456789abcdef" for character in digest)
+            or not name
+            or path.is_absolute()
+            or ".." in path.parts
+            or name in checksums
+        ):
+            return None, "official_result_checksum_invalid"
+        checksums[name] = digest
+    if relative not in checksums:
+        return None, "official_result_checksum_missing"
+    return checksums[relative], None
 
 
 def _schedules(snapshot, final_root):
@@ -579,6 +817,16 @@ def _published_at(path, snapshot, final_root):
         or final_root.parent.name != marker.get("game_date")
     ):
         raise FirstFiveMonitorError("final_marker_invalid")
+    try:
+        game_date = date.fromisoformat(marker["game_date"])
+    except ValueError as error:
+        raise FirstFiveMonitorError("final_marker_invalid") from error
+    if not verify_publication_binding(
+        final_root,
+        run_id=marker["run_id"],
+        game_date=game_date,
+    ):
+        raise FirstFiveMonitorError("publication_binding_invalid")
     return _aware_datetime(marker.get("published_at"), "published_at")
 
 
