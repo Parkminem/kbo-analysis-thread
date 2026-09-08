@@ -169,6 +169,33 @@ class ArtifactStoreTest(unittest.TestCase):
             self.assertTrue(expected.endswith(b"\n"))
             self.assertNotIn(b": ", expected)
 
+    def test_oversize_artifact_is_rejected_before_store_mutation_and_can_retry(self):
+        valid = PregameArtifact.model_validate(minimal_pregame_payload())
+        oversized_payload = minimal_pregame_payload()
+        oversized_payload["lineups"] = {
+            f"entry-{index}": "x" * 1_000_000 for index in range(17)
+        }
+        oversized = PregameArtifact.model_validate(oversized_payload)
+        self.assertGreater(len(canonical_bytes(oversized)), 16 * 1024 * 1024)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "artifacts"
+            store = self.make_store(root)
+
+            with self.assertRaises(ArtifactCorruptionError):
+                store.write("pregame", oversized)
+
+            self.assertFalse(root.exists())
+            self.assertFalse(
+                (root / "pregame" / "2026-07-14" / f"{valid.game_id}.json").exists()
+            )
+            self.assertFalse((root / "manifests" / "pregame.jsonl").exists())
+
+            stored = store.write("pregame", valid)
+
+            self.assertEqual(stored.path.read_bytes(), canonical_bytes(valid))
+            self.assertEqual(len(manifest_rows(root, "pregame")), 1)
+
     def test_changed_canonical_is_rejected_and_correction_preserves_original(self):
         artifact = PregameArtifact.model_validate(minimal_pregame_payload())
         changed = artifact.model_copy(update={"model_version": "kbo-v2.0.1"})

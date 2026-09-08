@@ -390,6 +390,8 @@ class ArtifactStore:
         _validate_segment(artifact.game_id, "game_id")
         requested_game_date = _artifact_date(kind, artifact)
         artifact_bytes = _canonical_bytes(artifact)
+        if len(artifact_bytes) > _MAX_ARTIFACT_BYTES:
+            raise ArtifactCorruptionError("artifact exceeds byte limit")
         revision = _revision(artifact_bytes)
         source_hashes = _source_hashes(artifact)
         stored_at = self._now()
