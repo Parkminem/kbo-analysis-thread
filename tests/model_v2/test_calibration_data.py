@@ -48,6 +48,8 @@ from analysis_tools.model_v2.training_data import (
     load_normalized_history,
     write_training_dataset,
 )
+from analysis_tools.model_v2.training_store import TrainingStoreError
+from analysis_tools.model_v2.sources import SourceSnapshotCache
 from analysis_tools.model_v2.schemas import PostgameArtifact
 from analysis_tools.model_v2.snapshots import ArtifactStore
 from analysis_tools.pregame_pipeline.bundle import build_frozen_bundle
@@ -1483,7 +1485,7 @@ class CalibrationPublicationTest(unittest.TestCase):
             self.assertEqual(row.visual_players, 8)
             self.assertEqual(row.effective_plate_appearances, 990)
 
-    def test_publication_is_immutable_deep_validated_and_updates_only_lowercase_current(self):
+    def test_direct_publication_stages_only_an_immutable_deep_validated_generation(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             canonical_root = root / "canonical"
@@ -1514,14 +1516,14 @@ class CalibrationPublicationTest(unittest.TestCase):
                 root / "calibration",
                 builder_revision="b" * 40,
             )
-            validated = validate_calibration_generation(root / "calibration" / "current")
+            validated = validate_calibration_generation(publication.manifest_path)
 
             self.assertEqual(validated.generation_id, publication.generation_id)
             self.assertEqual(
                 validated.manifest["logical_schema_version"],
                 CALIBRATION_LOGICAL_SCHEMA_VERSION,
             )
-            self.assertTrue((root / "calibration" / "current").is_file())
+            self.assertFalse((root / "calibration" / "current").exists())
             self.assertNotIn(
                 "CURRENT", {path.name for path in (root / "calibration").iterdir()}
             )
@@ -1582,12 +1584,11 @@ class CalibrationPublicationTest(unittest.TestCase):
                 verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
             )
             output_root = root / "calibration"
-            publish_calibration_generation(
+            first_publication = publish_calibration_generation(
                 generation,
                 output_root,
                 builder_revision="b" * 40,
             )
-            current_bytes = (output_root / "current").read_bytes()
             invalid = replace(generation, base_dataset=self.dataset)
 
             with self.assertRaisesRegex(ValueError, "calibration date boundaries"):
@@ -1597,7 +1598,8 @@ class CalibrationPublicationTest(unittest.TestCase):
                     builder_revision="b" * 40,
                 )
 
-            self.assertEqual((output_root / "current").read_bytes(), current_bytes)
+            self.assertTrue(first_publication.manifest_path.is_file())
+            self.assertFalse((output_root / "current").exists())
 
     def test_deep_validation_rejects_calibration_row_after_validation_boundary(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1905,7 +1907,7 @@ class CalibrationPublicationTest(unittest.TestCase):
                 calibration_data_module, "_hash_open_descriptor",
                 side_effect=swap_after_hash,
             ), self.assertRaisesRegex(ValueError, "changed during secure read"):
-                validate_calibration_generation(output_root / "current")
+                validate_calibration_generation(publication.manifest_path)
 
     def test_same_content_concurrent_calibration_writers_are_idempotent(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1931,7 +1933,7 @@ class CalibrationPublicationTest(unittest.TestCase):
             self.assertEqual(publications[0], publications[1])
             self.assertEqual(len(tuple((output_root / "generations").glob("g-*"))), 1)
 
-    def test_calibration_publication_detects_root_replacement_before_pointer(self):
+    def test_calibration_publication_detects_root_replacement_before_generation_commit(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             pointer = resolve_training_pointer(
@@ -1946,7 +1948,7 @@ class CalibrationPublicationTest(unittest.TestCase):
             output_root = root / "parent" / "calibration"
 
             def replace_root(stage, handle):
-                if stage == "before_pointer":
+                if stage == "before_generation_commit":
                     output_root.rename(output_root.with_name("displaced"))
                     output_root.mkdir()
 
@@ -2002,7 +2004,7 @@ class CalibrationPublicationTest(unittest.TestCase):
                 verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
             )
             output_root = root / "calibration"
-            publish_calibration_generation(
+            publication = publish_calibration_generation(
                 generation, output_root, builder_revision="b" * 40,
             )
 
@@ -2013,7 +2015,7 @@ class CalibrationPublicationTest(unittest.TestCase):
                 "iter_batches",
                 side_effect=AssertionError("decode must follow bounds preflight"),
             ) as decoder, self.assertRaisesRegex(ValueError, "row-group"):
-                validate_calibration_generation(output_root / "current")
+                validate_calibration_generation(publication.manifest_path)
             decoder.assert_not_called()
 
     def test_handoff_and_conversion_rows_must_bind_to_base_identities(self):
@@ -2259,18 +2261,33 @@ class CalibrationPublicationTest(unittest.TestCase):
             }
             labels = {}
             expectations = {}
+            anchors = {}
             for game in games:
                 team_id = target_ids.get(game.game_id)
                 if team_id is None:
                     continue
                 official = official_by_game[game.game_id]
+                relay = game.source_hashes[0]
                 labels[game.game_id] = (
-                    NormalizedHandoffLabel(team_id, 14, 1, 1, (official,)),
+                    NormalizedHandoffLabel(
+                        team_id, 14, 1, 1, tuple(sorted({relay, official})),
+                    ),
                 )
                 expectations[(game.game_id, team_id)] = (
                     0.8,
                     game.scheduled_first_pitch - timedelta(hours=1),
                     (official,),
+                )
+                anchors[(game.game_id, team_id)] = (
+                    calibration_data_module._VerifiedHandoffEvidenceAnchor(
+                        game.game_id,
+                        team_id,
+                        14,
+                        1,
+                        1,
+                        (relay,),
+                        (official,),
+                    )
                 )
             generation = build_calibration_generation(
                 source_dataset=dataset,
@@ -2282,10 +2299,14 @@ class CalibrationPublicationTest(unittest.TestCase):
                 })),
                 handoff_labels=labels,
                 base_bridge_expectations=expectations,
+                handoff_evidence_anchors=anchors,
             )
             output_root = root / "calibration"
             publication = publish_calibration_generation(
-                generation, output_root, builder_revision="b" * 40,
+                generation,
+                output_root,
+                builder_revision="b" * 40,
+                update_current=False,
             )
             generation_path = publication.manifest_path.parent
             filename = "handoff-training-v1.parquet"
@@ -2321,7 +2342,77 @@ class CalibrationPublicationTest(unittest.TestCase):
             )
 
             with self.assertRaisesRegex(ValueError, "same-game handoff evidence"):
-                validate_calibration_generation(current)
+                validate_calibration_generation(
+                    current, handoff_evidence_anchors=anchors,
+                )
+
+    def test_eligible_handoff_validation_requires_independent_anchor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = next(
+                game for game in self.games if game.game_id == "20240401-LG-HH"
+            )
+            game = replace(
+                target,
+                pitchers=tuple(
+                    replace(pitcher, outs=14)
+                    if pitcher.starter and pitcher.team_id == "LG"
+                    else pitcher
+                    for pitcher in target.pitchers
+                ),
+            )
+            games = tuple(
+                game if item.game_id == game.game_id else item
+                for item in self.games
+            )
+            dataset = build_training_rows(games, regular_season_only=True)
+            canonical = root / "canonical"
+            write_training_dataset(dataset, canonical, builder_commit="a" * 40)
+            (canonical / "CURRENT").rename(canonical / "current")
+            pointer = resolve_training_pointer(canonical / "current")
+            relay = game.source_hashes[0]
+            official = "sha256:" + "a" * 64
+            anchor = calibration_data_module._VerifiedHandoffEvidenceAnchor(
+                game.game_id, "LG", 14, 1, 1, (relay,), (official,),
+            )
+            anchors = {(game.game_id, "LG"): anchor}
+            generation = build_calibration_generation(
+                source_dataset=dataset,
+                games=games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(sorted({
+                    *pointer.manifest["source_hashes"], official,
+                })),
+                handoff_labels={game.game_id: (
+                    NormalizedHandoffLabel(
+                        "LG", 14, 1, 1, tuple(sorted({relay, official})),
+                    ),
+                )},
+                base_bridge_expectations={(game.game_id, "LG"): (
+                    0.8,
+                    game.scheduled_first_pitch - timedelta(hours=1),
+                    (official,),
+                )},
+                handoff_evidence_anchors=anchors,
+            )
+            publication = publish_calibration_generation(
+                generation,
+                root / "calibration",
+                builder_revision="b" * 40,
+                update_current=False,
+            )
+
+            with self.assertRaisesRegex(ValueError, "independent handoff evidence"):
+                validate_calibration_generation(publication.manifest_path)
+
+            validated = validate_calibration_generation(
+                publication.manifest_path,
+                handoff_evidence_anchors=anchors,
+            )
+            self.assertTrue(any(
+                isinstance(row, HandoffTrainingRow) and row.eligible
+                for row in validated.rows
+            ))
 
     def test_base_validation_is_umask_independent_and_does_not_copy_parquet(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2336,7 +2427,7 @@ class CalibrationPublicationTest(unittest.TestCase):
                 verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
             )
             output_root = root / "calibration"
-            publish_calibration_generation(
+            publication = publish_calibration_generation(
                 generation, output_root, builder_revision="b" * 40,
             )
 
@@ -2348,7 +2439,7 @@ class CalibrationPublicationTest(unittest.TestCase):
                     side_effect=AssertionError("base validation must not copy Parquet"),
                 ):
                     validated = validate_calibration_generation(
-                        output_root / "current"
+                        publication.manifest_path
                     )
             finally:
                 os.umask(previous_umask)
@@ -2736,7 +2827,7 @@ class CalibrationPublicationTest(unittest.TestCase):
                         report["output_manifest_hash"], current["manifest_hash"]
                     )
 
-    def test_direct_publication_recovers_crashed_preflight_before_current_update(self):
+    def test_direct_publication_cannot_recover_or_bypass_crashed_preflight(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             case = self._preflight_case(root)
@@ -2791,28 +2882,22 @@ class CalibrationPublicationTest(unittest.TestCase):
                     )
 
             self.assertTrue(self.coordinator_journal.exists())
-            publication = publish_calibration_generation(
-                generation,
-                direct_root,
-                builder_revision="c" * 40,
-            )
-            repeated = publish_calibration_generation(
-                generation,
-                direct_root,
-                builder_revision="c" * 40,
-            )
+            with self.assertRaisesRegex(
+                TrainingStoreError, "calibration preflight",
+            ):
+                publish_calibration_generation(
+                    generation,
+                    direct_root,
+                    builder_revision="c" * 40,
+                    update_current=True,
+                )
 
-            self.assertEqual(repeated, publication)
-            self.assertFalse(self.coordinator_journal.exists())
-            self.assertEqual(crashed_report.read_bytes(), predecessor)
+            self.assertTrue(self.coordinator_journal.exists())
+            self.assertNotEqual(crashed_report.read_bytes(), predecessor)
             self.assertFalse((crashed_root / "current").exists())
-            current = json.loads(
-                (direct_root / "current").read_text(encoding="utf-8")
-            )
-            self.assertEqual(current["generation_id"], publication.generation_id)
-            self.assertEqual(current["manifest_hash"], publication.manifest_hash)
+            self.assertFalse(direct_root.exists())
 
-    def test_direct_current_writers_recover_legacy_report_only_journal(self):
+    def test_direct_current_writers_cannot_bypass_external_legacy_journal(self):
         for writer in ("commit", "publish"):
             with self.subTest(writer=writer), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -2832,7 +2917,7 @@ class CalibrationPublicationTest(unittest.TestCase):
                     builder_revision="b" * 40,
                     update_current=False,
                 )
-                report_path = root / "reports" / "preflight.json"
+                report_path = root / "external" / "reports" / "preflight.json"
                 predecessor = b'{"previous":true}\n'
                 journal = self._write_legacy_report_only_journal(
                     output_root=output_root,
@@ -2841,26 +2926,24 @@ class CalibrationPublicationTest(unittest.TestCase):
                     previous_report=predecessor,
                 )
 
-                if writer == "commit":
-                    result = calibration_data_module._commit_calibration_pointer(
-                        output_root, publication,
-                    )
-                else:
-                    result = publish_calibration_generation(
-                        generation,
-                        output_root,
-                        builder_revision="b" * 40,
-                        update_current=True,
-                    )
+                with self.assertRaisesRegex(
+                    TrainingStoreError, "calibration preflight",
+                ):
+                    if writer == "commit":
+                        calibration_data_module._commit_calibration_pointer(
+                            output_root, publication,
+                        )
+                    else:
+                        publish_calibration_generation(
+                            generation,
+                            output_root,
+                            builder_revision="b" * 40,
+                            update_current=True,
+                        )
 
-                self.assertEqual(result, publication)
                 self.assertEqual(report_path.read_bytes(), predecessor)
-                self.assertFalse(journal.exists())
-                current = json.loads(
-                    (output_root / "current").read_text(encoding="utf-8")
-                )
-                self.assertEqual(current["generation_id"], publication.generation_id)
-                self.assertEqual(current["manifest_hash"], publication.manifest_hash)
+                self.assertTrue(journal.exists())
+                self.assertFalse((output_root / "current").exists())
 
     def test_report_case_alias_cannot_hide_incomplete_transaction(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3714,10 +3797,14 @@ class CalibrationPublicationTest(unittest.TestCase):
                 verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
             )
             output_root = root / "calibration"
-            publish_calibration_generation(
+            publication = publish_calibration_generation(
                 generation, output_root, builder_revision="b" * 40,
             )
             current = output_root / "current"
+            current.write_bytes(_json_bytes({
+                "generation_id": publication.generation_id,
+                "manifest_hash": publication.manifest_hash,
+            }))
             current_bytes = current.read_bytes()
             report_path = root / "preflight.json"
             report_bytes = b'{"previous":true}\n'
@@ -4125,12 +4212,24 @@ class CalibrationPublicationTest(unittest.TestCase):
             )
             (canonical_root / "CURRENT").rename(canonical_root / "current")
             pointer = resolve_training_pointer(canonical_root / "current")
+            anchor = calibration_data_module._VerifiedHandoffEvidenceAnchor(
+                game.game_id,
+                "LG",
+                14,
+                1,
+                1,
+                (game.source_hashes[0],),
+                tuple(sorted({
+                    *official_record.source_hashes,
+                    official_record.revision,
+                })),
+            )
             label = NormalizedHandoffLabel(
                 "LG",
                 14,
                 1,
                 1,
-                tuple(sorted({game.source_hashes[0], official_record.revision})),
+                anchor.source_sha256,
             )
             generation = build_calibration_generation(
                 source_dataset=modified_dataset,
@@ -4143,6 +4242,7 @@ class CalibrationPublicationTest(unittest.TestCase):
                     official.revision,
                 })),
                 handoff_labels={game.game_id: (label,)},
+                handoff_evidence_anchors={(game.game_id, "LG"): anchor},
                 base_bridge_expectations=frozen.bridge_expectations,
                 handoff_exclusion_reasons=frozen.handoff_exclusion_reasons,
             )
@@ -4180,11 +4280,21 @@ class CalibrationPublicationTest(unittest.TestCase):
                 authoritative = tuple(sorted(
                     set(record.source_hashes) | {record.revision}
                 ))
+                anchor = calibration_data_module._VerifiedHandoffEvidenceAnchor(
+                    game.game_id,
+                    "LG",
+                    14,
+                    1,
+                    1,
+                    (game.source_hashes[0],),
+                    authoritative,
+                )
                 return calibration_data_module._HandoffEvidence(
                     labels={game.game_id: (NormalizedHandoffLabel(
-                        "LG", 14, 1, 1, authoritative,
+                        "LG", 14, 1, 1, anchor.source_sha256,
                     ),)},
                     exclusion_reasons={},
+                    anchors={(game.game_id, "LG"): anchor},
                     source_sha256=authoritative,
                 )
 
@@ -4221,7 +4331,14 @@ class CalibrationPublicationTest(unittest.TestCase):
             self.assertGreater(
                 report["coverage"]["training_eligible"]["handoff"], 0
             )
-            published = validate_calibration_generation(output_root / "current")
+            published = validate_calibration_generation(
+                output_root / "current",
+                handoff_evidence_anchors={
+                    (game.game_id, "LG"): anchor.with_bridge_sources(
+                        bridge_hashes
+                    )
+                },
+            )
             self.assertTrue(any(
                 published_row.eligible
                 for published_row in published.rows
@@ -4312,18 +4429,30 @@ class CalibrationPublicationTest(unittest.TestCase):
         )
         valid = games[0]
         valid_starter = next(pitcher for pitcher in valid.pitchers if pitcher.starter)
-        label = NormalizedHandoffLabel(
+        official_hash = "sha256:" + "9" * 64
+        anchor = calibration_data_module._VerifiedHandoffEvidenceAnchor(
+            valid.game_id,
             valid_starter.team_id,
             14,
             1,
             1,
             (valid.source_hashes[0],),
+            (official_hash,),
         )
-        official_hash = "sha256:" + "9" * 64
+        label = NormalizedHandoffLabel(
+            valid_starter.team_id,
+            14,
+            1,
+            1,
+            anchor.source_sha256,
+        )
 
         with patch(
             "analysis_tools.model_v2.calibration_data._load_handoff_game",
-            side_effect=[((label,), (official_hash,)), ValueError("bad relay envelope")],
+            side_effect=[
+                ((label,), (anchor,), (official_hash,)),
+                ValueError("bad relay envelope"),
+            ],
         ):
             evidence = _load_handoff_labels(
                 Path("unused-cache"),
@@ -4332,6 +4461,9 @@ class CalibrationPublicationTest(unittest.TestCase):
             )
 
         self.assertEqual(evidence.labels[valid.game_id], (label,))
+        self.assertEqual(
+            evidence.anchors[(valid.game_id, valid_starter.team_id)], anchor,
+        )
         self.assertIn(official_hash, evidence.source_sha256)
         malformed = games[1]
         malformed_team = next(
@@ -4354,6 +4486,7 @@ class CalibrationPublicationTest(unittest.TestCase):
                     set(pointer.manifest["source_hashes"]) | {official_hash}
                 )),
                 handoff_labels=evidence.labels,
+                handoff_evidence_anchors=evidence.anchors,
                 handoff_exclusion_reasons=evidence.exclusion_reasons,
                 base_bridge_expectations={
                     (valid.game_id, valid_starter.team_id): (
@@ -4381,6 +4514,93 @@ class CalibrationPublicationTest(unittest.TestCase):
             malformed_row.exclusion_reasons,
             ("malformed_handoff_evidence",),
         )
+
+    def test_handoff_loader_derives_anchor_from_exact_verified_relay_record(self):
+        target = next(
+            game for game in self.games if game.game_id == "20240401-LG-HH"
+        )
+        game = replace(
+            target,
+            pitchers=tuple(
+                replace(pitcher, outs=14)
+                if pitcher.starter and pitcher.team_id == "LG"
+                else pitcher
+                for pitcher in target.pitchers
+            ),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            cache = SourceSnapshotCache(
+                Path(directory) / "sources",
+                clock=lambda: game.scheduled_first_pitch + timedelta(hours=4),
+            )
+            common = {
+                "source": "naver",
+                "game_date": game.game_date,
+                "game_id": game.game_id,
+                "endpoint": "https://example.test/game",
+                "http_metadata": {"status": 200},
+            }
+            cache.store(
+                kind="record",
+                params={},
+                payload={"record": True},
+                normalized=({
+                    "game_id": game.game_id,
+                    "team_batting": ({"inning_runs": (0,)},),
+                },),
+                **common,
+            )
+            relay = cache.store(
+                kind="relay-inning-01",
+                params={"inning": 1},
+                payload={"relay": True},
+                normalized=({
+                    "game_id": game.game_id,
+                    "source_event_id": "1-bottom-1",
+                    "inning": 1,
+                    "half": "bottom",
+                    "outs": 0,
+                    "bases": (False, False, False),
+                    "outcome": None,
+                },),
+                **common,
+            )
+            official_revision = "sha256:" + "a" * 64
+            canonical_label = NormalizedHandoffLabel(
+                "LG", 14, 1, 1, (relay.payload_hash,),
+            )
+            official_record = SimpleNamespace(
+                source_hashes=(relay.payload_hash,),
+                revision=official_revision,
+            )
+
+            with patch.object(
+                calibration_data_module,
+                "_handoff_labels_from_cache",
+                return_value=(canonical_label,),
+            ), patch.object(
+                calibration_data_module,
+                "_read_official_handoff_result",
+                return_value=(object(), official_record),
+            ):
+                labels, anchors, sources = (
+                    calibration_data_module._load_handoff_game(
+                        cache, game, Path(directory) / "official",
+                    )
+                )
+
+            self.assertEqual(
+                sources, tuple(sorted({official_revision, relay.payload_hash})),
+            )
+            self.assertEqual(len(anchors), 1)
+            anchor = anchors[0]
+            self.assertEqual(anchor.game_id, game.game_id)
+            self.assertEqual(anchor.relay_source_sha256, (relay.payload_hash,))
+            self.assertEqual(
+                anchor.official_source_sha256,
+                tuple(sorted({official_revision, relay.payload_hash})),
+            )
+            self.assertEqual(labels[0].source_sha256, anchor.source_sha256)
 
     def test_official_handoff_uses_canonical_latest_correction_reader(self):
         game = next(game for game in self.games if game.game_id == "20240401-LG-HH")

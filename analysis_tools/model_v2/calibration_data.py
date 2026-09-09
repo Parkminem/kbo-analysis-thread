@@ -754,6 +754,93 @@ class _HandoffEvidenceBinding:
 
 
 @dataclass(frozen=True)
+class _VerifiedHandoffEvidenceAnchor:
+    game_id: str
+    pitching_team_id: str
+    starter_outs: int
+    bridge_outs: int
+    official_bridge_runs: int
+    relay_source_sha256: tuple[str, ...]
+    official_source_sha256: tuple[str, ...]
+    bridge_source_sha256: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        _HandoffEvidenceBinding(
+            self.game_id,
+            self.pitching_team_id,
+            self.starter_outs,
+            self.bridge_outs,
+            self.official_bridge_runs,
+            self.all_source_sha256,
+        )
+        for values, label in (
+            (self.relay_source_sha256, "relay"),
+            (self.official_source_sha256, "official"),
+        ):
+            if (
+                type(values) is not tuple
+                or not values
+                or values != tuple(sorted(set(values)))
+                or any(
+                    type(value) is not str or not _SHA256.fullmatch(value)
+                    for value in values
+                )
+            ):
+                raise ValueError(
+                    f"verified handoff {label} source hashes are invalid"
+                )
+        if (
+            type(self.bridge_source_sha256) is not tuple
+            or self.bridge_source_sha256
+            != tuple(sorted(set(self.bridge_source_sha256)))
+            or any(
+                type(value) is not str or not _SHA256.fullmatch(value)
+                for value in self.bridge_source_sha256
+            )
+        ):
+            raise ValueError(
+                "verified handoff bridge source hashes are invalid"
+            )
+
+    @property
+    def source_sha256(self) -> tuple[str, ...]:
+        return tuple(sorted(
+            set(self.relay_source_sha256) | set(self.official_source_sha256)
+        ))
+
+    @property
+    def all_source_sha256(self) -> tuple[str, ...]:
+        return tuple(sorted(
+            set(self.source_sha256) | set(self.bridge_source_sha256)
+        ))
+
+    def with_bridge_sources(
+        self, values: tuple[str, ...],
+    ) -> _VerifiedHandoffEvidenceAnchor:
+        return _VerifiedHandoffEvidenceAnchor(
+            self.game_id,
+            self.pitching_team_id,
+            self.starter_outs,
+            self.bridge_outs,
+            self.official_bridge_runs,
+            self.relay_source_sha256,
+            self.official_source_sha256,
+            tuple(sorted(set(values))),
+        )
+
+    @property
+    def claim(self) -> _HandoffEvidenceBinding:
+        return _HandoffEvidenceBinding(
+            self.game_id,
+            self.pitching_team_id,
+            self.starter_outs,
+            self.bridge_outs,
+            self.official_bridge_runs,
+            self.all_source_sha256,
+        )
+
+
+@dataclass(frozen=True)
 class CalibrationGeneration:
     source_generation_id: str
     source_manifest_hash: str
@@ -765,6 +852,9 @@ class CalibrationGeneration:
     verified_source_sha256: tuple[str, ...] = ()
     source_training_root: Path | None = None
     handoff_evidence_bindings: tuple[_HandoffEvidenceBinding, ...] = ()
+    verified_handoff_evidence_anchors: tuple[
+        _VerifiedHandoffEvidenceAnchor, ...
+    ] = ()
 
     def __post_init__(self) -> None:
         if (
@@ -808,6 +898,22 @@ class CalibrationGeneration:
             }) != len(self.handoff_evidence_bindings)
         ):
             raise ValueError("handoff_evidence_bindings are invalid")
+        if (
+            type(self.verified_handoff_evidence_anchors) is not tuple
+            or any(
+                type(value) is not _VerifiedHandoffEvidenceAnchor
+                for value in self.verified_handoff_evidence_anchors
+            )
+            or self.verified_handoff_evidence_anchors != tuple(sorted(
+                self.verified_handoff_evidence_anchors,
+                key=lambda value: (value.game_id, value.pitching_team_id),
+            ))
+            or len({
+                (value.game_id, value.pitching_team_id)
+                for value in self.verified_handoff_evidence_anchors
+            }) != len(self.verified_handoff_evidence_anchors)
+        ):
+            raise ValueError("verified handoff evidence anchors are invalid")
         for rows, row_type, label in (
             (self.first_five_rows, FirstFiveTrainingRow, "first_five_rows"),
             (self.handoff_rows, HandoffTrainingRow, "handoff_rows"),
@@ -1261,6 +1367,9 @@ def build_calibration_generation(
     historical_conversion_evidence: Mapping[
         tuple[str, str], HistoricalConversionEvidence
     ] | None = None,
+    handoff_evidence_anchors: Mapping[
+        tuple[str, str], _VerifiedHandoffEvidenceAnchor
+    ] | None = None,
     handoff_exclusion_reasons: Mapping[
         tuple[str, str], tuple[str, ...]
     ] | None = None,
@@ -1293,6 +1402,11 @@ def build_calibration_generation(
     } | {value for row in source_dataset.all_rows for value in row.source_hashes}
     if not base_sources.issubset(set(verified)):
         raise ValueError("rebuilt training rows contain an unverified source hash")
+    base_sources_by_game: dict[str, set[str]] = {}
+    for row in source_dataset.all_rows:
+        base_sources_by_game.setdefault(row.game_id, set()).update(
+            row.source_hashes
+        )
     games_by_id = {
         game.game_id: game
         for game in games
@@ -1334,7 +1448,16 @@ def build_calibration_generation(
 
     handoff_rows: list[HandoffTrainingRow] = []
     handoff_evidence_bindings: list[_HandoffEvidenceBinding] = []
+    verified_handoff_evidence_anchors: list[
+        _VerifiedHandoffEvidenceAnchor
+    ] = []
     handoff_labels = handoff_labels or {}
+    if handoff_evidence_anchors is None:
+        handoff_evidence_anchors = {}
+    elif not isinstance(handoff_evidence_anchors, Mapping):
+        raise ValueError("verified handoff evidence anchors are invalid")
+    else:
+        handoff_evidence_anchors = dict(handoff_evidence_anchors)
     base_bridge_expectations = base_bridge_expectations or {}
     handoff_exclusion_reasons = handoff_exclusion_reasons or {}
     labels_by_side = {
@@ -1342,6 +1465,38 @@ def build_calibration_generation(
         for game_id, labels in handoff_labels.items()
         for label in labels
     }
+    for key, anchor in handoff_evidence_anchors.items():
+        if (
+            type(key) is not tuple
+            or len(key) != 2
+            or type(anchor) is not _VerifiedHandoffEvidenceAnchor
+            or key != (anchor.game_id, anchor.pitching_team_id)
+            or not set(anchor.relay_source_sha256).issubset(
+                base_sources_by_game.get(anchor.game_id, set())
+            )
+            or not set(anchor.source_sha256).issubset(set(verified))
+        ):
+            raise ValueError(
+                "verified handoff evidence anchor is not bound to source generation"
+            )
+        label = labels_by_side.get(key)
+        if label is None or (
+            (
+                label.starter_outs,
+                label.bridge_outs,
+                label.official_bridge_runs,
+                label.source_sha256,
+            )
+            != (
+                anchor.starter_outs,
+                anchor.bridge_outs,
+                anchor.official_bridge_runs,
+                anchor.source_sha256,
+            )
+        ):
+            raise ValueError(
+                "verified handoff evidence anchor disagrees with handoff label"
+            )
     for game_id, labels in handoff_labels.items():
         if game_id not in games_by_id:
             raise ValueError("handoff label game is absent from rebuilt source games")
@@ -1391,14 +1546,15 @@ def build_calibration_generation(
             if bullpen is None:
                 continue
             base = base_bridge_expectations.get((game_id, label.team_id))
-            reasons: tuple[str, ...] = (
-                ()
-                if base is not None
-                else handoff_exclusion_reasons.get(
+            anchor = handoff_evidence_anchors.get((game_id, label.team_id))
+            reasons = set()
+            if base is None:
+                reasons.update(handoff_exclusion_reasons.get(
                     (game_id, label.team_id),
                     ("missing_base_bridge_expectation",),
-                )
-            )
+                ))
+            if anchor is None:
+                reasons.add("missing_bound_handoff_source_evidence")
             exposure = max(
                 0.0, min(1.5, (15 - label.starter_outs) / 6.0)
             )
@@ -1415,17 +1571,12 @@ def build_calibration_generation(
             )
             if base is not None:
                 source_hashes.update(base[2])
-            handoff_evidence_bindings.append(_HandoffEvidenceBinding(
-                game_id,
-                label.team_id,
-                label.starter_outs,
-                label.bridge_outs,
-                label.official_bridge_runs,
-                tuple(sorted(
-                    set(label.source_sha256)
-                    | (set() if base is None else set(base[2]))
-                )),
-            ))
+            if anchor is not None:
+                anchor = anchor.with_bridge_sources(
+                    () if base is None else base[2]
+                )
+                handoff_evidence_bindings.append(anchor.claim)
+                verified_handoff_evidence_anchors.append(anchor)
             handoff_rows.append(HandoffTrainingRow(
                 "handoff-training-row.v1",
                 game_id,
@@ -1434,7 +1585,7 @@ def build_calibration_generation(
                 tuple(sorted(source_hashes)),
                 feature_as_of,
                 game.label_available_at,
-                reasons,
+                tuple(sorted(reasons)),
                 label.team_id,
                 label.starter_outs,
                 label.bridge_outs,
@@ -1542,6 +1693,10 @@ def build_calibration_generation(
         source_pointer.pointer_path.parent.resolve(strict=True),
         tuple(sorted(
             handoff_evidence_bindings,
+            key=lambda value: (value.game_id, value.pitching_team_id),
+        )),
+        tuple(sorted(
+            verified_handoff_evidence_anchors,
             key=lambda value: (value.game_id, value.pitching_team_id),
         )),
     )
@@ -1935,45 +2090,8 @@ def _commit_calibration_pointer(
     root: Path,
     publication: CalibrationPublication,
 ) -> CalibrationPublication:
-    try:
-        with _calibration_coordinator(recover=True) as coordinator_context:
-            _recover_direct_legacy_transactions(
-                coordinator_context.coordinator, root,
-            )
-            with _secure_publication_lock(root) as root_handle:
-                _reject_incomplete_preflight_transaction(root_handle)
-                return _commit_calibration_pointer_locked(
-                    coordinator_context, root_handle, root, publication,
-                )
-    except TrainingStoreError as error:
-        raise ValueError(str(error)) from error
-
-
-def _commit_calibration_pointer_locked(
-    coordinator_context: _CalibrationCoordinatorContext,
-    root_handle: RootHandle,
-    root: Path,
-    publication: CalibrationPublication,
-) -> CalibrationPublication:
-    _require_coordinator_context(coordinator_context)
-    previous = _read_optional_calibration_pointer(root_handle)
-    pointer_bytes = _canonical_bytes({
-        "generation_id": publication.generation_id,
-        "manifest_hash": publication.manifest_hash,
-    }) + b"\n"
-    try:
-        _replace_calibration_pointer(root_handle, pointer_bytes)
-        with _OpenedCalibrationGeneration(
-            root_handle,
-            root,
-            use_current=True,
-        ) as opened:
-            final = _validate_calibration_generation_opened(opened)
-    except BaseException:
-        _restore_calibration_pointer(root_handle, previous)
-        raise
-    return CalibrationPublication(
-        final.generation_id, final.manifest_hash, final.manifest_path,
+    raise TrainingStoreError(
+        "calibration current may only be updated by calibration preflight"
     )
 
 
@@ -2973,88 +3091,6 @@ def _find_legacy_report_transaction(
     return None if not matches else matches[0]
 
 
-def _legacy_report_targets_for_generation(root: Path) -> tuple[Path, ...]:
-    targets: dict[str, Path] = {}
-    directories: list[Path] = [root.parent]
-    entries_seen = 0
-    if not root.parent.exists():
-        return ()
-    try:
-        parent = _open_secure_root_handle(root.parent)
-    except (OSError, TrainingStoreError) as error:
-        raise ValueError("legacy_journal_requires_manual_recovery") from error
-    try:
-        with os.scandir(parent.root_fd) as entries:
-            for entry in entries:
-                entries_seen += 1
-                if entries_seen > MAX_LEGACY_REPORT_DIRECTORY_ENTRIES:
-                    raise ValueError("legacy_journal_requires_manual_recovery")
-                if entry.is_dir(follow_symlinks=False):
-                    directories.append(parent.path / entry.name)
-    finally:
-        parent.close()
-    journals_seen = 0
-    for directory in directories:
-        try:
-            handle = _open_secure_root_handle(directory)
-        except (OSError, TrainingStoreError):
-            continue
-        try:
-            with os.scandir(handle.root_fd) as entries:
-                for entry in entries:
-                    entries_seen += 1
-                    if entries_seen > MAX_LEGACY_REPORT_DIRECTORY_ENTRIES:
-                        raise ValueError("legacy_journal_requires_manual_recovery")
-                    if not entry.name.startswith(_PREFLIGHT_JOURNAL_PREFIX):
-                        continue
-                    journals_seen += 1
-                    if (
-                        journals_seen > MAX_LEGACY_REPORT_JOURNALS
-                        or not _LEGACY_REPORT_JOURNAL.fullmatch(entry.name)
-                    ):
-                        raise ValueError("legacy_journal_requires_manual_recovery")
-                    data = _read_optional_anchored_bytes(
-                        handle,
-                        entry.name,
-                        maximum=MAX_CALIBRATION_TRANSACTION_BYTES,
-                    )
-                    if data is None:
-                        raise ValueError("legacy_journal_requires_manual_recovery")
-                    value = _json_from_descriptor(
-                        data, "legacy calibration report transaction",
-                    )
-                    if (
-                        type(value) is not dict
-                        or value.get("schema_version")
-                        != _PREFLIGHT_TRANSACTION_SCHEMA
-                        or type(value.get("generation_root")) is not str
-                        or not os.path.isabs(value["generation_root"])
-                        or type(value.get("report_parent")) is not str
-                        or type(value.get("report_name")) is not str
-                        or entry.name
-                        != _report_transaction_name(value["report_name"])
-                    ):
-                        raise ValueError("legacy_journal_requires_manual_recovery")
-                    if (
-                        _normalized_transaction_path(value["generation_root"])
-                        != _normalized_transaction_path(root.resolve(strict=False))
-                    ):
-                        continue
-                    parent_info = os.fstat(handle.root_fd)
-                    if (
-                        value.get("report_parent_device") != parent_info.st_dev
-                        or value.get("report_parent_inode") != parent_info.st_ino
-                        or _normalized_transaction_path(value["report_parent"])
-                        != _normalized_transaction_path(handle.path)
-                    ):
-                        raise ValueError("legacy_journal_requires_manual_recovery")
-                    target = Path(value["report_parent"]) / value["report_name"]
-                    targets[_normalized_transaction_path(target)] = target
-        finally:
-            handle.close()
-    return tuple(targets[key] for key in sorted(targets))
-
-
 def _read_legacy_preflight_transaction(
     root_handle: RootHandle,
     report_target: _AnchoredReportTarget,
@@ -3178,18 +3214,6 @@ def _recover_legacy_report_transaction(
     return True
 
 
-def _recover_direct_legacy_transactions(
-    coordinator: RootHandle,
-    root: Path,
-) -> None:
-    for report_path in _legacy_report_targets_for_generation(root):
-        report_target = _open_anchored_report_target(
-            report_path, create_parent=False,
-        )
-        with report_target:
-            _recover_legacy_report_transaction(coordinator, report_target)
-
-
 def _new_coordinator_transaction(
     *,
     root_handle: RootHandle,
@@ -3230,13 +3254,17 @@ def _new_coordinator_transaction(
 
 def _publish_preflight_transaction_locked(
     *,
-    coordinator: RootHandle,
+    coordinator_context: _CalibrationCoordinatorContext,
     root_handle: RootHandle,
     root: Path,
     report_target: _AnchoredReportTarget,
     report: Mapping[str, Any],
     publication: CalibrationPublication | None,
+    handoff_evidence_anchors: Mapping[
+        tuple[str, str], _VerifiedHandoffEvidenceAnchor
+    ] | None = None,
 ) -> CalibrationPublication | None:
+    coordinator = _require_coordinator_context(coordinator_context)
     report_bytes = _canonical_bytes(dict(report)) + b"\n"
     if len(report_bytes) > MAX_CALIBRATION_REPORT_BYTES:
         raise ValueError("calibration preflight report exceeds size limit")
@@ -3280,7 +3308,10 @@ def _publish_preflight_transaction_locked(
             with _OpenedCalibrationGeneration(
                 root_handle, root, use_current=True,
             ) as opened:
-                final = _validate_calibration_generation_opened(opened)
+                final = _validate_calibration_generation_opened(
+                    opened,
+                    handoff_evidence_anchors=handoff_evidence_anchors,
+                )
             if (
                 final.generation_id != publication.generation_id
                 or final.manifest_hash != publication.manifest_hash
@@ -3324,20 +3355,24 @@ def _publish_preflight_transaction_locked(
 
 def _publish_preflight_pair_locked(
     *,
-    coordinator: RootHandle,
+    coordinator_context: _CalibrationCoordinatorContext,
     root_handle: RootHandle,
     root: Path,
     report_target: _AnchoredReportTarget,
     report: Mapping[str, Any],
     publication: CalibrationPublication,
+    handoff_evidence_anchors: Mapping[
+        tuple[str, str], _VerifiedHandoffEvidenceAnchor
+    ],
 ) -> CalibrationPublication:
     result = _publish_preflight_transaction_locked(
-        coordinator=coordinator,
+        coordinator_context=coordinator_context,
         root_handle=root_handle,
         root=root,
         report_target=report_target,
         report=report,
         publication=publication,
+        handoff_evidence_anchors=handoff_evidence_anchors,
     )
     if result is None:
         raise ValueError("calibration preflight publication is unavailable")
@@ -3346,14 +3381,14 @@ def _publish_preflight_pair_locked(
 
 def _publish_preflight_report_only(
     *,
-    coordinator: RootHandle,
+    coordinator_context: _CalibrationCoordinatorContext,
     root_handle: RootHandle,
     root: Path,
     report_target: _AnchoredReportTarget,
     report: Mapping[str, Any],
 ) -> None:
     _publish_preflight_transaction_locked(
-        coordinator=coordinator,
+        coordinator_context=coordinator_context,
         root_handle=root_handle,
         root=root,
         report_target=report_target,
@@ -3399,24 +3434,23 @@ def publish_calibration_generation(
     output_root: str | os.PathLike[str],
     *,
     builder_revision: str,
-    update_current: bool = True,
+    update_current: bool = False,
 ) -> CalibrationPublication:
+    if update_current:
+        raise TrainingStoreError(
+            "calibration current may only be updated by calibration preflight"
+        )
     root = _validate_output_root_separation(
         output_root,
         generation.source_training_root,
     )
     try:
         with _calibration_coordinator(recover=True) as coordinator_context:
-            if update_current:
-                _recover_direct_legacy_transactions(
-                    coordinator_context.coordinator, root,
-                )
             with _secure_publication_lock(root, create=True) as root_handle:
                 return _publish_calibration_generation_locked(
                     generation,
                     root,
                     builder_revision=builder_revision,
-                    update_current=update_current,
                     coordinator_context=coordinator_context,
                     root_handle=root_handle,
                 )
@@ -3429,7 +3463,6 @@ def _publish_calibration_generation_locked(
     output_root: str | os.PathLike[str],
     *,
     builder_revision: str,
-    update_current: bool,
     coordinator_context: _CalibrationCoordinatorContext,
     root_handle: RootHandle,
 ) -> CalibrationPublication:
@@ -3618,7 +3651,16 @@ def _publish_calibration_generation_locked(
                         root,
                         generation_id=generation_id,
                     ) as opened:
-                        validated = _validate_calibration_generation_opened(opened)
+                        validated = _validate_calibration_generation_opened(
+                            opened,
+                            handoff_evidence_anchors={
+                                (
+                                    anchor.game_id,
+                                    anchor.pitching_team_id,
+                                ): anchor
+                                for anchor in generation.verified_handoff_evidence_anchors
+                            },
+                        )
                     if validated.manifest != manifest:
                         raise FileExistsError(
                             "calibration generation ID contains different content"
@@ -3639,10 +3681,6 @@ def _publish_calibration_generation_locked(
                     validated.manifest_hash,
                     validated.manifest_path,
                 )
-                if update_current:
-                    publication = _commit_calibration_pointer_locked(
-                        coordinator_context, root_handle, root, publication,
-                    )
         except TrainingStoreError as error:
             raise ValueError(str(error)) from error
     return publication
@@ -3746,6 +3784,9 @@ def _reconcile_calibration_rows(
     base_dataset: TrainingDataset,
     handoff_evidence_bindings: Mapping[
         tuple[str, str], _HandoffEvidenceBinding
+    ],
+    handoff_evidence_anchors: Mapping[
+        tuple[str, str], _VerifiedHandoffEvidenceAnchor
     ],
 ) -> None:
     first_five = _unique_calibration_rows(
@@ -3857,14 +3898,33 @@ def _reconcile_calibration_rows(
             raise ValueError(
                 "handoff row includes source outside same-game handoff evidence"
             )
-        if row.eligible and (
-            binding is None or not (binding_sources - same_game_sources)
+        anchor = handoff_evidence_anchors.get(key)
+        if anchor is not None and (
+            binding != anchor.claim
+            or (
+                row.starter_outs,
+                row.bridge_outs,
+                row.official_bridge_runs,
+            )
+            != (
+                anchor.starter_outs,
+                anchor.bridge_outs,
+                anchor.official_bridge_runs,
+            )
+            or not set(anchor.relay_source_sha256).issubset(same_game_sources)
+            or not set(anchor.all_source_sha256).issubset(row.source_sha256)
         ):
             raise ValueError(
-                "eligible handoff calibration row lacks same-game handoff evidence"
+                "handoff row disagrees with independent same-game handoff evidence"
+            )
+        if row.eligible and anchor is None:
+            raise ValueError(
+                "eligible handoff validation requires independent handoff evidence"
             )
     if not set(handoff_evidence_bindings).issubset(handoff):
         raise ValueError("handoff evidence binding has no calibration row")
+    if not set(handoff_evidence_anchors).issubset(handoff):
+        raise ValueError("verified handoff evidence anchor has no calibration row")
 
     full_games = {
         (row.game_id, row.team_id): row
@@ -3888,6 +3948,10 @@ def _reconcile_calibration_rows(
 
 def validate_calibration_generation(
     path: str | os.PathLike[str],
+    *,
+    handoff_evidence_anchors: Mapping[
+        tuple[str, str], _VerifiedHandoffEvidenceAnchor
+    ] | None = None,
 ) -> ValidatedCalibrationGeneration:
     requested = Path(path)
     if requested.name == CALIBRATION_CURRENT:
@@ -3913,13 +3977,20 @@ def validate_calibration_generation(
                     generation_id=generation_id,
                     use_current=use_current,
                 ) as opened:
-                    return _validate_calibration_generation_opened(opened)
+                    return _validate_calibration_generation_opened(
+                        opened,
+                        handoff_evidence_anchors=handoff_evidence_anchors,
+                    )
     except TrainingStoreError as error:
         raise ValueError(str(error)) from error
 
 
 def _validate_calibration_generation_opened(
     opened: _OpenedCalibrationGeneration,
+    *,
+    handoff_evidence_anchors: Mapping[
+        tuple[str, str], _VerifiedHandoffEvidenceAnchor
+    ] | None = None,
 ) -> ValidatedCalibrationGeneration:
     generation_id = opened.generation_id
     manifest_path = opened.manifest_path
@@ -4071,8 +4142,24 @@ def _validate_calibration_generation_opened(
     handoff_evidence_bindings = _parse_handoff_evidence_bindings(
         manifest["handoff_evidence_bindings"]
     )
+    if handoff_evidence_anchors is None:
+        anchors: Mapping[
+            tuple[str, str], _VerifiedHandoffEvidenceAnchor
+        ] = {}
+    elif not isinstance(handoff_evidence_anchors, Mapping):
+        raise ValueError("verified handoff evidence anchors are invalid")
+    else:
+        anchors = dict(handoff_evidence_anchors)
+    if any(
+        type(key) is not tuple
+        or len(key) != 2
+        or type(value) is not _VerifiedHandoffEvidenceAnchor
+        or key != (value.game_id, value.pitching_team_id)
+        for key, value in anchors.items()
+    ):
+        raise ValueError("verified handoff evidence anchors are invalid")
     _reconcile_calibration_rows(
-        rows, base_dataset, handoff_evidence_bindings,
+        rows, base_dataset, handoff_evidence_bindings, anchors,
     )
     sources = sorted({
         *base_manifest.get("source_hashes", []),
@@ -4176,6 +4263,7 @@ def _family_required_source_hashes(
 class _HandoffEvidence:
     labels: Mapping[str, tuple[NormalizedHandoffLabel, ...]]
     exclusion_reasons: Mapping[tuple[str, str], tuple[str, ...]]
+    anchors: Mapping[tuple[str, str], _VerifiedHandoffEvidenceAnchor]
     source_sha256: tuple[str, ...]
 
 
@@ -4265,7 +4353,11 @@ def _load_handoff_game(
     cache: SourceSnapshotCache,
     game: NormalizedHistoricalGame,
     official_postgame_root: Path,
-) -> tuple[tuple[NormalizedHandoffLabel, ...], tuple[str, ...]]:
+) -> tuple[
+    tuple[NormalizedHandoffLabel, ...],
+    tuple[_VerifiedHandoffEvidenceAnchor, ...],
+    tuple[str, ...],
+]:
     record = cache.read("naver", game.game_date, game.game_id, "record")
     if not record.normalized or not isinstance(record.normalized[0], Mapping):
         raise _HandoffEvidenceError("malformed_handoff_record")
@@ -4307,17 +4399,29 @@ def _load_handoff_game(
     if any(not set(label.source_sha256).issubset(official_sources) for label in labels):
         raise _HandoffEvidenceError("official_postgame_source_mismatch")
     authoritative_sources = tuple(sorted(official_sources | {official.revision}))
-    rebound = tuple(
-        NormalizedHandoffLabel(
+    anchors = tuple(
+        _VerifiedHandoffEvidenceAnchor(
+            game.game_id,
             label.team_id,
             label.starter_outs,
             label.bridge_outs,
             label.official_bridge_runs,
-            tuple(sorted(set(label.source_sha256) | set(authoritative_sources))),
+            label.source_sha256,
+            authoritative_sources,
         )
         for label in labels
     )
-    return rebound, authoritative_sources
+    rebound = tuple(
+        NormalizedHandoffLabel(
+            anchor.pitching_team_id,
+            anchor.starter_outs,
+            anchor.bridge_outs,
+            anchor.official_bridge_runs,
+            anchor.source_sha256,
+        )
+        for anchor in anchors
+    )
+    return rebound, anchors, authoritative_sources
 
 
 def _load_handoff_labels(
@@ -4328,6 +4432,7 @@ def _load_handoff_labels(
     cache = SourceSnapshotCache(source_cache)
     result: dict[str, tuple[NormalizedHandoffLabel, ...]] = {}
     exclusions: dict[tuple[str, str], tuple[str, ...]] = {}
+    anchors: dict[tuple[str, str], _VerifiedHandoffEvidenceAnchor] = {}
     sources: set[str] = set()
     for game in games:
         early_teams = tuple(sorted(
@@ -4338,7 +4443,7 @@ def _load_handoff_labels(
         if not early_teams:
             continue
         try:
-            labels, game_sources = _load_handoff_game(
+            labels, game_anchors, game_sources = _load_handoff_game(
                 cache,
                 game,
                 official_postgame_root,
@@ -4346,6 +4451,10 @@ def _load_handoff_labels(
             if {label.team_id for label in labels} != set(early_teams):
                 raise _HandoffEvidenceError("missing_handoff_relay_interval")
             result[game.game_id] = labels
+            anchors.update({
+                (anchor.game_id, anchor.pitching_team_id): anchor
+                for anchor in game_anchors
+            })
             sources.update(game_sources)
         except _HandoffEvidenceError as error:
             for team_id in early_teams:
@@ -4356,6 +4465,7 @@ def _load_handoff_labels(
     return _HandoffEvidence(
         MappingProxyType(dict(sorted(result.items()))),
         MappingProxyType(dict(sorted(exclusions.items()))),
+        MappingProxyType(dict(sorted(anchors.items()))),
         tuple(sorted(sources)),
     )
 
@@ -5187,7 +5297,7 @@ def _run_calibration_preflight_anchored(
     report_target: _AnchoredReportTarget,
     builder_revision: str,
 ) -> dict[str, Any]:
-    coordinator = _require_coordinator_context(coordinator_context)
+    _require_coordinator_context(coordinator_context)
     indexed = _index_verified_source_cache(source_cache)
     source_dataset = pointer.source_dataset.with_rows(
         row
@@ -5223,7 +5333,7 @@ def _run_calibration_preflight_anchored(
     }
     if missing:
         _publish_preflight_report_only(
-            coordinator=coordinator,
+            coordinator_context=coordinator_context,
             root_handle=root_handle,
             root=generation_root,
             report_target=report_target,
@@ -5234,7 +5344,7 @@ def _run_calibration_preflight_anchored(
     end = min(INITIAL_VALIDATION_WINDOW[1], date.fromisoformat(pointer.manifest["max_game_date"]))
     if start > end:
         _publish_preflight_report_only(
-            coordinator=coordinator,
+            coordinator_context=coordinator_context,
             root_handle=root_handle,
             root=generation_root,
             report_target=report_target,
@@ -5249,7 +5359,7 @@ def _run_calibration_preflight_anchored(
     )
     if not games:
         _publish_preflight_report_only(
-            coordinator=coordinator,
+            coordinator_context=coordinator_context,
             root_handle=root_handle,
             root=generation_root,
             report_target=report_target,
@@ -5279,6 +5389,7 @@ def _run_calibration_preflight_anchored(
         source_pointer=pointer,
         verified_source_sha256=verified,
         handoff_labels=handoff.labels,
+        handoff_evidence_anchors=handoff.anchors,
         base_bridge_expectations=frozen.bridge_expectations,
         historical_lineups=frozen.lineups,
         historical_conversion_evidence=frozen.conversion_evidence,
@@ -5293,7 +5404,6 @@ def _run_calibration_preflight_anchored(
         generation,
         generation_root,
         builder_revision=builder_revision,
-        update_current=False,
         coordinator_context=coordinator_context,
         root_handle=root_handle,
     )
@@ -5315,12 +5425,16 @@ def _run_calibration_preflight_anchored(
         "output_manifest_hash": publication.manifest_hash,
     })
     _publish_preflight_pair_locked(
-        coordinator=coordinator,
+        coordinator_context=coordinator_context,
         root_handle=root_handle,
         root=generation_root,
         report_target=report_target,
         report=report,
         publication=publication,
+        handoff_evidence_anchors={
+            (anchor.game_id, anchor.pitching_team_id): anchor
+            for anchor in generation.verified_handoff_evidence_anchors
+        },
     )
     return report
 
