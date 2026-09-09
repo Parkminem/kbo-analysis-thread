@@ -94,6 +94,103 @@ class StarterProjectionTest(unittest.TestCase):
         self.assertAlmostEqual(projection.expected_outs, (36 + 40 * 15) / 42)
         self.assertLessEqual(projection.exit_before_4, projection.exit_before_6)
 
+    def test_pitcher_only_ratios_ignore_opponent_offense(self):
+        profile = starter_profile()
+        priors = starter_prior_means()
+
+        ordinary = project_live_starter(
+            profile,
+            priors,
+            40.0,
+            {"traffic_rate": 0.25, "damage_rate": 0.25},
+        )
+        dangerous = project_live_starter(
+            profile,
+            priors,
+            40.0,
+            {"traffic_rate": 0.55, "damage_rate": 0.65},
+        )
+
+        self.assertEqual(
+            ordinary.pitcher_only_traffic_ratio,
+            dangerous.pitcher_only_traffic_ratio,
+        )
+        self.assertEqual(
+            ordinary.pitcher_only_damage_ratio,
+            dangerous.pitcher_only_damage_ratio,
+        )
+        self.assertNotEqual(
+            ordinary.collapse_probability,
+            dangerous.collapse_probability,
+        )
+        self.assertEqual(
+            ordinary.to_dict()["pitcher_only_traffic_ratio"],
+            ordinary.pitcher_only_traffic_ratio,
+        )
+        self.assertEqual(
+            ordinary.to_dict()["pitcher_only_damage_ratio"],
+            ordinary.pitcher_only_damage_ratio,
+        )
+
+    def test_pitcher_only_ratios_use_training_fitted_bounds(self):
+        priors = starter_prior_means()
+        weak = starter_profile()
+        weak.update(
+            {
+                "appearances": 400,
+                "outs": 6000,
+                "batters_faced": 8800,
+                "hits": 0,
+                "walks_hbp": 0,
+                "home_runs": 0,
+                "strikeouts": 2400,
+                "runs": 0,
+            }
+        )
+        exposed = dict(weak)
+        exposed.update(
+            {
+                "hits": 8000,
+                "walks_hbp": 400,
+                "home_runs": 1000,
+                "runs": 8000,
+            }
+        )
+        low_damage = dict(weak)
+        low_damage.update({"hits": 4000, "runs": 0})
+        high_damage = dict(weak)
+        high_damage.update({"hits": 1000, "runs": 8000})
+
+        low = project_live_starter(
+            weak,
+            priors,
+            40.0,
+            {"traffic_rate": 0.34, "damage_rate": 0.39},
+        )
+        high = project_live_starter(
+            exposed,
+            priors,
+            40.0,
+            {"traffic_rate": 0.34, "damage_rate": 0.39},
+        )
+        damage_floor = project_live_starter(
+            low_damage,
+            priors,
+            40.0,
+            {"traffic_rate": 0.34, "damage_rate": 0.39},
+        )
+        damage_ceiling = project_live_starter(
+            high_damage,
+            priors,
+            40.0,
+            {"traffic_rate": 0.34, "damage_rate": 0.39},
+        )
+
+        self.assertEqual(low.pitcher_only_traffic_ratio, 0.65)
+        self.assertEqual(high.pitcher_only_traffic_ratio, 1.35)
+        self.assertEqual(damage_floor.pitcher_only_damage_ratio, 0.65)
+        self.assertEqual(damage_ceiling.pitcher_only_damage_ratio, 1.35)
+
     def test_live_starter_uses_exit_opportunities_as_exit_denominator(self):
         profile = starter_profile()
         profile.update(

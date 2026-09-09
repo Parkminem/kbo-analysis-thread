@@ -1043,6 +1043,14 @@ class LiveReportTest(unittest.TestCase):
                             "selection_probability"
                         ] = 2.0
                     elif probability_kind == "priority":
+                        if not comparison["v2_diagnostic_priority"]:
+                            comparison["v2_diagnostic_priority"].append(
+                                {
+                                    "product": "full_game_side",
+                                    "selection": "HOME 승",
+                                    "selection_probability": 0.5,
+                                }
+                            )
                         comparison["v2_diagnostic_priority"][0][
                             "selection_probability"
                         ] = -0.25

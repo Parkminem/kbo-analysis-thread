@@ -1,8 +1,12 @@
 import copy
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import date, datetime
+import hashlib
+import json
 import math
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -43,6 +47,57 @@ from tests.model_v2.live_test_support import (
 
 
 FIRST_PITCH = "2026-07-21T18:30:00+09:00"
+
+
+def _first_five_artifact(**updates):
+    artifact = {
+        "schema_version": "first-five-calibration.v1",
+        "created_at": "2026-07-20T12:00:00+09:00",
+        "training_start": "2024-03-01",
+        "training_end": "2025-12-31",
+        "source_sha256": [SHA_A],
+        "eligible_games": 100,
+        "global_first_five_share": 0.50,
+        "bootstrap_standard_error": 0.018,
+        "calibration_confidence": 0.80,
+        "minimum_calibration_confidence": 0.55,
+        "park_adjustments": {"SEOUL-01": 0.02},
+        "starter_entry_band_adjustments": {
+            "early": 0.04,
+            **{str(inning): 0.04 for inning in range(1, 10)},
+        },
+        "shrinkage_strength": 30.0,
+        "share_min": 0.45,
+        "share_max": 0.55,
+        "implementation_revision": "a" * 40,
+    }
+    artifact.update(updates)
+    payload = dict(artifact)
+    payload.pop("sha256", None)
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    artifact["sha256"] = "sha256:" + hashlib.sha256(encoded).hexdigest()
+    return artifact
+
+
+def _bundle_with_first_five_artifact(root, artifact):
+    bundle = _compiled_game_bundle()
+    if artifact is not None:
+        target = root / "data" / "fitted" / "first-five-calibration-v1.json"
+        target.parent.mkdir(parents=True)
+        if isinstance(artifact, bytes):
+            target.write_bytes(artifact)
+        else:
+            target.write_text(
+                json.dumps(artifact, sort_keys=True, separators=(",", ":")),
+                encoding="utf-8",
+            )
+    return replace(bundle, repository_root=root)
 
 
 def live_config():
@@ -1629,6 +1684,80 @@ class LiveContextInputTest(unittest.TestCase):
 
 
 class CompiledLiveGameTest(unittest.TestCase):
+    def test_valid_first_five_artifact_compiles_bounded_runtime_evidence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifact = _first_five_artifact()
+            result = compile_live_game(
+                game(),
+                _bundle_with_first_five_artifact(root, artifact),
+                fitted_priors(),
+                repository_config(),
+                "prospective",
+            )
+
+        runtime = result.baseball_input["first_five_calibration"]
+        self.assertEqual(runtime["schema_version"], "first-five-calibration-runtime.v1")
+        self.assertEqual(runtime["status"], "calibrated")
+        self.assertEqual(dict(runtime["effective_share"]), {"away": 0.55, "home": 0.55})
+        self.assertEqual(runtime["artifact_sha256"], artifact["sha256"])
+        self.assertEqual(runtime["calibration_confidence"], 0.80)
+        self.assertEqual(runtime["bootstrap_standard_error"], 0.018)
+        self.assertIsNone(runtime["source_quality_reason"])
+        self.assertIn(
+            "full_lineup_expected_runs",
+            result.baseball_input["home_offense"],
+        )
+
+    def test_unavailable_first_five_artifact_uses_exact_legacy_runtime(self):
+        expected = {
+            "schema_version": "first-five-calibration-runtime.v1",
+            "status": "legacy_uncalibrated",
+            "artifact_sha256": None,
+            "effective_share": 5.0 / 9.0,
+            "source_quality_reason": "first_five_calibration_artifact_unavailable",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checksum_invalid = _first_five_artifact()
+            checksum_invalid["global_first_five_share"] = 0.51
+            bundles = (
+                _bundle_with_first_five_artifact(root / "missing", None),
+                _bundle_with_first_five_artifact(root / "malformed", b"{bad-json"),
+                _bundle_with_first_five_artifact(
+                    root / "stale",
+                    _first_five_artifact(created_at="2025-01-01T12:00:00+09:00"),
+                ),
+                _bundle_with_first_five_artifact(
+                    root / "checksum-invalid",
+                    checksum_invalid,
+                ),
+                _bundle_with_first_five_artifact(
+                    root / "low-confidence",
+                    _first_five_artifact(
+                        calibration_confidence=0.30,
+                        minimum_calibration_confidence=0.55,
+                    ),
+                ),
+            )
+            for bundle in bundles:
+                with self.subTest(root=bundle.repository_root):
+                    result = compile_live_game(
+                        game(),
+                        bundle,
+                        fitted_priors(),
+                        repository_config(),
+                        "prospective",
+                    )
+                    self.assertEqual(
+                        dict(result.baseball_input["first_five_calibration"]),
+                        expected,
+                    )
+                    self.assertIn(
+                        "first_five_calibration_artifact_unavailable",
+                        result.quality["flags"],
+                    )
+
     def test_priority_context_preserves_exact_starter_survival_evidence(self):
         def make_away_starter_sparse(evidence):
             evidence["away"]["starter"]["profile"].update(

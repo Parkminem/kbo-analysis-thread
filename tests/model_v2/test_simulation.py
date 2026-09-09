@@ -29,16 +29,20 @@ def simulate_with_first_five_trace(payload):
         pitching_side,
         starter_outs,
         context,
+        first_five_share,
         rng,
         risk_rng,
+        handoff_rng,
     ):
         score = first_five_score(
             offense_side,
             pitching_side,
             starter_outs,
             context,
+            first_five_share,
             rng,
             risk_rng,
+            handoff_rng,
         )
         trace.append(
             (
@@ -46,6 +50,7 @@ def simulate_with_first_five_trace(payload):
                 starter_outs,
                 rng.material,
                 risk_rng.material,
+                handoff_rng.material,
                 score,
             )
         )
@@ -58,6 +63,56 @@ def simulate_with_first_five_trace(payload):
     ):
         result = simulate_game(payload)
     return result, tuple(trace)
+
+
+def simulate_with_component_trace(payload):
+    trace = {"duration": [], "first": [], "late": []}
+    duration = simulation_module._starter_duration
+    first_five = simulation_module._first_five_score
+    late = simulation_module._late_score
+
+    def capture_duration(starter, context_uncertainty, rng):
+        value = duration(starter, context_uncertainty, rng)
+        trace["duration"].append((rng.material, value))
+        return value
+
+    def capture_first(
+        offense_side,
+        pitching_side,
+        starter_outs,
+        context,
+        first_five_share,
+        rng,
+        risk_rng,
+        handoff_rng,
+    ):
+        value = first_five(
+            offense_side,
+            pitching_side,
+            starter_outs,
+            context,
+            first_five_share,
+            rng,
+            risk_rng,
+            handoff_rng,
+        )
+        trace["first"].append(
+            (rng.material, risk_rng.material, handoff_rng.material, value)
+        )
+        return value
+
+    def capture_late(offense_side, pitching_side, starter_outs, context, rng):
+        value = late(offense_side, pitching_side, starter_outs, context, rng)
+        trace["late"].append((rng.material, value))
+        return value
+
+    with (
+        patch.object(simulation_module, "_starter_duration", side_effect=capture_duration),
+        patch.object(simulation_module, "_first_five_score", side_effect=capture_first),
+        patch.object(simulation_module, "_late_score", side_effect=capture_late),
+    ):
+        result = simulate_game(payload)
+    return result, trace
 
 
 class SimulationReproducibilityTest(unittest.TestCase):
@@ -92,6 +147,164 @@ class SimulationReproducibilityTest(unittest.TestCase):
 
 
 class SimulationSegmentOwnershipTest(unittest.TestCase):
+    def test_missing_calibration_exposes_exact_legacy_runtime(self):
+        result = simulate_game(fixture())
+
+        self.assertEqual(
+            result["first_five_calibration"],
+            {
+                "schema_version": "first-five-calibration-runtime.v1",
+                "status": "legacy_uncalibrated",
+                "artifact_sha256": None,
+                "effective_share": 5.0 / 9.0,
+                "source_quality_reason": (
+                    "first_five_calibration_artifact_unavailable"
+                ),
+            },
+        )
+
+    def test_first_five_mean_applies_each_owned_factor_once(self):
+        offense = simulation_module._SideInputs(
+            "HOME",
+            {},
+            {
+                "full_lineup_expected_runs": 4.0,
+                "traffic_mean": 0.90,
+                "damage_mean": 0.90,
+                "uncertainty": 0.0,
+            },
+            {},
+        )
+        pitching = simulation_module._SideInputs(
+            "AWAY",
+            {
+                "pitcher_only_traffic_ratio": 1.20,
+                "pitcher_only_damage_ratio": 0.80,
+                "collapse_probability": 0.0,
+                "uncertainty": 0.0,
+            },
+            {},
+            {"bridge_runs": 0.0, "uncertainty": 0.0},
+        )
+        context = {
+            "traffic_multiplier": 1.10,
+            "damage_multiplier": 0.90,
+            "uncertainty": 0.0,
+        }
+        rng = simulation_module._StableRandom("owned-mean")
+        expected = 4.0 * 0.50 * 1.10 * 0.90 * 1.09 * 1.20 * 0.80
+
+        with (
+            patch.object(
+                simulation_module,
+                "_mean_preserving_lognormal",
+                side_effect=lambda mean, _sigma, _rng: mean,
+            ),
+            patch.object(
+                simulation_module,
+                "_mean_preserving_collapse_multiplier",
+                return_value=1.0,
+            ),
+            patch.object(rng, "poisson", side_effect=lambda mean: mean),
+        ):
+            actual = simulation_module._first_five_score(
+                offense,
+                pitching,
+                12.0,
+                context,
+                0.50,
+                rng,
+                simulation_module._StableRandom("owned-risk"),
+                simulation_module._StableRandom("owned-handoff"),
+            )
+
+        self.assertAlmostEqual(actual, expected)
+
+    def test_component_streams_follow_their_canonical_allowlists(self):
+        baseline = fixture()
+        calibration = copy.deepcopy(baseline)
+        calibration["baseball_input"]["first_five_calibration"] = {
+            "schema_version": "first-five-calibration-runtime.v1",
+            "status": "calibrated",
+            "artifact_sha256": "sha256:" + "a" * 64,
+            "effective_share": {"home": 0.51, "away": 0.52},
+            "calibration_confidence": 0.8,
+            "bootstrap_standard_error": 0.01,
+            "source_quality_reason": None,
+        }
+        handoff = copy.deepcopy(calibration)
+        handoff["baseball_input"]["handoff"] = {
+            "home": {"residual_mean": 0.20},
+            "away": {"residual_mean": -0.10},
+        }
+        late_only = copy.deepcopy(calibration)
+        late_only["baseball_input"]["bullpen"]["home"]["late_runs"] = 3.0
+        late_only["baseball_input"]["bullpen"]["home"]["late_tail_sigma"] = 0.5
+
+        _, base_trace = simulate_with_component_trace(baseline)
+        _, calibration_trace = simulate_with_component_trace(calibration)
+        _, handoff_trace = simulate_with_component_trace(handoff)
+        _, late_trace = simulate_with_component_trace(late_only)
+
+        self.assertEqual(base_trace["duration"], calibration_trace["duration"])
+        self.assertEqual(calibration_trace["duration"], handoff_trace["duration"])
+        self.assertEqual(calibration_trace["late"], handoff_trace["late"])
+        self.assertEqual(
+            [row[:3] for row in calibration_trace["first"]],
+            [row[:3] for row in late_trace["first"]],
+        )
+        self.assertEqual(calibration_trace["duration"], late_trace["duration"])
+        self.assertNotEqual(calibration_trace["late"], late_trace["late"])
+        self.assertNotEqual(
+            [row[2] for row in calibration_trace["first"]],
+            [row[2] for row in handoff_trace["first"]],
+        )
+
+    def test_owned_response_inputs_do_not_reseed_first_five_base(self):
+        baseline = fixture()
+        for side in ("home", "away"):
+            baseline["baseball_input"][f"{side}_offense"][
+                "full_lineup_expected_runs"
+            ] = 4.25
+        changed = copy.deepcopy(baseline)
+        changed["baseball_input"]["home_offense"]["traffic_mean"] = 0.91
+        changed["baseball_input"]["home_offense"]["damage_mean"] = 0.87
+
+        baseline_result, baseline_trace = simulate_with_component_trace(baseline)
+        changed_result, changed_trace = simulate_with_component_trace(changed)
+
+        self.assertNotEqual(
+            baseline_result["baseball_input_hash"],
+            changed_result["baseball_input_hash"],
+        )
+        self.assertEqual(baseline_trace["duration"], changed_trace["duration"])
+        self.assertEqual(baseline_trace["first"], changed_trace["first"])
+        self.assertNotEqual(baseline_trace["late"], changed_trace["late"])
+
+    def test_full_game_draws_are_exact_first_five_plus_late(self):
+        captured_segments = []
+        original = simulation_module._segment_summary
+
+        def capture(home, away, sides):
+            captured_segments.append((tuple(home), tuple(away)))
+            return original(home, away, sides)
+
+        with patch.object(simulation_module, "_segment_summary", side_effect=capture):
+            simulate_game(fixture())
+
+        first, full = captured_segments
+        _, trace = simulate_with_component_trace(fixture())
+        late_home = tuple(row[1] for row in trace["late"][0::2])
+        late_away = tuple(row[1] for row in trace["late"][1::2])
+        self.assertEqual(
+            full[0],
+            tuple(value + extra for value, extra in zip(first[0], late_home)),
+        )
+        self.assertEqual(
+            full[1],
+            tuple(value + extra for value, extra in zip(first[1], late_away)),
+        )
+
     def test_late_tail_sigma_widens_only_full_game_upper_tail(self):
         baseline_payload = fixture()
         exposed_payload = copy.deepcopy(baseline_payload)

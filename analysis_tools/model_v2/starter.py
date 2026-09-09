@@ -66,6 +66,8 @@ _DEFAULT_LEAGUE = {
     "opponent_traffic": 0.32,
     "opponent_damage": 0.36,
 }
+_PITCHER_ONLY_RATIO_MIN = 0.65
+_PITCHER_ONLY_RATIO_MAX = 1.35
 
 
 class StarterProjectionError(ValueError):
@@ -90,6 +92,8 @@ class StarterProjection:
     collapse_probability: float
     command_suppression: float
     traffic_survivor: float
+    pitcher_only_traffic_ratio: float
+    pitcher_only_damage_ratio: float
     uncertainty: float
     pitch_mix_adjustment: float
     pitch_mix_uncertainty: float
@@ -151,6 +155,8 @@ class StarterProjection:
             "collapse_probability": self.collapse_probability,
             "command_suppression": self.command_suppression,
             "traffic_survivor": self.traffic_survivor,
+            "pitcher_only_traffic_ratio": self.pitcher_only_traffic_ratio,
+            "pitcher_only_damage_ratio": self.pitcher_only_damage_ratio,
             "uncertainty": self.uncertainty,
             "pitch_mix_adjustment": self.pitch_mix_adjustment,
             "pitch_mix_uncertainty": self.pitch_mix_uncertainty,
@@ -177,6 +183,13 @@ class StarterModel:
         opponent: Mapping[str, Any] | None = None,
     ) -> StarterProjection:
         profile = self._profile(starter)
+        pitcher_only_traffic_ratio, pitcher_only_damage_ratio = (
+            _pitcher_only_posterior_ratios(
+                profile,
+                self.league_priors,
+                prior_strength=self.prior_strength,
+            )
+        )
         opponent_values = _opponent_values(opponent, self.league_priors)
         features = _feature_vector(profile, opponent_values, self.league_priors)
         role = profile["role"]
@@ -272,6 +285,8 @@ class StarterModel:
             collapse_probability=collapse_probability,
             command_suppression=command_suppression,
             traffic_survivor=traffic_survivor,
+            pitcher_only_traffic_ratio=pitcher_only_traffic_ratio,
+            pitcher_only_damage_ratio=pitcher_only_damage_ratio,
             uncertainty=uncertainty,
             pitch_mix_adjustment=pitch_mix_adjustment,
             pitch_mix_uncertainty=pitch_mix_uncertainty,
@@ -473,6 +488,13 @@ def _project_live_starter(
     predicted = {
         target: posterior(target, observed[target]) for target in COUNT_TARGETS
     }
+    pitcher_only_traffic_ratio, pitcher_only_damage_ratio = (
+        _pitcher_only_posterior_ratios(
+            profile,
+            priors,
+            prior_strength=strength,
+        )
+    )
     expected_outs = min(27.0, predicted["outs"])
     expected_bf = max(expected_outs, predicted["batters_faced"])
     expected_hits = min(expected_bf, predicted["hits"])
@@ -608,6 +630,8 @@ def _project_live_starter(
         collapse_probability=collapse_probability,
         command_suppression=command_suppression,
         traffic_survivor=traffic_survivor,
+        pitcher_only_traffic_ratio=pitcher_only_traffic_ratio,
+        pitcher_only_damage_ratio=pitcher_only_damage_ratio,
         uncertainty=uncertainty,
         pitch_mix_adjustment=0.0,
         pitch_mix_uncertainty=pitch_mix_uncertainty,
@@ -633,6 +657,45 @@ def _stable_count_posterior(
     if not math.isfinite(posterior):
         raise StarterProjectionError("starter posterior must be finite")
     return posterior
+
+
+def _pitcher_only_posterior_ratios(
+    profile: Mapping[str, Any],
+    priors: Mapping[str, Any],
+    *,
+    prior_strength: float,
+) -> tuple[float, float]:
+    """Return bounded starter-only traffic and damage ratios."""
+
+    appearances = float(profile["appearances"])
+
+    def posterior(target: str) -> float:
+        return _stable_count_posterior(
+            observed_total=float(profile[target]),
+            opportunities=appearances,
+            prior_mean=float(priors[target]),
+            prior_strength=prior_strength,
+        )
+
+    posterior_bf = posterior("batters_faced")
+    posterior_traffic = posterior("hits") + posterior("walks_hbp")
+    posterior_runs = posterior("runs")
+    prior_bf = float(priors["batters_faced"])
+    prior_traffic = float(priors["hits"]) + float(priors["walks_hbp"])
+    if prior_bf <= 0.0 or prior_traffic <= 0.0 or float(priors["runs"]) <= 0.0:
+        raise StarterProjectionError(
+            "starter priors cannot define pitcher-only ratios"
+        )
+    traffic_ratio = (
+        posterior_traffic / max(posterior_bf, 1e-12)
+    ) / (prior_traffic / prior_bf)
+    damage_ratio = (
+        posterior_runs / max(posterior_traffic, 1e-12)
+    ) / (float(priors["runs"]) / prior_traffic)
+    return (
+        max(_PITCHER_ONLY_RATIO_MIN, min(_PITCHER_ONLY_RATIO_MAX, traffic_ratio)),
+        max(_PITCHER_ONLY_RATIO_MIN, min(_PITCHER_ONLY_RATIO_MAX, damage_ratio)),
+    )
 
 
 def _validate_live_count_ledger(

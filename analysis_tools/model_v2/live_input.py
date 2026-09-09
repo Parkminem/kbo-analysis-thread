@@ -9,6 +9,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import math
+import os
+from pathlib import Path, PurePosixPath
 import re
 from types import MappingProxyType
 from typing import Any
@@ -62,6 +64,7 @@ _SYNTHETIC_MINIMUM_LIMITATIONS = (
     "fixture_contract_only",
     "not_historical_player_statistics",
 )
+_MAX_FIRST_FIVE_CALIBRATION_BYTES = 1024 * 1024
 _MATERIALIZATION_STATE: ContextVar[dict[str, Any] | None] = ContextVar(
     "live_input_materialization_state", default=None
 )
@@ -673,6 +676,17 @@ def _compile_live_game(
     if mode == "replay":
         quality_flags.append("retrospective_replay")
 
+    first_five_calibration = _compile_first_five_calibration(
+        bundle=bundle,
+        live_config=live_config,
+        scheduled_first_pitch=first_pitch,
+        park_id=_required_text(snapshot, "venue_id", "game"),
+        away_starter=away_starter.to_dict(),
+        home_starter=home_starter.to_dict(),
+    )
+    if first_five_calibration["status"] == "legacy_uncalibrated":
+        quality_flags.append("first_five_calibration_artifact_unavailable")
+
     thresholds = (
         market_payload.get("thresholds") if market_payload is not None else None
     )
@@ -694,6 +708,7 @@ def _compile_live_game(
             "away": away_bullpen.simulation,
         },
         "context": context.simulation,
+        "first_five_calibration": first_five_calibration,
     }
     late_tail_variance_weight = _bullpen_late_tail_variance_weight(live_config)
     priority_context = {
@@ -2095,6 +2110,7 @@ def _compile_offense(
         "traffic_mean": _bounded(full["traffic_rate"] + cycle_traffic),
         "damage_mean": _bounded(full["damage_rate"] + cycle_damage),
         "conversion_mean": full["conversion_rate"],
+        "full_lineup_expected_runs": max(0.0, full["expected_runs"]),
         "first_five_runs": max(0.0, full["expected_runs"] * 5.0 / 9.0),
         "uncertainty": max(0.0, 1.0 - confidence),
     }
@@ -2757,6 +2773,118 @@ def _response_prior_strength(priors: Any) -> float:
     if value is None and isinstance(priors, Mapping):
         value = priors.get("response_prior_strength", 40.0)
     return _positive_number(value, "response prior strength")
+
+
+def _compile_first_five_calibration(
+    *,
+    bundle: LiveSourceBundle,
+    live_config: Any,
+    scheduled_first_pitch: datetime,
+    park_id: str,
+    away_starter: Mapping[str, Any],
+    home_starter: Mapping[str, Any],
+) -> dict[str, Any]:
+    # Imported lazily because calibration_data reuses the live compiler when it
+    # rebuilds trusted training rows.
+    from .first_five_calibration import load_first_five_calibration
+
+    unavailable = {
+        "schema_version": "first-five-calibration-runtime.v1",
+        "status": "legacy_uncalibrated",
+        "artifact_sha256": None,
+        "effective_share": 5.0 / 9.0,
+        "source_quality_reason": "first_five_calibration_artifact_unavailable",
+    }
+    relative = _config_raw(
+        live_config,
+        ("first_five_calibration_artifact",),
+        "first_five_calibration_artifact",
+    )
+    max_age_days = _config_int(
+        live_config,
+        ("calibration_artifact_max_age_days",),
+        "calibration_artifact_max_age_days",
+        minimum=0,
+    )
+    if type(relative) is not str:
+        raise LiveInputError("first_five_calibration_artifact is invalid")
+    path = PurePosixPath(relative)
+    if (
+        path.is_absolute()
+        or path.as_posix() != relative
+        or path.parts[:2] != ("data", "fitted")
+        or path.name != "first-five-calibration-v1.json"
+        or any(part in {"", ".", ".."} for part in path.parts)
+    ):
+        raise LiveInputError("first_five_calibration_artifact is invalid")
+    try:
+        snapshot = _read_first_five_calibration_bytes(
+            bundle.repository_root,
+            path,
+        )
+        calibration = load_first_five_calibration(
+            snapshot,
+            scheduled_first_pitch=scheduled_first_pitch,
+            max_age_days=max_age_days,
+        )
+        shares = {
+            "away": calibration.effective_share(
+                park_id,
+                _starter_entry_band(home_starter),
+            ),
+            "home": calibration.effective_share(
+                park_id,
+                _starter_entry_band(away_starter),
+            ),
+        }
+    except (OSError, ValueError):
+        return unavailable
+    return {
+        "schema_version": "first-five-calibration-runtime.v1",
+        "status": "calibrated",
+        "artifact_sha256": calibration.sha256,
+        "effective_share": shares,
+        "calibration_confidence": calibration.calibration_confidence,
+        "bootstrap_standard_error": calibration.bootstrap_standard_error,
+        "source_quality_reason": None,
+    }
+
+
+def _read_first_five_calibration_bytes(
+    repository_root: Path,
+    relative: PurePosixPath,
+) -> bytes:
+    from .training_store import (
+        open_regular_at,
+        open_root_handle,
+        read_descriptor,
+        verify_entry,
+    )
+
+    root = Path(repository_root).resolve(strict=True)
+    target = root.joinpath(*relative.parts)
+    parent = open_root_handle(target.parent)
+    try:
+        descriptor = open_regular_at(parent.root_fd, target.name)
+        try:
+            data = read_descriptor(
+                descriptor,
+                _MAX_FIRST_FIVE_CALIBRATION_BYTES,
+            )
+            verify_entry(parent.root_fd, target.name, descriptor)
+            parent.verify()
+            return data
+        finally:
+            os.close(descriptor)
+    finally:
+        parent.close()
+
+
+def _starter_entry_band(starter: Mapping[str, Any]) -> str:
+    outs = _finite_number(starter.get("expected_outs"), "starter expected_outs")
+    if outs < 15.0:
+        return "early"
+    return str(min(9, math.floor(outs / 3.0) + 1))
 
 
 def _config_int(
