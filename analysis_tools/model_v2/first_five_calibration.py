@@ -31,8 +31,11 @@ _MINIMUM_FORWARD_GAIN = 0.0005
 _MINIMUM_POSITIVE_FOLD_SHARE = 2 / 3
 _MINIMUM_SIGN_STABILITY = 0.75
 _SHRINKAGE_CANDIDATES = (5.0, 15.0, 30.0, 60.0)
+_MINIMUM_CONFIDENCE_CANDIDATES = (0.25, 0.4, 0.55, 0.7)
+_CONFIDENCE_ERROR_SCALE = 0.25
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
+_REVISION = re.compile(r"^[0-9a-f]{7,40}$")
 _FIELDS = frozenset(
     {
         "schema_version",
@@ -58,6 +61,10 @@ _FIELDS = frozenset(
 
 class FirstFiveCalibrationFitError(ValueError):
     """The verified training cohort is not sufficient for fitting."""
+
+
+class FirstFiveCalibrationRevisionError(FirstFiveCalibrationFitError):
+    """The requested implementation revision is not a real Git commit."""
 
 
 @dataclass(frozen=True)
@@ -344,23 +351,72 @@ def _forward_fold_predictions(
     return tuple(predictions)
 
 
-def _revision_timestamp(revision: str) -> datetime:
+def _select_minimum_calibration_confidence(
+    rows: Sequence[FirstFiveTrainingRow],
+) -> float:
+    fold_scores = []
+    for training, validation in _temporal_folds(rows):
+        training_share = _aggregate_share(training)
+        validation_share = _aggregate_share(validation)
+        absolute_error = abs(training_share - validation_share)
+        fold_scores.append(
+            max(0.0, 1.0 - absolute_error / _CONFIDENCE_ERROR_SCALE)
+        )
+    if not fold_scores:
+        raise FirstFiveCalibrationFitError(
+            "first-five calibration has no forward-fold confidence evidence"
+        )
+    supported = tuple(
+        threshold
+        for threshold in _MINIMUM_CONFIDENCE_CANDIDATES
+        if threshold <= min(fold_scores) + 1e-12
+    )
+    if not supported:
+        raise FirstFiveCalibrationFitError(
+            "first-five calibration forward-fold confidence is below minimum"
+        )
+    return max(supported)
+
+
+def _resolve_revision(revision: str) -> tuple[str, datetime]:
+    if type(revision) is not str or not _REVISION.fullmatch(revision):
+        raise FirstFiveCalibrationRevisionError(
+            "implementation revision does not resolve to a Git commit"
+        )
     root = Path(__file__).resolve().parents[2]
-    result = subprocess.run(
-        ["git", "show", "-s", "--format=%cI", revision],
+    resolved = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{revision}^{{commit}}"],
         cwd=root,
         text=True,
         capture_output=True,
         check=False,
     )
-    if result.returncode == 0:
-        try:
-            value = datetime.fromisoformat(result.stdout.strip())
-            if value.tzinfo is not None:
-                return value.astimezone(timezone(timedelta(hours=9)))
-        except ValueError:
-            pass
-    return datetime(2026, 1, 1, tzinfo=timezone(timedelta(hours=9)))
+    full_revision = resolved.stdout.strip()
+    if resolved.returncode != 0 or not _COMMIT.fullmatch(full_revision):
+        raise FirstFiveCalibrationRevisionError(
+            "implementation revision does not resolve to a Git commit"
+        )
+    timestamp = subprocess.run(
+        ["git", "show", "-s", "--format=%cI", full_revision],
+        cwd=root,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    try:
+        created_at = datetime.fromisoformat(timestamp.stdout.strip())
+    except ValueError as error:
+        raise FirstFiveCalibrationRevisionError(
+            "implementation revision commit timestamp is invalid"
+        ) from error
+    if timestamp.returncode != 0 or created_at.tzinfo is None:
+        raise FirstFiveCalibrationRevisionError(
+            "implementation revision commit timestamp is invalid"
+        )
+    return (
+        full_revision,
+        created_at.astimezone(timezone(timedelta(hours=9))),
+    )
 
 
 def fit_first_five_calibration(
@@ -370,8 +426,7 @@ def fit_first_five_calibration(
         type(row) is not FirstFiveTrainingRow for row in rows
     ):
         raise ValueError("rows must contain strict FirstFiveTrainingRow values")
-    if type(revision) is not str or not _COMMIT.fullmatch(revision):
-        raise ValueError("revision must be a lowercase 40-character git commit")
+    full_revision, created_at = _resolve_revision(revision)
     if type(seed) is not int:
         raise ValueError("seed must be an integer")
     identities: set[tuple[str, str]] = set()
@@ -405,7 +460,7 @@ def fit_first_five_calibration(
         1.0,
         math.sqrt(eligible_games / 100.0) * max(0.0, 1.0 - standard_error / 0.25),
     )
-    minimum_confidence = max(0.25, confidence - 0.15)
+    minimum_confidence = _select_minimum_calibration_confidence(training)
     if confidence < minimum_confidence:
         raise FirstFiveCalibrationFitError(
             "first-five calibration confidence is below its training-fitted minimum"
@@ -431,7 +486,7 @@ def fit_first_five_calibration(
         share_min = share_max = global_share
     artifact: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
-        "created_at": _revision_timestamp(revision).isoformat(),
+        "created_at": created_at.isoformat(),
         "training_start": INITIAL_TRAINING_WINDOW[0].isoformat(),
         "training_end": INITIAL_TRAINING_WINDOW[1].isoformat(),
         "source_sha256": sorted(
@@ -451,7 +506,7 @@ def fit_first_five_calibration(
         "shrinkage_strength": _rounded(strength),
         "share_min": _rounded(max(0.0, share_min)),
         "share_max": _rounded(min(1.0, share_max)),
-        "implementation_revision": revision,
+        "implementation_revision": full_revision,
     }
     artifact["sha256"] = _payload_hash(artifact)
     return artifact
@@ -652,6 +707,7 @@ __all__ = [
     "BOOTSTRAP_SAMPLES",
     "FirstFiveCalibration",
     "FirstFiveCalibrationFitError",
+    "FirstFiveCalibrationRevisionError",
     "fit_first_five_calibration",
     "load_first_five_calibration",
     "write_first_five_calibration",

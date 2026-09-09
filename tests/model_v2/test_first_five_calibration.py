@@ -1,6 +1,8 @@
 import hashlib
 import json
 import math
+from pathlib import Path
+import subprocess
 import unittest
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
@@ -15,7 +17,23 @@ from analysis_tools.model_v2.first_five_calibration import (
 
 
 KST = timezone(timedelta(hours=9))
-REVISION = "a" * 40
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+REVISION = subprocess.run(
+    ["git", "rev-parse", "HEAD"],
+    cwd=REPOSITORY_ROOT,
+    text=True,
+    capture_output=True,
+    check=True,
+).stdout.strip()
+REVISION_CREATED_AT = datetime.fromisoformat(
+    subprocess.run(
+        ["git", "show", "-s", "--format=%cI", REVISION],
+        cwd=REPOSITORY_ROOT,
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout.strip()
+).astimezone(KST)
 FIELDS = {
     "schema_version",
     "created_at",
@@ -121,7 +139,7 @@ class FirstFiveCalibrationTest(unittest.TestCase):
     def test_loader_returns_runtime_projection_and_clamps_adjustments(self):
         loaded = load_first_five_calibration(
             self.artifact,
-            scheduled_first_pitch=datetime(2026, 1, 2, 18, tzinfo=KST),
+            scheduled_first_pitch=REVISION_CREATED_AT + timedelta(days=1),
             max_age_days=800,
         )
 
@@ -135,7 +153,7 @@ class FirstFiveCalibrationTest(unittest.TestCase):
         )
 
     def test_loader_rejects_closed_schema_checksum_time_and_confidence_failures(self):
-        scheduled = datetime(2026, 1, 2, 18, tzinfo=KST)
+        scheduled = REVISION_CREATED_AT + timedelta(days=1)
         cases = []
         unknown = deepcopy(self.artifact)
         unknown["unknown"] = True
@@ -150,7 +168,7 @@ class FirstFiveCalibrationTest(unittest.TestCase):
         bad_checksum["eligible_games"] += 1
         cases.append((bad_checksum, "checksum"))
         future = deepcopy(self.artifact)
-        future["created_at"] = "2026-01-03T00:00:00+09:00"
+        future["created_at"] = (scheduled + timedelta(seconds=1)).isoformat()
         cases.append((_rehash(future), "future"))
         low_confidence = deepcopy(self.artifact)
         low_confidence["calibration_confidence"] = 0.1
@@ -179,7 +197,7 @@ class FirstFiveCalibrationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stale"):
             load_first_five_calibration(
                 self.artifact,
-                scheduled_first_pitch=datetime(2030, 1, 1, 18, tzinfo=KST),
+                scheduled_first_pitch=REVISION_CREATED_AT + timedelta(days=2),
                 max_age_days=1,
             )
 
@@ -228,6 +246,69 @@ class FirstFiveCalibrationTest(unittest.TestCase):
 
         self.assertEqual(first, second)
 
+    def test_minimum_confidence_is_selected_by_training_forward_folds(self):
+        start = date(2024, 3, 1)
+        stable = tuple(
+            _row(
+                index,
+                game_date=start + timedelta(days=index * 3),
+                first_five=5,
+                park="A",
+                band="5",
+            )
+            for index in range(80)
+        )
+        changing = tuple(
+            _row(
+                index,
+                game_date=start + timedelta(days=index * 3),
+                first_five=(4 if index < 32 or 48 <= index < 64 else 5),
+                park="A",
+                band="5",
+            )
+            for index in range(80)
+        )
+
+        stable_artifact = fit_first_five_calibration(
+            stable, revision=REVISION, seed=19
+        )
+        changing_artifact = fit_first_five_calibration(
+            changing, revision=REVISION, seed=19
+        )
+
+        self.assertGreater(
+            stable_artifact["minimum_calibration_confidence"],
+            changing_artifact["minimum_calibration_confidence"],
+        )
+        self.assertIn(
+            stable_artifact["minimum_calibration_confidence"],
+            {0.25, 0.4, 0.55, 0.7},
+        )
+        self.assertIn(
+            changing_artifact["minimum_calibration_confidence"],
+            {0.25, 0.4, 0.55, 0.7},
+        )
+
+    def test_valid_abbreviated_and_full_revision_resolve_to_same_commit_timestamp(self):
+        full = fit_first_five_calibration(
+            self.rows, revision=REVISION, seed=23
+        )
+        abbreviated = fit_first_five_calibration(
+            self.rows, revision=REVISION[:12], seed=23
+        )
+
+        self.assertEqual(abbreviated, full)
+        self.assertEqual(full["implementation_revision"], REVISION)
+        self.assertEqual(
+            datetime.fromisoformat(full["created_at"]), REVISION_CREATED_AT
+        )
+
+    def test_nonexistent_revision_is_rejected_without_artifact(self):
+        with self.assertRaisesRegex(ValueError, "resolve to a Git commit"):
+            fit_first_five_calibration(
+                self.rows, revision="f" * 40, seed=23
+            )
+
     def test_predeclared_split_is_retained_only_with_forward_fold_evidence(self):
         start = date(2024, 3, 1)
         rows = tuple(
@@ -254,11 +335,19 @@ class FirstFiveCalibrationTest(unittest.TestCase):
             _row(
                 index,
                 game_date=start + timedelta(days=index * 5),
-                first_five=7 if index % 2 == 0 else 3,
-                park="HIGH" if index % 2 == 0 else "LOW",
+                first_five=(
+                    7 if index < 38 and index % 2 == 0
+                    else 3 if index < 38
+                    else 5
+                ),
+                park=(
+                    "HIGH" if index < 38 and index % 2 == 0
+                    else "LOW" if index < 38
+                    else None
+                ),
                 band="5",
             )
-            for index in range(38)
+            for index in range(72)
         )
 
         artifact = fit_first_five_calibration(rows, revision=REVISION, seed=11)

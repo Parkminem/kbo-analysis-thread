@@ -43,6 +43,7 @@ from analysis_tools.model_v2.calibration_data import (
 )
 from analysis_tools.model_v2.first_five_calibration import (
     FirstFiveCalibrationFitError,
+    FirstFiveCalibrationRevisionError,
     fit_first_five_calibration,
     write_first_five_calibration,
 )
@@ -524,6 +525,8 @@ def _fit_first_five_calibration(args: argparse.Namespace) -> int:
             revision=args.implementation_revision,
             seed=args.seed,
         )
+    except FirstFiveCalibrationRevisionError:
+        raise
     except FirstFiveCalibrationFitError:
         report = {
             **base_summary,

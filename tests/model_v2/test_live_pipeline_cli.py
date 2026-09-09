@@ -24,6 +24,7 @@ from analysis_tools.model_v2.guardrail_labels import (
 from analysis_tools.model_v2.live_input import LiveInputError
 from analysis_tools.model_v2.first_five_calibration import (
     FirstFiveCalibrationFitError,
+    FirstFiveCalibrationRevisionError,
 )
 from analysis_tools.model_v2.live_pipeline import project_live_slate
 from analysis_tools.model_v2.live_report import (
@@ -2259,6 +2260,39 @@ class LivePipelineCliTest(unittest.TestCase):
                 json.loads(output.read_text(encoding="utf-8")), summary
             )
             self.assertNotIn("too few games", output.read_text(encoding="utf-8"))
+
+    def test_fit_first_five_calibration_cli_rejects_unresolvable_revision_without_output(self):
+        generation = SimpleNamespace(
+            manifest={
+                "family_statuses": {"first_five": "ready"},
+                "row_counts": {"first-five-training": 40},
+                "exclusions": {},
+            },
+            rows=(),
+        )
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "analysis_tools.model_v2.cli.validate_calibration_generation",
+            return_value=generation,
+        ), patch(
+            "analysis_tools.model_v2.cli.fit_first_five_calibration",
+            side_effect=FirstFiveCalibrationRevisionError(
+                "implementation revision does not resolve to a Git commit"
+            ),
+        ):
+            output = Path(directory) / "fit-output.json"
+            code, summary, error = self._run_cli(
+                "fit-first-five-calibration",
+                "--config", "config/model_v2.yaml",
+                "--training-pointer", str(Path(directory) / "current"),
+                "--implementation-revision", "f" * 40,
+                "--seed", "20260714",
+                "--output", str(output),
+            )
+
+            self.assertEqual(code, 2)
+            self.assertIsNone(summary)
+            self.assertIn("resolve to a Git commit", error)
+            self.assertFalse(output.exists())
 
     def test_fit_first_five_calibration_rejects_activation_arguments(self):
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
