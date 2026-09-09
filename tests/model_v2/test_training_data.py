@@ -3,9 +3,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError, replace
 from datetime import date, datetime, timedelta, timezone
 from io import StringIO
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import threading
 import unittest
@@ -1481,6 +1483,65 @@ class TrainingPublicationTest(unittest.TestCase):
             with patch.object(training_data_module, "_hash_open_descriptor", side_effect=swap_after_hash):
                 with self.assertRaisesRegex(TrainingDataError, "changed during secure read"):
                     read_training_dataset(root)
+
+    def test_locked_training_snapshot_cannot_mix_pointer_metadata_and_rows(self):
+        first = build_training_rows(
+            load_normalized_history(FIXTURE), regular_season_only=True,
+        )
+        second = replace(first.with_rows(first.all_rows[:-1]), builder_commit=None)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "training"
+            other = Path(tmp) / "other"
+            first_publication = write_training_dataset(
+                first, root, builder_commit="1" * 40,
+            )
+            second_publication = write_training_dataset(
+                second, other, builder_commit="2" * 40,
+            )
+            second_generation = second_publication.manifest_path.parent
+            shutil.copytree(
+                second_generation, root / "generations" / second_generation.name,
+            )
+            (root / "CURRENT").rename(root / "current")
+            second_pointer = (
+                json.dumps(
+                    {
+                        "generation_id": second_generation.name,
+                        "manifest_hash": "sha256:" + hashlib.sha256(
+                            second_publication.manifest_path.read_bytes()
+                        ).hexdigest(),
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode()
+            swapped = False
+
+            def swap_current(opened):
+                nonlocal swapped
+                if swapped:
+                    return
+                temporary = root / ".next-current"
+                temporary.write_bytes(second_pointer)
+                temporary.replace(root / "current")
+                swapped = True
+
+            with patch.object(
+                training_data_module, "_training_snapshot_hook",
+                side_effect=swap_current,
+                create=True,
+            ):
+                snapshot = training_data_module.read_training_generation_snapshot(
+                    root / "current"
+                )
+
+            self.assertEqual(
+                snapshot.generation_id,
+                first_publication.manifest_path.parent.name,
+            )
+            self.assertEqual(snapshot.dataset.training_hash, first.training_hash)
+            self.assertNotEqual(snapshot.dataset.training_hash, second.training_hash)
 
     def test_training_reader_preflights_footer_bounds_before_arrow_decode(self):
         dataset = build_training_rows(load_normalized_history(FIXTURE), regular_season_only=True)

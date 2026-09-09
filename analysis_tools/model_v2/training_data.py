@@ -586,6 +586,15 @@ class TrainingPublication:
 
 
 @dataclass(frozen=True)
+class TrainingGenerationSnapshot:
+    generation_id: str
+    manifest_hash: str
+    manifest: Mapping[str, Any]
+    manifest_path: Path
+    dataset: TrainingDataset
+
+
+@dataclass(frozen=True)
 class ReferenceTeamStatRow:
     game_id: str
     game_date: date
@@ -2929,6 +2938,15 @@ def _write_parquet_descriptor(descriptor: int, values: Sequence[Any], schema: pa
         return pq.ParquetFile(source).num_row_groups
 
 
+def write_parquet_descriptor(
+    descriptor: int,
+    values: Sequence[Any],
+    schema: pa.Schema,
+) -> int:
+    """Write one bounded deterministic Parquet file to an already-secured descriptor."""
+    return _write_parquet_descriptor(descriptor, values, schema)
+
+
 def _pointer_data(generation_id: str, manifest_hash: str) -> bytes:
     return _canonical_bytes({"generation_id": generation_id, "manifest_hash": manifest_hash}) + b"\n"
 
@@ -3451,6 +3469,24 @@ def _read_parquet_values(
             raise TrainingDataError("training Parquet row count mismatch")
 
 
+def read_parquet_descriptor(
+    descriptor: int,
+    schema: pa.Schema,
+    expected_rows: int,
+    expected_row_groups: int,
+    *,
+    columns: Sequence[str] | None = None,
+) -> tuple[dict[str, Any], ...]:
+    """Strictly decode bounded Parquet data from one held file descriptor."""
+    return tuple(_read_parquet_values(
+        descriptor,
+        schema,
+        expected_rows,
+        expected_row_groups,
+        columns=columns,
+    ))
+
+
 def _preflight_parquet_file(
     parquet: pq.ParquetFile,
     schema: pa.Schema,
@@ -3507,17 +3543,42 @@ def read_training_dataset_from_pointer(
     *,
     expected_builder_commit: str | None = None,
 ) -> TrainingDataset:
-    path = Path(pointer)
-    if path.name != "current":
+    if Path(pointer).name != "current":
         raise TrainingDataError("calibration training pointer must be named current")
+    return read_training_generation_snapshot(
+        pointer,
+        expected_builder_commit=expected_builder_commit,
+    ).dataset
+
+
+def _training_snapshot_hook(opened: _OpenedTrainingGeneration) -> None:
+    """Synchronization point for locked snapshot replacement tests."""
+
+
+def read_training_generation_snapshot(
+    pointer: str | os.PathLike[str],
+    *,
+    expected_builder_commit: str | None = None,
+) -> TrainingGenerationSnapshot:
+    path = Path(pointer)
+    if path.name not in {_CURRENT, "current"}:
+        raise TrainingDataError("training snapshot pointer must be named CURRENT or current")
     root = path.parent
     with _reader_lock(root) as root_handle:
         with _OpenedTrainingGeneration(
             root_handle,
             root,
-            pointer_name="current",
+            pointer_name=path.name,
         ) as opened:
-            return _read_training_dataset_opened(opened, expected_builder_commit)
+            _training_snapshot_hook(opened)
+            dataset = _read_training_dataset_opened(opened, expected_builder_commit)
+            return TrainingGenerationSnapshot(
+                opened.generation_id,
+                opened.manifest_hash,
+                MappingProxyType(dict(opened.manifest)),
+                opened.manifest_path,
+                dataset,
+            )
 
 
 def _read_training_dataset_opened(
@@ -4145,7 +4206,9 @@ def _fsync_directory(path: Path) -> None:
 __all__ = [
     "FEATURE_SCHEMA_HASH", "BullpenSegmentRow", "NormalizedHandoffLabel", "NormalizedHistoricalGame", "RunExpectancyObservation",
     "StarterAppearanceRow", "TeamGameSegmentRow", "TrainingDataError", "TrainingDataset",
+    "TrainingGenerationSnapshot",
     "build_training_rows", "load_normalized_history", "parse_normalized_game", "read_training_dataset",
-    "read_training_dataset_from_pointer",
-    "validate_training_rows", "write_training_dataset",
+    "read_parquet_descriptor", "read_training_dataset_from_pointer",
+    "read_training_generation_snapshot", "validate_training_rows",
+    "write_parquet_descriptor", "write_training_dataset",
 ]

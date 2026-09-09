@@ -1,7 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError, replace
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -13,6 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 import analysis_tools.model_v2.calibration_data as calibration_data_module
+import analysis_tools.model_v2.training_data as training_data_module
 from analysis_tools.model_v2.calibration_data import (
     CALIBRATION_LOGICAL_SCHEMA_VERSION,
     INITIAL_TRAINING_WINDOW,
@@ -130,6 +133,72 @@ def _reidentify_calibration_after_base_tamper(
     manifest["rebuilt_training_manifest_hash"] = manifest["file_hashes"][
         base_manifest_path.name
     ]
+    identity = {key: value for key, value in manifest.items() if key != "generation_id"}
+    manifest["generation_id"] = "g-" + hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    manifest_bytes = _json_bytes(manifest)
+    manifest_path.write_bytes(manifest_bytes)
+    replacement = generation_path.with_name(manifest["generation_id"])
+    generation_path.rename(replacement)
+    (output_root / "current").write_bytes(_json_bytes({
+        "generation_id": manifest["generation_id"],
+        "manifest_hash": "sha256:" + hashlib.sha256(manifest_bytes).hexdigest(),
+    }))
+    return output_root / "current"
+
+
+def _reidentify_calibration_after_table_tamper(
+    output_root: Path,
+    generation_path: Path,
+    filename: str,
+) -> Path:
+    manifest_path = generation_path / "calibration-training-manifest-v1.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["file_hashes"][filename] = (
+        "sha256:" + hashlib.sha256((generation_path / filename).read_bytes()).hexdigest()
+    )
+    if "file_row_groups" in manifest:
+        manifest["file_row_groups"][filename] = pq.ParquetFile(
+            generation_path / filename
+        ).num_row_groups
+    family_by_file = {
+        value: key for key, value in calibration_data_module._CALIBRATION_FILES.items()
+    }
+    family = family_by_file[filename]
+    manifest["row_counts"][family] = pq.read_table(
+        generation_path / filename
+    ).num_rows
+    rows = []
+    for table_path in calibration_data_module._CALIBRATION_FILES.values():
+        rows.extend(
+            calibration_data_module.calibration_row_from_dict(value)
+            for value in pq.read_table(generation_path / table_path).to_pylist()
+        )
+    coverage_generation = CalibrationGeneration(
+        manifest["source_generation_id"],
+        manifest["source_manifest_hash"],
+        manifest["source_logical_schema_hash"],
+        None,
+        tuple(sorted(
+            (row for row in rows if isinstance(row, FirstFiveTrainingRow)),
+            key=calibration_data_module._row_sort_key,
+        )),
+        tuple(sorted(
+            (row for row in rows if isinstance(row, HandoffTrainingRow)),
+            key=calibration_data_module._row_sort_key,
+        )),
+        tuple(sorted(
+            (row for row in rows if isinstance(row, ConversionSupportTrainingRow)),
+            key=calibration_data_module._row_sort_key,
+        )),
+    )
+    coverage = inspect_calibration_coverage(coverage_generation)
+    manifest["exclusions"] = coverage.exclusions
+    manifest["family_statuses"] = coverage.family_statuses
+    manifest["coverage_hash"] = calibration_data_module.canonical_json_hash(
+        coverage.to_dict()
+    )
     identity = {key: value for key, value in manifest.items() if key != "generation_id"}
     manifest["generation_id"] = "g-" + hashlib.sha256(
         json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
@@ -1586,6 +1655,338 @@ class CalibrationPublicationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "deep validation"):
                 validate_calibration_generation(current)
 
+    def test_deep_validation_rejects_reidentified_first_five_label_tamper(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
+            )
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+            output_root = root / "calibration"
+            publication = publish_calibration_generation(
+                generation, output_root, builder_revision="b" * 40,
+            )
+            generation_path = publication.manifest_path.parent
+            filename = "first-five-training-v1.parquet"
+            path = generation_path / filename
+            table = pq.read_table(path)
+            values = table.column("first_five_runs").to_pylist()
+            values[0] += 1
+            table = table.set_column(
+                table.schema.get_field_index("first_five_runs"),
+                table.schema.field("first_five_runs"),
+                pa.array(values, type=pa.int64()),
+            )
+            pq.write_table(
+                table, path, version="2.6", compression="zstd",
+                use_dictionary=False, write_statistics=False,
+                data_page_version="1.0",
+            )
+            current = _reidentify_calibration_after_table_tamper(
+                output_root, generation_path, filename,
+            )
+
+            with self.assertRaisesRegex(ValueError, "first-five.*base"):
+                validate_calibration_generation(current)
+
+    def test_deep_validation_rejects_reidentified_duplicate_calibration_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
+            )
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+            output_root = root / "calibration"
+            publication = publish_calibration_generation(
+                generation, output_root, builder_revision="b" * 40,
+            )
+            generation_path = publication.manifest_path.parent
+            filename = "first-five-training-v1.parquet"
+            path = generation_path / filename
+            table = pq.read_table(path)
+            pq.write_table(
+                pa.concat_tables((table, table.slice(0, 1))),
+                path, version="2.6", compression="zstd", use_dictionary=False,
+                write_statistics=False, data_page_version="1.0",
+            )
+            current = _reidentify_calibration_after_table_tamper(
+                output_root, generation_path, filename,
+            )
+
+            with self.assertRaisesRegex(ValueError, "duplicate.*first-five"):
+                validate_calibration_generation(current)
+
+    def test_calibration_reader_rejects_parquet_replaced_after_descriptor_hash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
+            )
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+            output_root = root / "calibration"
+            publication = publish_calibration_generation(
+                generation, output_root, builder_revision="b" * 40,
+            )
+            target = publication.manifest_path.parent / "first-five-training-v1.parquet"
+            replacement = target.with_name("replacement.parquet")
+            replacement.write_bytes(target.read_bytes())
+            real_hash = calibration_data_module._hash_open_descriptor
+            swapped = False
+
+            def swap_after_hash(descriptor):
+                nonlocal swapped
+                digest = real_hash(descriptor)
+                if not swapped and os.fstat(descriptor).st_ino == target.stat().st_ino:
+                    target.replace(target.with_name("original.parquet"))
+                    replacement.replace(target)
+                    swapped = True
+                return digest
+
+            with patch.object(
+                calibration_data_module, "_hash_open_descriptor",
+                side_effect=swap_after_hash,
+            ), self.assertRaisesRegex(ValueError, "changed during secure read"):
+                validate_calibration_generation(output_root / "current")
+
+    def test_same_content_concurrent_calibration_writers_are_idempotent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
+            )
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+            output_root = root / "calibration"
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                publications = tuple(pool.map(
+                    lambda _: publish_calibration_generation(
+                        generation, output_root, builder_revision="b" * 40,
+                    ),
+                    range(2),
+                ))
+
+            self.assertEqual(publications[0], publications[1])
+            self.assertEqual(len(tuple((output_root / "generations").glob("g-*"))), 1)
+
+    def test_calibration_publication_detects_root_replacement_before_pointer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
+            )
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+            output_root = root / "parent" / "calibration"
+
+            def replace_root(stage, handle):
+                if stage == "before_pointer":
+                    output_root.rename(output_root.with_name("displaced"))
+                    output_root.mkdir()
+
+            with patch.object(
+                calibration_data_module, "_calibration_publication_hook",
+                side_effect=replace_root,
+                create=True,
+            ), self.assertRaisesRegex(ValueError, "root.*changed"):
+                publish_calibration_generation(
+                    generation, output_root, builder_revision="b" * 40,
+                )
+            self.assertFalse((output_root / "current").exists())
+
+    def test_calibration_publication_detects_ancestor_replacement_before_commit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
+            )
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+            parent = root / "parent"
+            output_root = parent / "calibration"
+
+            def replace_ancestor(stage, _handle):
+                if stage == "before_generation_commit":
+                    parent.rename(root / "displaced-parent")
+                    output_root.mkdir(parents=True)
+
+            with patch.object(
+                calibration_data_module, "_calibration_publication_hook",
+                side_effect=replace_ancestor,
+            ), self.assertRaisesRegex(ValueError, "root.*changed"):
+                publish_calibration_generation(
+                    generation, output_root, builder_revision="b" * 40,
+                )
+            self.assertFalse((output_root / "current").exists())
+
+    def test_calibration_reader_applies_bounded_parquet_preflight(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
+            )
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+            output_root = root / "calibration"
+            publish_calibration_generation(
+                generation, output_root, builder_revision="b" * 40,
+            )
+
+            with patch.object(
+                training_data_module, "MAX_PARQUET_ROW_GROUPS", 0,
+            ), patch.object(
+                training_data_module.pq.ParquetFile,
+                "iter_batches",
+                side_effect=AssertionError("decode must follow bounds preflight"),
+            ) as decoder, self.assertRaisesRegex(ValueError, "row-group"):
+                validate_calibration_generation(output_root / "current")
+            decoder.assert_not_called()
+
+    def test_handoff_and_conversion_rows_must_bind_to_base_identities(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = next(
+                game for game in self.games if game.game_id == "20240401-LG-HH"
+            )
+            early = replace(
+                target,
+                pitchers=tuple(
+                    replace(pitcher, outs=14)
+                    if pitcher.starter and pitcher.team_id == "LG"
+                    else pitcher
+                    for pitcher in target.pitchers
+                ),
+            )
+            games = tuple(
+                early if game.game_id == early.game_id else game
+                for game in self.games
+            )
+            dataset = build_training_rows(games, regular_season_only=True)
+            canonical = root / "canonical"
+            write_training_dataset(dataset, canonical, builder_commit="a" * 40)
+            (canonical / "CURRENT").rename(canonical / "current")
+            pointer = resolve_training_pointer(canonical / "current")
+            generation = build_calibration_generation(
+                source_dataset=dataset,
+                games=games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+            handoff = next(
+                row for row in generation.handoff_rows
+                if row.game_id == early.game_id and row.pitching_team_id == "LG"
+            )
+            bad_handoff = replace(handoff, starter_outs=13, bridge_outs=2)
+            with self.assertRaisesRegex(ValueError, "starter_outs"):
+                publish_calibration_generation(
+                    replace(
+                        generation,
+                        handoff_rows=tuple(sorted(
+                            (
+                                bad_handoff if row == handoff else row
+                                for row in generation.handoff_rows
+                            ),
+                            key=calibration_data_module._row_sort_key,
+                        )),
+                    ),
+                    root / "bad-handoff",
+                    builder_revision="b" * 40,
+                )
+
+            conversion = generation.conversion_rows[0]
+            unknown_team = next(
+                team for team in ("KT", "NC", "SSG")
+                if team not in conversion.game_id.split("-")
+            )
+            bad_conversion = replace(
+                conversion, batting_team_id=unknown_team,
+            )
+            with self.assertRaisesRegex(ValueError, "unknown base game-team"):
+                publish_calibration_generation(
+                    replace(
+                        generation,
+                        conversion_rows=tuple(sorted(
+                            (
+                                bad_conversion if row == conversion else row
+                                for row in generation.conversion_rows
+                            ),
+                            key=calibration_data_module._row_sort_key,
+                        )),
+                    ),
+                    root / "bad-conversion",
+                    builder_revision="b" * 40,
+                )
+
+    def test_verified_normalization_corruption_is_not_reported_as_scarcity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer_path = self._canonical_pointer(root / "canonical")
+            pointer = resolve_training_pointer(pointer_path)
+            source_cache = root / "sources"
+            frozen = root / "pregame"
+            postgame = root / "postgame"
+            for value in (source_cache, frozen, postgame):
+                value.mkdir()
+            indexed = {
+                source: (source_cache / f"{index}.json",)
+                for index, source in enumerate(pointer.manifest["source_hashes"])
+            }
+            report = root / "report.json"
+
+            with patch.object(
+                calibration_data_module, "_index_verified_source_cache",
+                return_value=indexed,
+            ), patch.object(
+                calibration_data_module, "load_normalized_source_cache",
+                side_effect=calibration_data_module.TrainingDataError(
+                    "verified source payload is malformed"
+                ),
+            ), self.assertRaisesRegex(
+                calibration_data_module.TrainingDataError,
+                "verified source payload is malformed",
+            ):
+                _run_calibration_preflight(
+                    training_pointer=pointer_path,
+                    source_cache=source_cache,
+                    frozen_pregame_root=frozen,
+                    official_postgame_root=postgame,
+                    output_generation_root=root / "calibration",
+                    output=report,
+                    builder_revision="b" * 40,
+                )
+            self.assertFalse(report.exists())
+            self.assertFalse((root / "calibration" / "current").exists())
+
     def test_missing_early_exit_relay_interval_is_an_explicit_handoff_exclusion(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "canonical"
@@ -1731,6 +2132,11 @@ class CalibrationPublicationTest(unittest.TestCase):
                 for pitcher in target.pitchers
             ),
         )
+        games = tuple(
+            game if value.game_id == game.game_id else value
+            for value in self.games
+        )
+        modified_dataset = build_training_rows(games, regular_season_only=True)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             _write_compilable_bridge_publication(root / "pregame", game)
@@ -1750,9 +2156,12 @@ class CalibrationPublicationTest(unittest.TestCase):
             self.assertLess(bridge_as_of, game.scheduled_first_pitch)
             self.assertTrue(bridge_hashes)
 
-            pointer = resolve_training_pointer(
-                self._canonical_pointer(root / "canonical")
+            canonical_root = root / "canonical"
+            write_training_dataset(
+                modified_dataset, canonical_root, builder_commit="a" * 40,
             )
+            (canonical_root / "CURRENT").rename(canonical_root / "current")
+            pointer = resolve_training_pointer(canonical_root / "current")
             label = NormalizedHandoffLabel(
                 "LG",
                 14,
@@ -1761,8 +2170,8 @@ class CalibrationPublicationTest(unittest.TestCase):
                 tuple(sorted({game.source_hashes[0], official_record.revision})),
             )
             generation = build_calibration_generation(
-                source_dataset=self.dataset,
-                games=(game,),
+                source_dataset=modified_dataset,
+                games=games,
                 source_pointer=pointer,
                 verified_source_sha256=tuple(sorted({
                     *pointer.manifest["source_hashes"],
@@ -1801,7 +2210,7 @@ class CalibrationPublicationTest(unittest.TestCase):
             }
 
             def canonical_handoff(_source_cache, games, official_root):
-                self.assertEqual(games, (game,))
+                self.assertIn(game.game_id, {value.game_id for value in games})
                 artifact, record = _read_official_handoff_result(
                     official_root, game,
                 )
@@ -1825,7 +2234,7 @@ class CalibrationPublicationTest(unittest.TestCase):
             ), patch.object(
                 calibration_data_module,
                 "load_normalized_source_cache",
-                return_value=(game,),
+                return_value=games,
             ), patch.object(
                 calibration_data_module,
                 "build_training_rows",
@@ -2244,11 +2653,8 @@ class CalibrationPublicationTest(unittest.TestCase):
                 source: (source_cache / f"{index}.json",)
                 for index, source in enumerate(pointer.manifest["source_hashes"])
             }
-            real_write = calibration_data_module._write_atomic_json
-
-            def fail_after_pointer_replace(path, value):
-                real_write(path, value)
-                if Path(path) == calibration_pointer:
+            def fail_after_pointer_replace(stage, _handle):
+                if stage == "after_pointer":
                     raise OSError("injected pointer commit failure")
 
             with patch.object(
@@ -2265,7 +2671,7 @@ class CalibrationPublicationTest(unittest.TestCase):
                 return_value=rebuilt_dataset,
             ), patch.object(
                 calibration_data_module,
-                "_write_atomic_json",
+                "_calibration_publication_hook",
                 side_effect=fail_after_pointer_replace,
             ):
                 with self.assertRaisesRegex(OSError, "pointer commit failure"):

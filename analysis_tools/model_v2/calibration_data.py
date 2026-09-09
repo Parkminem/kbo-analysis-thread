@@ -5,20 +5,20 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, fields
 from datetime import date, datetime, timedelta
+import errno
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
-import shutil
+import stat
 import tempfile
 import time
 from types import MappingProxyType
 from typing import Any, Iterable, Mapping, Sequence
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 
 from analysis_tools.model_v2.config import load_config_bytes
 from analysis_tools.model_v2.live_input import LiveInputError, compile_live_game
@@ -42,6 +42,7 @@ from analysis_tools.model_v2.sources import (
 )
 from analysis_tools.model_v2.training_data import (
     BullpenSegmentRow,
+    MAX_PARQUET_FILE_BYTES,
     NormalizedHandoffLabel,
     NormalizedHistoricalGame,
     StarterAppearanceRow,
@@ -52,9 +53,22 @@ from analysis_tools.model_v2.training_data import (
     _handoff_labels_from_cache,
     build_training_rows,
     load_normalized_source_cache,
+    read_parquet_descriptor,
     read_training_dataset,
-    read_training_dataset_from_pointer,
+    read_training_generation_snapshot,
+    write_parquet_descriptor,
     write_training_dataset,
+)
+from analysis_tools.model_v2.training_store import (
+    RootHandle,
+    TrainingStoreError,
+    hash_descriptor as _hash_open_descriptor,
+    open_directory_at as _open_secure_directory_at,
+    open_regular_at as _open_secure_regular_at,
+    publication_lock as _secure_publication_lock,
+    publication_read_lock as _secure_publication_read_lock,
+    read_descriptor as _read_open_descriptor,
+    verify_entry as _verify_open_entry,
 )
 from analysis_tools.pregame_pipeline.publisher import (
     verify_checksums,
@@ -650,28 +664,17 @@ def resolve_training_pointer(pointer_path: str | os.PathLike[str]) -> VerifiedTr
     path = Path(pointer_path)
     if path.name != CALIBRATION_CURRENT:
         raise ValueError("training pointer must be the lowercase current JSON pointer")
-    pointer, pointer_bytes = _read_json(path, "training current pointer")
-    if set(pointer) != {"generation_id", "manifest_hash"}:
-        raise ValueError("training current pointer fields are invalid")
-    generation_id = pointer["generation_id"]
-    manifest_hash = pointer["manifest_hash"]
-    if type(generation_id) is not str or not _GENERATION_ID.fullmatch(generation_id):
-        raise ValueError("training pointer generation_id is invalid")
-    if type(manifest_hash) is not str or not _SHA256.fullmatch(manifest_hash):
-        raise ValueError("training pointer manifest_hash is invalid")
-    if pointer_bytes != _canonical_bytes(pointer) + b"\n":
-        raise ValueError("training current pointer must use canonical JSON")
-    generation_path = path.parent / "generations" / generation_id
-    if generation_path.is_symlink() or not generation_path.is_dir():
-        raise ValueError("training generation directory is unavailable")
-    manifest_path = generation_path / "training-manifest-v3.json"
-    manifest, manifest_bytes = _read_json(manifest_path, "training manifest")
-    if "sha256:" + hashlib.sha256(manifest_bytes).hexdigest() != manifest_hash:
-        raise ValueError("training manifest hash mismatch")
+    try:
+        snapshot = read_training_generation_snapshot(path)
+    except TrainingDataError as error:
+        raise ValueError(
+            f"training source generation failed deep validation: {error}"
+        ) from error
+    generation_id = snapshot.generation_id
+    manifest_hash = snapshot.manifest_hash
+    manifest = snapshot.manifest
     if set(manifest) != _V3_MANIFEST_FIELDS:
         raise ValueError("training manifest fields are invalid")
-    if manifest_bytes != _canonical_bytes(manifest) + b"\n":
-        raise ValueError("training manifest must use canonical JSON")
     if manifest.get("generation_id") != generation_id:
         raise ValueError("training manifest generation_id mismatch")
     if manifest.get("logical_schema_version") != "3.0":
@@ -686,31 +689,13 @@ def resolve_training_pointer(pointer_path: str | os.PathLike[str]) -> VerifiedTr
         or any(type(value) is not str or not _SHA256.fullmatch(value) for value in source_hashes)
     ):
         raise ValueError("training manifest source_hashes are invalid")
-    file_hashes = manifest.get("file_hashes")
-    if type(file_hashes) is not dict or not file_hashes:
-        raise ValueError("training manifest file_hashes are invalid")
-    for filename, digest in file_hashes.items():
-        if (
-            type(filename) is not str
-            or Path(filename).name != filename
-            or type(digest) is not str
-            or not _SHA256.fullmatch(digest)
-        ):
-            raise ValueError("training manifest file hash entry is invalid")
-        file_path = generation_path / filename
-        if file_path.is_symlink() or not file_path.is_file() or _file_sha256(file_path) != digest:
-            raise ValueError(f"training generation file hash mismatch: {filename}")
-    try:
-        source_dataset = read_training_dataset_from_pointer(path)
-    except TrainingDataError as error:
-        raise ValueError(f"training source generation failed deep validation: {error}") from error
     return VerifiedTrainingPointer(
         path,
         generation_id,
         manifest_hash,
-        generation_path,
+        snapshot.manifest_path.parent,
         MappingProxyType(dict(manifest)),
-        source_dataset,
+        snapshot.dataset,
     )
 
 
@@ -1500,20 +1485,22 @@ def _conversion_missing_reasons(
 
 
 def _common_arrow_fields() -> list[pa.Field]:
+    strings = pa.list_(pa.field("element", pa.string(), nullable=True))
     return [
         pa.field("schema_version", pa.string(), nullable=False),
         pa.field("game_id", pa.string(), nullable=False),
         pa.field("game_date", pa.string(), nullable=False),
         pa.field("scheduled_first_pitch", pa.string(), nullable=False),
-        pa.field("source_sha256", pa.list_(pa.string()), nullable=False),
+        pa.field("source_sha256", strings, nullable=False),
         pa.field("feature_as_of", pa.string(), nullable=False),
         pa.field("label_as_of", pa.string(), nullable=False),
-        pa.field("exclusion_reasons", pa.list_(pa.string()), nullable=False),
+        pa.field("exclusion_reasons", strings, nullable=False),
     ]
 
 
 def _calibration_arrow_schemas() -> dict[str, pa.Schema]:
     common = _common_arrow_fields()
+    strings = pa.list_(pa.field("element", pa.string(), nullable=True))
     return {
         "first-five-training": pa.schema([*common,
             pa.field("team_id", pa.string(), nullable=False),
@@ -1531,7 +1518,7 @@ def _calibration_arrow_schemas() -> dict[str, pa.Schema]:
         ]),
         "conversion-support-training": pa.schema([*common,
             pa.field("batting_team_id", pa.string(), nullable=False),
-            pa.field("lineup_player_ids", pa.list_(pa.string()), nullable=False),
+            pa.field("lineup_player_ids", strings, nullable=False),
             pa.field("top_six_extra_base_hit_density", pa.float64(), nullable=True),
             pa.field("top_six_extra_base_hit_opportunities", pa.int64(), nullable=True),
             pa.field("top_six_connected_pairs", pa.int64(), nullable=True),
@@ -1552,16 +1539,13 @@ def _schema_hash(schema: pa.Schema) -> str:
     return "sha256:" + hashlib.sha256(schema.serialize().to_pybytes()).hexdigest()
 
 
-def _write_calibration_table(path: Path, rows: Sequence[CalibrationTrainingRow], schema: pa.Schema) -> None:
-    table = pa.Table.from_pylist([row.to_dict() for row in rows], schema=schema)
-    pq.write_table(
-        table,
-        path,
-        version="2.6",
-        compression="zstd",
-        use_dictionary=False,
-        write_statistics=False,
-        data_page_version="1.0",
+def _write_calibration_table(
+    descriptor: int,
+    rows: Sequence[CalibrationTrainingRow],
+    schema: pa.Schema,
+) -> int:
+    return write_parquet_descriptor(
+        descriptor, [row.to_dict() for row in rows], schema,
     )
 
 
@@ -1574,6 +1558,196 @@ class CalibrationPublication:
     generation_id: str
     manifest_hash: str
     manifest_path: Path
+
+
+def _json_from_descriptor(data: bytes, label: str) -> dict[str, Any]:
+    try:
+        value = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+        raise ValueError(f"invalid {label} JSON: {error}") from error
+    _validate_finite_json(value)
+    if type(value) is not dict:
+        raise ValueError(f"{label} must be an object")
+    return value
+
+
+def _verify_directory_entry(parent_fd: int, name: str, descriptor: int) -> None:
+    opened = os.fstat(descriptor)
+    try:
+        current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError as error:
+        raise ValueError("calibration directory changed during secure read") from error
+    if (
+        not stat.S_ISDIR(current.st_mode)
+        or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
+    ):
+        raise ValueError("calibration directory changed during secure read")
+
+
+class _OpenedCalibrationGeneration:
+    def __init__(
+        self,
+        root_handle: RootHandle,
+        display_root: Path,
+        *,
+        generation_id: str | None = None,
+        expected_manifest_hash: str | None = None,
+        use_current: bool = False,
+    ):
+        self.root_handle = root_handle
+        self.root = display_root
+        self.descriptors: list[int] = []
+        self.files: dict[str, int] = {}
+        self.pointer_fd: int | None = None
+        self.manifest_fd: int | None = None
+        try:
+            root_handle.verify()
+            if use_current:
+                self.pointer_fd = self._keep(_open_secure_regular_at(
+                    root_handle.root_fd, CALIBRATION_CURRENT,
+                ))
+                pointer_bytes = _read_open_descriptor(
+                    self.pointer_fd, MAX_JSON_BYTES,
+                )
+                pointer = _json_from_descriptor(
+                    pointer_bytes, "calibration current pointer",
+                )
+                if set(pointer) != {"generation_id", "manifest_hash"}:
+                    raise ValueError("calibration current pointer fields are invalid")
+                if pointer_bytes != _canonical_bytes(pointer) + b"\n":
+                    raise ValueError("calibration current pointer must use canonical JSON")
+                generation_id = pointer["generation_id"]
+                expected_manifest_hash = pointer["manifest_hash"]
+                _verify_open_entry(
+                    root_handle.root_fd, CALIBRATION_CURRENT, self.pointer_fd,
+                )
+            if type(generation_id) is not str or not _GENERATION_ID.fullmatch(generation_id):
+                raise ValueError("calibration generation_id is invalid")
+            if (
+                expected_manifest_hash is not None
+                and (
+                    type(expected_manifest_hash) is not str
+                    or not _SHA256.fullmatch(expected_manifest_hash)
+                )
+            ):
+                raise ValueError("calibration manifest hash is invalid")
+            self.generation_id = generation_id
+            self.expected_manifest_hash = expected_manifest_hash
+            self.generations_fd = self._keep(_open_secure_directory_at(
+                root_handle.root_fd, "generations",
+            ))
+            self.generation_fd = self._keep(_open_secure_directory_at(
+                self.generations_fd, generation_id,
+            ))
+            self.manifest_fd = self._keep(_open_secure_regular_at(
+                self.generation_fd, CALIBRATION_MANIFEST,
+            ))
+            self.manifest_bytes = _read_open_descriptor(
+                self.manifest_fd, MAX_JSON_BYTES,
+            )
+            self.manifest_hash = _hash_open_descriptor(self.manifest_fd)
+            if (
+                expected_manifest_hash is not None
+                and self.manifest_hash != expected_manifest_hash
+            ):
+                raise ValueError("calibration manifest hash mismatch")
+            _verify_open_entry(
+                self.generation_fd, CALIBRATION_MANIFEST, self.manifest_fd,
+            )
+            self.manifest = _json_from_descriptor(
+                self.manifest_bytes, "calibration manifest",
+            )
+            file_hashes = self.manifest.get("file_hashes")
+            if type(file_hashes) is not dict:
+                raise ValueError("calibration file_hashes are invalid")
+            for filename, digest in sorted(file_hashes.items()):
+                if (
+                    type(filename) is not str
+                    or Path(filename).name != filename
+                    or type(digest) is not str
+                    or not _SHA256.fullmatch(digest)
+                ):
+                    raise ValueError("calibration file hash entry is invalid")
+                descriptor = self._keep(_open_secure_regular_at(
+                    self.generation_fd, filename,
+                ))
+                maximum = (
+                    MAX_PARQUET_FILE_BYTES
+                    if filename.endswith(".parquet")
+                    else MAX_JSON_BYTES
+                )
+                if os.fstat(descriptor).st_size > maximum:
+                    raise ValueError("calibration generation file exceeds size limit")
+                if _hash_open_descriptor(descriptor) != digest:
+                    raise ValueError(f"calibration file hash mismatch: {filename}")
+                _verify_open_entry(self.generation_fd, filename, descriptor)
+                self.files[filename] = descriptor
+            _verify_directory_entry(
+                self.generations_fd, self.generation_id, self.generation_fd,
+            )
+            root_handle.verify()
+            self.manifest_path = (
+                display_root / "generations" / generation_id / CALIBRATION_MANIFEST
+            )
+        except TrainingStoreError as error:
+            self.close()
+            raise ValueError(str(error)) from error
+        except BaseException:
+            self.close()
+            raise
+
+    def _keep(self, descriptor: int) -> int:
+        self.descriptors.append(descriptor)
+        return descriptor
+
+    def verify(self) -> None:
+        try:
+            if self.pointer_fd is not None:
+                _verify_open_entry(
+                    self.root_handle.root_fd,
+                    CALIBRATION_CURRENT,
+                    self.pointer_fd,
+                )
+            if self.manifest_fd is not None:
+                _verify_open_entry(
+                    self.generation_fd,
+                    CALIBRATION_MANIFEST,
+                    self.manifest_fd,
+                )
+            for filename, descriptor in self.files.items():
+                _verify_open_entry(self.generation_fd, filename, descriptor)
+            _verify_directory_entry(
+                self.generations_fd, self.generation_id, self.generation_fd,
+            )
+            self.root_handle.verify()
+        except TrainingStoreError as error:
+            raise ValueError(str(error)) from error
+
+    def close(self) -> None:
+        for descriptor in reversed(getattr(self, "descriptors", ())):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        self.descriptors = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+
+
+def _calibration_reader_hook(opened: _OpenedCalibrationGeneration) -> None:
+    """Synchronization point for deterministic descriptor replacement tests."""
+
+
+def _calibration_publication_hook(stage: str, root_handle: RootHandle) -> None:
+    """Synchronization point for deterministic publication replacement tests."""
 
 
 def _validate_output_root_separation(
@@ -1623,27 +1797,140 @@ def _commit_calibration_pointer(
     root: Path,
     publication: CalibrationPublication,
 ) -> CalibrationPublication:
-    current = root / CALIBRATION_CURRENT
-    previous = current.read_bytes() if current.exists() else None
-    pointer_value = {
-        "generation_id": publication.generation_id,
-        "manifest_hash": publication.manifest_hash,
-    }
     try:
-        _write_atomic_json(current, pointer_value)
-        final = validate_calibration_generation(current)
-    except BaseException:
-        if previous is None:
+        with _secure_publication_lock(root) as root_handle:
+            previous = _read_optional_calibration_pointer(root_handle)
+            pointer_bytes = _canonical_bytes({
+                "generation_id": publication.generation_id,
+                "manifest_hash": publication.manifest_hash,
+            }) + b"\n"
             try:
-                current.unlink()
-            except FileNotFoundError:
-                pass
-        else:
-            _write_atomic_bytes(current, previous)
-        raise
+                _replace_calibration_pointer(root_handle, pointer_bytes)
+                with _OpenedCalibrationGeneration(
+                    root_handle,
+                    root,
+                    use_current=True,
+                ) as opened:
+                    final = _validate_calibration_generation_opened(opened)
+            except BaseException:
+                _restore_calibration_pointer(root_handle, previous)
+                raise
+    except TrainingStoreError as error:
+        raise ValueError(str(error)) from error
     return CalibrationPublication(
         final.generation_id, final.manifest_hash, final.manifest_path,
     )
+
+
+def _read_optional_calibration_pointer(root_handle: RootHandle) -> bytes | None:
+    try:
+        descriptor = _open_secure_regular_at(
+            root_handle.root_fd, CALIBRATION_CURRENT,
+        )
+    except FileNotFoundError:
+        return None
+    try:
+        data = _read_open_descriptor(descriptor, MAX_JSON_BYTES)
+        _verify_open_entry(
+            root_handle.root_fd, CALIBRATION_CURRENT, descriptor,
+        )
+        return data
+    finally:
+        os.close(descriptor)
+
+
+def _write_regular_bytes(parent_fd: int, name: str, data: bytes) -> None:
+    descriptor = _open_secure_regular_at(
+        parent_fd, name, write=True, create_exclusive=True,
+    )
+    try:
+        offset = 0
+        while offset < len(data):
+            written = os.write(descriptor, data[offset:])
+            if written <= 0:
+                raise OSError(f"short write for {name}")
+            offset += written
+        os.fsync(descriptor)
+        _verify_open_entry(parent_fd, name, descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _replace_calibration_pointer(
+    root_handle: RootHandle,
+    data: bytes,
+    *,
+    invoke_hook: bool = True,
+) -> None:
+    temporary = f".current-{os.getpid()}-{time.time_ns()}"
+    try:
+        _write_regular_bytes(root_handle.root_fd, temporary, data)
+        if invoke_hook:
+            _calibration_publication_hook("before_pointer", root_handle)
+        root_handle.verify()
+        os.rename(
+            temporary,
+            CALIBRATION_CURRENT,
+            src_dir_fd=root_handle.root_fd,
+            dst_dir_fd=root_handle.root_fd,
+        )
+        os.fsync(root_handle.root_fd)
+        if invoke_hook:
+            _calibration_publication_hook("after_pointer", root_handle)
+        root_handle.verify()
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=root_handle.root_fd)
+        except FileNotFoundError:
+            pass
+
+
+def _restore_calibration_pointer(
+    root_handle: RootHandle,
+    previous: bytes | None,
+) -> None:
+    if previous is None:
+        try:
+            os.unlink(CALIBRATION_CURRENT, dir_fd=root_handle.root_fd)
+            os.fsync(root_handle.root_fd)
+        except FileNotFoundError:
+            pass
+    else:
+        _replace_calibration_pointer(
+            root_handle, previous, invoke_hook=False,
+        )
+
+
+def _copy_file_to_descriptor(source: Path, descriptor: int) -> None:
+    with source.open("rb") as handle:
+        while block := handle.read(1024 * 1024):
+            offset = 0
+            while offset < len(block):
+                written = os.write(descriptor, block[offset:])
+                if written <= 0:
+                    raise OSError("calibration generation short write")
+                offset += written
+    os.fsync(descriptor)
+
+
+def _remove_calibration_stage(
+    generations_fd: int,
+    name: str,
+    filenames: Iterable[str],
+) -> None:
+    try:
+        stage_fd = _open_secure_directory_at(generations_fd, name)
+    except FileNotFoundError:
+        return
+    try:
+        for filename in filenames:
+            try:
+                os.unlink(filename, dir_fd=stage_fd)
+            except FileNotFoundError:
+                pass
+    finally:
+        os.close(stage_fd)
+    os.rmdir(name, dir_fd=generations_fd)
 
 
 def publish_calibration_generation(
@@ -1672,9 +1959,6 @@ def publish_calibration_generation(
         output_root,
         generation.source_training_root,
     )
-    root.mkdir(parents=True, exist_ok=True)
-    generations_root = root / "generations"
-    generations_root.mkdir(exist_ok=True)
     schemas = _calibration_arrow_schemas()
     coverage = inspect_calibration_coverage(generation)
     grouped: dict[str, Sequence[CalibrationTrainingRow]] = {
@@ -1692,72 +1976,148 @@ def publish_calibration_generation(
         base_manifest, base_manifest_bytes = _read_json(
             base_publication.manifest_path, "rebuilt base training manifest",
         )
-        with tempfile.TemporaryDirectory(
-            prefix=".calibration-generation-", dir=generations_root,
-        ) as stage_name:
-            stage = Path(stage_name)
-            file_hashes: dict[str, str] = {}
-            for filename in sorted(base_manifest["file_hashes"]):
-                shutil.copyfile(base_generation / filename, stage / filename)
-                file_hashes[filename] = _file_sha256(stage / filename)
-            (stage / _BASE_MANIFEST_COPY).write_bytes(base_manifest_bytes)
-            file_hashes[_BASE_MANIFEST_COPY] = _file_sha256(stage / _BASE_MANIFEST_COPY)
-            for family, filename in _CALIBRATION_FILES.items():
-                _write_calibration_table(stage / filename, grouped[family], schemas[family])
-                file_hashes[filename] = _file_sha256(stage / filename)
-            row_counts = {
-                **base_manifest["row_counts"],
-                **base_manifest["ledger_counts"],
-                **{name: len(grouped[name]) for name in _CALIBRATION_FILES},
-            }
-            table_schema_hashes = {
-                **base_manifest["file_schema_hashes"],
-                **{
-                    _CALIBRATION_FILES[name]: _schema_hash(schemas[name])
-                    for name in _CALIBRATION_FILES
-                },
-            }
-            source_sha256 = sorted(base_sources | row_sources)
-            manifest: dict[str, Any] = {
-                "schema_version": CALIBRATION_GENERATION_SCHEMA,
-                "logical_schema_version": CALIBRATION_LOGICAL_SCHEMA_VERSION,
-                "logical_schema_hash": CALIBRATION_LOGICAL_SCHEMA_HASH,
-                "builder_revision": builder_revision,
-                "generation_id": "",
-                "source_generation_id": generation.source_generation_id,
-                "source_manifest_hash": generation.source_manifest_hash,
-                "source_logical_schema_hash": generation.source_logical_schema_hash,
-                "rebuilt_training_generation_id": base_manifest["generation_id"],
-                "rebuilt_training_manifest_hash": "sha256:" + hashlib.sha256(base_manifest_bytes).hexdigest(),
-                "canonical_training_hash": base_manifest["canonical_training_hash"],
-                "date_boundaries": {
-                    "training_start": INITIAL_TRAINING_WINDOW[0].isoformat(),
-                    "training_end": INITIAL_TRAINING_WINDOW[1].isoformat(),
-                    "initial_validation_start": INITIAL_VALIDATION_WINDOW[0].isoformat(),
-                    "initial_validation_end": INITIAL_VALIDATION_WINDOW[1].isoformat(),
-                },
-                "row_counts": dict(sorted(row_counts.items())),
-                "table_schema_hashes": dict(sorted(table_schema_hashes.items())),
-                "file_hashes": dict(sorted(file_hashes.items())),
-                "source_sha256": source_sha256,
-                "exclusions": coverage.exclusions,
-                "family_statuses": coverage.family_statuses,
-                "coverage_hash": canonical_json_hash(coverage.to_dict()),
-            }
-            manifest["generation_id"] = "g-" + canonical_json_hash(
-                _manifest_identity(manifest)
-            ).removeprefix("sha256:")
-            manifest_bytes = _canonical_bytes(manifest) + b"\n"
-            (stage / CALIBRATION_MANIFEST).write_bytes(manifest_bytes)
-            generation_id = manifest["generation_id"]
-            destination = generations_root / generation_id
-            if destination.exists():
-                existing = validate_calibration_generation(destination / CALIBRATION_MANIFEST)
-                if existing.manifest != manifest:
-                    raise FileExistsError("calibration generation ID contains different content")
-            else:
-                os.replace(stage, destination)
-            validated = validate_calibration_generation(destination / CALIBRATION_MANIFEST)
+        all_filenames = {
+            *base_manifest["file_hashes"],
+            *_CALIBRATION_FILES.values(),
+            _BASE_MANIFEST_COPY,
+            CALIBRATION_MANIFEST,
+        }
+        try:
+            with _secure_publication_lock(root, create=True) as root_handle:
+                root_handle.verify()
+                generations_fd = _open_secure_directory_at(
+                    root_handle.root_fd, "generations", create=True,
+                )
+                stage_fd: int | None = None
+                stage_name = f".generation-{os.getpid()}-{time.time_ns()}"
+                try:
+                    os.mkdir(stage_name, 0o700, dir_fd=generations_fd)
+                    stage_fd = _open_secure_directory_at(generations_fd, stage_name)
+                    file_hashes: dict[str, str] = {}
+                    row_groups = dict(base_manifest["file_row_groups"])
+                    for filename in sorted(base_manifest["file_hashes"]):
+                        descriptor = _open_secure_regular_at(
+                            stage_fd, filename, write=True, create_exclusive=True,
+                        )
+                        try:
+                            _copy_file_to_descriptor(
+                                base_generation / filename, descriptor,
+                            )
+                            file_hashes[filename] = _hash_open_descriptor(descriptor)
+                            _verify_open_entry(stage_fd, filename, descriptor)
+                        finally:
+                            os.close(descriptor)
+                    _write_regular_bytes(
+                        stage_fd, _BASE_MANIFEST_COPY, base_manifest_bytes,
+                    )
+                    base_manifest_hash = (
+                        "sha256:" + hashlib.sha256(base_manifest_bytes).hexdigest()
+                    )
+                    file_hashes[_BASE_MANIFEST_COPY] = base_manifest_hash
+                    for family, filename in _CALIBRATION_FILES.items():
+                        descriptor = _open_secure_regular_at(
+                            stage_fd, filename, write=True, create_exclusive=True,
+                        )
+                        try:
+                            row_groups[filename] = _write_calibration_table(
+                                descriptor, grouped[family], schemas[family],
+                            )
+                            file_hashes[filename] = _hash_open_descriptor(descriptor)
+                            _verify_open_entry(stage_fd, filename, descriptor)
+                        finally:
+                            os.close(descriptor)
+                    row_counts = {
+                        **base_manifest["row_counts"],
+                        **base_manifest["ledger_counts"],
+                        **{name: len(grouped[name]) for name in _CALIBRATION_FILES},
+                    }
+                    table_schema_hashes = {
+                        **base_manifest["file_schema_hashes"],
+                        **{
+                            _CALIBRATION_FILES[name]: _schema_hash(schemas[name])
+                            for name in _CALIBRATION_FILES
+                        },
+                    }
+                    source_sha256 = sorted(base_sources | row_sources)
+                    manifest: dict[str, Any] = {
+                        "schema_version": CALIBRATION_GENERATION_SCHEMA,
+                        "logical_schema_version": CALIBRATION_LOGICAL_SCHEMA_VERSION,
+                        "logical_schema_hash": CALIBRATION_LOGICAL_SCHEMA_HASH,
+                        "builder_revision": builder_revision,
+                        "generation_id": "",
+                        "source_generation_id": generation.source_generation_id,
+                        "source_manifest_hash": generation.source_manifest_hash,
+                        "source_logical_schema_hash": generation.source_logical_schema_hash,
+                        "rebuilt_training_generation_id": base_manifest["generation_id"],
+                        "rebuilt_training_manifest_hash": base_manifest_hash,
+                        "canonical_training_hash": base_manifest["canonical_training_hash"],
+                        "date_boundaries": {
+                            "training_start": INITIAL_TRAINING_WINDOW[0].isoformat(),
+                            "training_end": INITIAL_TRAINING_WINDOW[1].isoformat(),
+                            "initial_validation_start": INITIAL_VALIDATION_WINDOW[0].isoformat(),
+                            "initial_validation_end": INITIAL_VALIDATION_WINDOW[1].isoformat(),
+                        },
+                        "row_counts": dict(sorted(row_counts.items())),
+                        "table_schema_hashes": dict(sorted(table_schema_hashes.items())),
+                        "file_hashes": dict(sorted(file_hashes.items())),
+                        "file_row_groups": dict(sorted(row_groups.items())),
+                        "source_sha256": source_sha256,
+                        "exclusions": coverage.exclusions,
+                        "family_statuses": coverage.family_statuses,
+                        "coverage_hash": canonical_json_hash(coverage.to_dict()),
+                    }
+                    manifest["generation_id"] = "g-" + canonical_json_hash(
+                        _manifest_identity(manifest)
+                    ).removeprefix("sha256:")
+                    manifest_bytes = _canonical_bytes(manifest) + b"\n"
+                    _write_regular_bytes(
+                        stage_fd, CALIBRATION_MANIFEST, manifest_bytes,
+                    )
+                    os.fsync(stage_fd)
+                    os.close(stage_fd)
+                    stage_fd = None
+                    generation_id = manifest["generation_id"]
+                    _calibration_publication_hook(
+                        "before_generation_commit", root_handle,
+                    )
+                    root_handle.verify()
+                    try:
+                        os.rename(
+                            stage_name,
+                            generation_id,
+                            src_dir_fd=generations_fd,
+                            dst_dir_fd=generations_fd,
+                        )
+                    except OSError as error:
+                        if error.errno not in {errno.EEXIST, errno.ENOTEMPTY}:
+                            raise
+                        _remove_calibration_stage(
+                            generations_fd, stage_name, all_filenames,
+                        )
+                    os.fsync(generations_fd)
+                    with _OpenedCalibrationGeneration(
+                        root_handle,
+                        root,
+                        generation_id=generation_id,
+                    ) as opened:
+                        validated = _validate_calibration_generation_opened(opened)
+                    if validated.manifest != manifest:
+                        raise FileExistsError(
+                            "calibration generation ID contains different content"
+                        )
+                    root_handle.verify()
+                finally:
+                    if stage_fd is not None:
+                        os.close(stage_fd)
+                    try:
+                        _remove_calibration_stage(
+                            generations_fd, stage_name, all_filenames,
+                        )
+                    except (FileNotFoundError, OSError, TrainingStoreError):
+                        pass
+                    os.close(generations_fd)
+        except TrainingStoreError as error:
+            raise ValueError(str(error)) from error
     publication = CalibrationPublication(
         validated.generation_id, validated.manifest_hash, validated.manifest_path,
     )
@@ -1777,7 +2137,7 @@ class ValidatedCalibrationGeneration:
 
 
 def _read_rebuilt_base_generation(
-    generation_path: Path,
+    files: Mapping[str, int],
     base_manifest: Mapping[str, Any],
     base_manifest_bytes: bytes,
 ) -> TrainingDataset:
@@ -1791,9 +2151,14 @@ def _read_rebuilt_base_generation(
         for filename in sorted(base_manifest.get("file_hashes", {})):
             if type(filename) is not str or Path(filename).name != filename:
                 raise ValueError("rebuilt base manifest file path is invalid")
-            shutil.copyfile(
-                generation_path / filename, staged_generation / filename,
-            )
+            descriptor = files.get(filename)
+            if descriptor is None:
+                raise ValueError("rebuilt base generation file is unavailable")
+            with (staged_generation / filename).open("wb") as target:
+                offset = 0
+                while block := os.pread(descriptor, 1024 * 1024, offset):
+                    target.write(block)
+                    offset += len(block)
         (staged_generation / "training-manifest-v3.json").write_bytes(
             base_manifest_bytes
         )
@@ -1811,37 +2176,158 @@ def _read_rebuilt_base_generation(
             ) from error
 
 
+def _unique_calibration_rows(
+    rows: Sequence[CalibrationTrainingRow],
+    row_type: type[CalibrationTrainingRow],
+    team_field: str,
+    family: str,
+) -> dict[tuple[str, str], CalibrationTrainingRow]:
+    selected: dict[tuple[str, str], CalibrationTrainingRow] = {}
+    for row in rows:
+        if type(row) is not row_type:
+            continue
+        key = (row.game_id, getattr(row, team_field))
+        if key in selected:
+            raise ValueError(f"duplicate {family} calibration identity")
+        selected[key] = row
+    return selected
+
+
+def _reconcile_calibration_rows(
+    rows: Sequence[CalibrationTrainingRow],
+    base_dataset: TrainingDataset,
+) -> None:
+    first_five = _unique_calibration_rows(
+        rows, FirstFiveTrainingRow, "team_id", "first-five",
+    )
+    handoff = _unique_calibration_rows(
+        rows, HandoffTrainingRow, "pitching_team_id", "handoff",
+    )
+    conversion = _unique_calibration_rows(
+        rows, ConversionSupportTrainingRow, "batting_team_id", "conversion",
+    )
+
+    team_segments = {
+        (row.game_id, row.team_id, row.segment_id): row
+        for row in base_dataset.team_game_segments
+    }
+    expected_first_five: dict[
+        tuple[str, str], tuple[TeamGameSegmentRow, TeamGameSegmentRow]
+    ] = {}
+    for game_id, team_id, segment_id in team_segments:
+        if segment_id != "first_five":
+            continue
+        full = team_segments.get((game_id, team_id, "full_game"))
+        if full is not None:
+            expected_first_five[(game_id, team_id)] = (
+                team_segments[(game_id, team_id, segment_id)], full,
+            )
+    if set(first_five) != set(expected_first_five):
+        raise ValueError("first-five calibration cohort does not match base row pairs")
+    for key, row in first_five.items():
+        first, full = expected_first_five[key]
+        expected = (
+            first.game_date,
+            first.scheduled_first_pitch,
+            tuple(sorted(set(first.source_hashes) | set(full.source_hashes))),
+            min(first.feature_as_of, full.feature_as_of),
+            max(first.label_available_at, full.label_available_at),
+            first.labels.runs,
+            full.labels.runs,
+        )
+        actual = (
+            row.game_date,
+            row.scheduled_first_pitch,
+            row.source_sha256,
+            row.feature_as_of,
+            row.label_as_of,
+            row.first_five_runs,
+            row.full_game_runs,
+        )
+        if actual != expected:
+            raise ValueError("first-five calibration row disagrees with base rows")
+
+    starters = {
+        (row.game_id, row.team_id): row
+        for row in base_dataset.starter_appearances
+    }
+    for key, row in handoff.items():
+        starter = starters.get(key)
+        if starter is None:
+            raise ValueError("handoff calibration row has unknown base game-team")
+        if (
+            row.game_date != starter.game_date
+            or row.scheduled_first_pitch != starter.scheduled_first_pitch
+            or row.label_as_of != starter.label_available_at
+        ):
+            raise ValueError("handoff calibration identity disagrees with base starter")
+        if row.starter_outs is not None and row.starter_outs != starter.labels.outs:
+            raise ValueError("handoff starter_outs disagrees with base starter")
+
+    full_games = {
+        (row.game_id, row.team_id): row
+        for row in base_dataset.team_game_segments
+        if row.segment_id == "full_game"
+    }
+    for key, row in conversion.items():
+        full = full_games.get(key)
+        if full is None:
+            raise ValueError("conversion calibration row has unknown base game-team")
+        if (
+            row.game_date != full.game_date
+            or row.scheduled_first_pitch != full.scheduled_first_pitch
+            or row.label_as_of != full.label_available_at
+            or not set(full.source_hashes).issubset(row.source_sha256)
+        ):
+            raise ValueError("conversion calibration identity disagrees with base row")
+
+
 def validate_calibration_generation(
     path: str | os.PathLike[str],
 ) -> ValidatedCalibrationGeneration:
     requested = Path(path)
     if requested.name == CALIBRATION_CURRENT:
-        pointer, pointer_bytes = _read_json(requested, "calibration current pointer")
-        if set(pointer) != {"generation_id", "manifest_hash"}:
-            raise ValueError("calibration current pointer fields are invalid")
-        if pointer_bytes != _canonical_bytes(pointer) + b"\n":
-            raise ValueError("calibration current pointer must use canonical JSON")
-        generation_id = pointer["generation_id"]
-        expected_manifest_hash = pointer["manifest_hash"]
-        manifest_path = requested.parent / "generations" / str(generation_id) / CALIBRATION_MANIFEST
+        root = requested.parent
+        use_current = True
+        generation_id = None
     else:
-        manifest_path = requested
-        generation_id = manifest_path.parent.name
-        expected_manifest_hash = None
-    if type(generation_id) is not str or not _GENERATION_ID.fullmatch(generation_id):
-        raise ValueError("calibration generation_id is invalid")
-    manifest, manifest_bytes = _read_json(manifest_path, "calibration manifest")
-    manifest_hash = "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()
-    if expected_manifest_hash is not None and manifest_hash != expected_manifest_hash:
-        raise ValueError("calibration manifest hash mismatch")
+        if (
+            requested.name != CALIBRATION_MANIFEST
+            or requested.parent.parent.name != "generations"
+        ):
+            raise ValueError("calibration manifest path is outside generation layout")
+        root = requested.parent.parent.parent
+        use_current = False
+        generation_id = requested.parent.name
+    try:
+        with _secure_publication_read_lock(root) as root_handle:
+            with _OpenedCalibrationGeneration(
+                root_handle,
+                root,
+                generation_id=generation_id,
+                use_current=use_current,
+            ) as opened:
+                return _validate_calibration_generation_opened(opened)
+    except TrainingStoreError as error:
+        raise ValueError(str(error)) from error
+
+
+def _validate_calibration_generation_opened(
+    opened: _OpenedCalibrationGeneration,
+) -> ValidatedCalibrationGeneration:
+    generation_id = opened.generation_id
+    manifest_path = opened.manifest_path
+    manifest = opened.manifest
+    manifest_bytes = opened.manifest_bytes
+    manifest_hash = opened.manifest_hash
     expected_fields = {
         "schema_version", "logical_schema_version", "logical_schema_hash",
         "builder_revision", "generation_id", "source_generation_id",
         "source_manifest_hash", "source_logical_schema_hash",
         "rebuilt_training_generation_id", "rebuilt_training_manifest_hash",
         "canonical_training_hash", "date_boundaries", "row_counts",
-        "table_schema_hashes", "file_hashes", "source_sha256", "exclusions",
-        "family_statuses", "coverage_hash",
+        "table_schema_hashes", "file_hashes", "file_row_groups",
+        "source_sha256", "exclusions", "family_statuses", "coverage_hash",
     }
     if set(manifest) != expected_fields:
         raise ValueError("calibration manifest fields are invalid")
@@ -1882,21 +2368,18 @@ def validate_calibration_generation(
         or not {*_CALIBRATION_FILES.values(), _BASE_MANIFEST_COPY}.issubset(file_hashes)
     ):
         raise ValueError("calibration file_hashes are invalid")
-    generation_path = manifest_path.parent
     for filename, digest in file_hashes.items():
-        file_path = generation_path / filename
         if (
             Path(filename).name != filename
             or type(digest) is not str
             or not _SHA256.fullmatch(digest)
-            or file_path.is_symlink()
-            or not file_path.is_file()
-            or _file_sha256(file_path) != digest
+            or filename not in opened.files
         ):
             raise ValueError(f"calibration file hash mismatch: {filename}")
-    base_manifest, base_bytes = _read_json(
-        generation_path / _BASE_MANIFEST_COPY, "base training manifest",
+    base_bytes = _read_open_descriptor(
+        opened.files[_BASE_MANIFEST_COPY], MAX_JSON_BYTES,
     )
+    base_manifest = _json_from_descriptor(base_bytes, "base training manifest")
     if "sha256:" + hashlib.sha256(base_bytes).hexdigest() != manifest["rebuilt_training_manifest_hash"]:
         raise ValueError("rebuilt base manifest hash mismatch")
     if base_manifest.get("generation_id") != manifest["rebuilt_training_generation_id"]:
@@ -1915,6 +2398,22 @@ def validate_calibration_generation(
     for filename, digest in base_manifest.get("file_hashes", {}).items():
         if file_hashes.get(filename) != digest:
             raise ValueError("rebuilt base file hashes do not match calibration generation")
+    expected_row_groups = {
+        **base_manifest.get("file_row_groups", {}),
+        **{
+            filename: manifest.get("file_row_groups", {}).get(filename)
+            for filename in _CALIBRATION_FILES.values()
+        },
+    }
+    if (
+        type(manifest["file_row_groups"]) is not dict
+        or manifest["file_row_groups"] != dict(sorted(expected_row_groups.items()))
+        or any(
+            type(value) is not int or value < 1
+            for value in manifest["file_row_groups"].values()
+        )
+    ):
+        raise ValueError("calibration file_row_groups are invalid")
     schemas = _calibration_arrow_schemas()
     expected_schema_hashes = {
         **base_manifest["file_schema_hashes"],
@@ -1943,19 +2442,23 @@ def validate_calibration_generation(
     for family, filename in _CALIBRATION_FILES.items():
         if manifest["table_schema_hashes"].get(filename) != _schema_hash(schemas[family]):
             raise ValueError("calibration table schema hash mismatch")
-        if pq.read_schema(generation_path / filename) != schemas[family]:
-            raise ValueError("calibration physical table schema mismatch")
-        table = pq.read_table(generation_path / filename, schema=schemas[family])
-        if table.num_rows != manifest["row_counts"].get(family):
-            raise ValueError("calibration table row count mismatch")
-        family_rows = tuple(
-            calibration_row_from_dict(value) for value in table.to_pylist()
-        )
+        try:
+            values = read_parquet_descriptor(
+                opened.files[filename],
+                schemas[family],
+                manifest["row_counts"].get(family),
+                manifest["file_row_groups"][filename],
+            )
+        except TrainingDataError as error:
+            raise ValueError(
+                f"calibration table failed bounded deep validation: {error}"
+            ) from error
+        family_rows = tuple(calibration_row_from_dict(value) for value in values)
         if any(not _in_calibration_partition(row.game_date) for row in family_rows):
             raise ValueError("calibration row falls outside calibration date boundaries")
         rows.extend(family_rows)
     base_dataset = _read_rebuilt_base_generation(
-        generation_path, base_manifest, base_bytes,
+        opened.files, base_manifest, base_bytes,
     )
     base_dates = [row.game_date for row in base_dataset.all_rows]
     if any(not _in_calibration_partition(game_date) for game_date in base_dates):
@@ -1968,6 +2471,7 @@ def validate_calibration_generation(
         raise ValueError("rebuilt base declared date range does not match its rows")
     if any(not declared_min <= row.game_date <= declared_max for row in rows):
         raise ValueError("calibration row falls outside rebuilt base declared date range")
+    _reconcile_calibration_rows(rows, base_dataset)
     sources = sorted({
         *base_manifest.get("source_hashes", []),
         *(source for row in rows for source in row.source_sha256),
@@ -1990,6 +2494,8 @@ def validate_calibration_generation(
         or manifest["coverage_hash"] != canonical_json_hash(coverage.to_dict())
     ):
         raise ValueError("calibration coverage manifest does not match table rows")
+    _calibration_reader_hook(opened)
+    opened.verify()
     return ValidatedCalibrationGeneration(
         generation_id,
         manifest_hash,
@@ -3078,17 +3584,16 @@ def _run_calibration_preflight(
     if start > end:
         _write_atomic_json(output, report)
         return report
-    try:
-        games = load_normalized_source_cache(
-            source_cache,
-            start=start,
-            end=end,
-            regular_season_only=True,
-        )
-        dataset = build_training_rows(games, regular_season_only=True)
-    except TrainingDataError:
+    games = load_normalized_source_cache(
+        source_cache,
+        start=start,
+        end=end,
+        regular_season_only=True,
+    )
+    if not games:
         _write_atomic_json(output, report)
         return report
+    dataset = build_training_rows(games, regular_season_only=True)
     rebuilt_hashes = _rebuilt_source_hashes(dataset)
     if not set(rebuilt_hashes).issubset(set(expected)):
         raise ValueError("rebuilt rows do not match the verified v3 source-hash ledger")
