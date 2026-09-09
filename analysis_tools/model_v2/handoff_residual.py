@@ -51,11 +51,10 @@ def compile_handoff_evidence(
     if not 0.0 <= expected_outs <= 27.0:
         raise HandoffEvidenceError("expected_outs must be between 0 and 27")
     inning = _handoff_inning(expected_outs)
-    source_schema = (
-        bullpen_source.get("schema_version")
-        if isinstance(bullpen_source, Mapping)
-        else None
-    )
+    if not isinstance(bullpen_source, Mapping):
+        raise HandoffEvidenceError("bullpen handoff source must be a mapping")
+    has_source_schema = "schema_version" in bullpen_source
+    source_schema = bullpen_source.get("schema_version")
     first_pitch_raw = _value(starter, "scheduled_first_pitch")
     first_pitch = (
         None
@@ -75,7 +74,7 @@ def compile_handoff_evidence(
     )
     prior_quality = _prior_rate(priors, "prior_candidate_quality", 0.50)
 
-    if source_schema is None:
+    if not has_source_schema:
         return _prior_only_cluster(
             inning,
             first_pitch,
@@ -115,26 +114,28 @@ def compile_handoff_evidence(
     quality_values = [
         row["availability_probability"] * row["component_quality"] for row in pair
     ]
+    candidate_rates = [float(row["shrunk_inherited_runner_rate"]) for row in pair]
     observed_candidates = [row for row in selected if row["inherited_runner_fields_observed"]]
     inherited_sample = sum(
         int(row["recent_entered_with_runners"] or 0) for row in observed_candidates
     )
-    if inherited_sample:
+    total_quality = sum(quality_values)
+    if all(rate == candidate_rates[0] for rate in candidate_rates[1:]):
+        inherited_rate = candidate_rates[0]
+    elif total_quality > 0.0:
         inherited_rate = sum(
-            float(row["shrunk_inherited_runner_rate"])
-            * int(row["recent_entered_with_runners"] or 0)
-            for row in observed_candidates
-        ) / inherited_sample
-        prior_source = "candidate_shrunk"
-    elif observed_candidates:
-        inherited_rate = sum(
-            float(row["shrunk_inherited_runner_rate"])
-            for row in observed_candidates
-        ) / len(observed_candidates)
-        prior_source = "season_to_date"
+            rate * quality for rate, quality in zip(candidate_rates, quality_values)
+        ) / total_quality
     else:
-        inherited_rate = league_rate
-        prior_source = "training_league"
+        inherited_rate = sum(candidate_rates) / len(candidate_rates)
+    candidate_prior_sources = {
+        str(row["inherited_runner_prior_source"]) for row in pair
+    }
+    prior_source = (
+        "training_league"
+        if candidate_prior_sources == {"training_league"}
+        else "candidate_pair_shrunk"
+    )
 
     confidence = 0.80 if len(selected) == 2 else 0.50 if len(selected) == 1 else 0.20
     if len(observed_candidates) < len(selected):
@@ -164,6 +165,10 @@ def _normalize_source(source: Mapping[str, Any], first_pitch: datetime) -> dict[
     as_of = _kst_datetime(source.get("as_of"), "bullpen handoff source as_of")
     if as_of >= first_pitch:
         raise HandoffEvidenceError("bullpen handoff source as_of must be before first pitch")
+    if as_of.date() >= first_pitch.date():
+        raise HandoffEvidenceError(
+            "season role and quality as_of must identify a previous completed game"
+        )
     raw_relievers = source.get("relievers")
     if not isinstance(raw_relievers, Sequence) or isinstance(
         raw_relievers, (str, bytes, bytearray)
@@ -172,6 +177,15 @@ def _normalize_source(source: Mapping[str, Any], first_pitch: datetime) -> dict[
     if len(raw_relievers) > 100:
         raise HandoffEvidenceError("bullpen handoff relievers exceed safe limit")
     relievers = [_normalize_reliever(row) for row in raw_relievers]
+    for reliever in relievers:
+        for appearance in reliever["recent_appearances"]:
+            appearance_date = first_pitch.date() - timedelta(
+                days=appearance["days_ago"]
+            )
+            if appearance_date > as_of.date():
+                raise HandoffEvidenceError(
+                    "recent appearance cannot occur after source as_of"
+                )
     player_ids = [row["player_id"] for row in relievers]
     if len(player_ids) != len(set(player_ids)):
         raise HandoffEvidenceError("bullpen handoff player_id values must be unique")

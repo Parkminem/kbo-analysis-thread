@@ -103,6 +103,26 @@ class HandoffSourceSchemaTest(unittest.TestCase):
                 with self.assertRaises(HandoffEvidenceError):
                     compile_handoff_evidence(starter(), source(invalid), priors())
 
+    def test_only_an_absent_schema_key_uses_historical_fallback(self):
+        historical = source(reliever("rp-a"))
+        historical.pop("schema_version")
+        self.assertEqual(
+            compile_handoff_evidence(starter(), historical, priors())["status"],
+            "prior_only",
+        )
+
+        for invalid_schema in (None, "bullpen-handoff-source.v2"):
+            explicit = deepcopy(historical)
+            explicit["schema_version"] = invalid_schema
+            with self.subTest(schema_version=invalid_schema):
+                with self.assertRaisesRegex(HandoffEvidenceError, "schema_version"):
+                    compile_handoff_evidence(starter(), explicit, priors())
+
+        unknown = source(reliever("rp-a"))
+        unknown["unexpected"] = True
+        with self.assertRaisesRegex(HandoffEvidenceError, "unknown.*unexpected"):
+            compile_handoff_evidence(starter(), unknown, priors())
+
     def test_missing_inherited_fields_remain_missing_and_use_nonzero_league_prior(self):
         missing = reliever("rp-a", observed=False)
         result = compile_handoff_evidence(starter(), source(missing), priors())
@@ -195,6 +215,17 @@ class HandoffTemporalWindowTest(unittest.TestCase):
         with self.assertRaisesRegex(HandoffEvidenceError, "KST"):
             compile_handoff_evidence(starter(), invalid, priors())
 
+    def test_rejects_forged_as_of_and_cross_game_future_appearances(self):
+        forged = source(reliever("rp-a"))
+        forged["as_of"] = "2026-07-19T23:00:00+09:00"
+        with self.assertRaisesRegex(HandoffEvidenceError, "appearance.*source as_of"):
+            compile_handoff_evidence(starter(), forged, priors())
+
+        same_game_day = source(reliever("rp-a"))
+        same_game_day["as_of"] = "2026-07-21T08:00:00+09:00"
+        with self.assertRaisesRegex(HandoffEvidenceError, "previous completed game"):
+            compile_handoff_evidence(starter(), same_game_day, priors())
+
 
 class HandoffInningAndRankingTest(unittest.TestCase):
     def test_discrete_handoff_boundaries(self):
@@ -256,6 +287,44 @@ class HandoffInningAndRankingTest(unittest.TestCase):
 
         self.assertTrue(one["evidence"]["candidate_pair"][1]["prior_only"])
         self.assertLess(one["confidence"], two["confidence"])
+
+    def test_partial_candidate_missingness_contributes_its_league_prior(self):
+        custom_priors = priors()
+        custom_priors["league_inherited_runner_score_rate"] = 0.8
+        observed = reliever(
+            "a-observed",
+            quality=1.0,
+            availability=1.0,
+            recent=[
+                {
+                    "days_ago": 1,
+                    "pitches": 10,
+                    "entered_with_runners": 2,
+                    "inherited_runners_scored": 0,
+                }
+            ],
+            season_inherited=10,
+            season_scored=0,
+        )
+        missing = reliever(
+            "z-missing",
+            quality=1.0,
+            availability=1.0,
+            observed=False,
+        )
+        evidence = compile_handoff_evidence(
+            starter(), source(observed, missing), custom_priors
+        )["evidence"]
+
+        observed_rate = evidence["candidate_pair"][0][
+            "shrunk_inherited_runner_rate"
+        ]
+        self.assertEqual(
+            evidence["candidate_pair"][1]["shrunk_inherited_runner_rate"], 0.8
+        )
+        self.assertAlmostEqual(
+            evidence["inherited_runner_rate"], (observed_rate + 0.8) / 2
+        )
 
     def test_output_is_deterministic_for_source_order(self):
         a = reliever("a")

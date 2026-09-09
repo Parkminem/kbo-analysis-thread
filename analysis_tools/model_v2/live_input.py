@@ -962,9 +962,9 @@ def _adapt_bullpen_profile(profile: Any) -> dict[str, Any]:
         except ValueError as error:
             raise LiveInputError("bullpen reliever role is invalid") from error
         availability = None
-        if "availability" in raw or "availability_probability" in raw:
+        if "availability" in raw:
             availability = _rate(
-                raw.get("availability", raw.get("availability_probability")),
+                raw.get("availability"),
                 f"bullpen reliever {player_id} availability",
             )
         appearances = raw.get("appearances")

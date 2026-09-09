@@ -1423,6 +1423,54 @@ class LiveBullpenInputTest(unittest.TestCase):
             "prior_only",
         )
 
+    def test_handoff_availability_does_not_rewire_legacy_bridge_projection(self):
+        parent_input = self._handoff_profile()
+        parent_input.pop("schema_version")
+        for row in parent_input["relievers"]:
+            row.pop("availability_probability")
+        task5_input = copy.deepcopy(parent_input)
+        task5_input["relievers"][0]["availability_probability"] = 0.0
+        task5_input["relievers"][1]["availability_probability"] = 1.0
+
+        parent = compile_bullpen(
+            parent_input,
+            _starter_projection(),
+            fitted_priors(),
+            live_config(),
+            scheduled_first_pitch=FIRST_PITCH,
+        )
+        task5 = compile_bullpen(
+            task5_input,
+            _starter_projection(),
+            fitted_priors(),
+            live_config(),
+            scheduled_first_pitch=FIRST_PITCH,
+        )
+
+        for field in (
+            "bridge_runs",
+            "late_runs",
+            "uncertainty",
+            "late_tail_risk",
+            "late_tail_sigma",
+        ):
+            self.assertEqual(parent.simulation[field], task5.simulation[field])
+        self.assertEqual(parent.detail, task5.detail)
+        parent_base = {
+            key: value
+            for key, value in parent.simulation.items()
+            if key != "handoff_cluster"
+        }
+        task5_base = {
+            key: value
+            for key, value in task5.simulation.items()
+            if key != "handoff_cluster"
+        }
+        self.assertEqual(
+            json.dumps(parent_base, sort_keys=True, separators=(",", ":")),
+            json.dumps(task5_base, sort_keys=True, separators=(",", ":")),
+        )
+
     def test_live_game_passes_first_pitch_into_source_backed_handoff_evidence(self):
         def add_handoff_source(evidence):
             profile = self._handoff_profile()
