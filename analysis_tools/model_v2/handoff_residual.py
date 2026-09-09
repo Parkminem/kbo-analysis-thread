@@ -13,6 +13,7 @@ from .bullpen import BULLPEN_TIERS, normalize_reliever_role
 HANDOFF_SOURCE_SCHEMA = "bullpen-handoff-source.v1"
 FROZEN_TRAINING_LEAGUE_IR_SCORE_RATE = 0.30
 _KST_OFFSET = timedelta(hours=9)
+_MAX_BULLPEN_COUNT = 1_000_000
 _SOURCE_FIELDS = frozenset({"schema_version", "team_id", "as_of", "relievers"})
 _RELIEVER_FIELDS = frozenset(
     {
@@ -45,6 +46,20 @@ _LEGACY_ROLE_TIER_ALIASES = {
     "bridge": "trusted_bridge",
     "middle": "middle",
     "low": "low_leverage",
+}
+_SOURCE_ROLE_TIERS = {
+    "closer": "A",
+    "fireman": "A",
+    "high_leverage": "A",
+    "primary_setup": "A",
+    "setup": "A",
+    "trusted_bridge": "B",
+    "middle": "C",
+    "long": "C",
+    "bulk": "C",
+    "conditional": "C",
+    "mop_up": "D",
+    "low_leverage": "D",
 }
 
 
@@ -251,9 +266,14 @@ def _normalize_source(source: Mapping[str, Any], first_pitch: datetime) -> dict[
     relievers = [_normalize_reliever(row) for row in raw_relievers]
     for reliever in relievers:
         for appearance in reliever["recent_appearances"]:
-            appearance_date = first_pitch.date() - timedelta(
-                days=appearance["days_ago"]
-            )
+            try:
+                appearance_date = first_pitch.date() - timedelta(
+                    days=appearance["days_ago"]
+                )
+            except OverflowError as error:
+                raise HandoffEvidenceError(
+                    "recent appearance days_ago exceeds supported date range"
+                ) from error
             if appearance_date >= as_of.date():
                 raise HandoffEvidenceError(
                     "recent appearance date must be before source as_of date"
@@ -279,6 +299,10 @@ def _normalize_reliever(raw: Any) -> dict[str, Any]:
     tier = _text(raw.get("tier"), f"reliever {player_id} tier")
     if tier not in BULLPEN_TIERS:
         raise HandoffEvidenceError(f"reliever {player_id} tier is invalid")
+    if tier != _SOURCE_ROLE_TIERS[canonical_role]:
+        raise HandoffEvidenceError(
+            f"reliever {player_id} role and tier are inconsistent"
+        )
     quality = _rate(raw.get("component_quality"), f"reliever {player_id} component_quality")
     availability = _rate(
         raw.get("availability_probability"),
@@ -569,8 +593,10 @@ def _rate(value: Any, label: str) -> float:
 
 
 def _count(value: Any, label: str) -> int:
-    if type(value) is not int or value < 0:
-        raise HandoffEvidenceError(f"{label} must be a nonnegative integer")
+    if type(value) is not int or not 0 <= value <= _MAX_BULLPEN_COUNT:
+        raise HandoffEvidenceError(
+            f"{label} must be an integer between 0 and {_MAX_BULLPEN_COUNT}"
+        )
     return value
 
 

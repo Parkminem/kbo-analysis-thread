@@ -58,6 +58,7 @@ _FRESHNESS_FIELDS = frozenset(
     {"as_of", "generated_at", "captured_at", "updated_at", "effective_date"}
 )
 _MAX_COMPONENT_TIMESTAMP_DEPTH = 64
+_MAX_BULLPEN_COUNT = 1_000_000
 _CONTEXT_SOURCE_TIMESTAMPS_PATH = "/game_context/context/source_timestamps"
 _CONTEXT_PARK_FACTOR_PATH = "/game_context/context/park_factor"
 _LINEUP_REPORT_FIELDS = ("slot", "player_id", "name", "position")
@@ -972,8 +973,9 @@ def _adapt_bullpen_profile(profile: Any) -> dict[str, Any]:
         appearances_observed = appearances is not None
         if appearances is None:
             appearances = 0
-        if type(appearances) is not int or appearances < 0:
-            raise LiveInputError("bullpen reliever appearances must be nonnegative")
+        appearances = _bullpen_count(
+            appearances, f"bullpen reliever {player_id} appearances"
+        )
         recent = raw.get("recent_appearances")
         if recent is None:
             recent = _adapt_recent_appearances(raw, player_id)
@@ -1057,11 +1059,9 @@ def _adapt_recent_appearances(
         raise LiveInputError("bullpen recent_runs cannot exceed recent_pitches")
     result = []
     for offset, pitch_value in enumerate(pitches):
-        if type(pitch_value) is not int or pitch_value < 0:
-            raise LiveInputError("bullpen recent pitches must be nonnegative integers")
+        pitch_value = _bullpen_count(pitch_value, "bullpen recent pitches")
         run_value = runs[offset] if offset < len(runs) else 0
-        if type(run_value) is not int or run_value < 0:
-            raise LiveInputError("bullpen recent runs must be nonnegative integers")
+        run_value = _bullpen_count(run_value, "bullpen recent runs")
         if pitch_value or run_value:
             result.append(
                 {"days_ago": offset + 1, "pitches": pitch_value, "runs": run_value}
@@ -1082,8 +1082,10 @@ def _validate_recent_appearances(
     for row in recent:
         if not isinstance(row, Mapping):
             raise LiveInputError("bullpen recent appearance rows must be mappings")
-        days_ago = row.get("days_ago", 1)
-        if type(days_ago) is not int or days_ago < 1:
+        days_ago = _bullpen_count(
+            row.get("days_ago", 1), "bullpen recent days_ago"
+        )
+        if days_ago < 1:
             raise LiveInputError("bullpen recent days_ago must be a positive integer")
         result.append(
             {
@@ -1101,8 +1103,10 @@ def _validate_recent_appearances(
 
 
 def _bullpen_count(value: Any, label: str) -> int:
-    if type(value) is not int or value < 0:
-        raise LiveInputError(f"{label} must be a nonnegative integer")
+    if type(value) is not int or not 0 <= value <= _MAX_BULLPEN_COUNT:
+        raise LiveInputError(
+            f"{label} must be an integer between 0 and {_MAX_BULLPEN_COUNT}"
+        )
     return value
 
 

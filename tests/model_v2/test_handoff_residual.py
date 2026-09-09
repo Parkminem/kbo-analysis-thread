@@ -200,6 +200,105 @@ class HandoffSourceSchemaTest(unittest.TestCase):
                 with self.assertRaises(HandoffEvidenceError):
                     compile_handoff_evidence(invalid_starter, {}, priors())
 
+    def test_source_backed_counts_have_a_conservative_upper_bound(self):
+        above_limit = 1_000_001
+
+        at_limit = reliever(
+            "rp-limit",
+            recent=[
+                {
+                    "days_ago": 1,
+                    "pitches": 1_000_000,
+                    "entered_with_runners": 1_000_000,
+                    "inherited_runners_scored": 0,
+                }
+            ],
+            season_inherited=1_000_000,
+            season_scored=0,
+        )
+        bounded = compile_handoff_evidence(
+            starter(), source(at_limit), priors()
+        )
+        self.assertEqual(
+            bounded["evidence"]["candidate_pair"][0][
+                "workload_pitches_previous_3_days"
+            ],
+            1_000_000,
+        )
+
+        def days_ago(row):
+            row["recent_appearances"][0]["days_ago"] = above_limit
+
+        def pitches(row):
+            row["recent_appearances"][0]["pitches"] = 10**10000
+
+        def recent_inherited(row):
+            row["recent_appearances"][0]["entered_with_runners"] = above_limit
+            row["season_inherited_runners"] = above_limit
+
+        def recent_scored(row):
+            row["recent_appearances"][0]["entered_with_runners"] = above_limit
+            row["recent_appearances"][0]["inherited_runners_scored"] = above_limit
+            row["season_inherited_runners"] = above_limit
+            row["season_inherited_runners_scored"] = above_limit
+
+        def season_inherited(row):
+            row["season_inherited_runners"] = above_limit
+
+        def season_scored(row):
+            row["season_inherited_runners"] = above_limit
+            row["season_inherited_runners_scored"] = above_limit
+
+        for label, mutate in (
+            ("days_ago", days_ago),
+            ("pitches", pitches),
+            ("recent_inherited", recent_inherited),
+            ("recent_scored", recent_scored),
+            ("season_inherited", season_inherited),
+            ("season_scored", season_scored),
+        ):
+            invalid = reliever("rp-a")
+            mutate(invalid)
+            with self.subTest(field=label):
+                with self.assertRaises(HandoffEvidenceError):
+                    compile_handoff_evidence(starter(), source(invalid), priors())
+
+    def test_source_backed_role_and_tier_must_be_consistent(self):
+        valid_roles = {
+            "closer": "A",
+            "fireman": "A",
+            "high_leverage": "A",
+            "primary_setup": "A",
+            "setup": "A",
+            "trusted_bridge": "B",
+            "middle": "C",
+            "long": "C",
+            "bulk": "C",
+            "conditional": "C",
+            "mop_up": "D",
+            "low_leverage": "D",
+        }
+        for role, tier in valid_roles.items():
+            with self.subTest(role=role, tier=tier):
+                result = compile_handoff_evidence(
+                    starter(), source(reliever("rp-a", role=role, tier=tier)), priors()
+                )
+                self.assertEqual(result["status"], "source_backed")
+
+        for role, tier in (
+            ("closer", "D"),
+            ("middle", "B"),
+            ("trusted_bridge", "A"),
+            ("mop_up", "C"),
+        ):
+            with self.subTest(role=role, tier=tier):
+                with self.assertRaisesRegex(HandoffEvidenceError, "role.*tier"):
+                    compile_handoff_evidence(
+                        starter(),
+                        source(reliever("rp-a", role=role, tier=tier)),
+                        priors(),
+                    )
+
     def test_non_string_unknown_keys_use_domain_error(self):
         invalid = source(reliever("rp-a"))
         invalid[7] = "unexpected"
@@ -379,10 +478,31 @@ class HandoffInningAndRankingTest(unittest.TestCase):
             "D": 0.05,
         }
         arms = [
-            reliever("tier-low", tier="A", entry=5.0, quality=1.0, availability=1.0),
+            reliever(
+                "tier-low",
+                role="closer",
+                tier="A",
+                entry=5.0,
+                quality=1.0,
+                availability=1.0,
+            ),
             reliever("far", tier="B", entry=7.0, quality=1.0, availability=1.0),
-            reliever("z-quality", tier="C", entry=5.5, quality=0.7, availability=0.8),
-            reliever("a-quality", tier="C", entry=5.5, quality=0.7, availability=0.8),
+            reliever(
+                "z-quality",
+                role="middle",
+                tier="C",
+                entry=5.5,
+                quality=0.7,
+                availability=0.8,
+            ),
+            reliever(
+                "a-quality",
+                role="middle",
+                tier="C",
+                entry=5.5,
+                quality=0.7,
+                availability=0.8,
+            ),
             reliever("best", tier="B", entry=5.1, quality=0.6, availability=0.7),
             reliever("unavailable", tier="B", entry=5.0, quality=1.0, availability=0.0),
         ]

@@ -1659,6 +1659,51 @@ class LiveBullpenInputTest(unittest.TestCase):
                 live_config(),
             )
 
+    def test_bullpen_count_paths_reject_huge_values_with_domain_errors(self):
+        huge = 10**10000
+
+        def native(field):
+            profile = bullpen_profile()
+            profile["relievers"][0]["recent_appearances"] = [
+                {"days_ago": 1, "pitches": 1, "runs": 0}
+            ]
+            profile["relievers"][0]["recent_appearances"][0][field] = huge
+            return profile
+
+        def legacy(field):
+            profile = bullpen_profile()
+            if field == "recent_pitches":
+                profile["relievers"][0]["recent_pitches"] = [huge]
+                profile["relievers"][0]["recent_runs"] = [0]
+            else:
+                profile["relievers"][0]["recent_pitches"] = [1]
+                profile["relievers"][0]["recent_runs"] = [huge]
+            return profile
+
+        appearances = bullpen_profile()
+        appearances["relievers"][0]["appearances"] = huge
+        inherited = bullpen_profile()
+        inherited["relievers"][0]["inherited_runners"] = huge
+
+        cases = (
+            ("native_days_ago", native("days_ago")),
+            ("native_pitches", native("pitches")),
+            ("native_runs", native("runs")),
+            ("legacy_recent_pitches", legacy("recent_pitches")),
+            ("legacy_recent_runs", legacy("recent_runs")),
+            ("appearances", appearances),
+            ("inherited_runners", inherited),
+        )
+        for label, profile in cases:
+            with self.subTest(path=label):
+                with self.assertRaises(LiveInputError):
+                    compile_bullpen(
+                        profile,
+                        _starter_projection(),
+                        fitted_priors(),
+                        live_config(),
+                    )
+
     def test_authoritative_tier_missing_sample_and_availability_stay_distinct(self):
         def profile(availability):
             return {
