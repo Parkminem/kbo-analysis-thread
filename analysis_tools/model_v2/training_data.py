@@ -41,6 +41,7 @@ from analysis_tools.model_v2.training_store import (
     publication_lock as _secure_publication_lock,
     publication_read_lock as _secure_publication_read_lock,
     read_descriptor as _read_open_descriptor,
+    validate_regular_descriptor as _validate_regular_descriptor,
     verify_entry as _verify_open_entry,
 )
 
@@ -2699,6 +2700,9 @@ _LEDGER_FILES = MappingProxyType({
     "evidence_ledger": "evidence-ledger-v3.parquet",
     "response_evidence_ledger": "response-evidence-ledger-v3.parquet",
 })
+TRAINING_GENERATION_FILES = tuple(sorted({
+    *_FAMILY_FILES.values(), *_LEDGER_FILES.values(),
+}))
 _MANIFEST = "training-manifest-v3.json"
 _CURRENT = "CURRENT"
 _PARQUET_PROVENANCE_KEY = b"model_v2.provenance"
@@ -3585,8 +3589,76 @@ def _read_training_dataset_opened(
     opened: _OpenedTrainingGeneration,
     expected_builder_commit: str | None,
 ) -> TrainingDataset:
-    manifest_path = opened.manifest_path
-    raw = opened.manifest
+    dataset = _decode_training_dataset(
+        opened.manifest,
+        opened.manifest_bytes,
+        opened.files,
+        expected_builder_commit,
+    )
+    _reader_root_hook(opened.root_handle)
+    opened.verify()
+    return dataset
+
+
+def read_training_dataset_from_descriptors(
+    *,
+    generation_id: str,
+    manifest_hash: str,
+    manifest_bytes: bytes,
+    files: Mapping[str, int],
+    expected_builder_commit: str | None = None,
+) -> TrainingDataset:
+    """Strictly validate and decode a v3 generation from held descriptors."""
+    if type(generation_id) is not str or not re.fullmatch(r"g-[0-9a-f]{64}", generation_id):
+        raise TrainingDataError("training generation ID is invalid")
+    if type(manifest_hash) is not str or not _SHA256.fullmatch(manifest_hash):
+        raise TrainingDataError("training manifest hash is invalid")
+    if "sha256:" + hashlib.sha256(manifest_bytes).hexdigest() != manifest_hash:
+        raise TrainingDataError("training manifest hash mismatch")
+    raw = _json_from_bytes(manifest_bytes, "training manifest")
+    if raw.get("generation_id") != generation_id:
+        raise TrainingDataError("training manifest generation ID mismatch")
+    file_hashes = raw.get("file_hashes")
+    if (
+        type(file_hashes) is not dict
+        or set(file_hashes) != set(TRAINING_GENERATION_FILES)
+        or set(files) != set(TRAINING_GENERATION_FILES)
+    ):
+        raise TrainingDataError("training descriptor file set is invalid")
+    descriptor_identity: dict[str, tuple[int, int]] = {}
+    for filename in TRAINING_GENERATION_FILES:
+        descriptor = files[filename]
+        try:
+            info = _validate_regular_descriptor(descriptor, filename)
+        except TrainingStoreError as error:
+            raise TrainingDataError(str(error)) from error
+        if info.st_size > MAX_PARQUET_FILE_BYTES:
+            raise TrainingDataError("training Parquet exceeds physical size limit")
+        if _hash_open_descriptor(descriptor) != file_hashes[filename]:
+            raise TrainingDataError(f"training file hash mismatch: {filename}")
+        descriptor_identity[filename] = (info.st_dev, info.st_ino)
+    dataset = _decode_training_dataset(
+        raw, manifest_bytes, files, expected_builder_commit,
+    )
+    for filename in TRAINING_GENERATION_FILES:
+        descriptor = files[filename]
+        info = os.fstat(descriptor)
+        if (
+            (info.st_dev, info.st_ino) != descriptor_identity[filename]
+            or _hash_open_descriptor(descriptor) != file_hashes[filename]
+        ):
+            raise TrainingDataError(
+                f"training descriptor changed during secure read: {filename}"
+            )
+    return dataset
+
+
+def _decode_training_dataset(
+    raw: Mapping[str, Any],
+    manifest_bytes: bytes,
+    files: Mapping[str, int],
+    expected_builder_commit: str | None,
+) -> TrainingDataset:
     expected_fields = {
         "schema_version", "logical_schema_version", "logical_schema_hash", "feature_schema_hash",
         "physical_schema_hash", "file_schema_hashes", "parquet_writer", "builder_commit",
@@ -3597,7 +3669,7 @@ def _read_training_dataset_opened(
     }
     if type(raw) is not dict or set(raw) != expected_fields:
         raise TrainingDataError("training manifest fields are invalid")
-    if opened.manifest_bytes != _canonical_bytes(raw) + b"\n":
+    if manifest_bytes != _canonical_bytes(raw) + b"\n":
         raise TrainingDataError("training manifest must use canonical JSON encoding")
     writer_identity = raw["parquet_writer"]
     expected_writer_fields = {*_PARQUET_WRITER, "batch_rows"}
@@ -3658,7 +3730,7 @@ def _read_training_dataset_opened(
     rows: list[TrainingRow] = []
     for family, filename in _FAMILY_FILES.items():
         for value in _read_parquet_values(
-            opened.files[filename], schemas[family], row_counts[family], row_groups[filename],
+            files[filename], schemas[family], row_counts[family], row_groups[filename],
         ):
             row = _row_from_json(_arrow_row_to_json(value))
             if type(row) is not family_types[family]:
@@ -3670,19 +3742,19 @@ def _read_training_dataset_opened(
     source_ledger = tuple(
         SourceHashSet(value["set_hash"], tuple(value["source_hashes"]))
         for value in _read_parquet_values(
-            opened.files[source_filename], schemas["source_hash_ledger"],
+            files[source_filename], schemas["source_hash_ledger"],
             ledger_counts["source_hash_ledger"], row_groups[source_filename],
         )
     )
     evidence_ledger = tuple(
         EvidenceNode(**value) for value in _read_parquet_values(
-            opened.files[evidence_filename], schemas["evidence_ledger"],
+            files[evidence_filename], schemas["evidence_ledger"],
             ledger_counts["evidence_ledger"], row_groups[evidence_filename],
         )
     )
     response_ledger = tuple(
         ResponseEvidenceNode(**value) for value in _read_parquet_values(
-            opened.files[response_filename], schemas["response_evidence_ledger"],
+            files[response_filename], schemas["response_evidence_ledger"],
             ledger_counts["response_evidence_ledger"], row_groups[response_filename],
         )
     )
@@ -3706,8 +3778,6 @@ def _read_training_dataset_opened(
         raise TrainingDataError("training manifest label availability quality counts do not match rows")
     if raw["reference_through_2025"] != _reference_season_summary(dataset):
         raise TrainingDataError("training manifest through-2025 summary does not match rows")
-    _reader_root_hook(opened.root_handle)
-    opened.verify()
     return TrainingDataset(
         dataset.starter_appearances, dataset.team_game_segments, dataset.reliever_appearances,
         dataset.bullpen_segments, dataset.training_hash, tuple(sorted(excluded_counts.items())),
@@ -4206,9 +4276,10 @@ def _fsync_directory(path: Path) -> None:
 __all__ = [
     "FEATURE_SCHEMA_HASH", "BullpenSegmentRow", "NormalizedHandoffLabel", "NormalizedHistoricalGame", "RunExpectancyObservation",
     "StarterAppearanceRow", "TeamGameSegmentRow", "TrainingDataError", "TrainingDataset",
-    "TrainingGenerationSnapshot",
+    "TRAINING_GENERATION_FILES", "TrainingGenerationSnapshot",
     "build_training_rows", "load_normalized_history", "parse_normalized_game", "read_training_dataset",
-    "read_parquet_descriptor", "read_training_dataset_from_pointer",
+    "read_parquet_descriptor", "read_training_dataset_from_descriptors",
+    "read_training_dataset_from_pointer",
     "read_training_generation_snapshot", "validate_training_rows",
     "write_parquet_descriptor", "write_training_dataset",
 ]

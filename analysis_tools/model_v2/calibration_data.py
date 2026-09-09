@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass, fields
 from datetime import date, datetime, timedelta
 import errno
@@ -43,6 +45,7 @@ from analysis_tools.model_v2.sources import (
 from analysis_tools.model_v2.training_data import (
     BullpenSegmentRow,
     MAX_PARQUET_FILE_BYTES,
+    TRAINING_GENERATION_FILES,
     NormalizedHandoffLabel,
     NormalizedHistoricalGame,
     StarterAppearanceRow,
@@ -54,7 +57,7 @@ from analysis_tools.model_v2.training_data import (
     build_training_rows,
     load_normalized_source_cache,
     read_parquet_descriptor,
-    read_training_dataset,
+    read_training_dataset_from_descriptors,
     read_training_generation_snapshot,
     write_parquet_descriptor,
     write_training_dataset,
@@ -65,6 +68,7 @@ from analysis_tools.model_v2.training_store import (
     hash_descriptor as _hash_open_descriptor,
     open_directory_at as _open_secure_directory_at,
     open_regular_at as _open_secure_regular_at,
+    open_root_handle as _open_secure_root_handle,
     publication_lock as _secure_publication_lock,
     publication_read_lock as _secure_publication_read_lock,
     read_descriptor as _read_open_descriptor,
@@ -83,7 +87,10 @@ CALIBRATION_GENERATION_SCHEMA = "calibration-training-generation.v1"
 CALIBRATION_PREFLIGHT_SCHEMA = "calibration-preflight.v1"
 CALIBRATION_MANIFEST = "calibration-training-manifest-v1.json"
 CALIBRATION_CURRENT = "current"
+_PREFLIGHT_TRANSACTION = ".calibration-preflight-transaction-v1.json"
+_PREFLIGHT_TRANSACTION_SCHEMA = "calibration-preflight-transaction.v1"
 MAX_JSON_BYTES = 32 * 1024 * 1024
+_MAX_TRANSACTION_BYTES = 2 * MAX_JSON_BYTES
 MAX_SOURCE_FILES = 250_000
 
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -99,6 +106,20 @@ _CALIBRATION_FILES = MappingProxyType({
     "conversion-support-training": "conversion-support-training-v1.parquet",
 })
 _BASE_MANIFEST_COPY = "base-training-manifest-v3.json"
+_EXPECTED_CALIBRATION_FILES = frozenset({
+    *TRAINING_GENERATION_FILES,
+    *_CALIBRATION_FILES.values(),
+    _BASE_MANIFEST_COPY,
+})
+_CALIBRATION_MANIFEST_FIELDS = frozenset({
+    "schema_version", "logical_schema_version", "logical_schema_hash",
+    "builder_revision", "generation_id", "source_generation_id",
+    "source_manifest_hash", "source_logical_schema_hash",
+    "rebuilt_training_generation_id", "rebuilt_training_manifest_hash",
+    "canonical_training_hash", "date_boundaries", "row_counts",
+    "table_schema_hashes", "file_hashes", "file_row_groups",
+    "source_sha256", "exclusions", "family_statuses", "coverage_hash",
+})
 
 
 def _in_calibration_partition(game_date: date) -> bool:
@@ -168,39 +189,6 @@ def _read_json(path: Path, label: str) -> tuple[dict[str, Any], bytes]:
         raise ValueError(f"{label} must contain an object")
     _validate_finite_json(value)
     return value, data
-
-
-def _write_atomic_json(path: Path, value: Mapping[str, Any]) -> None:
-    data = _canonical_bytes(dict(value)) + b"\n"
-    _write_atomic_bytes(path, data)
-
-
-def _write_atomic_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(
-        f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp"
-    )
-    try:
-        with temporary.open("xb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
-
-
-def _restore_file(path: Path, previous: bytes | None) -> None:
-    if previous is None:
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
-    else:
-        _write_atomic_bytes(path, previous)
 
 
 def _kst(value: datetime, label: str) -> datetime:
@@ -1661,14 +1649,50 @@ class _OpenedCalibrationGeneration:
             self.manifest = _json_from_descriptor(
                 self.manifest_bytes, "calibration manifest",
             )
+            if set(self.manifest) != _CALIBRATION_MANIFEST_FIELDS:
+                raise ValueError("calibration manifest fields are invalid")
             file_hashes = self.manifest.get("file_hashes")
-            if type(file_hashes) is not dict:
+            if (
+                type(file_hashes) is not dict
+                or len(file_hashes) != len(_EXPECTED_CALIBRATION_FILES)
+                or _BASE_MANIFEST_COPY not in file_hashes
+            ):
                 raise ValueError("calibration file_hashes are invalid")
-            for filename, digest in sorted(file_hashes.items()):
+            base_digest = file_hashes[_BASE_MANIFEST_COPY]
+            if type(base_digest) is not str or not _SHA256.fullmatch(base_digest):
+                raise ValueError("calibration base manifest hash is invalid")
+            base_descriptor = self._keep(_open_secure_regular_at(
+                self.generation_fd, _BASE_MANIFEST_COPY,
+            ))
+            if os.fstat(base_descriptor).st_size > MAX_JSON_BYTES:
+                raise ValueError("calibration base manifest exceeds size limit")
+            if _hash_open_descriptor(base_descriptor) != base_digest:
+                raise ValueError("calibration base manifest hash mismatch")
+            _verify_open_entry(
+                self.generation_fd, _BASE_MANIFEST_COPY, base_descriptor,
+            )
+            self.files[_BASE_MANIFEST_COPY] = base_descriptor
+            base_bytes = _read_open_descriptor(base_descriptor, MAX_JSON_BYTES)
+            base_manifest = _json_from_descriptor(
+                base_bytes, "base training manifest",
+            )
+            base_hashes = base_manifest.get("file_hashes")
+            if (
+                set(base_manifest) != _V3_MANIFEST_FIELDS
+                or base_bytes != _canonical_bytes(base_manifest) + b"\n"
+                or type(base_hashes) is not dict
+                or set(base_hashes) != set(TRAINING_GENERATION_FILES)
+                or set(file_hashes) != _EXPECTED_CALIBRATION_FILES
+                or any(
+                    file_hashes.get(filename) != digest
+                    for filename, digest in base_hashes.items()
+                )
+            ):
+                raise ValueError("calibration file_hashes do not match fixed generation files")
+            for filename in sorted(_EXPECTED_CALIBRATION_FILES - {_BASE_MANIFEST_COPY}):
+                digest = file_hashes[filename]
                 if (
-                    type(filename) is not str
-                    or Path(filename).name != filename
-                    or type(digest) is not str
+                    type(digest) is not str
                     or not _SHA256.fullmatch(digest)
                 ):
                     raise ValueError("calibration file hash entry is invalid")
@@ -1750,6 +1774,10 @@ def _calibration_publication_hook(stage: str, root_handle: RootHandle) -> None:
     """Synchronization point for deterministic publication replacement tests."""
 
 
+def _preflight_transaction_hook(stage: str, report: Mapping[str, Any]) -> None:
+    """Synchronization point for deterministic preflight transaction tests."""
+
+
 def _validate_output_root_separation(
     output_root: str | os.PathLike[str],
     source_training_root: Path | None,
@@ -1774,7 +1802,7 @@ def _validate_report_path_separation(
     output: str | os.PathLike[str],
     source_training_root: Path,
     output_generation_root: str | os.PathLike[str],
-) -> Path:
+) -> _AnchoredReportTarget:
     report_path = Path(os.path.abspath(os.fspath(output)))
     if report_path.is_symlink():
         raise ValueError("calibration report path must not be a symlink")
@@ -1790,7 +1818,7 @@ def _validate_report_path_separation(
         or generation_root in resolved_report.parents
     ):
         raise ValueError("calibration report path must be outside output generation root")
-    return report_path
+    return _open_anchored_report_target(report_path)
 
 
 def _commit_calibration_pointer(
@@ -1799,24 +1827,35 @@ def _commit_calibration_pointer(
 ) -> CalibrationPublication:
     try:
         with _secure_publication_lock(root) as root_handle:
-            previous = _read_optional_calibration_pointer(root_handle)
-            pointer_bytes = _canonical_bytes({
-                "generation_id": publication.generation_id,
-                "manifest_hash": publication.manifest_hash,
-            }) + b"\n"
-            try:
-                _replace_calibration_pointer(root_handle, pointer_bytes)
-                with _OpenedCalibrationGeneration(
-                    root_handle,
-                    root,
-                    use_current=True,
-                ) as opened:
-                    final = _validate_calibration_generation_opened(opened)
-            except BaseException:
-                _restore_calibration_pointer(root_handle, previous)
-                raise
+            _reject_incomplete_preflight_transaction(root_handle)
+            return _commit_calibration_pointer_locked(
+                root_handle, root, publication,
+            )
     except TrainingStoreError as error:
         raise ValueError(str(error)) from error
+
+
+def _commit_calibration_pointer_locked(
+    root_handle: RootHandle,
+    root: Path,
+    publication: CalibrationPublication,
+) -> CalibrationPublication:
+    previous = _read_optional_calibration_pointer(root_handle)
+    pointer_bytes = _canonical_bytes({
+        "generation_id": publication.generation_id,
+        "manifest_hash": publication.manifest_hash,
+    }) + b"\n"
+    try:
+        _replace_calibration_pointer(root_handle, pointer_bytes)
+        with _OpenedCalibrationGeneration(
+            root_handle,
+            root,
+            use_current=True,
+        ) as opened:
+            final = _validate_calibration_generation_opened(opened)
+    except BaseException:
+        _restore_calibration_pointer(root_handle, previous)
+        raise
     return CalibrationPublication(
         final.generation_id, final.manifest_hash, final.manifest_path,
     )
@@ -1854,6 +1893,148 @@ def _write_regular_bytes(parent_fd: int, name: str, data: bytes) -> None:
         _verify_open_entry(parent_fd, name, descriptor)
     finally:
         os.close(descriptor)
+
+
+@dataclass
+class _AnchoredReportTarget:
+    path: Path
+    parent: RootHandle
+    name: str
+
+    def verify(self) -> None:
+        self.parent.verify()
+
+    def close(self) -> None:
+        self.parent.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+
+
+def _open_anchored_report_target(path: Path) -> _AnchoredReportTarget:
+    if not path.name or path.name in {".", ".."} or os.sep in path.name:
+        raise ValueError("calibration report filename is invalid")
+    try:
+        parent = _open_secure_root_handle(path.parent, create=True)
+    except TrainingStoreError as error:
+        raise ValueError(str(error)) from error
+    return _AnchoredReportTarget(parent.path / path.name, parent, path.name)
+
+
+def _read_optional_anchored_bytes(
+    parent: RootHandle,
+    name: str,
+    *,
+    maximum: int,
+) -> bytes | None:
+    parent.verify()
+    try:
+        descriptor = _open_secure_regular_at(parent.root_fd, name)
+    except FileNotFoundError:
+        return None
+    try:
+        data = _read_open_descriptor(descriptor, maximum)
+        _verify_open_entry(parent.root_fd, name, descriptor)
+        parent.verify()
+        return data
+    finally:
+        os.close(descriptor)
+
+
+def _replace_anchored_bytes(
+    parent: RootHandle,
+    name: str,
+    data: bytes,
+) -> None:
+    temporary = f".{name}-{os.getpid()}-{time.time_ns()}.tmp"
+    try:
+        _write_regular_bytes(parent.root_fd, temporary, data)
+        parent.verify()
+        try:
+            current = _open_secure_regular_at(parent.root_fd, name)
+        except FileNotFoundError:
+            current = None
+        if current is not None:
+            try:
+                _verify_open_entry(parent.root_fd, name, current)
+            finally:
+                os.close(current)
+        parent.verify()
+        os.rename(
+            temporary,
+            name,
+            src_dir_fd=parent.root_fd,
+            dst_dir_fd=parent.root_fd,
+        )
+        os.fsync(parent.root_fd)
+        descriptor = _open_secure_regular_at(parent.root_fd, name)
+        try:
+            if _read_open_descriptor(descriptor, max(len(data), 1)) != data:
+                raise ValueError("anchored publication content mismatch")
+            _verify_open_entry(parent.root_fd, name, descriptor)
+        finally:
+            os.close(descriptor)
+        parent.verify()
+    except TrainingStoreError as error:
+        raise ValueError(str(error)) from error
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=parent.root_fd)
+        except FileNotFoundError:
+            pass
+
+
+def _restore_anchored_bytes(
+    parent: RootHandle,
+    name: str,
+    previous: bytes | None,
+) -> None:
+    if previous is not None:
+        _replace_anchored_bytes(parent, name, previous)
+        return
+    parent.verify()
+    try:
+        os.unlink(name, dir_fd=parent.root_fd)
+        os.fsync(parent.root_fd)
+    except FileNotFoundError:
+        pass
+    parent.verify()
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def _encoded_previous(value: bytes | None) -> dict[str, str] | None:
+    if value is None:
+        return None
+    return {
+        "content_base64": base64.b64encode(value).decode("ascii"),
+        "sha256": _sha256_bytes(value),
+    }
+
+
+def _decoded_previous(value: Any, label: str) -> bytes | None:
+    if value is None:
+        return None
+    if type(value) is not dict or set(value) != {"content_base64", "sha256"}:
+        raise ValueError(f"incomplete calibration transaction has invalid {label}")
+    digest = value["sha256"]
+    encoded = value["content_base64"]
+    if type(digest) is not str or not _SHA256.fullmatch(digest) or type(encoded) is not str:
+        raise ValueError(f"incomplete calibration transaction has invalid {label}")
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except (ValueError, UnicodeEncodeError) as error:
+        raise ValueError(
+            f"incomplete calibration transaction has invalid {label}"
+        ) from error
+    if _sha256_bytes(data) != digest:
+        raise ValueError(f"incomplete calibration transaction has invalid {label}")
+    return data
 
 
 def _replace_calibration_pointer(
@@ -1901,6 +2082,224 @@ def _restore_calibration_pointer(
         )
 
 
+def _remove_preflight_transaction(root_handle: RootHandle) -> None:
+    root_handle.verify()
+    try:
+        os.unlink(_PREFLIGHT_TRANSACTION, dir_fd=root_handle.root_fd)
+        os.fsync(root_handle.root_fd)
+    except FileNotFoundError:
+        pass
+    root_handle.verify()
+
+
+def _read_preflight_transaction(
+    root_handle: RootHandle,
+) -> tuple[dict[str, Any], bytes] | None:
+    data = _read_optional_anchored_bytes(
+        root_handle,
+        _PREFLIGHT_TRANSACTION,
+        maximum=_MAX_TRANSACTION_BYTES,
+    )
+    if data is None:
+        return None
+    value = _json_from_descriptor(data, "calibration preflight transaction")
+    fields = {
+        "schema_version",
+        "generation_id",
+        "manifest_hash",
+        "report_parent",
+        "report_name",
+        "previous_report",
+        "previous_pointer",
+        "new_report_hash",
+        "new_pointer_hash",
+    }
+    if (
+        set(value) != fields
+        or data != _canonical_bytes(value) + b"\n"
+        or value["schema_version"] != _PREFLIGHT_TRANSACTION_SCHEMA
+        or type(value["generation_id"]) is not str
+        or not _GENERATION_ID.fullmatch(value["generation_id"])
+        or type(value["manifest_hash"]) is not str
+        or not _SHA256.fullmatch(value["manifest_hash"])
+        or type(value["report_parent"]) is not str
+        or type(value["report_name"]) is not str
+        or type(value["new_report_hash"]) is not str
+        or not _SHA256.fullmatch(value["new_report_hash"])
+        or type(value["new_pointer_hash"]) is not str
+        or not _SHA256.fullmatch(value["new_pointer_hash"])
+    ):
+        raise ValueError("incomplete calibration preflight transaction is invalid")
+    return value, data
+
+
+def _reject_incomplete_preflight_transaction(root_handle: RootHandle) -> None:
+    try:
+        transaction = _read_preflight_transaction(root_handle)
+    except (OSError, TrainingStoreError, ValueError) as error:
+        raise ValueError("incomplete calibration preflight transaction is invalid") from error
+    if transaction is not None:
+        raise ValueError("incomplete calibration preflight transaction exists")
+
+
+def _recover_preflight_transaction(
+    root_handle: RootHandle,
+    report_target: _AnchoredReportTarget,
+) -> None:
+    transaction = _read_preflight_transaction(root_handle)
+    if transaction is None:
+        return
+    value, _data = transaction
+    if (
+        value["report_parent"] != str(report_target.parent.path)
+        or value["report_name"] != report_target.name
+    ):
+        raise ValueError(
+            "incomplete calibration preflight transaction targets another report"
+        )
+    previous_report = _decoded_previous(
+        value["previous_report"], "previous report",
+    )
+    previous_pointer = _decoded_previous(
+        value["previous_pointer"], "previous pointer",
+    )
+    current_report = _read_optional_anchored_bytes(
+        report_target.parent, report_target.name, maximum=MAX_JSON_BYTES,
+    )
+    current_pointer = _read_optional_calibration_pointer(root_handle)
+    allowed_report_hashes = {
+        value["new_report_hash"],
+        *(() if previous_report is None else (_sha256_bytes(previous_report),)),
+    }
+    allowed_pointer_hashes = {
+        value["new_pointer_hash"],
+        *(() if previous_pointer is None else (_sha256_bytes(previous_pointer),)),
+    }
+    if (
+        current_report is not None
+        and _sha256_bytes(current_report) not in allowed_report_hashes
+    ) or (
+        current_report is None and previous_report is not None
+    ) or (
+        current_pointer is not None
+        and _sha256_bytes(current_pointer) not in allowed_pointer_hashes
+    ) or (
+        current_pointer is None and previous_pointer is not None
+    ):
+        raise ValueError(
+            "incomplete calibration preflight transaction state is inconsistent"
+        )
+    try:
+        _restore_anchored_bytes(
+            report_target.parent, report_target.name, previous_report,
+        )
+        _restore_calibration_pointer(root_handle, previous_pointer)
+        _remove_preflight_transaction(root_handle)
+    except Exception as error:
+        raise ValueError(
+            "incomplete calibration preflight transaction could not be recovered"
+        ) from error
+
+
+def _publish_preflight_pair_locked(
+    *,
+    root_handle: RootHandle,
+    root: Path,
+    report_target: _AnchoredReportTarget,
+    report: Mapping[str, Any],
+    publication: CalibrationPublication,
+) -> CalibrationPublication:
+    if (
+        report.get("output_generation_id") != publication.generation_id
+        or report.get("output_manifest_hash") != publication.manifest_hash
+    ):
+        raise ValueError("preflight report does not bind the calibration publication")
+    if _read_preflight_transaction(root_handle) is not None:
+        raise ValueError("incomplete calibration preflight transaction exists")
+    report_bytes = _canonical_bytes(dict(report)) + b"\n"
+    pointer_bytes = _canonical_bytes({
+        "generation_id": publication.generation_id,
+        "manifest_hash": publication.manifest_hash,
+    }) + b"\n"
+    previous_report = _read_optional_anchored_bytes(
+        report_target.parent, report_target.name, maximum=MAX_JSON_BYTES,
+    )
+    previous_pointer = _read_optional_calibration_pointer(root_handle)
+    transaction = {
+        "schema_version": _PREFLIGHT_TRANSACTION_SCHEMA,
+        "generation_id": publication.generation_id,
+        "manifest_hash": publication.manifest_hash,
+        "report_parent": str(report_target.parent.path),
+        "report_name": report_target.name,
+        "previous_report": _encoded_previous(previous_report),
+        "previous_pointer": _encoded_previous(previous_pointer),
+        "new_report_hash": _sha256_bytes(report_bytes),
+        "new_pointer_hash": _sha256_bytes(pointer_bytes),
+    }
+    journal_bytes = _canonical_bytes(transaction) + b"\n"
+    _replace_anchored_bytes(
+        root_handle, _PREFLIGHT_TRANSACTION, journal_bytes,
+    )
+    try:
+        _preflight_transaction_hook("before_report", report)
+        _replace_anchored_bytes(
+            report_target.parent, report_target.name, report_bytes,
+        )
+        _preflight_transaction_hook("after_report", report)
+        _replace_calibration_pointer(root_handle, pointer_bytes)
+        with _OpenedCalibrationGeneration(
+            root_handle, root, use_current=True,
+        ) as opened:
+            final = _validate_calibration_generation_opened(opened)
+        if (
+            final.generation_id != publication.generation_id
+            or final.manifest_hash != publication.manifest_hash
+            or _read_optional_anchored_bytes(
+                report_target.parent,
+                report_target.name,
+                maximum=MAX_JSON_BYTES,
+            ) != report_bytes
+        ):
+            raise ValueError("preflight report/current publication binding failed")
+        _preflight_transaction_hook("after_pointer", report)
+        root_handle.verify()
+        report_target.verify()
+        _remove_preflight_transaction(root_handle)
+    except Exception:
+        try:
+            _restore_anchored_bytes(
+                report_target.parent, report_target.name, previous_report,
+            )
+            _restore_calibration_pointer(root_handle, previous_pointer)
+            _remove_preflight_transaction(root_handle)
+        except Exception as rollback_error:
+            raise ValueError(
+                "calibration preflight rollback failed; transaction remains incomplete"
+            ) from rollback_error
+        raise
+    return CalibrationPublication(
+        final.generation_id, final.manifest_hash, final.manifest_path,
+    )
+
+
+def _publish_preflight_report_only(
+    *,
+    root: Path,
+    report_target: _AnchoredReportTarget,
+    report: Mapping[str, Any],
+) -> None:
+    try:
+        with _secure_publication_lock(root, create=True) as root_handle:
+            _recover_preflight_transaction(root_handle, report_target)
+            _replace_anchored_bytes(
+                report_target.parent,
+                report_target.name,
+                _canonical_bytes(dict(report)) + b"\n",
+            )
+    except TrainingStoreError as error:
+        raise ValueError(str(error)) from error
+
+
 def _copy_file_to_descriptor(source: Path, descriptor: int) -> None:
     with source.open("rb") as handle:
         while block := handle.read(1024 * 1024):
@@ -1939,6 +2338,7 @@ def publish_calibration_generation(
     *,
     builder_revision: str,
     update_current: bool = True,
+    _root_handle: RootHandle | None = None,
 ) -> CalibrationPublication:
     if generation.base_dataset is None:
         raise ValueError("calibration publication requires freshly rebuilt base rows")
@@ -1982,9 +2382,17 @@ def publish_calibration_generation(
             _BASE_MANIFEST_COPY,
             CALIBRATION_MANIFEST,
         }
+        lock_context = (
+            nullcontext(_root_handle)
+            if _root_handle is not None
+            else _secure_publication_lock(root, create=True)
+        )
         try:
-            with _secure_publication_lock(root, create=True) as root_handle:
+            with lock_context as root_handle:
+                if root_handle is None:
+                    raise ValueError("calibration publication lock is unavailable")
                 root_handle.verify()
+                _reject_incomplete_preflight_transaction(root_handle)
                 generations_fd = _open_secure_directory_at(
                     root_handle.root_fd, "generations", create=True,
                 )
@@ -2116,15 +2524,18 @@ def publish_calibration_generation(
                     except (FileNotFoundError, OSError, TrainingStoreError):
                         pass
                     os.close(generations_fd)
+                publication = CalibrationPublication(
+                    validated.generation_id,
+                    validated.manifest_hash,
+                    validated.manifest_path,
+                )
+                if update_current:
+                    publication = _commit_calibration_pointer_locked(
+                        root_handle, root, publication,
+                    )
         except TrainingStoreError as error:
             raise ValueError(str(error)) from error
-    publication = CalibrationPublication(
-        validated.generation_id, validated.manifest_hash, validated.manifest_path,
-    )
-    return (
-        _commit_calibration_pointer(root, publication)
-        if update_current else publication
-    )
+    return publication
 
 
 @dataclass(frozen=True)
@@ -2144,36 +2555,24 @@ def _read_rebuilt_base_generation(
     generation_id = base_manifest.get("generation_id")
     if type(generation_id) is not str or not _GENERATION_ID.fullmatch(generation_id):
         raise ValueError("rebuilt base generation_id is invalid")
-    with tempfile.TemporaryDirectory(prefix="calibration-base-validation-") as name:
-        root = Path(name)
-        staged_generation = root / "generations" / generation_id
-        staged_generation.mkdir(parents=True)
-        for filename in sorted(base_manifest.get("file_hashes", {})):
-            if type(filename) is not str or Path(filename).name != filename:
-                raise ValueError("rebuilt base manifest file path is invalid")
-            descriptor = files.get(filename)
-            if descriptor is None:
-                raise ValueError("rebuilt base generation file is unavailable")
-            with (staged_generation / filename).open("wb") as target:
-                offset = 0
-                while block := os.pread(descriptor, 1024 * 1024, offset):
-                    target.write(block)
-                    offset += len(block)
-        (staged_generation / "training-manifest-v3.json").write_bytes(
-            base_manifest_bytes
-        )
-        _write_atomic_json(root / "CURRENT", {
-            "generation_id": generation_id,
-            "manifest_hash": "sha256:" + hashlib.sha256(
+    base_files = {
+        filename: files[filename]
+        for filename in TRAINING_GENERATION_FILES
+        if filename in files
+    }
+    try:
+        return read_training_dataset_from_descriptors(
+            generation_id=generation_id,
+            manifest_hash="sha256:" + hashlib.sha256(
                 base_manifest_bytes
             ).hexdigest(),
-        })
-        try:
-            return read_training_dataset(root)
-        except TrainingDataError as error:
-            raise ValueError(
-                f"rebuilt base generation failed deep validation: {error}"
-            ) from error
+            manifest_bytes=base_manifest_bytes,
+            files=base_files,
+        )
+    except TrainingDataError as error:
+        raise ValueError(
+            f"rebuilt base generation failed deep validation: {error}"
+        ) from error
 
 
 def _unique_calibration_rows(
@@ -2251,6 +2650,16 @@ def _reconcile_calibration_rows(
         (row.game_id, row.team_id): row
         for row in base_dataset.starter_appearances
     }
+    bullpen_keys = {
+        (row.game_id, row.team_id) for row in base_dataset.bullpen_segments
+    }
+    expected_handoff = {
+        key
+        for key, starter in starters.items()
+        if starter.labels.outs < 15 and key in bullpen_keys
+    }
+    if set(handoff) != expected_handoff:
+        raise ValueError("handoff calibration cohort does not match base rows")
     for key, row in handoff.items():
         starter = starters.get(key)
         if starter is None:
@@ -2269,6 +2678,8 @@ def _reconcile_calibration_rows(
         for row in base_dataset.team_game_segments
         if row.segment_id == "full_game"
     }
+    if set(conversion) != set(full_games):
+        raise ValueError("conversion calibration cohort does not match base rows")
     for key, row in conversion.items():
         full = full_games.get(key)
         if full is None:
@@ -2301,6 +2712,7 @@ def validate_calibration_generation(
         generation_id = requested.parent.name
     try:
         with _secure_publication_read_lock(root) as root_handle:
+            _reject_incomplete_preflight_transaction(root_handle)
             with _OpenedCalibrationGeneration(
                 root_handle,
                 root,
@@ -2320,16 +2732,7 @@ def _validate_calibration_generation_opened(
     manifest = opened.manifest
     manifest_bytes = opened.manifest_bytes
     manifest_hash = opened.manifest_hash
-    expected_fields = {
-        "schema_version", "logical_schema_version", "logical_schema_hash",
-        "builder_revision", "generation_id", "source_generation_id",
-        "source_manifest_hash", "source_logical_schema_hash",
-        "rebuilt_training_generation_id", "rebuilt_training_manifest_hash",
-        "canonical_training_hash", "date_boundaries", "row_counts",
-        "table_schema_hashes", "file_hashes", "file_row_groups",
-        "source_sha256", "exclusions", "family_statuses", "coverage_hash",
-    }
-    if set(manifest) != expected_fields:
+    if set(manifest) != _CALIBRATION_MANIFEST_FIELDS:
         raise ValueError("calibration manifest fields are invalid")
     if manifest_bytes != _canonical_bytes(manifest) + b"\n":
         raise ValueError("calibration manifest must use canonical JSON")
@@ -3530,19 +3933,41 @@ def _run_calibration_preflight(
     if not _COMMIT.fullmatch(builder_revision):
         raise ValueError("builder_revision must be a full Git SHA-1")
     pointer = resolve_training_pointer(training_pointer)
-    _validate_output_root_separation(
+    generation_root = _validate_output_root_separation(
         output_generation_root,
         pointer.pointer_path.parent.resolve(strict=True),
-    )
-    output = _validate_report_path_separation(
-        output,
-        pointer.pointer_path.parent.resolve(strict=True),
-        output_generation_root,
     )
     if not frozen_pregame_root.is_dir():
         raise ValueError("frozen pregame root must be a directory")
     if not official_postgame_root.is_dir():
         raise ValueError("official postgame root must be a directory")
+    report_target = _validate_report_path_separation(
+        output,
+        pointer.pointer_path.parent.resolve(strict=True),
+        output_generation_root,
+    )
+    with report_target:
+        return _run_calibration_preflight_anchored(
+            pointer=pointer,
+            source_cache=source_cache,
+            frozen_pregame_root=frozen_pregame_root,
+            official_postgame_root=official_postgame_root,
+            generation_root=generation_root,
+            report_target=report_target,
+            builder_revision=builder_revision,
+        )
+
+
+def _run_calibration_preflight_anchored(
+    *,
+    pointer: VerifiedTrainingPointer,
+    source_cache: Path,
+    frozen_pregame_root: Path,
+    official_postgame_root: Path,
+    generation_root: Path,
+    report_target: _AnchoredReportTarget,
+    builder_revision: str,
+) -> dict[str, Any]:
     indexed = _index_verified_source_cache(source_cache)
     source_dataset = pointer.source_dataset.with_rows(
         row
@@ -3577,12 +4002,20 @@ def _run_calibration_preflight(
         "builder_revision": builder_revision,
     }
     if missing:
-        _write_atomic_json(output, report)
+        _publish_preflight_report_only(
+            root=generation_root,
+            report_target=report_target,
+            report=report,
+        )
         return report
     start = max(INITIAL_TRAINING_WINDOW[0], date.fromisoformat(pointer.manifest["min_game_date"]))
     end = min(INITIAL_VALIDATION_WINDOW[1], date.fromisoformat(pointer.manifest["max_game_date"]))
     if start > end:
-        _write_atomic_json(output, report)
+        _publish_preflight_report_only(
+            root=generation_root,
+            report_target=report_target,
+            report=report,
+        )
         return report
     games = load_normalized_source_cache(
         source_cache,
@@ -3591,7 +4024,11 @@ def _run_calibration_preflight(
         regular_season_only=True,
     )
     if not games:
-        _write_atomic_json(output, report)
+        _publish_preflight_report_only(
+            root=generation_root,
+            report_target=report_target,
+            report=report,
+        )
         return report
     dataset = build_training_rows(games, regular_season_only=True)
     rebuilt_hashes = _rebuilt_source_hashes(dataset)
@@ -3625,40 +4062,45 @@ def _run_calibration_preflight(
         },
         conversion_exclusion_reasons=frozen.exclusion_reasons,
     )
-    publication = publish_calibration_generation(
-        generation,
-        output_generation_root,
-        builder_revision=builder_revision,
-        update_current=False,
-    )
     coverage = inspect_calibration_coverage(generation)
-    report.update({
-        "status": (
-            "ready"
-            if all(value == "ready" for value in coverage.family_statuses.values())
-            else "deferred"
-        ),
-        "family_statuses": coverage.family_statuses,
-        "family_missing_source_sha256": {
-            "first_five": [], "handoff": [], "run_conversion": [],
-        },
-        "coverage": coverage.to_dict(),
-        "output_generation_id": publication.generation_id,
-        "output_manifest_hash": publication.manifest_hash,
-    })
-    previous_report = output.read_bytes() if output.exists() else None
     try:
-        _write_atomic_json(output, report)
-    except BaseException:
-        _restore_file(output, previous_report)
-        raise
-    try:
-        publication = _commit_calibration_pointer(
-            Path(os.path.abspath(os.fspath(output_generation_root))), publication,
-        )
-    except BaseException:
-        _restore_file(output, previous_report)
-        raise
+        with _secure_publication_lock(
+            generation_root, create=True,
+        ) as root_handle:
+            _recover_preflight_transaction(root_handle, report_target)
+            publication = publish_calibration_generation(
+                generation,
+                generation_root,
+                builder_revision=builder_revision,
+                update_current=False,
+                _root_handle=root_handle,
+            )
+            report.update({
+                "status": (
+                    "ready"
+                    if all(
+                        value == "ready"
+                        for value in coverage.family_statuses.values()
+                    )
+                    else "deferred"
+                ),
+                "family_statuses": coverage.family_statuses,
+                "family_missing_source_sha256": {
+                    "first_five": [], "handoff": [], "run_conversion": [],
+                },
+                "coverage": coverage.to_dict(),
+                "output_generation_id": publication.generation_id,
+                "output_manifest_hash": publication.manifest_hash,
+            })
+            _publish_preflight_pair_locked(
+                root_handle=root_handle,
+                root=generation_root,
+                report_target=report_target,
+                report=report,
+                publication=publication,
+            )
+    except TrainingStoreError as error:
+        raise ValueError(str(error)) from error
     return report
 
 

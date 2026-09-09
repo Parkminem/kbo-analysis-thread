@@ -5,8 +5,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import resource
 import shutil
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -199,6 +201,27 @@ def _reidentify_calibration_after_table_tamper(
     manifest["coverage_hash"] = calibration_data_module.canonical_json_hash(
         coverage.to_dict()
     )
+    identity = {key: value for key, value in manifest.items() if key != "generation_id"}
+    manifest["generation_id"] = "g-" + hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    manifest_bytes = _json_bytes(manifest)
+    manifest_path.write_bytes(manifest_bytes)
+    replacement = generation_path.with_name(manifest["generation_id"])
+    generation_path.rename(replacement)
+    (output_root / "current").write_bytes(_json_bytes({
+        "generation_id": manifest["generation_id"],
+        "manifest_hash": "sha256:" + hashlib.sha256(manifest_bytes).hexdigest(),
+    }))
+    return output_root / "current"
+
+
+def _reidentify_calibration_manifest(
+    output_root: Path,
+    generation_path: Path,
+    manifest: dict,
+) -> Path:
+    manifest_path = generation_path / "calibration-training-manifest-v1.json"
     identity = {key: value for key, value in manifest.items() if key != "generation_id"}
     manifest["generation_id"] = "g-" + hashlib.sha256(
         json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
@@ -1931,7 +1954,7 @@ class CalibrationPublicationTest(unittest.TestCase):
             bad_conversion = replace(
                 conversion, batting_team_id=unknown_team,
             )
-            with self.assertRaisesRegex(ValueError, "unknown base game-team"):
+            with self.assertRaisesRegex(ValueError, "conversion.*base"):
                 publish_calibration_generation(
                     replace(
                         generation,
@@ -1946,6 +1969,356 @@ class CalibrationPublicationTest(unittest.TestCase):
                     root / "bad-conversion",
                     builder_revision="b" * 40,
                 )
+
+    def test_deep_validation_rejects_reidentified_deleted_conversion_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
+            )
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+            output_root = root / "calibration"
+            publication = publish_calibration_generation(
+                generation, output_root, builder_revision="b" * 40,
+            )
+            generation_path = publication.manifest_path.parent
+            filename = "conversion-support-training-v1.parquet"
+            path = generation_path / filename
+            table = pq.read_table(path)
+            self.assertGreater(table.num_rows, 0)
+            pq.write_table(
+                table.slice(1), path, version="2.6", compression="zstd",
+                use_dictionary=False, write_statistics=False,
+                data_page_version="1.0",
+            )
+            current = _reidentify_calibration_after_table_tamper(
+                output_root, generation_path, filename,
+            )
+
+            with self.assertRaisesRegex(ValueError, "conversion.*base"):
+                validate_calibration_generation(current)
+
+    def test_deep_validation_rejects_reidentified_deleted_handoff_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = next(
+                game for game in self.games if game.game_id == "20240401-LG-HH"
+            )
+            early = replace(
+                target,
+                pitchers=tuple(
+                    replace(pitcher, outs=14)
+                    if pitcher.starter and pitcher.team_id == "LG"
+                    else pitcher
+                    for pitcher in target.pitchers
+                ),
+            )
+            games = tuple(
+                early if game.game_id == early.game_id else game
+                for game in self.games
+            )
+            dataset = build_training_rows(games, regular_season_only=True)
+            canonical = root / "canonical"
+            write_training_dataset(dataset, canonical, builder_commit="a" * 40)
+            (canonical / "CURRENT").rename(canonical / "current")
+            pointer = resolve_training_pointer(canonical / "current")
+            generation = build_calibration_generation(
+                source_dataset=dataset,
+                games=games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+            output_root = root / "calibration"
+            publication = publish_calibration_generation(
+                generation, output_root, builder_revision="b" * 40,
+            )
+            generation_path = publication.manifest_path.parent
+            filename = "handoff-training-v1.parquet"
+            path = generation_path / filename
+            table = pq.read_table(path)
+            self.assertGreater(table.num_rows, 0)
+            pq.write_table(
+                table.slice(1), path, version="2.6", compression="zstd",
+                use_dictionary=False, write_statistics=False,
+                data_page_version="1.0",
+            )
+            current = _reidentify_calibration_after_table_tamper(
+                output_root, generation_path, filename,
+            )
+
+            with self.assertRaisesRegex(ValueError, "handoff.*base"):
+                validate_calibration_generation(current)
+
+    def test_base_validation_is_umask_independent_and_does_not_copy_parquet(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
+            )
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+            output_root = root / "calibration"
+            publish_calibration_generation(
+                generation, output_root, builder_revision="b" * 40,
+            )
+
+            previous_umask = os.umask(0o002)
+            try:
+                with patch.object(
+                    calibration_data_module.tempfile,
+                    "TemporaryDirectory",
+                    side_effect=AssertionError("base validation must not copy Parquet"),
+                ):
+                    validated = validate_calibration_generation(
+                        output_root / "current"
+                    )
+            finally:
+                os.umask(previous_umask)
+            self.assertTrue(validated.rows)
+
+    def test_manifest_extras_are_rejected_before_descriptor_fanout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
+            )
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+            output_root = root / "calibration"
+            publication = publish_calibration_generation(
+                generation, output_root, builder_revision="b" * 40,
+            )
+            generation_path = publication.manifest_path.parent
+            manifest = json.loads(publication.manifest_path.read_text(encoding="utf-8"))
+            for index in range(96):
+                filename = f"extra-{index:03d}.parquet"
+                payload = f"extra-{index}".encode()
+                (generation_path / filename).write_bytes(payload)
+                manifest["file_hashes"][filename] = (
+                    "sha256:" + hashlib.sha256(payload).hexdigest()
+                )
+            current = _reidentify_calibration_manifest(
+                output_root, generation_path, manifest,
+            )
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            constrained = min(48, hard)
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (constrained, hard))
+                with self.assertRaisesRegex(ValueError, "file_hashes"):
+                    validate_calibration_generation(current)
+            finally:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+    def test_report_parent_symlink_swap_cannot_touch_source_current(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            canonical_root = root / "canonical"
+            pointer_path = self._canonical_pointer(canonical_root)
+            canonical_bytes = pointer_path.read_bytes()
+            source_cache = root / "sources"
+            frozen = root / "pregame"
+            postgame = root / "postgame"
+            report_parent = root / "checked-report-parent"
+            for path in (source_cache, frozen, postgame, report_parent):
+                path.mkdir()
+            report_path = report_parent / "current"
+            real_validate = calibration_data_module._validate_report_path_separation
+
+            def swap_after_validation(*args, **kwargs):
+                checked = real_validate(*args, **kwargs)
+                report_parent.rename(root / "displaced-report-parent")
+                report_parent.symlink_to(canonical_root, target_is_directory=True)
+                return checked
+
+            with patch.object(
+                calibration_data_module,
+                "_validate_report_path_separation",
+                side_effect=swap_after_validation,
+            ), self.assertRaisesRegex(ValueError, "symlink|root.*changed"):
+                _run_calibration_preflight(
+                    training_pointer=pointer_path,
+                    source_cache=source_cache,
+                    frozen_pregame_root=frozen,
+                    official_postgame_root=postgame,
+                    output_generation_root=root / "calibration",
+                    output=report_path,
+                    builder_revision="b" * 40,
+                )
+            self.assertEqual(pointer_path.read_bytes(), canonical_bytes)
+
+    def test_preflight_serializes_report_and_pointer_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer_path = self._canonical_pointer(root / "canonical")
+            pointer = resolve_training_pointer(pointer_path)
+            rebuilt_dataset = replace(
+                pointer.source_dataset.with_rows(
+                    row
+                    for row in pointer.source_dataset.all_rows
+                    if calibration_data_module._in_calibration_partition(row.game_date)
+                ),
+                builder_commit=None,
+            )
+            source_cache = root / "sources"
+            frozen = root / "pregame"
+            postgame = root / "postgame"
+            for path in (source_cache, frozen, postgame):
+                path.mkdir()
+            output_root = root / "calibration"
+            report_path = root / "preflight.json"
+            indexed = {
+                source: (source_cache / f"{index}.json",)
+                for index, source in enumerate(pointer.manifest["source_hashes"])
+            }
+            first_report_visible = threading.Event()
+            release_first = threading.Event()
+            second_entered_publication = threading.Event()
+
+            def publication_hook(stage, report):
+                if stage == "after_report" and report["builder_revision"] == "b" * 40:
+                    first_report_visible.set()
+                    self.assertTrue(release_first.wait(10))
+                if stage == "before_report" and report["builder_revision"] == "c" * 40:
+                    second_entered_publication.set()
+
+            def run(revision):
+                return _run_calibration_preflight(
+                    training_pointer=pointer_path,
+                    source_cache=source_cache,
+                    frozen_pregame_root=frozen,
+                    official_postgame_root=postgame,
+                    output_generation_root=output_root,
+                    output=report_path,
+                    builder_revision=revision,
+                )
+
+            with patch.object(
+                calibration_data_module,
+                "_index_verified_source_cache",
+                return_value=indexed,
+            ), patch.object(
+                calibration_data_module,
+                "load_normalized_source_cache",
+                return_value=self.games,
+            ), patch.object(
+                calibration_data_module,
+                "build_training_rows",
+                return_value=rebuilt_dataset,
+            ), patch.object(
+                calibration_data_module,
+                "_preflight_transaction_hook",
+                side_effect=publication_hook,
+                create=True,
+            ), ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(run, "b" * 40)
+                self.assertTrue(first_report_visible.wait(10))
+                second = pool.submit(run, "c" * 40)
+                self.assertFalse(second_entered_publication.wait(0.25))
+                release_first.set()
+                first.result(timeout=20)
+                second.result(timeout=20)
+
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            current = json.loads(
+                (output_root / "current").read_text(encoding="utf-8")
+            )
+            self.assertEqual(report["output_generation_id"], current["generation_id"])
+            self.assertEqual(report["output_manifest_hash"], current["manifest_hash"])
+
+    def test_crash_after_report_is_detected_and_recovered_by_next_preflight(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer_path = self._canonical_pointer(root / "canonical")
+            pointer = resolve_training_pointer(pointer_path)
+            rebuilt_dataset = replace(
+                pointer.source_dataset.with_rows(
+                    row
+                    for row in pointer.source_dataset.all_rows
+                    if calibration_data_module._in_calibration_partition(row.game_date)
+                ),
+                builder_commit=None,
+            )
+            source_cache = root / "sources"
+            frozen = root / "pregame"
+            postgame = root / "postgame"
+            for path in (source_cache, frozen, postgame):
+                path.mkdir()
+            output_root = root / "calibration"
+            report_path = root / "preflight.json"
+            previous_report = b'{"previous":true}\n'
+            report_path.write_bytes(previous_report)
+            indexed = {
+                source: (source_cache / f"{index}.json",)
+                for index, source in enumerate(pointer.manifest["source_hashes"])
+            }
+            crash_once = True
+
+            def crash_after_report(stage, _report):
+                nonlocal crash_once
+                if crash_once and stage == "after_report":
+                    crash_once = False
+                    raise KeyboardInterrupt("simulated crash")
+
+            def run():
+                return _run_calibration_preflight(
+                    training_pointer=pointer_path,
+                    source_cache=source_cache,
+                    frozen_pregame_root=frozen,
+                    official_postgame_root=postgame,
+                    output_generation_root=output_root,
+                    output=report_path,
+                    builder_revision="b" * 40,
+                )
+
+            with patch.object(
+                calibration_data_module,
+                "_index_verified_source_cache",
+                return_value=indexed,
+            ), patch.object(
+                calibration_data_module,
+                "load_normalized_source_cache",
+                return_value=self.games,
+            ), patch.object(
+                calibration_data_module,
+                "build_training_rows",
+                return_value=rebuilt_dataset,
+            ), patch.object(
+                calibration_data_module,
+                "_preflight_transaction_hook",
+                side_effect=crash_after_report,
+                create=True,
+            ):
+                with self.assertRaisesRegex(KeyboardInterrupt, "simulated crash"):
+                    run()
+                self.assertTrue(
+                    (output_root / ".calibration-preflight-transaction-v1.json").exists()
+                )
+                with self.assertRaisesRegex(ValueError, "incomplete.*transaction"):
+                    validate_calibration_generation(output_root / "current")
+
+                report = run()
+
+            self.assertFalse(
+                (output_root / ".calibration-preflight-transaction-v1.json").exists()
+            )
+            current = json.loads(
+                (output_root / "current").read_text(encoding="utf-8")
+            )
+            self.assertEqual(report["output_generation_id"], current["generation_id"])
+            self.assertEqual(report["output_manifest_hash"], current["manifest_hash"])
 
     def test_verified_normalization_corruption_is_not_reported_as_scarcity(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2581,12 +2954,9 @@ class CalibrationPublicationTest(unittest.TestCase):
                 source: (source_cache / f"{index}.json",)
                 for index, source in enumerate(pointer.manifest["source_hashes"])
             }
-            real_write = calibration_data_module._write_atomic_json
-
-            def fail_report(path, value):
-                if Path(path) == report_path:
+            def fail_report(stage, _report):
+                if stage == "before_report":
                     raise OSError("injected report failure")
-                return real_write(path, value)
 
             with patch.object(
                 calibration_data_module,
@@ -2602,7 +2972,7 @@ class CalibrationPublicationTest(unittest.TestCase):
                 return_value=rebuilt_dataset,
             ), patch.object(
                 calibration_data_module,
-                "_write_atomic_json",
+                "_preflight_transaction_hook",
                 side_effect=fail_report,
             ):
                 with self.assertRaisesRegex(OSError, "injected report failure"):
