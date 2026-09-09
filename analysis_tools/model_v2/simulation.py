@@ -460,41 +460,18 @@ def _first_five_score(
 ) -> int:
     offense = offense_side.offense
     starter = pitching_side.starter
-    handoff = _handoff_contract(pitching_side.bullpen)
     bridge_exposure = max(0.0, min(1.5, (15.0 - starter_outs) / 6.0))
-    existing_bridge = _number(
-        pitching_side.bullpen, "bridge_runs", "bridge_mean", default=0.55
-    )
     bridge_uncertainty = _number(
         pitching_side.bullpen, "uncertainty", default=0.12
     )
     existing_sigma = _bounded_uncertainty_sigma(
         bridge_uncertainty + 1.5 * context["uncertainty"]
     )
-    if bridge_exposure == 0.0:
-        bridge_mean = existing_bridge * bridge_exposure
-        bridge_sigma = existing_sigma
-        cluster_probability = 0.0
-        cluster_increment = 0.0
-    else:
-        bridge_mean = max(
-            0.0,
-            (existing_bridge + handoff["residual_mean_delta_runs"])
-            * bridge_exposure,
-        )
-        bridge_sigma = (
-            existing_sigma
-            + handoff["residual_sigma_delta"] * bridge_exposure
-        )
-        cluster_probability = handoff["residual_upper_tail_probability"] * min(
-            1.0, bridge_exposure
-        )
-        cluster_increment = (
-            handoff["residual_cluster_increment_runs"] * bridge_exposure
-        )
-    noncluster_mean = bridge_mean - cluster_probability * cluster_increment
-    if noncluster_mean < 0.0:
-        raise ValueError("handoff noncluster_mean must be nonnegative")
+    handoff = _handoff_runtime_terms(
+        pitching_side.bullpen,
+        bridge_exposure,
+        existing_sigma,
+    )
     if "full_lineup_expected_runs" in offense:
         base = max(
             0.0,
@@ -543,15 +520,15 @@ def _first_five_score(
         rng,
     )
     bridge = _mean_preserving_lognormal(
-        noncluster_mean,
-        bridge_sigma,
+        handoff["noncluster_mean"],
+        handoff["bridge_sigma"],
         rng,
     )
     if (
-        cluster_probability > 0.0
-        and handoff_rng.uniform() < cluster_probability
+        handoff["cluster_probability"] > 0.0
+        and handoff_rng.uniform() < handoff["cluster_probability"]
     ):
-        bridge += cluster_increment
+        bridge += handoff["cluster_increment"]
     return rng.poisson(
         _validated_rate(rate + bridge, "first-five combined rate")
     )
@@ -602,6 +579,39 @@ def _handoff_contract(bullpen: Mapping[str, Any]) -> dict[str, float]:
             maximum=_MAX_HANDOFF_CLUSTER_RUNS,
         ),
     }
+
+
+def _handoff_runtime_terms(
+    bullpen: Mapping[str, Any], exposure: float, existing_sigma: float
+) -> dict[str, float]:
+    handoff = _handoff_contract(bullpen)
+    existing_bridge = _number(
+        bullpen, "bridge_runs", "bridge_mean", default=0.55
+    )
+    bridge_mean = max(
+        0.0,
+        (existing_bridge + handoff["residual_mean_delta_runs"]) * exposure,
+    )
+    bridge_sigma = existing_sigma + handoff["residual_sigma_delta"] * exposure
+    cluster_probability = handoff["residual_upper_tail_probability"] * min(
+        1.0, exposure
+    )
+    cluster_increment = handoff["residual_cluster_increment_runs"] * exposure
+    noncluster_mean = bridge_mean - cluster_probability * cluster_increment
+    if noncluster_mean < 0.0:
+        raise ValueError("handoff noncluster_mean must be nonnegative")
+    return {
+        "bridge_mean": bridge_mean,
+        "bridge_sigma": bridge_sigma,
+        "cluster_probability": cluster_probability,
+        "cluster_increment": cluster_increment,
+        "noncluster_mean": noncluster_mean,
+    }
+
+
+def _validate_handoff_centering(bullpen: Mapping[str, Any]) -> None:
+    for exposure in (0.0, 1.0, 1.5):
+        _handoff_runtime_terms(bullpen, exposure, 0.0)
 
 
 def _late_score(
@@ -1240,6 +1250,7 @@ def _validate_simulation_numeric_contract(
                 maximum=maximum,
             )
         _handoff_contract(bullpen)
+        _validate_handoff_centering(bullpen)
 
 
 def _contract_number(
@@ -1274,7 +1285,10 @@ def _bounded_number(
 ) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{label} must be numeric")
-    converted = float(value)
+    try:
+        converted = float(value)
+    except (OverflowError, TypeError, ValueError) as error:
+        raise ValueError(f"{label} must be numeric within the safety domain") from error
     lower_invalid = converted <= minimum if strictly_positive else converted < minimum
     if not math.isfinite(converted) or lower_invalid or converted > maximum:
         qualifier = "positive and " if strictly_positive else ""

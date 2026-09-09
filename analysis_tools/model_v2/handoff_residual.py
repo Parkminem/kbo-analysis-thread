@@ -8,6 +8,8 @@ from datetime import date, datetime, timedelta
 import hashlib
 import json
 import math
+from pathlib import Path
+import subprocess
 from types import MappingProxyType
 from typing import Any
 
@@ -23,9 +25,32 @@ _KST_OFFSET = timedelta(hours=9)
 _MAX_BULLPEN_COUNT = 1_000_000
 _SHRINKAGE_CANDIDATES = (4.0, 8.0, 16.0, 32.0)
 _TAIL_QUANTILE_CANDIDATES = (0.70, 0.80, 0.90)
+_EXPECTED_FORWARD_FOLD_COUNT = 3
+_MAX_ELIGIBLE_ROWS = 10_000
+_MAX_ARTIFACT_AGE_DAYS = 36_500
+_MAX_TRAINING_BRIDGE_RUNS = 100.0
+# Artifact seeds use the complete unsigned 64-bit range.
+_MAX_SEED = (1 << 64) - 1
 _COMMIT_LENGTH = 40
 _SHA256_LENGTH = 71
 _TARGET_DEFINITION = "official_bridge_runs_minus_existing_bridge_mean_same_exposure"
+_PARAMETER_SCALE = "per_unit_handoff_exposure"
+CALIBRATION_BUILDER_FILES = (
+    "analysis_tools/model_v2/calibration_data.py",
+    "analysis_tools/model_v2/cli.py",
+    "analysis_tools/model_v2/handoff_residual.py",
+    "tools/model_v2.py",
+    "analysis_tools/model_v2/training_data.py",
+    "analysis_tools/model_v2/training_store.py",
+    "analysis_tools/model_v2/sources.py",
+    "analysis_tools/model_v2/config.py",
+    "analysis_tools/model_v2/live_input.py",
+    "analysis_tools/model_v2/live_priors.py",
+    "analysis_tools/model_v2/live_sources.py",
+    "analysis_tools/model_v2/schemas.py",
+    "analysis_tools/model_v2/snapshots.py",
+    "analysis_tools/pregame_pipeline/publisher.py",
+)
 _RESIDUAL_PARAMETER_FIELDS = (
     "residual_mean_delta_runs",
     "residual_sigma_delta",
@@ -43,6 +68,7 @@ _ARTIFACT_FIELDS = frozenset(
         "forward_fold_count",
         "target_definition",
         "training_residual_mean_runs",
+        "parameter_scale",
         "feature_names",
         "shrinkage_strength",
         "tail_quantile",
@@ -110,6 +136,10 @@ class HandoffResidualFitError(ValueError):
     """Raised when the training-only handoff cohort cannot support a fit."""
 
 
+class HandoffResidualRevisionError(HandoffResidualFitError):
+    """Raised when fitted lineage does not name the current builder revision."""
+
+
 @dataclass(frozen=True)
 class HandoffResidualArtifact:
     schema_version: str
@@ -121,6 +151,7 @@ class HandoffResidualArtifact:
     forward_fold_count: int
     target_definition: str
     training_residual_mean_runs: float
+    parameter_scale: str
     feature_names: tuple[str, ...]
     shrinkage_strength: float
     tail_quantile: float
@@ -215,17 +246,59 @@ def _temporal_folds(
         )
         training_dates = set(dates[:boundary])
         validation_dates = set(dates[boundary:next_boundary])
-        training = tuple(row for row in rows if row.game_date in training_dates)
         validation = tuple(row for row in rows if row.game_date in validation_dates)
+        if not validation:
+            continue
+        validation_cutoff = min(row.scheduled_first_pitch for row in validation)
+        training = tuple(
+            row
+            for row in rows
+            if row.game_date in training_dates
+            and row.label_as_of < validation_cutoff
+        )
         if training and validation:
             folds.append((training, validation))
     return tuple(folds)
 
 
+def _fit_number(value: Any, label: str) -> float:
+    if type(value) not in (int, float):
+        raise HandoffResidualFitError(f"{label} must be finite")
+    try:
+        parsed = float(value)
+    except (OverflowError, TypeError, ValueError) as error:
+        raise HandoffResidualFitError(f"{label} must be finite") from error
+    if not math.isfinite(parsed) or not 0.0 <= parsed <= _MAX_TRAINING_BRIDGE_RUNS:
+        raise HandoffResidualFitError(
+            f"{label} must be between zero and {_MAX_TRAINING_BRIDGE_RUNS}"
+        )
+    return parsed
+
+
 def _target(row: Any) -> float:
     if row.official_bridge_runs is None or row.base_bridge_expected_runs is None:
         raise HandoffResidualFitError("eligible handoff row is missing its residual target")
-    return float(row.official_bridge_runs) - float(row.base_bridge_expected_runs)
+    official = _fit_number(row.official_bridge_runs, "official_bridge_runs")
+    base = _fit_number(
+        row.base_bridge_expected_runs, "base_bridge_expected_runs"
+    )
+    return official - base
+
+
+def _handoff_exposure(row: Any) -> float:
+    outs = row.starter_outs
+    if type(outs) is not int or not 0 <= outs < 15:
+        raise HandoffResidualFitError(
+            "eligible handoff row requires starter_outs between zero and fourteen"
+        )
+    exposure = max(0.0, min(1.5, (15.0 - outs) / 6.0))
+    if exposure <= 0.0:
+        raise HandoffResidualFitError("eligible handoff row has no handoff exposure")
+    return exposure
+
+
+def _unit_target(row: Any) -> float:
+    return _target(row) / _handoff_exposure(row)
 
 
 def _fit_terms(
@@ -234,7 +307,6 @@ def _fit_terms(
     count = len(targets)
     if count == 0:
         raise HandoffResidualFitError("handoff residual fit has no targets")
-    raw_mean = sum(targets) / count
     mean = sum(targets) / (count + strength)
     variance = sum((value - mean) ** 2 for value in targets) / (count + strength)
     sigma = math.sqrt(max(0.0, variance))
@@ -245,7 +317,6 @@ def _fit_terms(
         len(upper) + strength
     )
     return {
-        "training_residual_mean_runs": raw_mean,
         "residual_mean_delta_runs": mean,
         "residual_sigma_delta": sigma,
         "residual_upper_tail_probability": probability,
@@ -265,7 +336,7 @@ def _candidate_loss(
     losses = []
     for training, validation in folds:
         fitted = _fit_terms(
-            tuple(_target(row) for row in training),
+            tuple(_unit_target(row) for row in training),
             strength=strength,
             tail_quantile=tail_quantile,
         )
@@ -274,12 +345,20 @@ def _candidate_loss(
         increment = fitted["residual_cluster_increment_runs"]
         mean = fitted["residual_mean_delta_runs"]
         for row in validation:
+            exposure = _handoff_exposure(row)
             value = _target(row)
-            squared_error = (value - mean) ** 2
-            tail = 1.0 if value > threshold else 0.0
-            brier = (tail - probability) ** 2
+            predicted_mean = mean * exposure
+            predicted_probability = probability * min(1.0, exposure)
+            predicted_increment = increment * exposure
+            squared_error = (value - predicted_mean) ** 2
+            tail = 1.0 if value > threshold * exposure else 0.0
+            brier = (tail - predicted_probability) ** 2
             excess_error = (
-                abs(max(0.0, value - mean) - increment) if tail else 0.0
+                abs(
+                    max(0.0, value - predicted_mean) - predicted_increment
+                )
+                if tail
+                else 0.0
             )
             losses.append(squared_error + 0.10 * brier + 0.05 * excess_error)
     if not losses:
@@ -323,7 +402,7 @@ def _forward_fit_bounds(
 ) -> dict[str, dict[str, float]]:
     estimates = [
         _fit_terms(
-            tuple(_target(row) for row in training),
+            tuple(_unit_target(row) for row in training),
             strength=strength,
             tail_quantile=tail_quantile,
         )
@@ -341,6 +420,63 @@ def _forward_fit_bounds(
     return result
 
 
+def calibration_builder_revision(*, require_clean: bool) -> str:
+    """Return the latest committed revision of the calibration builder allowlist."""
+
+    root = Path(__file__).resolve().parents[2]
+    if require_clean:
+        try:
+            status = subprocess.run(
+                [
+                    "git",
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--",
+                    *CALIBRATION_BUILDER_FILES,
+                ],
+                cwd=root,
+                text=True,
+                capture_output=True,
+                check=True,
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError) as error:
+            raise HandoffResidualRevisionError(
+                "cannot inspect calibration builder implementation"
+            ) from error
+        if status:
+            raise HandoffResidualRevisionError(
+                "calibration builder implementation is dirty or uncommitted"
+            )
+    try:
+        revision = subprocess.run(
+            [
+                "git",
+                "log",
+                "-1",
+                "--format=%H",
+                "--",
+                *CALIBRATION_BUILDER_FILES,
+            ],
+            cwd=root,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise HandoffResidualRevisionError(
+            "cannot determine committed calibration builder revision"
+        ) from error
+    if (
+        len(revision) != _COMMIT_LENGTH
+        or any(character not in "0123456789abcdef" for character in revision)
+    ):
+        raise HandoffResidualRevisionError(
+            "cannot determine committed calibration builder revision"
+        )
+    return revision
+
+
 def fit_handoff_residual(
     rows: Sequence[Any], *, revision: str, seed: int
 ) -> dict[str, Any]:
@@ -354,8 +490,13 @@ def fit_handoff_residual(
     ):
         raise ValueError("rows must contain strict HandoffTrainingRow values")
     full_revision, created_at = resolve_first_five_calibration_revision(revision)
-    if type(seed) is not int:
-        raise ValueError("seed must be an integer")
+    current_revision = calibration_builder_revision(require_clean=False)
+    if full_revision != current_revision:
+        raise HandoffResidualRevisionError(
+            "implementation revision must equal the current calibration builder revision"
+        )
+    if type(seed) is not int or not 0 <= seed <= _MAX_SEED:
+        raise ValueError("seed must be an unsigned 64-bit integer")
     identities = set()
     training = []
     for row in rows:
@@ -381,11 +522,18 @@ def fit_handoff_residual(
             f"handoff residual fit requires at least {MINIMUM_HANDOFF_TRAINING_ROWS} eligible rows"
         )
     folds = _temporal_folds(training)
-    if not folds:
-        raise HandoffResidualFitError("handoff residual fit requires forward temporal folds")
+    if len(folds) != _EXPECTED_FORWARD_FOLD_COUNT:
+        raise HandoffResidualFitError(
+            f"handoff residual fit requires {_EXPECTED_FORWARD_FOLD_COUNT} forward temporal folds"
+        )
+    if len(training) > _MAX_ELIGIBLE_ROWS:
+        raise HandoffResidualFitError("handoff residual fit exceeds the row safety limit")
     strength, tail_quantile = _select_fit_contract(folds)
-    targets = tuple(_target(row) for row in training)
-    fitted = _fit_terms(targets, strength=strength, tail_quantile=tail_quantile)
+    raw_targets = tuple(_target(row) for row in training)
+    unit_targets = tuple(_unit_target(row) for row in training)
+    fitted = _fit_terms(
+        unit_targets, strength=strength, tail_quantile=tail_quantile
+    )
     artifact: dict[str, Any] = {
         "schema_version": HANDOFF_RESIDUAL_SCHEMA,
         "created_at": created_at.isoformat(),
@@ -397,7 +545,10 @@ def fit_handoff_residual(
         "eligible_rows": len(training),
         "forward_fold_count": len(folds),
         "target_definition": _TARGET_DEFINITION,
-        "training_residual_mean_runs": _rounded(fitted["training_residual_mean_runs"]),
+        "training_residual_mean_runs": _rounded(
+            sum(raw_targets) / len(raw_targets)
+        ),
+        "parameter_scale": _PARAMETER_SCALE,
         "feature_names": [],
         "shrinkage_strength": _rounded(strength),
         "tail_quantile": _rounded(tail_quantile),
@@ -504,8 +655,13 @@ def load_handoff_residual(
         raise ValueError("handoff residual checksum mismatch")
     if type(scheduled_first_pitch) is not datetime or scheduled_first_pitch.tzinfo is None:
         raise ValueError("scheduled_first_pitch must be timezone-aware")
-    if type(max_age_days) is not int or max_age_days < 0:
-        raise ValueError("max_age_days must be a nonnegative integer")
+    if (
+        type(max_age_days) is not int
+        or not 0 <= max_age_days <= _MAX_ARTIFACT_AGE_DAYS
+    ):
+        raise ValueError(
+            f"max_age_days must be between zero and {_MAX_ARTIFACT_AGE_DAYS}"
+        )
     try:
         created_at = datetime.fromisoformat(artifact["created_at"])
         training_start = date.fromisoformat(artifact["training_start"])
@@ -514,10 +670,14 @@ def load_handoff_residual(
         raise ValueError("handoff residual timestamp or date is invalid") from error
     if created_at.tzinfo is None:
         raise ValueError("handoff residual created_at must be timezone-aware")
-    age = scheduled_first_pitch - created_at
+    try:
+        age = scheduled_first_pitch - created_at
+        maximum_age = timedelta(days=max_age_days)
+    except (OverflowError, TypeError, ValueError) as error:
+        raise ValueError("handoff residual artifact age is invalid") from error
     if age < timedelta(0):
         raise ValueError("handoff residual artifact is future-dated")
-    if age > timedelta(days=max_age_days):
+    if age > maximum_age:
         raise ValueError("handoff residual artifact is stale")
     if (training_start, training_end) != INITIAL_HANDOFF_TRAINING_WINDOW:
         raise ValueError("handoff residual training boundary is invalid")
@@ -531,18 +691,28 @@ def load_handoff_residual(
         raise ValueError("handoff residual source_sha256 is invalid")
     eligible_rows = artifact["eligible_rows"]
     folds = artifact["forward_fold_count"]
-    if type(eligible_rows) is not int or eligible_rows < MINIMUM_HANDOFF_TRAINING_ROWS:
+    if (
+        type(eligible_rows) is not int
+        or not MINIMUM_HANDOFF_TRAINING_ROWS
+        <= eligible_rows
+        <= _MAX_ELIGIBLE_ROWS
+    ):
         raise ValueError("handoff residual eligible_rows is invalid")
-    if type(folds) is not int or folds < 1:
+    if type(folds) is not int or folds != _EXPECTED_FORWARD_FOLD_COUNT:
         raise ValueError("handoff residual forward_fold_count is invalid")
     if artifact["target_definition"] != _TARGET_DEFINITION:
         raise ValueError("handoff residual target_definition is invalid")
+    if artifact["parameter_scale"] != _PARAMETER_SCALE:
+        raise ValueError("handoff residual parameter_scale is invalid")
     features = artifact["feature_names"]
     if features != []:
         raise ValueError("handoff residual feature_names must be empty")
     shrinkage = _artifact_number(artifact["shrinkage_strength"], "shrinkage_strength")
     tail_quantile = _artifact_number(artifact["tail_quantile"], "tail_quantile")
-    if shrinkage < 0.0 or not 0.0 < tail_quantile < 1.0:
+    if (
+        shrinkage not in _SHRINKAGE_CANDIDATES
+        or tail_quantile not in _TAIL_QUANTILE_CANDIDATES
+    ):
         raise ValueError("handoff residual fitted selection is invalid")
     training_mean = _artifact_number(
         artifact["training_residual_mean_runs"], "training_residual_mean_runs"
@@ -568,7 +738,7 @@ def load_handoff_residual(
     ):
         raise ValueError("handoff residual implementation_revision is invalid")
     seed = artifact["seed"]
-    if type(seed) is not int:
+    if type(seed) is not int or not 0 <= seed <= _MAX_SEED:
         raise ValueError("handoff residual seed is invalid")
     return HandoffResidualArtifact(
         HANDOFF_RESIDUAL_SCHEMA,
@@ -580,6 +750,7 @@ def load_handoff_residual(
         folds,
         _TARGET_DEFINITION,
         training_mean,
+        _PARAMETER_SCALE,
         tuple(features),
         shrinkage,
         tail_quantile,
@@ -1208,6 +1379,8 @@ __all__ = [
     "HandoffEvidenceError",
     "HandoffResidualArtifact",
     "HandoffResidualFitError",
+    "HandoffResidualRevisionError",
+    "calibration_builder_revision",
     "compile_handoff_evidence",
     "fit_handoff_residual",
     "load_handoff_residual",

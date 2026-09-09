@@ -45,6 +45,8 @@ from analysis_tools.model_v2.calibration_data import (
 )
 from analysis_tools.model_v2.handoff_residual import (
     HandoffResidualFitError,
+    HandoffResidualRevisionError,
+    calibration_builder_revision,
     fit_handoff_residual,
     load_handoff_residual,
     open_handoff_residual_output,
@@ -653,6 +655,11 @@ def _fit_handoff_residual(args: argparse.Namespace) -> int:
         revision, revision_created_at = resolve_first_five_calibration_revision(
             args.implementation_revision
         )
+        current_revision = _calibration_builder_revision(require_clean=True)
+        if revision != current_revision:
+            raise HandoffResidualRevisionError(
+                "implementation revision must equal the current calibration builder revision"
+            )
         generation = validate_calibration_generation(
             args.training_pointer,
             current_pointer_bytes=pointer_bytes if training_is_current else None,
@@ -699,6 +706,8 @@ def _fit_handoff_residual(args: argparse.Namespace) -> int:
                 revision=revision,
                 seed=args.seed,
             )
+        except HandoffResidualRevisionError:
+            raise
         except HandoffResidualFitError:
             print(json.dumps(
                 {
@@ -1648,53 +1657,10 @@ def _builder_revision(*, require_clean: bool) -> str:
 
 
 def _calibration_builder_revision(*, require_clean: bool) -> str:
-    root = Path(__file__).resolve().parents[2]
-    builder_files = [
-        "analysis_tools/model_v2/calibration_data.py",
-        "analysis_tools/model_v2/cli.py",
-        "analysis_tools/model_v2/handoff_residual.py",
-        "tools/model_v2.py",
-        "analysis_tools/model_v2/training_data.py",
-        "analysis_tools/model_v2/training_store.py",
-        "analysis_tools/model_v2/sources.py",
-        "analysis_tools/model_v2/config.py",
-        "analysis_tools/model_v2/live_input.py",
-        "analysis_tools/model_v2/live_priors.py",
-        "analysis_tools/model_v2/live_sources.py",
-        "analysis_tools/model_v2/schemas.py",
-        "analysis_tools/model_v2/snapshots.py",
-        "analysis_tools/pregame_pipeline/publisher.py",
-    ]
-    if require_clean:
-        status = subprocess.run(
-            [
-                "git", "status", "--porcelain", "--untracked-files=all",
-                "--", *builder_files,
-            ],
-            cwd=root,
-            text=True,
-            capture_output=True,
-            check=True,
-        ).stdout.strip()
-        if status:
-            raise ReferenceStatsError(
-                "calibration builder implementation is dirty or uncommitted"
-            )
-    revision = subprocess.run(
-        ["git", "log", "-1", "--format=%H", "--", *builder_files],
-        cwd=root,
-        text=True,
-        capture_output=True,
-        check=True,
-    ).stdout.strip()
-    if (
-        len(revision) != 40
-        or any(character not in "0123456789abcdef" for character in revision)
-    ):
-        raise ReferenceStatsError(
-            "cannot determine committed calibration builder revision"
-        )
-    return revision
+    try:
+        return calibration_builder_revision(require_clean=require_clean)
+    except HandoffResidualRevisionError as error:
+        raise ReferenceStatsError(str(error)) from error
 
 
 def _builder_commit_timestamp(revision: str):

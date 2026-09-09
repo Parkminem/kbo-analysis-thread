@@ -1,4 +1,5 @@
 from copy import deepcopy
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 import hashlib
 import json
@@ -6,6 +7,7 @@ from pathlib import Path
 import subprocess
 import unittest
 
+import analysis_tools.model_v2.handoff_residual as handoff_module
 from analysis_tools.model_v2.calibration_data import HandoffTrainingRow
 from analysis_tools.model_v2.handoff_residual import (
     HandoffResidualArtifact,
@@ -93,7 +95,15 @@ def priors():
     }
 
 
-def training_row(index, *, game_date=None, official_runs=None, base_runs=0.5):
+def training_row(
+    index,
+    *,
+    game_date=None,
+    official_runs=None,
+    base_runs=0.5,
+    starter_outs=12,
+    label_as_of=None,
+):
     game_date = game_date or date(2024, 4, 1) + timedelta(days=index)
     first_pitch = datetime.fromisoformat(
         f"{game_date.isoformat()}T18:30:00+09:00"
@@ -105,11 +115,11 @@ def training_row(index, *, game_date=None, official_runs=None, base_runs=0.5):
         first_pitch,
         ("sha256:" + hashlib.sha256(f"source-{index}".encode()).hexdigest(),),
         first_pitch - timedelta(hours=2),
-        first_pitch + timedelta(hours=4),
+        label_as_of or first_pitch + timedelta(hours=4),
         (),
         "HOME",
-        12,
-        3,
+        starter_outs,
+        min(3, max(0, 15 - starter_outs)),
         index % 4 if official_runs is None else official_runs,
         base_runs,
     )
@@ -147,6 +157,28 @@ class HandoffResidualFitTest(unittest.TestCase):
         )
         self.assertAlmostEqual(artifact["training_residual_mean_runs"], expected)
 
+    def test_runtime_parameters_are_fitted_per_unit_handoff_exposure(self):
+        rows = tuple(
+            training_row(
+                index,
+                official_runs=1,
+                base_runs=0.5 if index % 2 == 0 else 0.0,
+                starter_outs=12 if index % 2 == 0 else 9,
+            )
+            for index in range(24)
+        )
+
+        artifact = fit_handoff_residual(rows, revision=REVISION, seed=19)
+
+        self.assertEqual(
+            artifact["parameter_scale"], "per_unit_handoff_exposure"
+        )
+        self.assertAlmostEqual(artifact["training_residual_mean_runs"], 0.75)
+        self.assertAlmostEqual(
+            artifact["residual_mean_delta_runs"],
+            len(rows) / (len(rows) + artifact["shrinkage_strength"]),
+        )
+
     def test_validation_labels_cannot_change_artifact_bytes(self):
         training = list(training_rows())
         validation_date = date(2026, 4, 1)
@@ -173,6 +205,30 @@ class HandoffResidualFitTest(unittest.TestCase):
             json.dumps(first, sort_keys=True, separators=(",", ":")),
             json.dumps(second, sort_keys=True, separators=(",", ":")),
         )
+
+    def test_forward_folds_exclude_labels_unavailable_at_validation_cutoff(self):
+        rows = list(training_rows())
+        first_validation_pitch = rows[9].scheduled_first_pitch
+        delayed = replace(rows[0], label_as_of=first_validation_pitch)
+        rows[0] = delayed
+
+        folds = handoff_module._temporal_folds(rows)
+
+        self.assertEqual(len(folds), 3)
+        self.assertNotIn(delayed, folds[0][0])
+        self.assertIn(delayed, folds[1][0])
+
+    def test_fit_rejects_noncurrent_real_implementation_revision(self):
+        old_revision = subprocess.run(
+            ["git", "rev-parse", "HEAD^"],
+            cwd=REPOSITORY_ROOT,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+
+        with self.assertRaisesRegex(ValueError, "current calibration builder"):
+            fit_handoff_residual(training_rows(), revision=old_revision, seed=7)
 
     def test_artifact_loader_is_exact_and_rejects_unknown_fields(self):
         artifact = fit_handoff_residual(training_rows(), revision=REVISION, seed=7)
@@ -214,6 +270,57 @@ class HandoffResidualFitTest(unittest.TestCase):
                         scheduled_first_pitch=created_at + timedelta(days=1),
                         max_age_days=365,
                     )
+
+    def test_artifact_loader_requires_unit_scale_and_frozen_fit_choices(self):
+        artifact = fit_handoff_residual(training_rows(), revision=REVISION, seed=7)
+        created_at = datetime.fromisoformat(artifact["created_at"])
+        self.assertEqual(
+            artifact["parameter_scale"], "per_unit_handoff_exposure"
+        )
+
+        cases = (
+            ("parameter_scale", "same_exposure"),
+            ("shrinkage_strength", 5.0),
+            ("tail_quantile", 0.75),
+            ("forward_fold_count", 2),
+            ("eligible_rows", 10_001),
+            ("seed", -1),
+            ("seed", 2**64),
+        )
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                invalid = deepcopy(artifact)
+                invalid[field] = value
+                rehash_artifact(invalid)
+                with self.assertRaises(ValueError):
+                    load_handoff_residual(
+                        invalid,
+                        scheduled_first_pitch=created_at + timedelta(days=1),
+                        max_age_days=365,
+                    )
+
+    def test_fit_and_loader_close_integer_overflow_as_value_error(self):
+        huge = 10**10_000
+        for field in ("official_bridge_runs", "base_bridge_expected_runs"):
+            with self.subTest(field=field):
+                rows = list(training_rows())
+                object.__setattr__(rows[0], field, huge)
+                with self.assertRaises(ValueError):
+                    fit_handoff_residual(rows, revision=REVISION, seed=7)
+
+        with self.assertRaises(ValueError):
+            fit_handoff_residual(
+                training_rows(), revision=REVISION, seed=10**100
+            )
+
+        artifact = fit_handoff_residual(training_rows(), revision=REVISION, seed=7)
+        created_at = datetime.fromisoformat(artifact["created_at"])
+        with self.assertRaises(ValueError):
+            load_handoff_residual(
+                artifact,
+                scheduled_first_pitch=created_at + timedelta(days=1),
+                max_age_days=huge,
+            )
 
     def test_runtime_values_use_narrower_artifact_and_yaml_bounds(self):
         artifact = fit_handoff_residual(training_rows(), revision=REVISION, seed=11)

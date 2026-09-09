@@ -2204,6 +2204,9 @@ class LivePipelineCliTest(unittest.TestCase):
             output = root / "nested" / "handoff.json"
             config_before = Path("config/model_v2.yaml").read_bytes()
             with patch(
+                "analysis_tools.model_v2.cli._calibration_builder_revision",
+                return_value=REVISION,
+            ) as builder_revision, patch(
                 "analysis_tools.model_v2.cli.validate_calibration_generation",
                 return_value=generation,
             ) as validate, patch(
@@ -2234,6 +2237,47 @@ class LivePipelineCliTest(unittest.TestCase):
             )
             fit.assert_called_once_with((), revision=REVISION, seed=20260910)
             load.assert_called_once()
+            builder_revision.assert_called_once_with(require_clean=True)
+
+    def test_fit_handoff_residual_cli_rejects_old_revision_without_output(self):
+        old_revision = subprocess.run(
+            ["git", "rev-parse", "HEAD^"],
+            cwd=REPOSITORY_ROOT,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+        generation = SimpleNamespace(
+            manifest={"family_statuses": {"handoff": "ready"}},
+            rows=(),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = root / "current"
+            _write_mock_calibration_pointer(pointer)
+            output = root / "handoff.json"
+            with patch(
+                "analysis_tools.model_v2.cli._calibration_builder_revision",
+                return_value=REVISION,
+            ), patch(
+                "analysis_tools.model_v2.cli.validate_calibration_generation",
+                return_value=generation,
+            ) as validate:
+                code, summary, error = self._run_cli(
+                    "fit-handoff-residual",
+                    "--config", "config/model_v2.yaml",
+                    "--training-pointer", str(pointer),
+                    "--implementation-revision", old_revision,
+                    "--seed", "20260910",
+                    "--output", str(output),
+                )
+            output_exists = output.exists()
+
+        self.assertEqual(code, 2)
+        self.assertIsNone(summary)
+        self.assertIn("current calibration builder", error)
+        self.assertFalse(output_exists)
+        validate.assert_not_called()
 
     def test_fit_first_five_calibration_requires_independent_park_trust_inputs(self):
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
@@ -2857,7 +2901,7 @@ class LivePipelineCliTest(unittest.TestCase):
             stderr="",
         )
         with patch(
-            "analysis_tools.model_v2.cli.subprocess.run",
+            "analysis_tools.model_v2.handoff_residual.subprocess.run",
             return_value=completed,
         ) as run:
             revision = cli_module._calibration_builder_revision(require_clean=False)
@@ -2875,7 +2919,8 @@ class LivePipelineCliTest(unittest.TestCase):
             stderr="",
         )
         with patch(
-            "analysis_tools.model_v2.cli.subprocess.run", return_value=dirty,
+            "analysis_tools.model_v2.handoff_residual.subprocess.run",
+            return_value=dirty,
         ) as run, self.assertRaisesRegex(
             ReferenceStatsError, "dirty or uncommitted",
         ):
@@ -2895,7 +2940,7 @@ class LivePipelineCliTest(unittest.TestCase):
             args=(), returncode=0, stdout="c" * 40 + "\n", stderr="",
         )
         with patch(
-            "analysis_tools.model_v2.cli.subprocess.run",
+            "analysis_tools.model_v2.handoff_residual.subprocess.run",
             side_effect=(clean, revision),
         ) as run:
             actual = cli_module._calibration_builder_revision(require_clean=True)

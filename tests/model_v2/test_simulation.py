@@ -339,6 +339,31 @@ class SimulationReproducibilityTest(unittest.TestCase):
                     simulation_module._StableRandom("negative-handoff"),
                 )
 
+    def test_simulation_rejects_invalid_handoff_centering_before_duration_rng(self):
+        payload = fixture()
+        baseball = payload["baseball_input"]
+        baseball["home_starter"]["expected_outs"] = 27.0
+        baseball["away_starter"]["expected_outs"] = 27.0
+        baseball["bullpen"]["home"].update(
+            {
+                "bridge_runs": 0.0,
+                "handoff_cluster": {
+                    "residual_mean_delta_runs": 0.0,
+                    "residual_sigma_delta": 0.0,
+                    "residual_upper_tail_probability": 1.0,
+                    "residual_cluster_increment_runs": 1.0,
+                },
+            }
+        )
+
+        with patch.object(
+            simulation_module._StableRandom,
+            "__init__",
+            side_effect=AssertionError("RNG must not be constructed"),
+        ):
+            with self.assertRaisesRegex(ValueError, "noncluster_mean"):
+                simulate_game(payload)
+
     def test_handoff_accepts_maximum_sigma_delta_at_maximum_early_exposure(self):
         offense = simulation_module._SideInputs(
             "HOME", {}, {"first_five_runs": 0.0, "uncertainty": 0.0}, {}
@@ -392,6 +417,19 @@ class SimulationReproducibilityTest(unittest.TestCase):
         }
 
         with self.assertRaisesRegex(ValueError, "handoff.residual_sigma_delta"):
+            simulation_module._handoff_contract(bullpen)
+
+    def test_handoff_numeric_overflow_is_closed_as_value_error(self):
+        bullpen = {
+            "handoff_cluster": {
+                "residual_mean_delta_runs": 10**10_000,
+                "residual_sigma_delta": 0.0,
+                "residual_upper_tail_probability": 0.0,
+                "residual_cluster_increment_runs": 0.0,
+            }
+        }
+
+        with self.assertRaises(ValueError):
             simulation_module._handoff_contract(bullpen)
 
     def test_handoff_is_exactly_inactive_at_fifteen_outs(self):
