@@ -955,6 +955,70 @@ class CalibrationPublicationTest(unittest.TestCase):
                     ),
                 )
 
+    def test_real_bundle_preserves_zero_sample_hitter_as_component_missingness(self):
+        game = next(game for game in self.games if game.game_id == "20240401-LG-HH")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def zero_sample_away_hitter(inputs):
+                inputs.hitter_profiles["AWAY-H1"]["observed_pa"] = 0
+
+            _write_compilable_bridge_publication(
+                root,
+                game,
+                mutate_inputs=zero_sample_away_hitter,
+            )
+
+            frozen = _load_frozen_publication_evidence(root, (game,))
+
+            away_key = (game.game_id, game.away_team_id)
+            home_key = (game.game_id, game.home_team_id)
+            self.assertIn(away_key, frozen.lineups)
+            self.assertIn(away_key, frozen.conversion_evidence)
+            self.assertIn(home_key, frozen.conversion_evidence)
+            away_evidence = frozen.conversion_evidence[away_key]
+            home_evidence = frozen.conversion_evidence[home_key]
+            self.assertIsNone(away_evidence.top_six_extra_base_hit_density)
+            self.assertEqual(
+                away_evidence.top_six_extra_base_hit_opportunities, 500,
+            )
+            self.assertEqual(away_evidence.effective_plate_appearances, 800)
+            self.assertAlmostEqual(
+                home_evidence.top_six_extra_base_hit_density, 0.075,
+            )
+            self.assertEqual(
+                home_evidence.top_six_extra_base_hit_opportunities, 600,
+            )
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
+            )
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=(game,),
+                source_pointer=pointer,
+                verified_source_sha256=tuple(sorted({
+                    *pointer.manifest["source_hashes"],
+                    *frozen.source_sha256,
+                })),
+                historical_lineups=frozen.lineups,
+                historical_conversion_evidence=frozen.conversion_evidence,
+                conversion_exclusion_reasons=frozen.exclusion_reasons,
+            )
+            rows = {
+                row.batting_team_id: row
+                for row in generation.conversion_rows
+                if row.game_id == game.game_id
+            }
+            self.assertIn("missing_top_six_xbh", rows[game.away_team_id].exclusion_reasons)
+            self.assertNotIn(
+                "missing_effective_plate_appearances",
+                rows[game.away_team_id].exclusion_reasons,
+            )
+            self.assertNotIn(
+                "missing_top_six_xbh",
+                rows[game.home_team_id].exclusion_reasons,
+            )
+
     def test_verified_publication_without_bridge_owner_marks_only_missing_base(self):
         game = next(game for game in self.games if game.game_id == "20240401-LG-HH")
         with tempfile.TemporaryDirectory() as directory:

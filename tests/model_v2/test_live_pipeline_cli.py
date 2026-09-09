@@ -14,6 +14,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from unittest.mock import patch
 
+import analysis_tools.model_v2.cli as cli_module
 from analysis_tools.model_v2.cli import EXIT_SOURCE_ERROR, main
 from analysis_tools.model_v2.comparison import compare_v1_v2
 from analysis_tools.model_v2.guardrail_labels import (
@@ -2138,7 +2139,7 @@ class LivePipelineCliTest(unittest.TestCase):
         ) as preflight, patch(
             "analysis_tools.model_v2.cli.load_config",
         ) as load_config, patch(
-            "analysis_tools.model_v2.cli._builder_revision",
+            "analysis_tools.model_v2.cli._calibration_builder_revision",
             return_value="b" * 40,
         ) as builder_revision:
             code, summary, error = self._run_cli(
@@ -2178,7 +2179,7 @@ class LivePipelineCliTest(unittest.TestCase):
             "not-a-commit",
         ):
             with self.subTest(actual_revision=actual_revision), patch(
-                "analysis_tools.model_v2.cli._builder_revision",
+                "analysis_tools.model_v2.cli._calibration_builder_revision",
                 side_effect=(
                     actual_revision
                     if isinstance(actual_revision, BaseException)
@@ -2198,6 +2199,74 @@ class LivePipelineCliTest(unittest.TestCase):
             self.assertIsNone(payload)
             self.assertTrue(error)
             preflight.assert_not_called()
+
+    def test_calibration_builder_revision_tracks_the_current_calibration_commit(self):
+        self.assertTrue(hasattr(cli_module, "_calibration_builder_revision"))
+        root = Path(cli_module.__file__).resolve().parents[2]
+        current = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+        old_calibration_revision = subprocess.run(
+            ["git", "rev-parse", "c1bd9b0"],
+            cwd=root,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+
+        revision = cli_module._calibration_builder_revision(require_clean=False)
+
+        self.assertEqual(revision, current)
+        self.assertNotEqual(revision, old_calibration_revision)
+
+    def test_calibration_builder_revision_rejects_dirty_calibration_data(self):
+        self.assertTrue(hasattr(cli_module, "_calibration_builder_revision"))
+        dirty = subprocess.CompletedProcess(
+            args=(),
+            returncode=0,
+            stdout=" M analysis_tools/model_v2/calibration_data.py\n",
+            stderr="",
+        )
+        with patch(
+            "analysis_tools.model_v2.cli.subprocess.run", return_value=dirty,
+        ) as run, self.assertRaisesRegex(
+            ReferenceStatsError, "dirty or uncommitted",
+        ):
+            cli_module._calibration_builder_revision(require_clean=True)
+
+        self.assertIn(
+            "analysis_tools/model_v2/calibration_data.py",
+            run.call_args.args[0],
+        )
+
+    def test_calibration_builder_revision_authenticates_tool_entrypoint(self):
+        self.assertTrue(hasattr(cli_module, "_calibration_builder_revision"))
+        clean = subprocess.CompletedProcess(
+            args=(), returncode=0, stdout="", stderr="",
+        )
+        revision = subprocess.CompletedProcess(
+            args=(), returncode=0, stdout="c" * 40 + "\n", stderr="",
+        )
+        with patch(
+            "analysis_tools.model_v2.cli.subprocess.run",
+            side_effect=(clean, revision),
+        ) as run:
+            actual = cli_module._calibration_builder_revision(require_clean=True)
+
+        self.assertEqual(actual, "c" * 40)
+        self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            paths = call.args[0]
+            self.assertIn("analysis_tools/model_v2/calibration_data.py", paths)
+            self.assertIn("analysis_tools/model_v2/cli.py", paths)
+            self.assertIn("tools/model_v2.py", paths)
+            self.assertIn("analysis_tools/model_v2/training_data.py", paths)
+            self.assertIn("analysis_tools/model_v2/training_store.py", paths)
+            self.assertIn("analysis_tools/model_v2/sources.py", paths)
 
     def test_calibration_preflight_cli_rejects_caller_asserted_revision(self):
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):

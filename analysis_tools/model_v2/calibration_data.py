@@ -2357,6 +2357,7 @@ def _weighted_profile_rate(
 ) -> tuple[float | None, int | None]:
     weighted = 0.0
     opportunities = 0
+    complete_coverage = True
     for profile in profiles:
         value = profile.get(field)
         observed_pa = profile.get("observed_pa")
@@ -2365,11 +2366,16 @@ def _weighted_profile_rate(
             or not math.isfinite(float(value))
             or not 0 <= float(value) <= 1
             or type(observed_pa) is not int
-            or observed_pa <= 0
+            or observed_pa < 0
         ):
             raise ValueError(f"{field} profile evidence is invalid")
+        if observed_pa == 0:
+            complete_coverage = False
+            continue
         weighted += float(value) * observed_pa
         opportunities += observed_pa
+    if not complete_coverage:
+        return None, opportunities
     if opportunities <= 0:
         return None, None
     return weighted / opportunities, opportunities

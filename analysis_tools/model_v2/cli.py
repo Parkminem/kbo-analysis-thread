@@ -448,7 +448,7 @@ def _build_training_data(args: argparse.Namespace, start: date, end: date) -> in
 
 
 def _calibration_preflight(args: argparse.Namespace) -> int:
-    builder_revision = _builder_revision(require_clean=True)
+    builder_revision = _calibration_builder_revision(require_clean=True)
     if (
         len(builder_revision) != 40
         or any(character not in "0123456789abcdef" for character in builder_revision)
@@ -1379,6 +1379,55 @@ def _builder_revision(*, require_clean: bool) -> str:
     ).stdout.strip()
     if len(revision) != 40:
         raise ReferenceStatsError("cannot determine committed builder revision")
+    return revision
+
+
+def _calibration_builder_revision(*, require_clean: bool) -> str:
+    root = Path(__file__).resolve().parents[2]
+    builder_files = [
+        "analysis_tools/model_v2/calibration_data.py",
+        "analysis_tools/model_v2/cli.py",
+        "tools/model_v2.py",
+        "analysis_tools/model_v2/training_data.py",
+        "analysis_tools/model_v2/training_store.py",
+        "analysis_tools/model_v2/sources.py",
+        "analysis_tools/model_v2/config.py",
+        "analysis_tools/model_v2/live_input.py",
+        "analysis_tools/model_v2/live_priors.py",
+        "analysis_tools/model_v2/live_sources.py",
+        "analysis_tools/model_v2/schemas.py",
+        "analysis_tools/model_v2/snapshots.py",
+        "analysis_tools/pregame_pipeline/publisher.py",
+    ]
+    if require_clean:
+        status = subprocess.run(
+            [
+                "git", "status", "--porcelain", "--untracked-files=all",
+                "--", *builder_files,
+            ],
+            cwd=root,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+        if status:
+            raise ReferenceStatsError(
+                "calibration builder implementation is dirty or uncommitted"
+            )
+    revision = subprocess.run(
+        ["git", "log", "-1", "--format=%H", "--", *builder_files],
+        cwd=root,
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout.strip()
+    if (
+        len(revision) != 40
+        or any(character not in "0123456789abcdef" for character in revision)
+    ):
+        raise ReferenceStatsError(
+            "cannot determine committed calibration builder revision"
+        )
     return revision
 
 
