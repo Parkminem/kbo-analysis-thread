@@ -378,7 +378,9 @@ def _select_minimum_calibration_confidence(
     return max(supported)
 
 
-def _resolve_revision(revision: str) -> tuple[str, datetime]:
+def resolve_first_five_calibration_revision(
+    revision: str,
+) -> tuple[str, datetime]:
     if type(revision) is not str or not _REVISION.fullmatch(revision):
         raise FirstFiveCalibrationRevisionError(
             "implementation revision does not resolve to a Git commit"
@@ -426,7 +428,7 @@ def fit_first_five_calibration(
         type(row) is not FirstFiveTrainingRow for row in rows
     ):
         raise ValueError("rows must contain strict FirstFiveTrainingRow values")
-    full_revision, created_at = _resolve_revision(revision)
+    full_revision, created_at = resolve_first_five_calibration_revision(revision)
     if type(seed) is not int:
         raise ValueError("seed must be an integer")
     identities: set[tuple[str, str]] = set()
@@ -710,5 +712,6 @@ __all__ = [
     "FirstFiveCalibrationRevisionError",
     "fit_first_five_calibration",
     "load_first_five_calibration",
+    "resolve_first_five_calibration_revision",
     "write_first_five_calibration",
 ]

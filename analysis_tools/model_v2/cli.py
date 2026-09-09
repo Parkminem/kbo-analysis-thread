@@ -45,6 +45,7 @@ from analysis_tools.model_v2.first_five_calibration import (
     FirstFiveCalibrationFitError,
     FirstFiveCalibrationRevisionError,
     fit_first_five_calibration,
+    resolve_first_five_calibration_revision,
     write_first_five_calibration,
 )
 from analysis_tools.model_v2.evaluate import evaluate_games, load_evaluation_games
@@ -491,6 +492,9 @@ def _calibration_preflight(args: argparse.Namespace) -> int:
 
 def _fit_first_five_calibration(args: argparse.Namespace) -> int:
     load_config(args.config)
+    revision, _ = resolve_first_five_calibration_revision(
+        args.implementation_revision
+    )
     generation = validate_calibration_generation(args.training_pointer)
     manifest = dict(generation.manifest)
     row_counts = manifest.get("row_counts", {})
@@ -522,7 +526,7 @@ def _fit_first_five_calibration(args: argparse.Namespace) -> int:
     try:
         artifact = fit_first_five_calibration(
             rows,
-            revision=args.implementation_revision,
+            revision=revision,
             seed=args.seed,
         )
     except FirstFiveCalibrationRevisionError:

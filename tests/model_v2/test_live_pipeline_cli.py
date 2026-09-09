@@ -57,6 +57,14 @@ LIVE_SLATE_FIXTURE = (
     / "model_v2"
     / "live_slate"
 )
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+REVISION = subprocess.run(
+    ["git", "rev-parse", "HEAD"],
+    cwd=REPOSITORY_ROOT,
+    text=True,
+    capture_output=True,
+    check=True,
+).stdout.strip()
 LIVE_SLATE_GAME_IDS = {
     "20260719-KIA-SSG",
     "20260719-KT-LG",
@@ -2162,7 +2170,7 @@ class LivePipelineCliTest(unittest.TestCase):
                     "fit-first-five-calibration",
                     "--config", "config/model_v2.yaml",
                     "--training-pointer", str(root / "current"),
-                    "--implementation-revision", "b" * 40,
+                    "--implementation-revision", REVISION,
                     "--seed", "20260714",
                     "--output", str(output),
                 )
@@ -2181,7 +2189,7 @@ class LivePipelineCliTest(unittest.TestCase):
             )
             validate.assert_called_once_with(root / "current")
             fit.assert_called_once_with(
-                (), revision="b" * 40, seed=20260714
+                (), revision=REVISION, seed=20260714
             )
 
     def test_fit_first_five_calibration_cli_defers_without_artifact(self):
@@ -2204,7 +2212,7 @@ class LivePipelineCliTest(unittest.TestCase):
                 "fit-first-five-calibration",
                 "--config", "config/model_v2.yaml",
                 "--training-pointer", str(Path(directory) / "current"),
-                "--implementation-revision", "b" * 40,
+                "--implementation-revision", REVISION,
                 "--seed", "20260714",
                 "--output", str(output),
             )
@@ -2228,6 +2236,35 @@ class LivePipelineCliTest(unittest.TestCase):
             )
             fit.assert_not_called()
 
+    def test_fit_first_five_calibration_cli_rejects_revision_before_coverage_deferral(self):
+        generation = SimpleNamespace(
+            manifest={
+                "family_statuses": {"first_five": "deferred"},
+                "row_counts": {"first-five-training": 0},
+                "exclusions": {"missing_inning_lines": 12},
+            },
+            rows=(),
+        )
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "analysis_tools.model_v2.cli.validate_calibration_generation",
+            return_value=generation,
+        ) as validate:
+            output = Path(directory) / "fit-output.json"
+            code, summary, error = self._run_cli(
+                "fit-first-five-calibration",
+                "--config", "config/model_v2.yaml",
+                "--training-pointer", str(Path(directory) / "current"),
+                "--implementation-revision", "f" * 40,
+                "--seed", "20260714",
+                "--output", str(output),
+            )
+
+            self.assertEqual(code, 2)
+            self.assertIsNone(summary)
+            self.assertIn("resolve to a Git commit", error)
+            self.assertFalse(output.exists())
+            validate.assert_not_called()
+
     def test_fit_first_five_calibration_cli_reports_training_fit_deferral(self):
         generation = SimpleNamespace(
             manifest={
@@ -2249,7 +2286,7 @@ class LivePipelineCliTest(unittest.TestCase):
                 "fit-first-five-calibration",
                 "--config", "config/model_v2.yaml",
                 "--training-pointer", str(Path(directory) / "current"),
-                "--implementation-revision", "b" * 40,
+                "--implementation-revision", REVISION,
                 "--seed", "20260714",
                 "--output", str(output),
             )
