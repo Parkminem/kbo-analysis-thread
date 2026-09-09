@@ -12,6 +12,7 @@ FIRST_PITCH = "2026-07-21T18:30:00+09:00"
 
 def starter(expected_outs=14.5):
     return {
+        "team_id": "HOME",
         "expected_outs": expected_outs,
         "scheduled_first_pitch": FIRST_PITCH,
     }
@@ -57,7 +58,7 @@ def source(*relievers):
     return {
         "schema_version": "bullpen-handoff-source.v1",
         "team_id": "HOME",
-        "as_of": "2026-07-20T23:00:00+09:00",
+        "as_of": "2026-07-21T08:00:00+09:00",
         "relievers": list(relievers),
     }
 
@@ -122,6 +123,32 @@ class HandoffSourceSchemaTest(unittest.TestCase):
         unknown["unexpected"] = True
         with self.assertRaisesRegex(HandoffEvidenceError, "unknown.*unexpected"):
             compile_handoff_evidence(starter(), unknown, priors())
+
+    def test_historical_fallback_requires_minimum_legacy_structure(self):
+        valid = source(reliever("rp-a"))
+        valid.pop("schema_version")
+        without_team_starter = starter()
+        without_team_starter.pop("team_id")
+        self.assertEqual(
+            compile_handoff_evidence(without_team_starter, valid, priors())["status"],
+            "prior_only",
+        )
+
+        for damaged in (
+            {"unexpected": 1},
+            {"team_id": "", "relievers": []},
+            {"team_id": "HOME", "relievers": "not-a-sequence"},
+            {"team_id": "HOME", "relievers": ["not-a-row"]},
+        ):
+            with self.subTest(damaged=damaged):
+                with self.assertRaises(HandoffEvidenceError):
+                    compile_handoff_evidence(starter(), damaged, priors())
+
+    def test_non_string_unknown_keys_use_domain_error(self):
+        invalid = source(reliever("rp-a"))
+        invalid[7] = "unexpected"
+        with self.assertRaisesRegex(HandoffEvidenceError, "unknown"):
+            compile_handoff_evidence(starter(), invalid, priors())
 
     def test_missing_inherited_fields_remain_missing_and_use_nonzero_league_prior(self):
         missing = reliever("rp-a", observed=False)
@@ -215,16 +242,20 @@ class HandoffTemporalWindowTest(unittest.TestCase):
         with self.assertRaisesRegex(HandoffEvidenceError, "KST"):
             compile_handoff_evidence(starter(), invalid, priors())
 
-    def test_rejects_forged_as_of_and_cross_game_future_appearances(self):
+    def test_rejects_same_date_appearance_as_source_but_accepts_game_day_snapshot(self):
         forged = source(reliever("rp-a"))
-        forged["as_of"] = "2026-07-19T23:00:00+09:00"
+        forged["as_of"] = "2026-07-20T00:00:00+09:00"
         with self.assertRaisesRegex(HandoffEvidenceError, "appearance.*source as_of"):
             compile_handoff_evidence(starter(), forged, priors())
 
         same_game_day = source(reliever("rp-a"))
         same_game_day["as_of"] = "2026-07-21T08:00:00+09:00"
-        with self.assertRaisesRegex(HandoffEvidenceError, "previous completed game"):
-            compile_handoff_evidence(starter(), same_game_day, priors())
+        result = compile_handoff_evidence(starter(), same_game_day, priors())
+        self.assertEqual(result["status"], "source_backed")
+        self.assertEqual(
+            result["evidence"]["season_role_quality_as_of"],
+            "2026-07-21T08:00:00+09:00",
+        )
 
 
 class HandoffInningAndRankingTest(unittest.TestCase):
@@ -233,6 +264,7 @@ class HandoffInningAndRankingTest(unittest.TestCase):
             14.5: (4, 5, 0.5),
             15.0: (5, 6, 3.0),
             18.0: (6, 7, 3.0),
+            27.0: (9, 9, 0.0),
         }
         for outs, values in expected.items():
             with self.subTest(outs=outs):
@@ -242,6 +274,37 @@ class HandoffInningAndRankingTest(unittest.TestCase):
                 self.assertEqual(evidence["completed_innings"], values[0])
                 self.assertEqual(evidence["projected_handoff_inning"], values[1])
                 self.assertEqual(evidence["expected_outs_remaining"], values[2])
+
+    def test_source_backed_team_lineage_must_match(self):
+        matching = compile_handoff_evidence(
+            starter(), source(reliever("rp-a")), priors()
+        )
+        self.assertEqual(matching["evidence"]["team_id"], "HOME")
+
+        mismatched = starter()
+        mismatched["team_id"] = "AWAY"
+        with self.assertRaisesRegex(HandoffEvidenceError, "team_id.*match"):
+            compile_handoff_evidence(
+                mismatched, source(reliever("rp-a")), priors()
+            )
+
+        missing = starter()
+        missing.pop("team_id")
+        with self.assertRaisesRegex(HandoffEvidenceError, "team_id"):
+            compile_handoff_evidence(missing, source(reliever("rp-a")), priors())
+
+    def test_full_game_completion_has_no_remaining_handoff_outs_or_activation(self):
+        cluster = compile_handoff_evidence(
+            starter(27.0), source(reliever("rp-a")), priors()
+        )
+        self.assertEqual(cluster["evidence"]["expected_outs_remaining"], 0.0)
+        for field in (
+            "residual_mean_delta_runs",
+            "residual_sigma_delta",
+            "residual_upper_tail_probability",
+            "residual_cluster_increment_runs",
+        ):
+            self.assertEqual(cluster[field], 0.0)
 
     def test_early_handoff_uses_inning_five_mixture(self):
         evidence = compile_handoff_evidence(

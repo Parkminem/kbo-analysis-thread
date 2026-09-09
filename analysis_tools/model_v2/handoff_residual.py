@@ -75,6 +75,7 @@ def compile_handoff_evidence(
     prior_quality = _prior_rate(priors, "prior_candidate_quality", 0.50)
 
     if not has_source_schema:
+        _validate_legacy_source(bullpen_source)
         return _prior_only_cluster(
             inning,
             first_pitch,
@@ -89,7 +90,12 @@ def compile_handoff_evidence(
             "scheduled_first_pitch is required for source-backed handoff evidence"
         )
 
+    expected_team_id = _text(_value(starter, "team_id"), "starter team_id")
     normalized_source = _normalize_source(bullpen_source, first_pitch)
+    if normalized_source["team_id"] != expected_team_id:
+        raise HandoffEvidenceError(
+            "starter team_id must match bullpen handoff source team_id"
+        )
     tier_mixture = _tier_mixture(priors, inning["tier_mixture_inning"])
     candidates = [
         _candidate(row, first_pitch, league_rate, prior_strength)
@@ -142,6 +148,7 @@ def compile_handoff_evidence(
         confidence *= 0.80
     evidence = {
         **inning,
+        "team_id": normalized_source["team_id"],
         "window_as_of": first_pitch.isoformat(),
         "source_as_of": normalized_source["as_of"].isoformat(),
         "season_role_quality_as_of": normalized_source["as_of"].isoformat(),
@@ -159,16 +166,29 @@ def compile_handoff_evidence(
     return _cluster("source_backed", confidence, evidence)
 
 
+def _validate_legacy_source(source: Mapping[str, Any]) -> None:
+    _text(source.get("team_id"), "legacy bullpen handoff source team_id")
+    raw_relievers = source.get("relievers")
+    if not isinstance(raw_relievers, Sequence) or isinstance(
+        raw_relievers, (str, bytes, bytearray)
+    ):
+        raise HandoffEvidenceError(
+            "legacy bullpen handoff relievers must be a sequence"
+        )
+    if len(raw_relievers) > 100:
+        raise HandoffEvidenceError("legacy bullpen handoff relievers exceed safe limit")
+    if not all(isinstance(row, Mapping) for row in raw_relievers):
+        raise HandoffEvidenceError(
+            "legacy bullpen handoff reliever must be a mapping"
+        )
+
+
 def _normalize_source(source: Mapping[str, Any], first_pitch: datetime) -> dict[str, Any]:
     _closed_fields(source, _SOURCE_FIELDS, "bullpen handoff source")
     team_id = _text(source.get("team_id"), "team_id")
     as_of = _kst_datetime(source.get("as_of"), "bullpen handoff source as_of")
     if as_of >= first_pitch:
         raise HandoffEvidenceError("bullpen handoff source as_of must be before first pitch")
-    if as_of.date() >= first_pitch.date():
-        raise HandoffEvidenceError(
-            "season role and quality as_of must identify a previous completed game"
-        )
     raw_relievers = source.get("relievers")
     if not isinstance(raw_relievers, Sequence) or isinstance(
         raw_relievers, (str, bytes, bytearray)
@@ -182,9 +202,9 @@ def _normalize_source(source: Mapping[str, Any], first_pitch: datetime) -> dict[
             appearance_date = first_pitch.date() - timedelta(
                 days=appearance["days_ago"]
             )
-            if appearance_date > as_of.date():
+            if appearance_date >= as_of.date():
                 raise HandoffEvidenceError(
-                    "recent appearance cannot occur after source as_of"
+                    "recent appearance date must be before source as_of date"
                 )
     player_ids = [row["player_id"] for row in relievers]
     if len(player_ids) != len(set(player_ids)):
@@ -422,7 +442,7 @@ def _handoff_inning(expected_outs: float) -> dict[str, Any]:
     completed = math.floor(expected_outs / 3.0)
     projected = max(1, min(9, completed + 1))
     recorded = expected_outs - 3.0 * completed
-    remaining = 3.0 - recorded
+    remaining = 0.0 if expected_outs >= 27.0 else 3.0 - recorded
     mixture_inning = max(5, min(9, projected))
     return {
         "completed_innings": completed,
@@ -453,10 +473,14 @@ def _window(first_pitch: datetime, days: int) -> dict[str, str]:
 
 def _closed_fields(value: Mapping[str, Any], expected: frozenset[str], label: str) -> None:
     actual = set(value)
-    unknown = sorted(actual - expected)
+    unknown = sorted(
+        actual - expected,
+        key=lambda item: (type(item).__name__, repr(item)),
+    )
     missing = sorted(expected - actual)
     if unknown:
-        raise HandoffEvidenceError(f"{label} has unknown fields: {', '.join(unknown)}")
+        fields = ", ".join(repr(item) for item in unknown)
+        raise HandoffEvidenceError(f"{label} has unknown fields: {fields}")
     if missing:
         raise HandoffEvidenceError(f"{label} is missing fields: {', '.join(missing)}")
 

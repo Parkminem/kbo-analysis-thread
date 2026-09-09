@@ -1358,7 +1358,7 @@ class LiveBullpenInputTest(unittest.TestCase):
         return {
             "schema_version": "bullpen-handoff-source.v1",
             "team_id": "HOME",
-            "as_of": "2026-07-20T23:00:00+09:00",
+            "as_of": "2026-07-21T08:00:00+09:00",
             "relievers": [
                 {
                     "player_id": f"HOME-HANDOFF-{index}",
@@ -1410,6 +1410,10 @@ class LiveBullpenInputTest(unittest.TestCase):
         ):
             self.assertEqual(with_handoff.simulation[field], historical_result.simulation[field])
         self.assertIn("handoff_cluster", with_handoff.simulation)
+        self.assertEqual(
+            with_handoff.simulation["handoff_cluster"]["evidence"]["team_id"],
+            "HOME",
+        )
         self.assertEqual(
             with_handoff.simulation["handoff_cluster"]["evidence"]["base_bridge_mean_runs"],
             with_handoff.simulation["bridge_runs"],

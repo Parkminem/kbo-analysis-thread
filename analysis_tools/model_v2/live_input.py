@@ -267,6 +267,7 @@ def _compile_bullpen(
     try:
         handoff_cluster = compile_handoff_evidence(
             {
+                "team_id": adapted["team_id"],
                 "expected_outs": expected_outs,
                 "scheduled_first_pitch": scheduled_first_pitch,
             },
