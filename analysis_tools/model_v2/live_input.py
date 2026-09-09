@@ -21,6 +21,7 @@ from pydantic import ValidationError
 from .bullpen import fit_bullpen_model, normalize_reliever_role, project_bullpen
 from .context import GameContextInput, project_game_context
 from .features import build_recency_features, canonical_recency_label
+from .handoff_residual import HandoffEvidenceError, compile_handoff_evidence
 from .live_sources import (
     LiveSourceBundle,
     LiveSourceError,
@@ -141,6 +142,8 @@ def compile_bullpen(
     starter_projection: Any,
     priors: Any,
     live_config: Any,
+    *,
+    scheduled_first_pitch: datetime | str | None = None,
 ) -> CompiledComponent:
     """Compile stable bullpen roles and current workload into run inputs."""
 
@@ -151,7 +154,13 @@ def compile_bullpen(
         raise LiveInputError(
             f"could not materialize live bullpen input: {error}"
         ) from error
-    return _compile_bullpen(profile, starter_projection, priors, config)
+    return _compile_bullpen(
+        profile,
+        starter_projection,
+        priors,
+        config,
+        scheduled_first_pitch=scheduled_first_pitch,
+    )
 
 
 def _compile_bullpen(
@@ -159,6 +168,8 @@ def _compile_bullpen(
     starter_projection: Any,
     priors: Any,
     config: Any,
+    *,
+    scheduled_first_pitch: datetime | str | None = None,
 ) -> CompiledComponent:
     adapted = _adapt_bullpen_profile(profile)
     labels = _prior_family(priors, "bullpen-segment")
@@ -241,6 +252,32 @@ def _compile_bullpen(
         )
     ):
         raise LiveInputError("compiled bullpen simulation must be finite")
+    handoff_priors = {
+        "tier_appearance_probability": projection.tier_appearance_probability,
+    }
+    for name in (
+        "league_inherited_runner_score_rate",
+        "inherited_runner_prior_strength",
+        "prior_candidate_availability",
+        "prior_candidate_quality",
+    ):
+        value = getattr(priors, name, None)
+        if value is not None:
+            handoff_priors[name] = value
+    try:
+        handoff_cluster = compile_handoff_evidence(
+            {
+                "expected_outs": expected_outs,
+                "scheduled_first_pitch": scheduled_first_pitch,
+            },
+            profile,
+            handoff_priors,
+        )
+    except HandoffEvidenceError as error:
+        raise LiveInputError(f"invalid bullpen handoff evidence: {error}") from error
+    handoff_cluster["evidence"]["base_bridge_mean_runs"] = simulation["bridge_runs"]
+    handoff_cluster["evidence"]["base_bridge_uncertainty"] = simulation["uncertainty"]
+    simulation["handoff_cluster"] = handoff_cluster
     return CompiledComponent(
         simulation=simulation,
         detail=projection.to_dict(),
@@ -661,10 +698,18 @@ def _compile_live_game(
             pitcher_only_ratio_bounds=pitcher_only_ratio_bounds,
         )
         away_bullpen = compile_bullpen(
-            away_evidence["bullpen"], away_starter, priors, live_config
+            away_evidence["bullpen"],
+            away_starter,
+            priors,
+            live_config,
+            scheduled_first_pitch=first_pitch,
         )
         home_bullpen = compile_bullpen(
-            home_evidence["bullpen"], home_starter, priors, live_config
+            home_evidence["bullpen"],
+            home_starter,
+            priors,
+            live_config,
+            scheduled_first_pitch=first_pitch,
         )
 
     if context_source_id is None:
@@ -917,9 +962,9 @@ def _adapt_bullpen_profile(profile: Any) -> dict[str, Any]:
         except ValueError as error:
             raise LiveInputError("bullpen reliever role is invalid") from error
         availability = None
-        if "availability" in raw:
+        if "availability" in raw or "availability_probability" in raw:
             availability = _rate(
-                raw.get("availability"),
+                raw.get("availability", raw.get("availability_probability")),
                 f"bullpen reliever {player_id} availability",
             )
         appearances = raw.get("appearances")

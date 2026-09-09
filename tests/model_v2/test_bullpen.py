@@ -5,6 +5,7 @@ import unittest
 from analysis_tools.model_v2.bullpen import (
     BULLPEN_TIERS,
     fit_bullpen_model,
+    handoff_tier_mixture,
     load_bullpen_usage,
     project_bullpen,
 )
@@ -110,6 +111,13 @@ class BullpenProjectionTest(unittest.TestCase):
             self.assertIn(field, result)
             self.assertGreaterEqual(result[field], 0.0)
         self.assertIn("relievers", result)
+
+    def test_handoff_tier_mixture_clamps_only_the_supported_inning_key(self):
+        projection = project_bullpen(self.model, "CORE")
+
+        self.assertEqual(handoff_tier_mixture(projection, 2), projection.role_mixture[5])
+        self.assertEqual(handoff_tier_mixture(projection, 7), projection.role_mixture[7])
+        self.assertEqual(handoff_tier_mixture(projection, 12), projection.role_mixture[9])
 
 
 if __name__ == "__main__":

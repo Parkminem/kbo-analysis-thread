@@ -1,0 +1,269 @@
+from copy import deepcopy
+import unittest
+
+from analysis_tools.model_v2.handoff_residual import (
+    HandoffEvidenceError,
+    compile_handoff_evidence,
+)
+
+
+FIRST_PITCH = "2026-07-21T18:30:00+09:00"
+
+
+def starter(expected_outs=14.5):
+    return {
+        "expected_outs": expected_outs,
+        "scheduled_first_pitch": FIRST_PITCH,
+    }
+
+
+def reliever(
+    player_id,
+    *,
+    role="trusted_bridge",
+    tier="B",
+    quality=0.7,
+    availability=0.8,
+    entry=5.2,
+    recent=None,
+    season_inherited=20,
+    season_scored=5,
+    observed=True,
+):
+    if recent is None:
+        recent = [
+            {
+                "days_ago": 1,
+                "pitches": 18,
+                "entered_with_runners": 2 if observed else None,
+                "inherited_runners_scored": 1 if observed else None,
+            }
+        ]
+    return {
+        "player_id": player_id,
+        "role": role,
+        "tier": tier,
+        "component_quality": quality,
+        "availability_probability": availability,
+        "average_entry_inning": entry,
+        "recent_appearances": recent,
+        "season_inherited_runners": season_inherited if observed else None,
+        "season_inherited_runners_scored": season_scored if observed else None,
+        "inherited_runner_fields_observed": observed,
+    }
+
+
+def source(*relievers):
+    return {
+        "schema_version": "bullpen-handoff-source.v1",
+        "team_id": "HOME",
+        "as_of": "2026-07-20T23:00:00+09:00",
+        "relievers": list(relievers),
+    }
+
+
+def priors():
+    return {
+        "tier_appearance_probability": {
+            inning: {"A": 0.1, "B": 0.7, "C": 0.15, "D": 0.05}
+            for inning in range(5, 10)
+        },
+        "league_inherited_runner_score_rate": 0.3,
+        "inherited_runner_prior_strength": 10.0,
+        "prior_candidate_availability": 0.65,
+        "prior_candidate_quality": 0.5,
+    }
+
+
+class HandoffSourceSchemaTest(unittest.TestCase):
+    def test_accepts_exact_schema_and_rejects_unknown_fields(self):
+        result = compile_handoff_evidence(
+            starter(), source(reliever("rp-a"), reliever("rp-b")), priors()
+        )
+        self.assertEqual(result["evidence"]["eligible_bridge_relief_count"], 2)
+
+        invalid = source(reliever("rp-a"), reliever("rp-b"))
+        invalid["relievers"][0]["unexpected"] = True
+        with self.assertRaisesRegex(HandoffEvidenceError, "unknown.*unexpected"):
+            compile_handoff_evidence(starter(), invalid, priors())
+
+    def test_validates_finite_ranges_and_count_coherence(self):
+        cases = []
+        bad_quality = reliever("rp-a")
+        bad_quality["component_quality"] = float("nan")
+        cases.append(bad_quality)
+        bad_entry = reliever("rp-a")
+        bad_entry["average_entry_inning"] = 9.1
+        cases.append(bad_entry)
+        bad_counts = reliever("rp-a")
+        bad_counts["recent_appearances"][0]["inherited_runners_scored"] = 3
+        cases.append(bad_counts)
+        for invalid in cases:
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(HandoffEvidenceError):
+                    compile_handoff_evidence(starter(), source(invalid), priors())
+
+    def test_missing_inherited_fields_remain_missing_and_use_nonzero_league_prior(self):
+        missing = reliever("rp-a", observed=False)
+        result = compile_handoff_evidence(starter(), source(missing), priors())
+        evidence = result["evidence"]
+
+        self.assertFalse(evidence["inherited_runner_fields_observed"])
+        self.assertEqual(evidence["inherited_runner_sample"], 0)
+        self.assertEqual(evidence["inherited_runner_rate"], 0.3)
+        self.assertEqual(evidence["inherited_runner_prior_source"], "training_league")
+        candidate = evidence["candidate_pair"][0]
+        self.assertIsNone(candidate["season_inherited_runners"])
+        self.assertIsNone(candidate["season_inherited_runners_scored"])
+        self.assertIsNone(candidate["recent_entered_with_runners"])
+        self.assertIsNone(candidate["recent_inherited_runners_scored"])
+
+    def test_recent_form_shrinks_to_season_before_league_prior(self):
+        hot = reliever(
+            "rp-a",
+            recent=[
+                {
+                    "days_ago": 2,
+                    "pitches": 15,
+                    "entered_with_runners": 4,
+                    "inherited_runners_scored": 4,
+                }
+            ],
+            season_inherited=20,
+            season_scored=4,
+        )
+        result = compile_handoff_evidence(starter(), source(hot), priors())
+        candidate = result["evidence"]["candidate_pair"][0]
+
+        self.assertEqual(candidate["inherited_runner_prior_source"], "season_to_date")
+        self.assertGreater(candidate["shrunk_inherited_runner_rate"], 0.2)
+        self.assertLess(candidate["shrunk_inherited_runner_rate"], 1.0)
+
+
+class HandoffTemporalWindowTest(unittest.TestCase):
+    def test_windows_are_kst_calendar_days_before_first_pitch(self):
+        appearances = [
+            {
+                "days_ago": day,
+                "pitches": day,
+                "entered_with_runners": 1,
+                "inherited_runners_scored": 0,
+            }
+            for day in (1, 3, 4, 30, 31)
+        ]
+        result = compile_handoff_evidence(
+            starter(), source(reliever("rp-a", recent=appearances)), priors()
+        )
+        candidate = result["evidence"]["candidate_pair"][0]
+
+        self.assertEqual(candidate["workload_pitches_previous_3_days"], 4)
+        self.assertEqual(candidate["inherited_runner_appearances_previous_30_days"], 4)
+        self.assertEqual(
+            result["evidence"]["workload_window"],
+            {"start": "2026-07-18", "end": "2026-07-20", "as_of": FIRST_PITCH},
+        )
+        self.assertEqual(
+            result["evidence"]["inherited_runner_window"],
+            {"start": "2026-06-21", "end": "2026-07-20", "as_of": FIRST_PITCH},
+        )
+
+    def test_rejects_same_day_future_and_source_at_or_after_first_pitch(self):
+        future_appearance = reliever(
+            "rp-a",
+            recent=[
+                {
+                    "days_ago": 0,
+                    "pitches": 10,
+                    "entered_with_runners": 1,
+                    "inherited_runners_scored": 0,
+                }
+            ],
+        )
+        with self.assertRaisesRegex(HandoffEvidenceError, "days_ago"):
+            compile_handoff_evidence(starter(), source(future_appearance), priors())
+
+        for timestamp in (FIRST_PITCH, "2026-07-21T19:00:00+09:00"):
+            invalid = source(reliever("rp-a"))
+            invalid["as_of"] = timestamp
+            with self.subTest(timestamp=timestamp):
+                with self.assertRaisesRegex(HandoffEvidenceError, "before first pitch"):
+                    compile_handoff_evidence(starter(), invalid, priors())
+
+    def test_rejects_non_kst_or_future_first_pitch_evidence(self):
+        invalid = source(reliever("rp-a"))
+        invalid["as_of"] = "2026-07-20T14:00:00+00:00"
+        with self.assertRaisesRegex(HandoffEvidenceError, "KST"):
+            compile_handoff_evidence(starter(), invalid, priors())
+
+
+class HandoffInningAndRankingTest(unittest.TestCase):
+    def test_discrete_handoff_boundaries(self):
+        expected = {
+            14.5: (4, 5, 0.5),
+            15.0: (5, 6, 3.0),
+            18.0: (6, 7, 3.0),
+        }
+        for outs, values in expected.items():
+            with self.subTest(outs=outs):
+                evidence = compile_handoff_evidence(
+                    starter(outs), source(reliever("rp-a")), priors()
+                )["evidence"]
+                self.assertEqual(evidence["completed_innings"], values[0])
+                self.assertEqual(evidence["projected_handoff_inning"], values[1])
+                self.assertEqual(evidence["expected_outs_remaining"], values[2])
+
+    def test_early_handoff_uses_inning_five_mixture(self):
+        evidence = compile_handoff_evidence(
+            starter(9.0), source(reliever("rp-a")), priors()
+        )["evidence"]
+        self.assertEqual(evidence["projected_handoff_inning"], 4)
+        self.assertEqual(evidence["tier_mixture_inning"], 5)
+        self.assertTrue(evidence["early_entry"])
+
+    def test_candidate_ranking_uses_declared_lexicographic_order(self):
+        custom_priors = priors()
+        custom_priors["tier_appearance_probability"][5] = {
+            "A": 0.1,
+            "B": 0.8,
+            "C": 0.8,
+            "D": 0.05,
+        }
+        arms = [
+            reliever("tier-low", tier="A", entry=5.0, quality=1.0, availability=1.0),
+            reliever("far", tier="B", entry=7.0, quality=1.0, availability=1.0),
+            reliever("z-quality", tier="C", entry=5.5, quality=0.7, availability=0.8),
+            reliever("a-quality", tier="C", entry=5.5, quality=0.7, availability=0.8),
+            reliever("best", tier="B", entry=5.1, quality=0.6, availability=0.7),
+            reliever("unavailable", tier="B", entry=5.0, quality=1.0, availability=0.0),
+        ]
+        evidence = compile_handoff_evidence(
+            starter(14.5), source(*arms), custom_priors
+        )["evidence"]
+
+        self.assertEqual(
+            [row["player_id"] for row in evidence["candidate_pair"]],
+            ["best", "a-quality"],
+        )
+        self.assertNotIn("unavailable", evidence["eligible_player_ids"])
+
+    def test_fewer_than_two_candidates_use_prior_only_and_lower_confidence(self):
+        one = compile_handoff_evidence(
+            starter(), source(reliever("only")), priors()
+        )
+        two = compile_handoff_evidence(
+            starter(), source(reliever("one"), reliever("two")), priors()
+        )
+
+        self.assertTrue(one["evidence"]["candidate_pair"][1]["prior_only"])
+        self.assertLess(one["confidence"], two["confidence"])
+
+    def test_output_is_deterministic_for_source_order(self):
+        a = reliever("a")
+        b = reliever("b")
+        first = compile_handoff_evidence(starter(), source(a, b), priors())
+        second = compile_handoff_evidence(starter(), source(b, a), priors())
+        self.assertEqual(first, second)
+
+
+if __name__ == "__main__":
+    unittest.main()

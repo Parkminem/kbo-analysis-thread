@@ -194,6 +194,17 @@ def project_bullpen(
     return model.project(team, starter_exit=starter_exit, game_script=game_script)
 
 
+def handoff_tier_mixture(
+    projection: BullpenProjection, projected_handoff_inning: int
+) -> dict[str, float]:
+    """Return the existing tier mixture at the supported handoff inning."""
+
+    if type(projected_handoff_inning) is not int:
+        raise ValueError("projected handoff inning must be an integer")
+    inning = max(5, min(9, projected_handoff_inning))
+    return dict(projection.tier_appearance_probability[inning])
+
+
 def classify_reliever_tier(reliever: Mapping[str, Any]) -> tuple[str, tuple[str, ...]]:
     """Return a tier and stable evidence labels from training role usage."""
 
@@ -520,6 +531,7 @@ __all__ = [
     "RelieverAssessment",
     "classify_reliever_tier",
     "fit_bullpen_model",
+    "handoff_tier_mixture",
     "load_bullpen_usage",
     "normalize_reliever_role",
     "project_bullpen",

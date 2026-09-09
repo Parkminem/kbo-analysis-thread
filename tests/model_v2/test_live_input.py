@@ -1353,6 +1353,94 @@ class LiveOffenseInputTest(unittest.TestCase):
 
 
 class LiveBullpenInputTest(unittest.TestCase):
+    @staticmethod
+    def _handoff_profile():
+        return {
+            "schema_version": "bullpen-handoff-source.v1",
+            "team_id": "HOME",
+            "as_of": "2026-07-20T23:00:00+09:00",
+            "relievers": [
+                {
+                    "player_id": f"HOME-HANDOFF-{index}",
+                    "role": "trusted_bridge" if index == 1 else "middle",
+                    "tier": "B" if index == 1 else "C",
+                    "component_quality": 0.75 - index * 0.05,
+                    "availability_probability": 0.9 - index * 0.1,
+                    "average_entry_inning": 5.0 + index * 0.2,
+                    "recent_appearances": [
+                        {
+                            "days_ago": index,
+                            "pitches": 10 + index,
+                            "entered_with_runners": 2,
+                            "inherited_runners_scored": 1,
+                        }
+                    ],
+                    "season_inherited_runners": 20,
+                    "season_inherited_runners_scored": 5,
+                    "inherited_runner_fields_observed": True,
+                }
+                for index in (1, 2)
+            ],
+        }
+
+    def test_handoff_source_is_nested_without_changing_bridge_or_late_outputs(self):
+        profile = self._handoff_profile()
+        with_handoff = compile_bullpen(
+            profile,
+            _starter_projection(),
+            fitted_priors(),
+            live_config(),
+            scheduled_first_pitch=FIRST_PITCH,
+        )
+        historical = copy.deepcopy(profile)
+        historical.pop("schema_version")
+        historical_result = compile_bullpen(
+            historical,
+            _starter_projection(),
+            fitted_priors(),
+            live_config(),
+            scheduled_first_pitch=FIRST_PITCH,
+        )
+
+        for field in (
+            "bridge_runs",
+            "late_runs",
+            "late_tail_risk",
+            "late_tail_sigma",
+        ):
+            self.assertEqual(with_handoff.simulation[field], historical_result.simulation[field])
+        self.assertIn("handoff_cluster", with_handoff.simulation)
+        self.assertEqual(
+            with_handoff.simulation["handoff_cluster"]["evidence"]["base_bridge_mean_runs"],
+            with_handoff.simulation["bridge_runs"],
+        )
+        self.assertEqual(
+            with_handoff.simulation["handoff_cluster"]["evidence"]["base_bridge_uncertainty"],
+            with_handoff.simulation["uncertainty"],
+        )
+        self.assertEqual(
+            historical_result.simulation["handoff_cluster"]["status"],
+            "prior_only",
+        )
+
+    def test_live_game_passes_first_pitch_into_source_backed_handoff_evidence(self):
+        def add_handoff_source(evidence):
+            profile = self._handoff_profile()
+            profile["team_id"] = "AWAY"
+            evidence["away"]["bullpen"] = profile
+
+        compiled = compile_live_game(
+            game(),
+            _compiled_game_bundle(evidence_mutator=add_handoff_source),
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+
+        cluster = compiled.baseball_input["bullpen"]["away"]["handoff_cluster"]
+        self.assertEqual(cluster["status"], "source_backed")
+        self.assertEqual(cluster["evidence"]["window_as_of"], FIRST_PITCH)
+
     def test_compiles_incremental_late_tail_risk_from_low_leverage_exposure(self):
         config = live_config()
         config["bullpen_late_tail_variance_weight"] = 0.45
