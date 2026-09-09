@@ -174,7 +174,7 @@ class HandoffResidualFitTest(unittest.TestCase):
             json.dumps(second, sort_keys=True, separators=(",", ":")),
         )
 
-    def test_artifact_loader_is_exact_and_rejects_base_bridge_main_effects(self):
+    def test_artifact_loader_is_exact_and_rejects_unknown_fields(self):
         artifact = fit_handoff_residual(training_rows(), revision=REVISION, seed=7)
         created_at = datetime.fromisoformat(artifact["created_at"])
         loaded = load_handoff_residual(
@@ -185,16 +185,6 @@ class HandoffResidualFitTest(unittest.TestCase):
         self.assertIsInstance(loaded, HandoffResidualArtifact)
         self.assertEqual(loaded.sha256, artifact["sha256"])
 
-        invalid = deepcopy(artifact)
-        invalid["feature_names"] = ["base_bridge_expected_runs"]
-        rehash_artifact(invalid)
-        with self.assertRaisesRegex(ValueError, "base bridge main effect"):
-            load_handoff_residual(
-                invalid,
-                scheduled_first_pitch=created_at + timedelta(days=1),
-                max_age_days=365,
-            )
-
         unknown = deepcopy(artifact)
         unknown["unexpected"] = True
         rehash_artifact(unknown)
@@ -204,6 +194,26 @@ class HandoffResidualFitTest(unittest.TestCase):
                 scheduled_first_pitch=created_at + timedelta(days=1),
                 max_age_days=365,
             )
+
+    def test_artifact_loader_requires_empty_feature_names(self):
+        artifact = fit_handoff_residual(training_rows(), revision=REVISION, seed=7)
+        created_at = datetime.fromisoformat(artifact["created_at"])
+
+        for feature_name in (
+            "existing_bridge_runs",
+            "base_bridge_expected_runs",
+            "replacement_quality_drop",
+        ):
+            with self.subTest(feature_name=feature_name):
+                invalid = deepcopy(artifact)
+                invalid["feature_names"] = [feature_name]
+                rehash_artifact(invalid)
+                with self.assertRaisesRegex(ValueError, "feature_names"):
+                    load_handoff_residual(
+                        invalid,
+                        scheduled_first_pitch=created_at + timedelta(days=1),
+                        max_age_days=365,
+                    )
 
     def test_runtime_values_use_narrower_artifact_and_yaml_bounds(self):
         artifact = fit_handoff_residual(training_rows(), revision=REVISION, seed=11)

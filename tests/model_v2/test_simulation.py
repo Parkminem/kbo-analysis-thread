@@ -339,6 +339,61 @@ class SimulationReproducibilityTest(unittest.TestCase):
                     simulation_module._StableRandom("negative-handoff"),
                 )
 
+    def test_handoff_accepts_maximum_sigma_delta_at_maximum_early_exposure(self):
+        offense = simulation_module._SideInputs(
+            "HOME", {}, {"first_five_runs": 0.0, "uncertainty": 0.0}, {}
+        )
+        pitching = simulation_module._SideInputs(
+            "AWAY",
+            {
+                "pitcher_only_traffic_ratio": 1.0,
+                "pitcher_only_damage_ratio": 1.0,
+                "collapse_probability": 0.0,
+                "uncertainty": 0.0,
+            },
+            {},
+            {
+                "bridge_runs": 1.0,
+                "uncertainty": 0.1,
+                "handoff_cluster": {
+                    "residual_mean_delta_runs": 0.0,
+                    "residual_sigma_delta": 2.0,
+                    "residual_upper_tail_probability": 0.0,
+                    "residual_cluster_increment_runs": 0.0,
+                },
+            },
+        )
+
+        score = simulation_module._first_five_score(
+            offense,
+            pitching,
+            6.0,
+            {
+                "traffic_multiplier": 1.0,
+                "damage_multiplier": 1.0,
+                "uncertainty": 0.0,
+            },
+            5.0 / 9.0,
+            simulation_module._StableRandom("max-handoff-base"),
+            simulation_module._StableRandom("max-handoff-risk"),
+            simulation_module._StableRandom("max-handoff-cluster"),
+        )
+
+        self.assertIsInstance(score, int)
+
+    def test_handoff_rejects_sigma_delta_above_contract(self):
+        bullpen = {
+            "handoff_cluster": {
+                "residual_mean_delta_runs": 0.0,
+                "residual_sigma_delta": 2.000001,
+                "residual_upper_tail_probability": 0.0,
+                "residual_cluster_increment_runs": 0.0,
+            }
+        }
+
+        with self.assertRaisesRegex(ValueError, "handoff.residual_sigma_delta"):
+            simulation_module._handoff_contract(bullpen)
+
     def test_handoff_is_exactly_inactive_at_fifteen_outs(self):
         offense = simulation_module._SideInputs(
             "HOME", {}, {"first_five_runs": 2.0, "uncertainty": 0.0}, {}

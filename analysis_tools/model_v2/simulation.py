@@ -56,6 +56,10 @@ _MAX_LATE_TAIL_SIGMA = 2.0
 _MAX_INTERMEDIATE_RATE = 1_000_000.0
 _MAX_HANDOFF_SIGMA_DELTA = 2.0
 _MAX_HANDOFF_CLUSTER_RUNS = 30.0
+_MAX_LOGNORMAL_SIGMA = 1.0 + max(
+    _MAX_LATE_TAIL_SIGMA,
+    1.5 * _MAX_HANDOFF_SIGMA_DELTA,
+)
 
 
 @dataclass(frozen=True)
@@ -743,7 +747,7 @@ def _mean_preserving_lognormal(mean: float, sigma: float, rng: _StableRandom) ->
         sigma,
         "lognormal sigma",
         minimum=0.0,
-        maximum=1.0 + _MAX_LATE_TAIL_SIGMA,
+        maximum=_MAX_LOGNORMAL_SIGMA,
     )
     try:
         result = mean * math.exp(

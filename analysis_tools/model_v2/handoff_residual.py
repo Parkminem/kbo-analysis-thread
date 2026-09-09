@@ -26,18 +26,6 @@ _TAIL_QUANTILE_CANDIDATES = (0.70, 0.80, 0.90)
 _COMMIT_LENGTH = 40
 _SHA256_LENGTH = 71
 _TARGET_DEFINITION = "official_bridge_runs_minus_existing_bridge_mean_same_exposure"
-_PROHIBITED_BASE_MAIN_EFFECTS = frozenset(
-    {
-        "base_bridge_expected_runs",
-        "bridge_runs",
-        "bridge_mean",
-        "base_bridge_uncertainty",
-        "aggregate_bridge_quality",
-        "aggregate_availability",
-        "team_penalty",
-        "workload",
-    }
-)
 _RESIDUAL_PARAMETER_FIELDS = (
     "residual_mean_delta_runs",
     "residual_sigma_delta",
@@ -550,14 +538,8 @@ def load_handoff_residual(
     if artifact["target_definition"] != _TARGET_DEFINITION:
         raise ValueError("handoff residual target_definition is invalid")
     features = artifact["feature_names"]
-    if (
-        type(features) is not list
-        or features != sorted(set(features))
-        or any(type(value) is not str or not value for value in features)
-    ):
-        raise ValueError("handoff residual feature_names are invalid")
-    if set(features) & _PROHIBITED_BASE_MAIN_EFFECTS:
-        raise ValueError("handoff residual feature set repeats a base bridge main effect")
+    if features != []:
+        raise ValueError("handoff residual feature_names must be empty")
     shrinkage = _artifact_number(artifact["shrinkage_strength"], "shrinkage_strength")
     tail_quantile = _artifact_number(artifact["tail_quantile"], "tail_quantile")
     if shrinkage < 0.0 or not 0.0 < tail_quantile < 1.0:
