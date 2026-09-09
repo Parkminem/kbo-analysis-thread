@@ -3609,6 +3609,7 @@ def publish_calibration_generation(
     output_root: str | os.PathLike[str],
     *,
     builder_revision: str,
+    first_five_park_anchors: Mapping[str, _VerifiedParkEvidenceAnchor] | None,
     update_current: bool = False,
 ) -> CalibrationPublication:
     if update_current:
@@ -3626,6 +3627,7 @@ def publish_calibration_generation(
                     generation,
                     root,
                     builder_revision=builder_revision,
+                    first_five_park_anchors=first_five_park_anchors,
                     coordinator_context=coordinator_context,
                     root_handle=root_handle,
                 )
@@ -3638,6 +3640,9 @@ def _publish_calibration_generation_locked(
     output_root: str | os.PathLike[str],
     *,
     builder_revision: str,
+    first_five_park_anchors: Mapping[
+        str, _VerifiedParkEvidenceAnchor
+    ] | None,
     coordinator_context: _CalibrationCoordinatorContext,
     root_handle: RootHandle,
 ) -> CalibrationPublication:
@@ -3853,10 +3858,7 @@ def _publish_calibration_generation_locked(
                     ) as opened:
                         validated = _validate_calibration_generation_opened(
                             opened,
-                            first_five_park_anchors={
-                                anchor.game_id: anchor
-                                for anchor in generation.verified_first_five_park_anchors
-                            },
+                            first_five_park_anchors=first_five_park_anchors,
                             handoff_evidence_anchors={
                                 (
                                     anchor.game_id,
@@ -4100,6 +4102,10 @@ def _reconcile_calibration_rows(
                 "first-five starter evidence disagrees with verified base starter"
             )
         anchor = first_five_park_anchors.get(row.game_id)
+        if binding.park_id is not None and anchor is None:
+            raise ValueError(
+                "first-five park evidence requires an independent park anchor"
+            )
         if anchor is not None and (
             binding.park_id != anchor.park_id
             or binding.park_source_sha256 != anchor.source_sha256
@@ -4249,6 +4255,7 @@ def validate_calibration_generation(
     first_five_park_anchors: Mapping[
         str, _VerifiedParkEvidenceAnchor
     ] | None = None,
+    source_training_pointer: VerifiedTrainingPointer | None = None,
     handoff_evidence_anchors: Mapping[
         tuple[str, str], _VerifiedHandoffEvidenceAnchor
     ] | None = None,
@@ -4280,6 +4287,7 @@ def validate_calibration_generation(
                     return _validate_calibration_generation_opened(
                         opened,
                         first_five_park_anchors=first_five_park_anchors,
+                        source_training_pointer=source_training_pointer,
                         handoff_evidence_anchors=handoff_evidence_anchors,
                     )
     except TrainingStoreError as error:
@@ -4292,6 +4300,7 @@ def _validate_calibration_generation_opened(
     first_five_park_anchors: Mapping[
         str, _VerifiedParkEvidenceAnchor
     ] | None = None,
+    source_training_pointer: VerifiedTrainingPointer | None = None,
     handoff_evidence_anchors: Mapping[
         tuple[str, str], _VerifiedHandoffEvidenceAnchor
     ] | None = None,
@@ -4303,6 +4312,18 @@ def _validate_calibration_generation_opened(
     manifest_hash = opened.manifest_hash
     if set(manifest) != _CALIBRATION_MANIFEST_FIELDS:
         raise ValueError("calibration manifest fields are invalid")
+    if source_training_pointer is not None and (
+        type(source_training_pointer) is not VerifiedTrainingPointer
+        or manifest.get("source_generation_id")
+        != source_training_pointer.generation_id
+        or manifest.get("source_manifest_hash")
+        != source_training_pointer.manifest_hash
+        or manifest.get("source_logical_schema_hash")
+        != source_training_pointer.manifest.get("logical_schema_hash")
+    ):
+        raise ValueError(
+            "calibration generation disagrees with independent source training pointer"
+        )
     if manifest_bytes != _canonical_bytes(manifest) + b"\n":
         raise ValueError("calibration manifest must use canonical JSON")
     if (
@@ -4808,6 +4829,14 @@ class _FrozenPublicationEvidence:
     handoff_exclusion_reasons: Mapping[tuple[str, str], tuple[str, ...]]
     park_anchors: Mapping[str, _VerifiedParkEvidenceAnchor]
     source_sha256: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class FirstFiveParkTrust:
+    source_pointer: VerifiedTrainingPointer
+    park_anchors: Mapping[str, _VerifiedParkEvidenceAnchor]
+    source_sha256: tuple[str, ...]
+    input_paths: tuple[Path, ...]
 
 
 _SNAPSHOT_FIELDS = {
@@ -5565,6 +5594,94 @@ def _load_frozen_publication_evidence(
     )
 
 
+def load_first_five_park_trust(
+    source_training_pointer: str | os.PathLike[str],
+    frozen_pregame_root: str | os.PathLike[str],
+) -> FirstFiveParkTrust:
+    """Rebuild independent park anchors from canonical Task 2 trust inputs."""
+    pointer = resolve_training_pointer(source_training_pointer)
+    frozen_root = Path(frozen_pregame_root)
+    if frozen_root.is_symlink() or not frozen_root.is_dir():
+        raise ValueError("frozen pregame root must be a non-symlink directory")
+
+    rows_by_game: dict[str, list[Any]] = {}
+    for row in pointer.source_dataset.all_rows:
+        if _in_calibration_partition(row.game_date):
+            rows_by_game.setdefault(row.game_id, []).append(row)
+
+    games: list[NormalizedHistoricalGame] = []
+    for game_id, rows in sorted(rows_by_game.items()):
+        full_game_teams = {
+            row.team_id
+            for row in rows
+            if type(row) is TeamGameSegmentRow and row.segment_id == "full_game"
+        }
+        parts = game_id.split("-")
+        if len(parts) not in {3, 4} or set(parts[1:3]) != full_game_teams:
+            raise ValueError(
+                "source training game identity cannot anchor frozen park evidence"
+            )
+        game_dates = {row.game_date for row in rows}
+        first_pitches = {row.scheduled_first_pitch for row in rows}
+        if (
+            len(game_dates) != 1
+            or len(first_pitches) != 1
+            or next(iter(game_dates)).strftime("%Y%m%d") != parts[0]
+        ):
+            raise ValueError(
+                "source training game timing cannot anchor frozen park evidence"
+            )
+        games.append(NormalizedHistoricalGame(
+            schema_version="task6-normalized-v2",
+            game_id=game_id,
+            source_game_id=game_id,
+            game_date=next(iter(game_dates)),
+            scheduled_first_pitch=next(iter(first_pitches)),
+            label_available_at=max(row.label_available_at for row in rows),
+            season_type="regular",
+            completion_status="final",
+            away_team_id=parts[1],
+            home_team_id=parts[2],
+            source_hashes=tuple(sorted({
+                source for row in rows for source in row.source_hashes
+            })),
+            team_segments=(),
+            pitchers=(),
+            bullpens=(),
+            pitch_events=(),
+        ))
+
+    frozen = _load_frozen_publication_evidence(frozen_root, tuple(games))
+    input_paths = {
+        pointer.pointer_path,
+        pointer.generation_path / "training-manifest-v3.json",
+        *(
+            pointer.generation_path / filename
+            for filename in pointer.manifest["file_hashes"]
+        ),
+    }
+    for game_id in frozen.park_anchors:
+        final = frozen_root / (
+            f"{game_id[:4]}-{game_id[4:6]}-{game_id[6:8]}"
+        ) / "final"
+        input_paths.update({
+            final / "FINALIZED",
+            final / "PUBLICATION-BUILD.json",
+            final / "pipeline-run.json",
+            final / "SHA256SUMS",
+            final / "v2-input" / "final-snapshot.json",
+            final / "v2-input" / "baseball-evidence.json",
+            final / "v2-input" / "visual-response.json",
+            final / "v2-input" / "SHA256SUMS",
+        })
+    return FirstFiveParkTrust(
+        pointer,
+        MappingProxyType(dict(sorted(frozen.park_anchors.items()))),
+        frozen.source_sha256,
+        tuple(sorted(input_paths)),
+    )
+
+
 def _run_calibration_preflight(
     *,
     training_pointer: Path,
@@ -5741,6 +5858,7 @@ def _run_calibration_preflight_anchored(
         generation,
         generation_root,
         builder_revision=builder_revision,
+        first_five_park_anchors=frozen.park_anchors,
         coordinator_context=coordinator_context,
         root_handle=root_handle,
     )
@@ -5790,6 +5908,7 @@ __all__ = [
     "CalibrationGeneration",
     "ConversionSupportTrainingRow",
     "FirstFiveTrainingRow",
+    "FirstFiveParkTrust",
     "HandoffTrainingRow",
     "HistoricalConversionEvidence",
     "VerifiedTrainingPointer",
@@ -5797,6 +5916,7 @@ __all__ = [
     "build_calibration_generation",
     "calibration_row_from_dict",
     "inspect_calibration_coverage",
+    "load_first_five_park_trust",
     "publish_calibration_generation",
     "resolve_training_pointer",
     "validate_calibration_generation",

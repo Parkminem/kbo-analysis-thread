@@ -659,6 +659,32 @@ class ModelConfigTest(unittest.TestCase):
             ):
                 ModelConfig.model_validate(config_data)
 
+    def test_calibration_artifact_path_rejects_every_symlink_component(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            real_data = root / "real-data"
+            (real_data / "fitted").mkdir(parents=True)
+            (root / "data").symlink_to(real_data, target_is_directory=True)
+            config_data = self.repository_config_data()
+
+            with patch.object(config_module, "_REPOSITORY_ROOT", root), self.assertRaisesRegex(
+                ValidationError, "artifact path"
+            ):
+                ModelConfig.model_validate(config_data)
+
+    def test_calibration_artifact_paths_reject_unicode_control_and_format_characters(self):
+        filename = "first-five-calibration-v1.json"
+        for character in ("\u0085", "\u009f", "\u202e"):
+            with self.subTest(character=ascii(character)):
+                config_data = self.repository_config_data()
+                config_data["live"]["first_five_calibration_artifact"] = (
+                    f"data/fitted/{character}{filename}"
+                )
+                with self.assertRaisesRegex(
+                    ValidationError, "control or format"
+                ):
+                    ModelConfig.model_validate(config_data)
+
     def test_pending_side_calibration_rejects_unapproved_thresholds(self):
         config_data = self.repository_config_data()
         config_data["market"]["side_priority"]["minimum_no_tie_probability"] = 0.53

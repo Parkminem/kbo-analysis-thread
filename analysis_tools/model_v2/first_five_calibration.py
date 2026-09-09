@@ -12,14 +12,23 @@ import os
 from pathlib import Path
 import random
 import re
+import stat
 import subprocess
-import tempfile
+import time
 from types import MappingProxyType
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from analysis_tools.model_v2.calibration_data import (
     INITIAL_TRAINING_WINDOW,
     FirstFiveTrainingRow,
+)
+from analysis_tools.model_v2.training_store import (
+    RootHandle,
+    TrainingStoreError,
+    open_regular_at,
+    open_root_handle,
+    read_descriptor,
+    verify_entry,
 )
 
 
@@ -790,40 +799,200 @@ def load_first_five_calibration(
     )
 
 
+class FirstFiveCalibrationOutput:
+    """A fitted-artifact target pinned before any untrusted input validation."""
+
+    def __init__(self, path: Path):
+        path = Path(path)
+        if not path.name or path.name in {".", ".."} or os.sep in path.name:
+            raise ValueError("first-five calibration output filename is invalid")
+        try:
+            self.parent = open_root_handle(path.parent, create=True)
+        except TrainingStoreError as error:
+            raise ValueError(str(error)) from error
+        self.name = path.name
+        self.path = self.parent.path / self.name
+        self._inputs: list[tuple[str, RootHandle, int, str]] = []
+        try:
+            limit = os.fpathconf(self.parent.root_fd, "PC_NAME_MAX")
+            if limit >= 0 and len(os.fsencode(self.name)) > limit:
+                raise ValueError(
+                    "first-five calibration output filename exceeds filesystem limit"
+                )
+        except BaseException:
+            self.close()
+            raise
+
+    def hold_inputs(self, inputs: Iterable[tuple[str, Path]]) -> None:
+        for label, raw_path in inputs:
+            path = Path(raw_path)
+            try:
+                same_path = self.path.resolve(strict=False) == path.resolve(
+                    strict=False
+                )
+            except (OSError, RuntimeError) as error:
+                raise ValueError(
+                    f"first-five calibration {label} path is invalid"
+                ) from error
+            if same_path:
+                raise ValueError(
+                    f"first-five calibration output aliases {label} input"
+                )
+            if not path.exists():
+                continue
+            parent: RootHandle | None = None
+            descriptor: int | None = None
+            try:
+                parent = open_root_handle(path.parent)
+                descriptor = os.open(
+                    path.name,
+                    os.O_RDONLY
+                    | getattr(os, "O_CLOEXEC", 0)
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=parent.root_fd,
+                )
+                opened = os.fstat(descriptor)
+                if not stat.S_ISREG(opened.st_mode):
+                    raise ValueError(
+                        f"first-five calibration {label} must be a regular file"
+                    )
+                try:
+                    output = os.stat(
+                        self.name,
+                        dir_fd=self.parent.root_fd,
+                        follow_symlinks=False,
+                    )
+                except FileNotFoundError:
+                    output = None
+                if output is not None and (
+                    output.st_dev,
+                    output.st_ino,
+                ) == (opened.st_dev, opened.st_ino):
+                    raise ValueError(
+                        f"first-five calibration output aliases {label} input"
+                    )
+                self._inputs.append((label, parent, descriptor, path.name))
+                parent = None
+                descriptor = None
+            except (OSError, TrainingStoreError) as error:
+                raise ValueError(
+                    f"first-five calibration {label} identity cannot be verified"
+                ) from error
+            finally:
+                if descriptor is not None:
+                    os.close(descriptor)
+                if parent is not None:
+                    parent.close()
+        self.verify()
+
+    def verify(self) -> None:
+        try:
+            self.parent.verify()
+            for label, parent, descriptor, name in self._inputs:
+                parent.verify()
+                opened = os.fstat(descriptor)
+                current = os.stat(
+                    name, dir_fd=parent.root_fd, follow_symlinks=False,
+                )
+                if (
+                    not stat.S_ISREG(current.st_mode)
+                    or (current.st_dev, current.st_ino)
+                    != (opened.st_dev, opened.st_ino)
+                ):
+                    raise ValueError(
+                        f"first-five calibration {label} changed during secured operation"
+                    )
+        except (FileNotFoundError, TrainingStoreError) as error:
+            raise ValueError(str(error)) from error
+
+    def write(self, artifact: Mapping[str, Any]) -> None:
+        encoded = _canonical_bytes(artifact) + b"\n"
+        digest = hashlib.sha256(os.fsencode(self.name)).hexdigest()[:24]
+        temporary = (
+            f".first-five-tmp-{digest}-{os.getpid():x}-{time.time_ns():x}"
+        )
+        try:
+            self.verify()
+            descriptor = open_regular_at(
+                self.parent.root_fd,
+                temporary,
+                write=True,
+                create_exclusive=True,
+            )
+            try:
+                offset = 0
+                while offset < len(encoded):
+                    written = os.write(descriptor, encoded[offset:])
+                    if written <= 0:
+                        raise OSError("short write for first-five calibration output")
+                    offset += written
+                os.fsync(descriptor)
+                verify_entry(self.parent.root_fd, temporary, descriptor)
+            finally:
+                os.close(descriptor)
+            self.verify()
+            os.replace(
+                temporary,
+                self.name,
+                src_dir_fd=self.parent.root_fd,
+                dst_dir_fd=self.parent.root_fd,
+            )
+            os.fsync(self.parent.root_fd)
+            published = open_regular_at(self.parent.root_fd, self.name)
+            try:
+                if read_descriptor(published, max(len(encoded), 1)) != encoded:
+                    raise ValueError(
+                        "first-five calibration publication content mismatch"
+                    )
+                verify_entry(self.parent.root_fd, self.name, published)
+            finally:
+                os.close(published)
+            self.verify()
+        except TrainingStoreError as error:
+            raise ValueError(str(error)) from error
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=self.parent.root_fd)
+            except FileNotFoundError:
+                pass
+
+    def close(self) -> None:
+        for _label, parent, descriptor, _name in reversed(self._inputs):
+            try:
+                os.close(descriptor)
+            finally:
+                parent.close()
+        self._inputs = []
+        parent = getattr(self, "parent", None)
+        if parent is not None:
+            parent.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+
+
+def open_first_five_calibration_output(path: Path) -> FirstFiveCalibrationOutput:
+    return FirstFiveCalibrationOutput(path)
+
+
 def write_first_five_calibration(path: Path, artifact: Mapping[str, Any]) -> None:
     """Atomically replace only the explicitly requested fitted output."""
-    encoded = _canonical_bytes(artifact) + b"\n"
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
-    )
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(encoded)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
+    with open_first_five_calibration_output(path) as target:
+        target.write(artifact)
 
 
 __all__ = [
     "BOOTSTRAP_SAMPLES",
     "FirstFiveCalibration",
+    "FirstFiveCalibrationOutput",
     "FirstFiveCalibrationFitError",
     "FirstFiveCalibrationRevisionError",
     "fit_first_five_calibration",
     "load_first_five_calibration",
+    "open_first_five_calibration_output",
     "resolve_first_five_calibration_revision",
     "write_first_five_calibration",
 ]

@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import Any, Iterable, Mapping
+from typing import Any, Mapping
 
 from analysis_tools.model_v2.reference_stats import (
     ReferenceStatsError,
@@ -39,6 +39,7 @@ from analysis_tools.model_v2.config import load_config
 from analysis_tools.model_v2.calibration_data import (
     FirstFiveTrainingRow,
     _run_calibration_preflight,
+    load_first_five_park_trust,
     validate_calibration_generation,
 )
 from analysis_tools.model_v2.first_five_calibration import (
@@ -46,8 +47,8 @@ from analysis_tools.model_v2.first_five_calibration import (
     FirstFiveCalibrationRevisionError,
     fit_first_five_calibration,
     load_first_five_calibration,
+    open_first_five_calibration_output,
     resolve_first_five_calibration_revision,
-    write_first_five_calibration,
 )
 from analysis_tools.model_v2.evaluate import evaluate_games, load_evaluation_games
 from analysis_tools.model_v2.first_five_monitor import (
@@ -155,6 +156,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     first_five_fit.add_argument("--config", type=Path, required=True)
     first_five_fit.add_argument("--training-pointer", type=Path, required=True)
+    first_five_fit.add_argument(
+        "--source-training-pointer", type=Path, required=True,
+    )
+    first_five_fit.add_argument(
+        "--frozen-pregame-root", type=Path, required=True,
+    )
     first_five_fit.add_argument("--implementation-revision", required=True)
     first_five_fit.add_argument("--seed", type=int, required=True)
     first_five_fit.add_argument("--output", type=Path, required=True)
@@ -492,123 +499,106 @@ def _calibration_preflight(args: argparse.Namespace) -> int:
 
 
 def _fit_first_five_calibration(args: argparse.Namespace) -> int:
-    config = load_config(args.config)
-    revision, revision_created_at = resolve_first_five_calibration_revision(
-        args.implementation_revision
-    )
-    _reject_first_five_output_aliases(
-        args.output,
-        (("config", args.config), ("training pointer", args.training_pointer)),
-    )
-    generation = validate_calibration_generation(args.training_pointer)
-    manifest = dict(generation.manifest)
-    manifest_path = getattr(generation, "manifest_path", None)
-    resolved_inputs: list[tuple[str, Path]] = []
-    if isinstance(manifest_path, Path):
-        resolved_inputs.append(("training manifest", manifest_path))
-        file_hashes = manifest.get("file_hashes", {})
-        if isinstance(file_hashes, Mapping):
-            resolved_inputs.extend(
-                ("training table", manifest_path.parent / filename)
-                for filename in file_hashes
-                if type(filename) is str
-            )
-    _reject_first_five_output_aliases(args.output, resolved_inputs)
-    row_counts = manifest.get("row_counts", {})
-    exclusions = manifest.get("exclusions", {})
-    base_summary = {
-        "artifact_hash": None,
-        "exclusions": exclusions,
-        "output": str(args.output),
-        "row_counts": row_counts,
-    }
-    if manifest.get("family_statuses", {}).get("first_five") != "ready":
-        report = {
-            **base_summary,
-            "reason": "calibration_coverage_insufficient",
-            "schema_version": "first-five-calibration-fit-report.v1",
-            "status": "deferred",
-        }
-        print(json.dumps(
-            report,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
+    with open_first_five_calibration_output(args.output) as output_target:
+        output_target.hold_inputs((
+            ("config", args.config),
+            ("training pointer", args.training_pointer),
+            ("source training pointer", args.source_training_pointer),
         ))
-        return EXIT_NOT_READY
-    rows = tuple(
-        row for row in generation.rows if type(row) is FirstFiveTrainingRow
-    )
-    try:
-        artifact = fit_first_five_calibration(
-            rows,
-            revision=revision,
-            seed=args.seed,
+        config = load_config(args.config)
+        revision, revision_created_at = resolve_first_five_calibration_revision(
+            args.implementation_revision
         )
-    except FirstFiveCalibrationRevisionError:
-        raise
-    except FirstFiveCalibrationFitError:
-        report = {
-            **base_summary,
-            "reason": "calibration_coverage_insufficient",
-            "schema_version": "first-five-calibration-fit-report.v1",
-            "status": "deferred",
+        trust = load_first_five_park_trust(
+            args.source_training_pointer, args.frozen_pregame_root,
+        )
+        output_target.hold_inputs(
+            ("park trust input", path) for path in trust.input_paths
+        )
+        generation = validate_calibration_generation(
+            args.training_pointer,
+            first_five_park_anchors=trust.park_anchors,
+            source_training_pointer=trust.source_pointer,
+        )
+        manifest = dict(generation.manifest)
+        manifest_path = getattr(generation, "manifest_path", None)
+        resolved_inputs: list[tuple[str, Path]] = []
+        if isinstance(manifest_path, Path):
+            resolved_inputs.append(("training manifest", manifest_path))
+            file_hashes = manifest.get("file_hashes", {})
+            if isinstance(file_hashes, Mapping):
+                resolved_inputs.extend(
+                    ("training table", manifest_path.parent / filename)
+                    for filename in file_hashes
+                    if type(filename) is str
+                )
+        output_target.hold_inputs(resolved_inputs)
+        row_counts = manifest.get("row_counts", {})
+        exclusions = manifest.get("exclusions", {})
+        base_summary = {
+            "artifact_hash": None,
+            "exclusions": exclusions,
+            "output": str(args.output),
+            "row_counts": row_counts,
         }
-        print(json.dumps(
-            report,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ))
-        return EXIT_NOT_READY
-    load_first_five_calibration(
-        artifact,
-        scheduled_first_pitch=revision_created_at,
-        max_age_days=config.live.calibration_artifact_max_age_days,
-    )
-    write_first_five_calibration(args.output, artifact)
-    print(
-        json.dumps(
-            {
+        if manifest.get("family_statuses", {}).get("first_five") != "ready":
+            report = {
                 **base_summary,
-                "artifact_hash": artifact["sha256"],
-                "status": "ready",
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
+                "reason": "calibration_coverage_insufficient",
+                "schema_version": "first-five-calibration-fit-report.v1",
+                "status": "deferred",
+            }
+            print(json.dumps(
+                report,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ))
+            return EXIT_NOT_READY
+        rows = tuple(
+            row for row in generation.rows if type(row) is FirstFiveTrainingRow
         )
-    )
-    return EXIT_OK
-
-
-def _reject_first_five_output_aliases(
-    output: Path,
-    inputs: Iterable[tuple[str, Path]],
-) -> None:
-    output = Path(output)
-    try:
-        canonical_output = output.resolve(strict=False)
-    except (OSError, RuntimeError) as error:
-        raise ValueError("first-five calibration output path is invalid") from error
-    for label, input_path in inputs:
-        input_path = Path(input_path)
         try:
-            canonical_input = input_path.resolve(strict=False)
-        except (OSError, RuntimeError) as error:
-            raise ValueError(f"first-five calibration {label} path is invalid") from error
-        same_identity = canonical_output == canonical_input
-        if not same_identity and output.exists() and input_path.exists():
-            try:
-                same_identity = os.path.samefile(output, input_path)
-            except OSError as error:
-                raise ValueError(
-                    "first-five calibration output identity cannot be verified"
-                ) from error
-        if same_identity:
-            raise ValueError(
-                f"first-five calibration output aliases {label} input"
+            artifact = fit_first_five_calibration(
+                rows,
+                revision=revision,
+                seed=args.seed,
             )
+        except FirstFiveCalibrationRevisionError:
+            raise
+        except FirstFiveCalibrationFitError:
+            report = {
+                **base_summary,
+                "reason": "calibration_coverage_insufficient",
+                "schema_version": "first-five-calibration-fit-report.v1",
+                "status": "deferred",
+            }
+            print(json.dumps(
+                report,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ))
+            return EXIT_NOT_READY
+        load_first_five_calibration(
+            artifact,
+            scheduled_first_pitch=revision_created_at,
+            max_age_days=config.live.calibration_artifact_max_age_days,
+        )
+        output_target.write(artifact)
+        print(
+            json.dumps(
+                {
+                    **base_summary,
+                    "artifact_hash": artifact["sha256"],
+                    "status": "ready",
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+        return EXIT_OK
 
 
 def _build_manifest(args: argparse.Namespace) -> int:

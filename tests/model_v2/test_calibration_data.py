@@ -41,7 +41,7 @@ from analysis_tools.model_v2.calibration_data import (
     _load_handoff_labels,
     _load_frozen_publication_evidence,
     _read_official_handoff_result,
-    publish_calibration_generation,
+    publish_calibration_generation as _publish_calibration_generation,
     resolve_training_pointer,
     _run_calibration_preflight,
     validate_calibration_generation,
@@ -63,8 +63,31 @@ from tests.pregame_pipeline.support import make_minimal_bundle_inputs
 
 KST = timezone(timedelta(hours=9))
 SOURCE_HASH = "sha256:" + "1" * 64
-PARK_HASH = "sha256:" + "9" * 64
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "model_v2" / "historical_games.jsonl"
+_UNSET_PARK_ANCHORS = object()
+
+
+def publish_calibration_generation(
+    generation,
+    output_root,
+    *,
+    builder_revision,
+    first_five_park_anchors=_UNSET_PARK_ANCHORS,
+    update_current=False,
+):
+    if first_five_park_anchors is _UNSET_PARK_ANCHORS:
+        if generation.verified_first_five_park_anchors:
+            raise AssertionError(
+                "park-bearing publication test must supply an independent anchor"
+            )
+        first_five_park_anchors = {}
+    return _publish_calibration_generation(
+        generation,
+        output_root,
+        builder_revision=builder_revision,
+        first_five_park_anchors=first_five_park_anchors,
+        update_current=update_current,
+    )
 
 
 def _json_bytes(value):
@@ -1551,15 +1574,14 @@ class CalibrationPublicationTest(unittest.TestCase):
             game for game in self.games if game.game_id == "20240401-LG-HH"
         )
         games = []
-        park_anchors = {}
-        for index in range(100):
-            game_date = date(2024, 3, 1) + timedelta(days=index * 6)
+        for index in range(50):
+            game_date = date(2024, 3, 1) + timedelta(days=(index // 2) * 20)
             first_pitch = datetime.combine(
                 game_date, datetime.min.time(), KST,
-            ) + timedelta(hours=18)
+            ) + timedelta(hours=14 if index % 2 == 0 else 18)
             game_id = (
                 f"{game_date:%Y%m%d}-{template.away_team_id}-"
-                f"{template.home_team_id}"
+                f"{template.home_team_id}-G{index % 2 + 1}"
             )
             source_hash = "sha256:" + f"{index + 1:064x}"
             game = replace(
@@ -1577,11 +1599,6 @@ class CalibrationPublicationTest(unittest.TestCase):
                 pitch_events=(),
             )
             games.append(game)
-            park_anchors[game_id] = (
-                calibration_data_module._VerifiedParkEvidenceAnchor(
-                    game_id, "JAMSIL", (PARK_HASH,),
-                )
-            )
         games = tuple(games)
         dataset = build_training_rows(games, regular_season_only=True)
 
@@ -1593,16 +1610,26 @@ class CalibrationPublicationTest(unittest.TestCase):
             )
             (canonical_root / "CURRENT").rename(canonical_root / "current")
             pointer = resolve_training_pointer(canonical_root / "current")
+            frozen_root = root / "pregame"
+            for index in range(0, len(games), 2):
+                _write_compilable_bridge_publication(
+                    frozen_root,
+                    games[index],
+                    additional_games=(games[index + 1],),
+                )
+            trust = calibration_data_module.load_first_five_park_trust(
+                pointer.pointer_path, frozen_root,
+            )
             generation = build_calibration_generation(
                 source_dataset=dataset,
                 games=games,
                 source_pointer=pointer,
                 verified_source_sha256=tuple(sorted({
-                    *pointer.manifest["source_hashes"], PARK_HASH,
+                    *pointer.manifest["source_hashes"], *trust.source_sha256,
                 })),
-                first_five_park_anchors=park_anchors,
+                first_five_park_anchors=trust.park_anchors,
             )
-            self.assertEqual(len(generation.first_five_rows), 200)
+            self.assertEqual(len(generation.first_five_rows), 100)
             self.assertTrue(all(
                 row.park_id == "JAMSIL"
                 and row.starter_entry_band is not None
@@ -1618,9 +1645,14 @@ class CalibrationPublicationTest(unittest.TestCase):
                 generation,
                 root / "calibration",
                 builder_revision="b" * 40,
+                first_five_park_anchors=trust.park_anchors,
             )
             self.assertEqual(
-                validate_calibration_generation(publication.manifest_path)
+                validate_calibration_generation(
+                    publication.manifest_path,
+                    first_five_park_anchors=trust.park_anchors,
+                    source_training_pointer=trust.source_pointer,
+                )
                 .manifest["family_statuses"]["first_five"],
                 "ready",
             )
@@ -1639,6 +1671,8 @@ class CalibrationPublicationTest(unittest.TestCase):
                     "fit-first-five-calibration",
                     "--config", "config/model_v2.yaml",
                     "--training-pointer", str(publication.manifest_path),
+                    "--source-training-pointer", str(pointer.pointer_path),
+                    "--frozen-pregame-root", str(frozen_root),
                     "--implementation-revision", revision,
                     "--seed", "20260909",
                     "--output", str(output),
@@ -1651,7 +1685,7 @@ class CalibrationPublicationTest(unittest.TestCase):
             artifact = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual(summary["status"], "ready")
             self.assertEqual(summary["artifact_hash"], artifact["sha256"])
-            self.assertEqual(artifact["eligible_games"], 100)
+            self.assertEqual(artifact["eligible_games"], 50)
 
     def test_publication_rejects_source_root_overlap_without_changing_current(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1952,7 +1986,7 @@ class CalibrationPublicationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "first-five.*base"):
                 validate_calibration_generation(current)
 
-    def test_deep_validation_rejects_reidentified_first_five_context_tamper(self):
+    def test_park_claim_publication_requires_independent_frozen_anchor(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             pointer = resolve_training_pointer(
@@ -1961,49 +1995,124 @@ class CalibrationPublicationTest(unittest.TestCase):
             game = next(
                 game for game in self.games if game.game_id == "20240401-LG-HH"
             )
-            park_anchor = calibration_data_module._VerifiedParkEvidenceAnchor(
-                game.game_id, "JAMSIL", (PARK_HASH,),
+            _write_compilable_bridge_publication(root / "pregame", game)
+            trust = calibration_data_module.load_first_five_park_trust(
+                pointer.pointer_path, root / "pregame"
+            )
+            self.assertEqual(trust.source_pointer.generation_id, pointer.generation_id)
+            self.assertEqual(trust.park_anchors[game.game_id].park_id, "JAMSIL")
+            self.assertIn(
+                root / "pregame" / game.game_date.isoformat() / "final"
+                / "v2-input" / "final-snapshot.json",
+                trust.input_paths,
             )
             generation = build_calibration_generation(
                 source_dataset=self.dataset,
                 games=self.games,
                 source_pointer=pointer,
                 verified_source_sha256=tuple(sorted({
-                    *pointer.manifest["source_hashes"], PARK_HASH,
+                    *pointer.manifest["source_hashes"], *trust.source_sha256,
                 })),
-                first_five_park_anchors={game.game_id: park_anchor},
+                first_five_park_anchors=trust.park_anchors,
+            )
+
+            with self.assertRaisesRegex(ValueError, "independent.*park"):
+                publish_calibration_generation(
+                    generation,
+                    root / "calibration",
+                    builder_revision="b" * 40,
+                    first_five_park_anchors=None,
+                )
+
+    def test_resealed_foreign_park_claim_fails_against_frozen_source_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
+            )
+            game = next(
+                game for game in self.games if game.game_id == "20240401-LG-HH"
+            )
+            foreign_game = replace(
+                game,
+                game_id=f"{game.game_id}-G2",
+                source_game_id=f"{game.source_game_id}-foreign",
+                scheduled_first_pitch=game.scheduled_first_pitch + timedelta(hours=3),
+                label_available_at=game.label_available_at + timedelta(hours=3),
+            )
+            _write_compilable_bridge_publication(
+                root / "pregame", game, additional_games=(foreign_game,)
+            )
+            trust = calibration_data_module.load_first_five_park_trust(
+                pointer.pointer_path, root / "pregame",
+            )
+            frozen = _load_frozen_publication_evidence(
+                root / "pregame", (game, foreign_game)
+            )
+            trusted_anchor = trust.park_anchors[game.game_id]
+            foreign_anchor = frozen.park_anchors[foreign_game.game_id]
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(sorted({
+                    *pointer.manifest["source_hashes"], *trust.source_sha256,
+                })),
+                first_five_park_anchors={game.game_id: trusted_anchor},
             )
             output_root = root / "calibration"
             publication = publish_calibration_generation(
-                generation, output_root, builder_revision="b" * 40,
+                generation,
+                output_root,
+                builder_revision="b" * 40,
+                first_five_park_anchors={game.game_id: trusted_anchor},
             )
+            with self.assertRaisesRegex(ValueError, "source training pointer"):
+                validate_calibration_generation(
+                    publication.manifest_path,
+                    first_five_park_anchors=trust.park_anchors,
+                    source_training_pointer=replace(
+                        trust.source_pointer,
+                        manifest_hash="sha256:" + "f" * 64,
+                    ),
+                )
             generation_path = publication.manifest_path.parent
             filename = "first-five-training-v1.parquet"
             path = generation_path / filename
             table = pq.read_table(path)
-            game_ids = table.column("game_id").to_pylist()
-            values = table.column("park_id").to_pylist()
-            index = game_ids.index(game.game_id)
-            self.assertEqual(values[index], "JAMSIL")
-            values[index] = "BUSAN"
-            table = table.set_column(
-                table.schema.get_field_index("park_id"),
-                table.schema.field("park_id"),
-                pa.array(values, type=pa.string()),
-            )
+            rows = table.to_pylist()
+            for row in rows:
+                if row["game_id"] == game.game_id:
+                    row["park_id"] = "WRONG-PARK"
+                    row["source_sha256"] = sorted({
+                        *row["source_sha256"], *foreign_anchor.source_sha256,
+                    })
+            table = pa.Table.from_pylist(rows, schema=table.schema)
             pq.write_table(
                 table, path, version="2.6", compression="zstd",
                 use_dictionary=False, write_statistics=False,
                 data_page_version="1.0",
             )
+            manifest_path = generation_path / calibration_data_module.CALIBRATION_MANIFEST
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for binding in manifest["first_five_evidence_bindings"]:
+                if binding["game_id"] == game.game_id:
+                    binding["park_id"] = "WRONG-PARK"
+                    binding["park_source_sha256"] = list(
+                        foreign_anchor.source_sha256
+                    )
+            manifest_path.write_bytes(_json_bytes(manifest))
             current = _reidentify_calibration_after_table_tamper(
                 output_root, generation_path, filename,
             )
 
-            with self.assertRaisesRegex(ValueError, "first-five.*evidence"):
+            with self.assertRaisesRegex(ValueError, "independent.*park"):
+                validate_calibration_generation(current)
+            with self.assertRaisesRegex(ValueError, "verified source anchor"):
                 validate_calibration_generation(
-                    current,
-                    first_five_park_anchors={game.game_id: park_anchor},
+                    current, first_five_park_anchors={
+                        game.game_id: trusted_anchor,
+                    }, source_training_pointer=trust.source_pointer,
                 )
 
     def test_deep_validation_rejects_reidentified_duplicate_calibration_identity(self):

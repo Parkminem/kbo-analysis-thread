@@ -11,9 +11,9 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import analysis_tools.model_v2.cli as cli_module
 from analysis_tools.model_v2.cli import EXIT_SOURCE_ERROR, main
@@ -1506,10 +1506,25 @@ class LiveReportTest(unittest.TestCase):
 
 class LivePipelineCliTest(unittest.TestCase):
     def _run_cli(self, *arguments):
+        arguments = list(arguments)
+        park_trust = nullcontext()
+        if arguments and arguments[0] == "fit-first-five-calibration":
+            if "--source-training-pointer" not in arguments:
+                arguments.extend((
+                    "--source-training-pointer", "/tmp/task2-source/current",
+                    "--frozen-pregame-root", "/tmp/task2-pregame",
+                ))
+            park_trust = patch(
+                "analysis_tools.model_v2.cli.load_first_five_park_trust",
+                return_value=SimpleNamespace(
+                    source_pointer=object(), park_anchors={}, source_sha256=(),
+                    input_paths=(),
+                ),
+            )
         stdout = StringIO()
         stderr = StringIO()
-        with redirect_stdout(stdout), redirect_stderr(stderr):
-            code = main(list(arguments))
+        with park_trust, redirect_stdout(stdout), redirect_stderr(stderr):
+            code = main(arguments)
         payload = json.loads(stdout.getvalue()) if stdout.getvalue().strip() else None
         return code, payload, stderr.getvalue()
 
@@ -2142,6 +2157,17 @@ class LivePipelineCliTest(unittest.TestCase):
         self.assertIn("calibration-preflight", COMMANDS)
         self.assertIn("fit-first-five-calibration", COMMANDS)
 
+    def test_fit_first_five_calibration_requires_independent_park_trust_inputs(self):
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            cli_module.build_parser().parse_args([
+                "fit-first-five-calibration",
+                "--config", "config/model_v2.yaml",
+                "--training-pointer", "data/calibration/current",
+                "--implementation-revision", REVISION,
+                "--seed", "20260714",
+                "--output", "/tmp/first-five.json",
+            ])
+
     def test_fit_first_five_calibration_cli_writes_only_explicit_atomic_output(self):
         artifact = {
             "schema_version": "first-five-calibration.v1",
@@ -2190,7 +2216,11 @@ class LivePipelineCliTest(unittest.TestCase):
                 sorted(path.relative_to(root).as_posix() for path in root.rglob("*")),
                 ["nested", "nested/calibration.json"],
             )
-            validate.assert_called_once_with(root / "current")
+            validate.assert_called_once_with(
+                root / "current",
+                first_five_park_anchors={},
+                source_training_pointer=ANY,
+            )
             fit.assert_called_once_with(
                 (), revision=REVISION, seed=20260714
             )
@@ -2347,6 +2377,102 @@ class LivePipelineCliTest(unittest.TestCase):
                 self.assertEqual(output.read_bytes(), expected)
                 validate.assert_not_called()
                 fit.assert_not_called()
+
+    def test_fit_first_five_calibration_pins_output_parent_before_validation(self):
+        artifact = {
+            "schema_version": "first-five-calibration.v1",
+            "sha256": "sha256:" + "a" * 64,
+        }
+        generation = SimpleNamespace(
+            manifest={
+                "family_statuses": {"first_five": "ready"},
+                "row_counts": {"first-five-training": 40},
+                "exclusions": {},
+            },
+            rows=(),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sensitive = root / "sensitive"
+            output_parent = root / "output"
+            anchored_parent = root / "anchored-output"
+            sensitive.mkdir()
+            output_parent.mkdir()
+            config = sensitive / "model-v2.yaml"
+            original_config = Path("config/model_v2.yaml").read_bytes()
+            config.write_bytes(original_config)
+            output = output_parent / config.name
+
+            def swap_output_parent(*_args, **_kwargs):
+                output_parent.rename(anchored_parent)
+                output_parent.symlink_to(sensitive, target_is_directory=True)
+                return artifact
+
+            with patch(
+                "analysis_tools.model_v2.cli.validate_calibration_generation",
+                return_value=generation,
+            ), patch(
+                "analysis_tools.model_v2.cli.fit_first_five_calibration",
+                side_effect=swap_output_parent,
+            ), patch(
+                "analysis_tools.model_v2.cli.load_first_five_calibration",
+                return_value=object(),
+            ):
+                code, summary, error = self._run_cli(
+                    "fit-first-five-calibration",
+                    "--config", str(config),
+                    "--training-pointer", str(root / "current"),
+                    "--implementation-revision", REVISION,
+                    "--seed", "20260714",
+                    "--output", str(output),
+                )
+
+            self.assertEqual(code, 2)
+            self.assertIsNone(summary)
+            self.assertIn("changed during secured operation", error)
+            self.assertEqual(config.read_bytes(), original_config)
+            self.assertFalse((anchored_parent / config.name).exists())
+
+    def test_fit_first_five_calibration_cleans_temp_after_replace_failure(self):
+        artifact = {
+            "schema_version": "first-five-calibration.v1",
+            "sha256": "sha256:" + "a" * 64,
+        }
+        generation = SimpleNamespace(
+            manifest={
+                "family_statuses": {"first_five": "ready"},
+                "row_counts": {"first-five-training": 40},
+                "exclusions": {},
+            },
+            rows=(),
+        )
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "analysis_tools.model_v2.cli.validate_calibration_generation",
+            return_value=generation,
+        ), patch(
+            "analysis_tools.model_v2.cli.fit_first_five_calibration",
+            return_value=artifact,
+        ), patch(
+            "analysis_tools.model_v2.cli.load_first_five_calibration",
+            return_value=object(),
+        ), patch(
+            "analysis_tools.model_v2.first_five_calibration.os.replace",
+            side_effect=OSError("replace failed"),
+        ):
+            output = Path(directory) / "output" / "calibration.json"
+            code, summary, error = self._run_cli(
+                "fit-first-five-calibration",
+                "--config", "config/model_v2.yaml",
+                "--training-pointer", str(Path(directory) / "current"),
+                "--implementation-revision", REVISION,
+                "--seed", "20260714",
+                "--output", str(output),
+            )
+
+            self.assertEqual(code, 2)
+            self.assertIsNone(summary)
+            self.assertIn("replace failed", error)
+            self.assertEqual(list(output.parent.iterdir()), [])
 
     def test_fit_first_five_calibration_cli_rejects_resolved_generation_aliases(self):
         with tempfile.TemporaryDirectory() as directory:

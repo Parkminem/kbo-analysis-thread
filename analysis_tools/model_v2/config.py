@@ -3,6 +3,7 @@
 from datetime import date
 from pathlib import Path, PurePosixPath
 from typing import Literal
+import unicodedata
 
 import yaml
 from pydantic import (
@@ -29,9 +30,12 @@ _CALIBRATION_ARTIFACT_FILENAMES = {
 def _validate_calibration_artifact_path(value: str, field_name: str) -> str:
     expected_filename = _CALIBRATION_ARTIFACT_FILENAMES[field_name]
     raw_parts = value.split("/")
+    if any(unicodedata.category(character) in {"Cc", "Cf"} for character in value):
+        raise ValueError(
+            "calibration artifact path must not contain control or format characters"
+        )
     if (
         not value
-        or any(ord(character) < 32 or ord(character) == 127 for character in value)
         or "\\" in value
         or any(part in {"", ".", ".."} for part in raw_parts)
     ):
@@ -50,8 +54,16 @@ def _validate_calibration_artifact_path(value: str, field_name: str) -> str:
             "path under data/fitted"
         )
 
+    candidate = _REPOSITORY_ROOT
+    for component in path.parts:
+        candidate /= component
+        if candidate.is_symlink():
+            raise ValueError(
+                "calibration artifact path must not contain a symlink component"
+            )
+
     fitted_root = (_REPOSITORY_ROOT / "data" / "fitted").resolve(strict=False)
-    resolved = (_REPOSITORY_ROOT / path).resolve(strict=False)
+    resolved = candidate.resolve(strict=False)
     if not resolved.is_relative_to(fitted_root):
         raise ValueError("calibration artifact path escapes data/fitted")
     return value
