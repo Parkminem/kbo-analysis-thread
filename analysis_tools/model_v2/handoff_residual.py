@@ -36,6 +36,16 @@ _APPEARANCE_FIELDS = frozenset(
         "inherited_runners_scored",
     }
 )
+_LEGACY_ROLE_TIER_ALIASES = {
+    "A": "closer",
+    "B": "trusted_bridge",
+    "C": "middle",
+    "D": "low_leverage",
+    "core": "closer",
+    "bridge": "trusted_bridge",
+    "middle": "middle",
+    "low": "low_leverage",
+}
 
 
 class HandoffEvidenceError(ValueError):
@@ -175,11 +185,53 @@ def _validate_legacy_source(source: Mapping[str, Any]) -> None:
         raise HandoffEvidenceError(
             "legacy bullpen handoff relievers must be a sequence"
         )
+    if not raw_relievers:
+        raise HandoffEvidenceError(
+            "legacy bullpen handoff relievers must be non-empty"
+        )
     if len(raw_relievers) > 100:
         raise HandoffEvidenceError("legacy bullpen handoff relievers exceed safe limit")
-    if not all(isinstance(row, Mapping) for row in raw_relievers):
+    player_ids = []
+    for row in raw_relievers:
+        if not isinstance(row, Mapping):
+            raise HandoffEvidenceError(
+                "legacy bullpen handoff reliever must be a mapping"
+            )
+        player_id = _text(
+            row.get("player_id"), "legacy bullpen handoff reliever player_id"
+        )
+        player_ids.append(player_id)
+        tier_role = None
+        raw_tier = row.get("role_tier")
+        if raw_tier is not None:
+            if type(raw_tier) is not str or not raw_tier.strip():
+                raise HandoffEvidenceError(
+                    f"legacy bullpen handoff reliever {player_id} role_tier is invalid"
+                )
+            tier_key = raw_tier.strip()
+            tier_role = _LEGACY_ROLE_TIER_ALIASES.get(
+                tier_key.upper(), _LEGACY_ROLE_TIER_ALIASES.get(tier_key.lower())
+            )
+            if tier_role is None:
+                raise HandoffEvidenceError(
+                    f"legacy bullpen handoff reliever {player_id} role_tier is invalid"
+                )
+        role = row.get("role")
+        if role is None:
+            role = tier_role
+        if type(role) is not str or not role.strip():
+            raise HandoffEvidenceError(
+                f"legacy bullpen handoff reliever {player_id} role evidence is required"
+            )
+        try:
+            normalize_reliever_role(role)
+        except ValueError as error:
+            raise HandoffEvidenceError(
+                f"legacy bullpen handoff reliever {player_id} role is invalid"
+            ) from error
+    if len(player_ids) != len(set(player_ids)):
         raise HandoffEvidenceError(
-            "legacy bullpen handoff reliever must be a mapping"
+            "legacy bullpen handoff player_id values must be unique"
         )
 
 
@@ -498,9 +550,15 @@ def _text(value: Any, label: str) -> str:
 
 
 def _number(value: Any, label: str) -> float:
-    if type(value) not in (int, float) or not math.isfinite(float(value)):
+    if type(value) not in (int, float):
         raise HandoffEvidenceError(f"{label} must be finite")
-    return float(value)
+    try:
+        result = float(value)
+    except (OverflowError, TypeError, ValueError) as error:
+        raise HandoffEvidenceError(f"{label} must be finite") from error
+    if not math.isfinite(result):
+        raise HandoffEvidenceError(f"{label} must be finite")
+    return result
 
 
 def _rate(value: Any, label: str) -> float:

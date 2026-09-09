@@ -134,15 +134,71 @@ class HandoffSourceSchemaTest(unittest.TestCase):
             "prior_only",
         )
 
+        compatible = (
+            {
+                "team_id": "HOME",
+                "relievers": [
+                    {
+                        "player_id": "rp-role-alias",
+                        "role": "closer_setup",
+                        "historical_metadata": "preserved",
+                    }
+                ],
+                "historical_metadata": {"provider": "legacy"},
+            },
+            {
+                "team_id": "HOME",
+                "relievers": [{"player_id": "rp-tier", "role_tier": "a"}],
+            },
+            {
+                "team_id": "HOME",
+                "relievers": [
+                    {"player_id": "rp-legacy-tier", "role_tier": "core"}
+                ],
+            },
+        )
+        for historical in compatible:
+            with self.subTest(historical=historical):
+                self.assertEqual(
+                    compile_handoff_evidence(starter(), historical, priors())["status"],
+                    "prior_only",
+                )
+
         for damaged in (
             {"unexpected": 1},
-            {"team_id": "", "relievers": []},
+            {"team_id": "", "relievers": [{"player_id": "rp-a", "role": "middle"}]},
+            {"team_id": "HOME", "relievers": []},
             {"team_id": "HOME", "relievers": "not-a-sequence"},
             {"team_id": "HOME", "relievers": ["not-a-row"]},
+            {"team_id": "HOME", "relievers": [{}]},
+            {"team_id": "HOME", "relievers": [{"player_id": ""}]},
+            {
+                "team_id": "HOME",
+                "relievers": [{"player_id": "rp-a", "role": "unknown-role"}],
+            },
+            {
+                "team_id": "HOME",
+                "relievers": [{"player_id": "rp-a", "role_tier": "E"}],
+            },
+            {
+                "team_id": "HOME",
+                "relievers": [
+                    {"player_id": "rp-a", "role": "middle"},
+                    {"player_id": "rp-a", "role_tier": "core"},
+                ],
+            },
         ):
             with self.subTest(damaged=damaged):
                 with self.assertRaises(HandoffEvidenceError):
                     compile_handoff_evidence(starter(), damaged, priors())
+
+    def test_huge_integer_uses_handoff_domain_error(self):
+        for invalid in (True, float("inf"), 10**10000):
+            invalid_starter = starter()
+            invalid_starter["expected_outs"] = invalid
+            with self.subTest(invalid_type=type(invalid).__name__):
+                with self.assertRaises(HandoffEvidenceError):
+                    compile_handoff_evidence(invalid_starter, {}, priors())
 
     def test_non_string_unknown_keys_use_domain_error(self):
         invalid = source(reliever("rp-a"))

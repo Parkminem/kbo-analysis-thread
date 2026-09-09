@@ -1475,6 +1475,37 @@ class LiveBullpenInputTest(unittest.TestCase):
             json.dumps(task5_base, sort_keys=True, separators=(",", ":")),
         )
 
+    def test_normal_historical_role_tiers_keep_base_bytes_with_metadata(self):
+        baseline_profile = bullpen_profile()
+        decorated_profile = copy.deepcopy(baseline_profile)
+        decorated_profile["historical_metadata"] = {"provider": "legacy"}
+        decorated_profile["relievers"][0]["historical_metadata"] = "preserved"
+
+        baseline = compile_bullpen(
+            baseline_profile,
+            _starter_projection(),
+            fitted_priors(),
+            live_config(),
+            scheduled_first_pitch=FIRST_PITCH,
+        )
+        decorated = compile_bullpen(
+            decorated_profile,
+            _starter_projection(),
+            fitted_priors(),
+            live_config(),
+            scheduled_first_pitch=FIRST_PITCH,
+        )
+
+        self.assertEqual(baseline.simulation["handoff_cluster"]["status"], "prior_only")
+        self.assertEqual(decorated.simulation["handoff_cluster"]["status"], "prior_only")
+        for result in (baseline, decorated):
+            result.simulation.pop("handoff_cluster")
+        self.assertEqual(
+            json.dumps(baseline.simulation, sort_keys=True, separators=(",", ":")),
+            json.dumps(decorated.simulation, sort_keys=True, separators=(",", ":")),
+        )
+        self.assertEqual(baseline.detail, decorated.detail)
+
     def test_live_game_passes_first_pitch_into_source_backed_handoff_evidence(self):
         def add_handoff_source(evidence):
             profile = self._handoff_profile()
