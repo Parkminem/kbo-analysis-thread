@@ -8,6 +8,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, fields
 from datetime import date, datetime, timedelta
 import errno
+import fcntl
 import hashlib
 from itertools import count
 import json
@@ -100,6 +101,7 @@ _COORDINATOR_TRANSACTION = (
     ".calibration-preflight-coordinator-transaction-v1.json"
 )
 _COORDINATOR_TRANSACTION_SCHEMA = "calibration-preflight-coordinator.v1"
+_COORDINATOR_LOCK = ".calibration-preflight-coordinator.lock"
 MAX_JSON_BYTES = 32 * 1024 * 1024
 MAX_CALIBRATION_REPORT_BYTES = 25 * 1024 * 1024
 # Every valid pointer has this exact canonical shape and byte length.
@@ -151,7 +153,8 @@ _CALIBRATION_MANIFEST_FIELDS = frozenset({
     "rebuilt_training_generation_id", "rebuilt_training_manifest_hash",
     "canonical_training_hash", "date_boundaries", "row_counts",
     "table_schema_hashes", "file_hashes", "file_row_groups",
-    "source_sha256", "exclusions", "family_statuses", "coverage_hash",
+    "source_sha256", "handoff_evidence_bindings", "exclusions",
+    "family_statuses", "coverage_hash",
 })
 
 
@@ -721,6 +724,36 @@ def resolve_training_pointer(pointer_path: str | os.PathLike[str]) -> VerifiedTr
 
 
 @dataclass(frozen=True)
+class _HandoffEvidenceBinding:
+    game_id: str
+    pitching_team_id: str
+    starter_outs: int
+    bridge_outs: int
+    official_bridge_runs: int
+    source_sha256: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.game_id) is not str or not _GAME_ID.fullmatch(self.game_id):
+            raise ValueError("handoff evidence binding game_id is invalid")
+        _team(self.pitching_team_id, "handoff evidence pitching_team_id")
+        _nonnegative_int(self.starter_outs, "handoff evidence starter_outs")
+        _nonnegative_int(self.bridge_outs, "handoff evidence bridge_outs")
+        _nonnegative_int(
+            self.official_bridge_runs, "handoff evidence official_bridge_runs",
+        )
+        if (
+            type(self.source_sha256) is not tuple
+            or not self.source_sha256
+            or self.source_sha256 != tuple(sorted(set(self.source_sha256)))
+            or any(
+                type(value) is not str or not _SHA256.fullmatch(value)
+                for value in self.source_sha256
+            )
+        ):
+            raise ValueError("handoff evidence binding source hashes are invalid")
+
+
+@dataclass(frozen=True)
 class CalibrationGeneration:
     source_generation_id: str
     source_manifest_hash: str
@@ -731,6 +764,7 @@ class CalibrationGeneration:
     conversion_rows: tuple[ConversionSupportTrainingRow, ...]
     verified_source_sha256: tuple[str, ...] = ()
     source_training_root: Path | None = None
+    handoff_evidence_bindings: tuple[_HandoffEvidenceBinding, ...] = ()
 
     def __post_init__(self) -> None:
         if (
@@ -758,6 +792,22 @@ class CalibrationGeneration:
             raise ValueError("base_dataset must be a TrainingDataset when present")
         if self.source_training_root is not None and not isinstance(self.source_training_root, Path):
             raise ValueError("source_training_root must be a Path when present")
+        if (
+            type(self.handoff_evidence_bindings) is not tuple
+            or any(
+                type(value) is not _HandoffEvidenceBinding
+                for value in self.handoff_evidence_bindings
+            )
+            or self.handoff_evidence_bindings != tuple(sorted(
+                self.handoff_evidence_bindings,
+                key=lambda value: (value.game_id, value.pitching_team_id),
+            ))
+            or len({
+                (value.game_id, value.pitching_team_id)
+                for value in self.handoff_evidence_bindings
+            }) != len(self.handoff_evidence_bindings)
+        ):
+            raise ValueError("handoff_evidence_bindings are invalid")
         for rows, row_type, label in (
             (self.first_five_rows, FirstFiveTrainingRow, "first_five_rows"),
             (self.handoff_rows, HandoffTrainingRow, "handoff_rows"),
@@ -1283,6 +1333,7 @@ def build_calibration_generation(
             ))
 
     handoff_rows: list[HandoffTrainingRow] = []
+    handoff_evidence_bindings: list[_HandoffEvidenceBinding] = []
     handoff_labels = handoff_labels or {}
     base_bridge_expectations = base_bridge_expectations or {}
     handoff_exclusion_reasons = handoff_exclusion_reasons or {}
@@ -1364,6 +1415,17 @@ def build_calibration_generation(
             )
             if base is not None:
                 source_hashes.update(base[2])
+            handoff_evidence_bindings.append(_HandoffEvidenceBinding(
+                game_id,
+                label.team_id,
+                label.starter_outs,
+                label.bridge_outs,
+                label.official_bridge_runs,
+                tuple(sorted(
+                    set(label.source_sha256)
+                    | (set() if base is None else set(base[2]))
+                )),
+            ))
             handoff_rows.append(HandoffTrainingRow(
                 "handoff-training-row.v1",
                 game_id,
@@ -1478,6 +1540,10 @@ def build_calibration_generation(
         tuple(sorted(conversion_rows, key=_row_sort_key)),
         verified,
         source_pointer.pointer_path.parent.resolve(strict=True),
+        tuple(sorted(
+            handoff_evidence_bindings,
+            key=lambda value: (value.game_id, value.pitching_team_id),
+        )),
     )
 
 
@@ -1871,6 +1937,9 @@ def _commit_calibration_pointer(
 ) -> CalibrationPublication:
     try:
         with _calibration_coordinator(recover=True) as coordinator_context:
+            _recover_direct_legacy_transactions(
+                coordinator_context.coordinator, root,
+            )
             with _secure_publication_lock(root) as root_handle:
                 _reject_incomplete_preflight_transaction(root_handle)
                 return _commit_calibration_pointer_locked(
@@ -2273,6 +2342,45 @@ def _calibration_preflight_coordinator_root() -> Path:
         common_handle.close()
 
 
+@contextmanager
+def _coordinator_publication_lock(
+    root: str | os.PathLike[str],
+) -> Iterator[RootHandle]:
+    handle = _open_secure_root_handle(root, create=True)
+    descriptor: int | None = None
+    try:
+        _validate_owned_authority(handle, "calibration preflight coordinator")
+        try:
+            descriptor = _open_secure_regular_at(
+                handle.root_fd, _COORDINATOR_LOCK, write=True,
+            )
+        except FileNotFoundError:
+            try:
+                descriptor = _open_secure_regular_at(
+                    handle.root_fd,
+                    _COORDINATOR_LOCK,
+                    write=True,
+                    create_exclusive=True,
+                )
+            except FileExistsError:
+                descriptor = _open_secure_regular_at(
+                    handle.root_fd, _COORDINATOR_LOCK, write=True,
+                )
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        _verify_open_entry(handle.root_fd, _COORDINATOR_LOCK, descriptor)
+        handle.verify()
+        yield handle
+        _verify_open_entry(handle.root_fd, _COORDINATOR_LOCK, descriptor)
+        handle.verify()
+    finally:
+        if descriptor is not None:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            finally:
+                os.close(descriptor)
+        handle.close()
+
+
 def _read_coordinator_transaction(
     coordinator: RootHandle,
 ) -> tuple[dict[str, Any], bytes] | None:
@@ -2460,7 +2568,8 @@ def _verify_transaction_authorities(
     root_info = os.fstat(root_handle.root_fd)
     report_parent_info = os.fstat(report_target.parent.root_fd)
     if (
-        transaction["generation_root"] != str(root_handle.path)
+        _normalized_transaction_path(transaction["generation_root"])
+        != _normalized_transaction_path(root_handle.path)
         or transaction["generation_root_device"] != root_info.st_dev
         or transaction["generation_root_inode"] != root_info.st_ino
     ):
@@ -2468,10 +2577,12 @@ def _verify_transaction_authorities(
             "incomplete calibration preflight transaction generation root identity changed"
         )
     if (
-        transaction["report_parent"] != str(report_target.parent.path)
-        or transaction["report_parent_device"] != report_parent_info.st_dev
+        transaction["report_parent_device"] != report_parent_info.st_dev
         or transaction["report_parent_inode"] != report_parent_info.st_ino
-        or transaction["report_name"] != report_target.name
+        or _normalized_transaction_path(
+            Path(transaction["report_parent"]) / transaction["report_name"]
+        )
+        != _normalized_transaction_path(report_target.path)
     ):
         raise ValueError(
             "incomplete calibration preflight transaction report parent identity changed"
@@ -2614,8 +2725,8 @@ def _calibration_coordinator(
     *, recover: bool,
 ) -> Iterator[_CalibrationCoordinatorContext]:
     try:
-        lock = _secure_publication_lock(
-            _calibration_preflight_coordinator_root(), create=True,
+        lock = _coordinator_publication_lock(
+            _calibration_preflight_coordinator_root(),
         )
         coordinator = lock.__enter__()
         try:
@@ -2862,6 +2973,88 @@ def _find_legacy_report_transaction(
     return None if not matches else matches[0]
 
 
+def _legacy_report_targets_for_generation(root: Path) -> tuple[Path, ...]:
+    targets: dict[str, Path] = {}
+    directories: list[Path] = [root.parent]
+    entries_seen = 0
+    if not root.parent.exists():
+        return ()
+    try:
+        parent = _open_secure_root_handle(root.parent)
+    except (OSError, TrainingStoreError) as error:
+        raise ValueError("legacy_journal_requires_manual_recovery") from error
+    try:
+        with os.scandir(parent.root_fd) as entries:
+            for entry in entries:
+                entries_seen += 1
+                if entries_seen > MAX_LEGACY_REPORT_DIRECTORY_ENTRIES:
+                    raise ValueError("legacy_journal_requires_manual_recovery")
+                if entry.is_dir(follow_symlinks=False):
+                    directories.append(parent.path / entry.name)
+    finally:
+        parent.close()
+    journals_seen = 0
+    for directory in directories:
+        try:
+            handle = _open_secure_root_handle(directory)
+        except (OSError, TrainingStoreError):
+            continue
+        try:
+            with os.scandir(handle.root_fd) as entries:
+                for entry in entries:
+                    entries_seen += 1
+                    if entries_seen > MAX_LEGACY_REPORT_DIRECTORY_ENTRIES:
+                        raise ValueError("legacy_journal_requires_manual_recovery")
+                    if not entry.name.startswith(_PREFLIGHT_JOURNAL_PREFIX):
+                        continue
+                    journals_seen += 1
+                    if (
+                        journals_seen > MAX_LEGACY_REPORT_JOURNALS
+                        or not _LEGACY_REPORT_JOURNAL.fullmatch(entry.name)
+                    ):
+                        raise ValueError("legacy_journal_requires_manual_recovery")
+                    data = _read_optional_anchored_bytes(
+                        handle,
+                        entry.name,
+                        maximum=MAX_CALIBRATION_TRANSACTION_BYTES,
+                    )
+                    if data is None:
+                        raise ValueError("legacy_journal_requires_manual_recovery")
+                    value = _json_from_descriptor(
+                        data, "legacy calibration report transaction",
+                    )
+                    if (
+                        type(value) is not dict
+                        or value.get("schema_version")
+                        != _PREFLIGHT_TRANSACTION_SCHEMA
+                        or type(value.get("generation_root")) is not str
+                        or not os.path.isabs(value["generation_root"])
+                        or type(value.get("report_parent")) is not str
+                        or type(value.get("report_name")) is not str
+                        or entry.name
+                        != _report_transaction_name(value["report_name"])
+                    ):
+                        raise ValueError("legacy_journal_requires_manual_recovery")
+                    if (
+                        _normalized_transaction_path(value["generation_root"])
+                        != _normalized_transaction_path(root.resolve(strict=False))
+                    ):
+                        continue
+                    parent_info = os.fstat(handle.root_fd)
+                    if (
+                        value.get("report_parent_device") != parent_info.st_dev
+                        or value.get("report_parent_inode") != parent_info.st_ino
+                        or _normalized_transaction_path(value["report_parent"])
+                        != _normalized_transaction_path(handle.path)
+                    ):
+                        raise ValueError("legacy_journal_requires_manual_recovery")
+                    target = Path(value["report_parent"]) / value["report_name"]
+                    targets[_normalized_transaction_path(target)] = target
+        finally:
+            handle.close()
+    return tuple(targets[key] for key in sorted(targets))
+
+
 def _read_legacy_preflight_transaction(
     root_handle: RootHandle,
     report_target: _AnchoredReportTarget,
@@ -2943,7 +3136,7 @@ def _read_legacy_preflight_transaction(
         raise ValueError("legacy_journal_requires_manual_recovery") from error
 
 
-def _recover_legacy_preflight_transaction(
+def _recover_legacy_preflight_transaction_locked(
     coordinator: RootHandle,
     root_handle: RootHandle,
     report_target: _AnchoredReportTarget,
@@ -2960,6 +3153,41 @@ def _recover_legacy_preflight_transaction(
     _recover_preflight_transaction_opened(
         coordinator, root_handle, legacy_report_target,
     )
+
+
+def _recover_legacy_report_transaction(
+    coordinator: RootHandle,
+    report_target: _AnchoredReportTarget,
+) -> bool:
+    report_transaction = _find_legacy_report_transaction(report_target)
+    if report_transaction is None:
+        return False
+    value = report_transaction[2]
+    recorded_root = value.get("generation_root")
+    if type(recorded_root) is not str or not os.path.isabs(recorded_root):
+        raise ValueError("legacy_journal_requires_manual_recovery")
+    try:
+        with _secure_publication_lock(
+            Path(recorded_root), create=False,
+        ) as root_handle:
+            _recover_legacy_preflight_transaction_locked(
+                coordinator, root_handle, report_target,
+            )
+    except TrainingStoreError as error:
+        raise ValueError("legacy_journal_requires_manual_recovery") from error
+    return True
+
+
+def _recover_direct_legacy_transactions(
+    coordinator: RootHandle,
+    root: Path,
+) -> None:
+    for report_path in _legacy_report_targets_for_generation(root):
+        report_target = _open_anchored_report_target(
+            report_path, create_parent=False,
+        )
+        with report_target:
+            _recover_legacy_report_transaction(coordinator, report_target)
 
 
 def _new_coordinator_transaction(
@@ -3179,6 +3407,10 @@ def publish_calibration_generation(
     )
     try:
         with _calibration_coordinator(recover=True) as coordinator_context:
+            if update_current:
+                _recover_direct_legacy_transactions(
+                    coordinator_context.coordinator, root,
+                )
             with _secure_publication_lock(root, create=True) as root_handle:
                 return _publish_calibration_generation_locked(
                     generation,
@@ -3215,7 +3447,14 @@ def _publish_calibration_generation_locked(
         for item in generation.base_dataset.source_hash_ledger
         for value in item.source_hashes
     } | {value for row in generation.base_dataset.all_rows for value in row.source_hashes}
-    if not (base_sources | row_sources).issubset(set(generation.verified_source_sha256)):
+    handoff_evidence_sources = {
+        source
+        for binding in generation.handoff_evidence_bindings
+        for source in binding.source_sha256
+    }
+    if not (
+        base_sources | row_sources | handoff_evidence_sources
+    ).issubset(set(generation.verified_source_sha256)):
         raise ValueError("calibration generation includes unverified source records")
 
     root = _validate_output_root_separation(
@@ -3328,6 +3567,19 @@ def _publish_calibration_generation_locked(
                         "file_hashes": dict(sorted(file_hashes.items())),
                         "file_row_groups": dict(sorted(row_groups.items())),
                         "source_sha256": source_sha256,
+                        "handoff_evidence_bindings": [
+                            {
+                                "game_id": binding.game_id,
+                                "pitching_team_id": binding.pitching_team_id,
+                                "starter_outs": binding.starter_outs,
+                                "bridge_outs": binding.bridge_outs,
+                                "official_bridge_runs": (
+                                    binding.official_bridge_runs
+                                ),
+                                "source_sha256": list(binding.source_sha256),
+                            }
+                            for binding in generation.handoff_evidence_bindings
+                        ],
                         "exclusions": coverage.exclusions,
                         "family_statuses": coverage.family_statuses,
                         "coverage_hash": canonical_json_hash(coverage.to_dict()),
@@ -3450,9 +3702,51 @@ def _unique_calibration_rows(
     return selected
 
 
+def _parse_handoff_evidence_bindings(
+    value: Any,
+) -> dict[tuple[str, str], _HandoffEvidenceBinding]:
+    if type(value) is not list or len(value) > 4_000:
+        raise ValueError("calibration handoff evidence bindings are invalid")
+    bindings: dict[tuple[str, str], _HandoffEvidenceBinding] = {}
+    canonical: list[dict[str, Any]] = []
+    fields = {
+        "game_id", "pitching_team_id", "starter_outs", "bridge_outs",
+        "official_bridge_runs", "source_sha256",
+    }
+    for item in value:
+        if (
+            type(item) is not dict
+            or set(item) != fields
+            or type(item["source_sha256"]) is not list
+        ):
+            raise ValueError("calibration handoff evidence bindings are invalid")
+        binding = _HandoffEvidenceBinding(
+            item["game_id"],
+            item["pitching_team_id"],
+            item["starter_outs"],
+            item["bridge_outs"],
+            item["official_bridge_runs"],
+            tuple(item["source_sha256"]),
+        )
+        key = (binding.game_id, binding.pitching_team_id)
+        if key in bindings:
+            raise ValueError("duplicate calibration handoff evidence binding")
+        bindings[key] = binding
+        canonical.append(item)
+    if canonical != sorted(
+        canonical,
+        key=lambda item: (item["game_id"], item["pitching_team_id"]),
+    ):
+        raise ValueError("calibration handoff evidence bindings are not sorted")
+    return bindings
+
+
 def _reconcile_calibration_rows(
     rows: Sequence[CalibrationTrainingRow],
     base_dataset: TrainingDataset,
+    handoff_evidence_bindings: Mapping[
+        tuple[str, str], _HandoffEvidenceBinding
+    ],
 ) -> None:
     first_five = _unique_calibration_rows(
         rows, FirstFiveTrainingRow, "team_id", "first-five",
@@ -3512,6 +3806,11 @@ def _reconcile_calibration_rows(
         (row.game_id, row.team_id): row
         for row in base_dataset.bullpen_segments
     }
+    base_sources_by_game: dict[str, set[str]] = {}
+    for base_row in base_dataset.all_rows:
+        base_sources_by_game.setdefault(base_row.game_id, set()).update(
+            base_row.source_hashes
+        )
     expected_handoff = {
         key
         for key, starter in starters.items()
@@ -3535,10 +3834,37 @@ def _reconcile_calibration_rows(
             raise ValueError("handoff starter_outs disagrees with base starter")
         if not base_lineage.issubset(row.source_sha256):
             raise ValueError("handoff calibration row is missing base source lineage")
-        if row.eligible and not (set(row.source_sha256) - base_lineage):
-            raise ValueError(
-                "eligible handoff calibration row lacks verified label source lineage"
+        binding = handoff_evidence_bindings.get(key)
+        binding_sources = set() if binding is None else set(binding.source_sha256)
+        if binding is not None and (
+            (
+                row.starter_outs,
+                row.bridge_outs,
+                row.official_bridge_runs,
             )
+            != (
+                binding.starter_outs,
+                binding.bridge_outs,
+                binding.official_bridge_runs,
+            )
+            or not binding_sources.issubset(row.source_sha256)
+        ):
+            raise ValueError(
+                "handoff row disagrees with same-game handoff evidence binding"
+            )
+        same_game_sources = base_sources_by_game.get(row.game_id, set())
+        if set(row.source_sha256) - same_game_sources - binding_sources:
+            raise ValueError(
+                "handoff row includes source outside same-game handoff evidence"
+            )
+        if row.eligible and (
+            binding is None or not (binding_sources - same_game_sources)
+        ):
+            raise ValueError(
+                "eligible handoff calibration row lacks same-game handoff evidence"
+            )
+    if not set(handoff_evidence_bindings).issubset(handoff):
+        raise ValueError("handoff evidence binding has no calibration row")
 
     full_games = {
         (row.game_id, row.team_id): row
@@ -3742,7 +4068,12 @@ def _validate_calibration_generation_opened(
         raise ValueError("rebuilt base declared date range does not match its rows")
     if any(not declared_min <= row.game_date <= declared_max for row in rows):
         raise ValueError("calibration row falls outside rebuilt base declared date range")
-    _reconcile_calibration_rows(rows, base_dataset)
+    handoff_evidence_bindings = _parse_handoff_evidence_bindings(
+        manifest["handoff_evidence_bindings"]
+    )
+    _reconcile_calibration_rows(
+        rows, base_dataset, handoff_evidence_bindings,
+    )
     sources = sorted({
         *base_manifest.get("source_hashes", []),
         *(source for row in rows for source in row.source_sha256),
@@ -4818,10 +5149,13 @@ def _run_calibration_preflight(
         with _calibration_coordinator(recover=True) as coordinator_context:
             report_target = _open_anchored_report_target(report_path)
             with report_target:
+                _recover_legacy_report_transaction(
+                    coordinator_context.coordinator, report_target,
+                )
                 with _secure_publication_lock(
                     generation_root, create=True,
                 ) as root_handle:
-                    _recover_legacy_preflight_transaction(
+                    _recover_legacy_preflight_transaction_locked(
                         coordinator_context.coordinator,
                         root_handle,
                         report_target,

@@ -920,6 +920,55 @@ class CalibrationPublicationTest(unittest.TestCase):
             indexed=indexed,
         )
 
+    def _write_legacy_report_only_journal(
+        self,
+        *,
+        output_root: Path,
+        report_path: Path,
+        publication,
+        previous_report: bytes,
+        previous_pointer: bytes | None = None,
+    ) -> Path:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_bytes(previous_report)
+        if previous_pointer is not None:
+            (output_root / "current").write_bytes(previous_pointer)
+        new_report = b'{"legacy":"new"}\n'
+        new_pointer = _json_bytes({
+            "generation_id": publication.generation_id,
+            "manifest_hash": publication.manifest_hash,
+        })
+        root_info = output_root.stat()
+        parent_info = report_path.parent.stat()
+        transaction = {
+            "schema_version": "calibration-preflight-transaction.v1",
+            "generation_id": publication.generation_id,
+            "manifest_hash": publication.manifest_hash,
+            "generation_root": str(output_root.resolve()),
+            "generation_root_device": root_info.st_dev,
+            "generation_root_inode": root_info.st_ino,
+            "report_parent": str(report_path.parent.resolve()),
+            "report_parent_device": parent_info.st_dev,
+            "report_parent_inode": parent_info.st_ino,
+            "report_name": report_path.name,
+            "previous_report": _transaction_blob(previous_report),
+            "previous_pointer": _transaction_blob(previous_pointer),
+            "new_report_hash": (
+                "sha256:" + hashlib.sha256(new_report).hexdigest()
+            ),
+            "new_pointer_hash": (
+                "sha256:" + hashlib.sha256(new_pointer).hexdigest()
+            ),
+        }
+        journal_name = (
+            ".calibration-transaction-"
+            + hashlib.sha256(os.fsencode(report_path.name)).hexdigest()
+            + ".json"
+        )
+        journal = report_path.parent / journal_name
+        journal.write_bytes(_json_bytes(transaction))
+        return journal
+
     def test_lowercase_pointer_verifies_generation_and_manifest_hash(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "training"
@@ -2180,6 +2229,100 @@ class CalibrationPublicationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "handoff.*source lineage"):
                 validate_calibration_generation(current)
 
+    def test_eligible_handoff_rejects_other_game_verified_evidence_hash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target_ids = {"20240401-LG-HH": "LG", "20240402-HH-LG": "HH"}
+            games = tuple(
+                replace(
+                    game,
+                    pitchers=tuple(
+                        replace(pitcher, outs=14)
+                        if pitcher.starter
+                        and pitcher.team_id == target_ids.get(game.game_id)
+                        else pitcher
+                        for pitcher in game.pitchers
+                    ),
+                )
+                if game.game_id in target_ids
+                else game
+                for game in self.games
+            )
+            dataset = build_training_rows(games, regular_season_only=True)
+            canonical = root / "canonical"
+            write_training_dataset(dataset, canonical, builder_commit="a" * 40)
+            (canonical / "CURRENT").rename(canonical / "current")
+            pointer = resolve_training_pointer(canonical / "current")
+            official_by_game = {
+                "20240401-LG-HH": "sha256:" + "a" * 64,
+                "20240402-HH-LG": "sha256:" + "b" * 64,
+            }
+            labels = {}
+            expectations = {}
+            for game in games:
+                team_id = target_ids.get(game.game_id)
+                if team_id is None:
+                    continue
+                official = official_by_game[game.game_id]
+                labels[game.game_id] = (
+                    NormalizedHandoffLabel(team_id, 14, 1, 1, (official,)),
+                )
+                expectations[(game.game_id, team_id)] = (
+                    0.8,
+                    game.scheduled_first_pitch - timedelta(hours=1),
+                    (official,),
+                )
+            generation = build_calibration_generation(
+                source_dataset=dataset,
+                games=games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(sorted({
+                    *pointer.manifest["source_hashes"],
+                    *official_by_game.values(),
+                })),
+                handoff_labels=labels,
+                base_bridge_expectations=expectations,
+            )
+            output_root = root / "calibration"
+            publication = publish_calibration_generation(
+                generation, output_root, builder_revision="b" * 40,
+            )
+            generation_path = publication.manifest_path.parent
+            filename = "handoff-training-v1.parquet"
+            path = generation_path / filename
+            table = pq.read_table(path)
+            values = table.to_pylist()
+            target = next(
+                value for value in values
+                if value["game_id"] == "20240401-LG-HH"
+                and value["pitching_team_id"] == "LG"
+            )
+            starter = next(
+                row for row in dataset.starter_appearances
+                if row.game_id == target["game_id"] and row.team_id == "LG"
+            )
+            bullpen = next(
+                row for row in dataset.bullpen_segments
+                if row.game_id == target["game_id"] and row.team_id == "LG"
+            )
+            target["source_sha256"] = sorted({
+                *starter.source_hashes,
+                *bullpen.source_hashes,
+                official_by_game["20240402-HH-LG"],
+            })
+            target["official_bridge_runs"] = 999
+            pq.write_table(
+                pa.Table.from_pylist(values, schema=table.schema),
+                path, version="2.6", compression="zstd", use_dictionary=False,
+                write_statistics=False, data_page_version="1.0",
+            )
+            current = _reidentify_calibration_after_table_tamper(
+                output_root, generation_path, filename,
+            )
+
+            with self.assertRaisesRegex(ValueError, "same-game handoff evidence"):
+                validate_calibration_generation(current)
+
     def test_base_validation_is_umask_independent_and_does_not_copy_parquet(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2350,11 +2493,15 @@ class CalibrationPublicationTest(unittest.TestCase):
                 create=True,
             ), ThreadPoolExecutor(max_workers=2) as pool:
                 first = pool.submit(run, "b" * 40)
-                self.assertTrue(first_report_visible.wait(10))
-                second = pool.submit(run, "c" * 40)
-                self.assertFalse(second_entered_publication.wait(0.25))
-                release_first.set()
+                second = None
+                try:
+                    self.assertTrue(first_report_visible.wait(10))
+                    second = pool.submit(run, "c" * 40)
+                    self.assertFalse(second_entered_publication.wait(0.25))
+                finally:
+                    release_first.set()
                 first.result(timeout=20)
+                self.assertIsNotNone(second)
                 second.result(timeout=20)
 
             report = json.loads(report_path.read_text(encoding="utf-8"))
@@ -2413,12 +2560,17 @@ class CalibrationPublicationTest(unittest.TestCase):
                 side_effect=publication_hook,
             ), ThreadPoolExecutor(max_workers=2) as pool:
                 first = pool.submit(run, first_root, "b" * 40)
-                self.assertTrue(first_entered.wait(10))
-                second = pool.submit(run, second_root, "c" * 40)
-                serialized = not second_entered.wait(1)
-                release_first.set()
+                second = None
+                serialized = False
+                try:
+                    self.assertTrue(first_entered.wait(10))
+                    second = pool.submit(run, second_root, "c" * 40)
+                    serialized = not second_entered.wait(1)
+                finally:
+                    release_first.set()
                 with self.assertRaisesRegex(OSError, "first-writer failure"):
                     first.result(timeout=20)
+                self.assertIsNotNone(second)
                 second_report = second.result(timeout=20)
 
             self.assertTrue(serialized)
@@ -2487,13 +2639,17 @@ class CalibrationPublicationTest(unittest.TestCase):
                 first = pool.submit(
                     run, authority_a, authority_b, "b" * 40,
                 )
-                self.assertTrue(first_entered.wait(10))
-                second = pool.submit(
-                    run, authority_b, authority_a, "c" * 40,
-                )
-                self.assertFalse(second_entered.wait(0.5))
-                release_first.set()
+                second = None
+                try:
+                    self.assertTrue(first_entered.wait(10))
+                    second = pool.submit(
+                        run, authority_b, authority_a, "c" * 40,
+                    )
+                    self.assertFalse(second_entered.wait(0.5))
+                finally:
+                    release_first.set()
                 first.result(timeout=20)
+                self.assertIsNotNone(second)
                 second.result(timeout=20)
 
             self.assertTrue(second_entered.is_set())
@@ -2655,6 +2811,56 @@ class CalibrationPublicationTest(unittest.TestCase):
             )
             self.assertEqual(current["generation_id"], publication.generation_id)
             self.assertEqual(current["manifest_hash"], publication.manifest_hash)
+
+    def test_direct_current_writers_recover_legacy_report_only_journal(self):
+        for writer in ("commit", "publish"):
+            with self.subTest(writer=writer), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                pointer = resolve_training_pointer(
+                    self._canonical_pointer(root / "canonical")
+                )
+                generation = build_calibration_generation(
+                    source_dataset=self.dataset,
+                    games=self.games,
+                    source_pointer=pointer,
+                    verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+                )
+                output_root = root / "calibration"
+                publication = publish_calibration_generation(
+                    generation,
+                    output_root,
+                    builder_revision="b" * 40,
+                    update_current=False,
+                )
+                report_path = root / "reports" / "preflight.json"
+                predecessor = b'{"previous":true}\n'
+                journal = self._write_legacy_report_only_journal(
+                    output_root=output_root,
+                    report_path=report_path,
+                    publication=publication,
+                    previous_report=predecessor,
+                )
+
+                if writer == "commit":
+                    result = calibration_data_module._commit_calibration_pointer(
+                        output_root, publication,
+                    )
+                else:
+                    result = publish_calibration_generation(
+                        generation,
+                        output_root,
+                        builder_revision="b" * 40,
+                        update_current=True,
+                    )
+
+                self.assertEqual(result, publication)
+                self.assertEqual(report_path.read_bytes(), predecessor)
+                self.assertFalse(journal.exists())
+                current = json.loads(
+                    (output_root / "current").read_text(encoding="utf-8")
+                )
+                self.assertEqual(current["generation_id"], publication.generation_id)
+                self.assertEqual(current["manifest_hash"], publication.manifest_hash)
 
     def test_report_case_alias_cannot_hide_incomplete_transaction(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3332,6 +3538,144 @@ class CalibrationPublicationTest(unittest.TestCase):
             self.assertFalse(report_journal.exists())
             self.assertFalse(self.coordinator_journal.exists())
 
+    def test_legacy_journal_recovers_through_parent_and_filename_case_aliases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            case = self._preflight_case(root)
+            pointer = resolve_training_pointer(case.pointer_path)
+            generation = build_calibration_generation(
+                source_dataset=case.rebuilt_dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+            output_root = root / "calibration"
+            publication = publish_calibration_generation(
+                generation,
+                output_root,
+                builder_revision="b" * 40,
+                update_current=False,
+            )
+            report_parent = root / "Reports"
+            report_path = report_parent / "Report.json"
+            predecessor = b'{"previous":true}\n'
+            journal = self._write_legacy_report_only_journal(
+                output_root=output_root,
+                report_path=report_path,
+                publication=publication,
+                previous_report=predecessor,
+            )
+            alias_parent = root / "reports"
+            alias_path = alias_parent / "report.json"
+            if (
+                not alias_parent.exists()
+                or not os.path.samefile(report_parent, alias_parent)
+                or not alias_path.exists()
+                or not os.path.samefile(report_path, alias_path)
+            ):
+                self.skipTest("case-insensitive APFS volume is required")
+
+            def stop_after_recovery(stage, _report):
+                if stage == "before_report":
+                    raise OSError("stop after parent-alias recovery")
+
+            with patch.object(
+                calibration_data_module,
+                "_index_verified_source_cache",
+                return_value=case.indexed,
+            ), patch.object(
+                calibration_data_module,
+                "load_normalized_source_cache",
+                return_value=self.games,
+            ), patch.object(
+                calibration_data_module,
+                "build_training_rows",
+                return_value=case.rebuilt_dataset,
+            ), patch.object(
+                calibration_data_module,
+                "_preflight_transaction_hook",
+                side_effect=stop_after_recovery,
+            ), self.assertRaisesRegex(OSError, "parent-alias recovery"):
+                _run_calibration_preflight(
+                    training_pointer=case.pointer_path,
+                    source_cache=case.source_cache,
+                    frozen_pregame_root=case.frozen,
+                    official_postgame_root=case.postgame,
+                    output_generation_root=output_root,
+                    output=alias_path,
+                    builder_revision="b" * 40,
+                )
+
+            self.assertEqual(report_path.read_bytes(), predecessor)
+            self.assertFalse(journal.exists())
+            self.assertFalse((output_root / "current").exists())
+            self.assertFalse(self.coordinator_journal.exists())
+
+    def test_legacy_report_journal_recovers_recorded_root_before_cross_root_call(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            case = self._preflight_case(root)
+            pointer = resolve_training_pointer(case.pointer_path)
+            generation = build_calibration_generation(
+                source_dataset=case.rebuilt_dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+            recorded_root = root / "calibration-a"
+            caller_root = root / "calibration-b"
+            publication = publish_calibration_generation(
+                generation,
+                recorded_root,
+                builder_revision="b" * 40,
+                update_current=False,
+            )
+            report_path = root / "reports" / "preflight.json"
+            predecessor = b'{"previous":true}\n'
+            journal = self._write_legacy_report_only_journal(
+                output_root=recorded_root,
+                report_path=report_path,
+                publication=publication,
+                previous_report=predecessor,
+            )
+
+            def stop_after_recovery(stage, _report):
+                if stage == "before_report":
+                    raise OSError("stop after cross-root legacy recovery")
+
+            with patch.object(
+                calibration_data_module,
+                "_index_verified_source_cache",
+                return_value=case.indexed,
+            ), patch.object(
+                calibration_data_module,
+                "load_normalized_source_cache",
+                return_value=self.games,
+            ), patch.object(
+                calibration_data_module,
+                "build_training_rows",
+                return_value=case.rebuilt_dataset,
+            ), patch.object(
+                calibration_data_module,
+                "_preflight_transaction_hook",
+                side_effect=stop_after_recovery,
+            ), self.assertRaisesRegex(OSError, "cross-root legacy recovery"):
+                _run_calibration_preflight(
+                    training_pointer=case.pointer_path,
+                    source_cache=case.source_cache,
+                    frozen_pregame_root=case.frozen,
+                    official_postgame_root=case.postgame,
+                    output_generation_root=caller_root,
+                    output=report_path,
+                    builder_revision="c" * 40,
+                )
+
+            self.assertEqual(report_path.read_bytes(), predecessor)
+            self.assertFalse(journal.exists())
+            self.assertFalse((recorded_root / "current").exists())
+            self.assertFalse((caller_root / "current").exists())
+            self.assertFalse(self.coordinator_journal.exists())
+
     def test_malformed_coordinator_journal_fails_closed_without_raw_type_error(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -3405,6 +3749,31 @@ class CalibrationPublicationTest(unittest.TestCase):
             self.assertEqual(current.read_bytes(), current_bytes)
             self.assertEqual(report_path.read_bytes(), report_bytes)
             self.assertTrue(self.coordinator_journal.exists())
+
+    def test_coordinator_lock_preserves_unowned_git_publication_lock_sentinel(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.coordinator_root.mkdir()
+            sentinel = self.coordinator_root / ".publication.lock"
+            sentinel_bytes = b"unowned sentinel\n"
+            sentinel.write_bytes(sentinel_bytes)
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
+            )
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+
+            publish_calibration_generation(
+                generation,
+                root / "calibration",
+                builder_revision="b" * 40,
+            )
+
+            self.assertEqual(sentinel.read_bytes(), sentinel_bytes)
 
     def test_25_mib_previous_current_is_rejected_before_visible_mutation(self):
         with tempfile.TemporaryDirectory() as directory:
