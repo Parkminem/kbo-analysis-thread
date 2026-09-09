@@ -9,7 +9,7 @@ import hashlib
 import os
 from pathlib import Path
 import stat
-from typing import Iterator
+from typing import Iterable, Iterator
 
 
 class TrainingStoreError(ValueError):
@@ -232,6 +232,35 @@ def publication_read_lock(root: str | os.PathLike[str]) -> Iterator[RootHandle]:
     return _publication_lock(root, fcntl.LOCK_SH, create=False)
 
 
+@contextmanager
+def publication_locks(
+    handles: Iterable[RootHandle],
+) -> Iterator[tuple[RootHandle, ...]]:
+    """Lock anchored publication roots in one process-wide deterministic order."""
+    requested = tuple(handles)
+    authorities: dict[tuple[int, int], RootHandle] = {}
+    for handle in requested:
+        handle.verify()
+        info = os.fstat(handle.root_fd)
+        authorities.setdefault((info.st_dev, info.st_ino), handle)
+    ordered = tuple(authorities[key] for key in sorted(authorities))
+    locked: list[RootHandle] = []
+    try:
+        for handle in ordered:
+            fcntl.flock(handle.root_fd, fcntl.LOCK_EX)
+            locked.append(handle)
+        for handle in requested:
+            handle.verify()
+        yield requested
+    finally:
+        try:
+            for handle in requested:
+                handle.verify()
+        finally:
+            for handle in reversed(locked):
+                fcntl.flock(handle.root_fd, fcntl.LOCK_UN)
+
+
 def _absolute_path(path: str | os.PathLike[str]) -> Path:
     raw = os.path.abspath(os.fspath(path))
     # macOS exposes these fixed system aliases even when callers use tempfile.
@@ -250,5 +279,5 @@ def _name(value: str) -> None:
 __all__ = [
     "RootHandle", "TrainingStoreError", "hash_descriptor", "open_directory",
     "open_directory_at", "open_regular_at", "open_root_handle", "publication_lock",
-    "publication_read_lock", "read_descriptor", "verify_entry",
+    "publication_locks", "publication_read_lock", "read_descriptor", "verify_entry",
 ]

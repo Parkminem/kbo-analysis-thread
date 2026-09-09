@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import base64
 from collections import Counter
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from dataclasses import dataclass, fields
 from datetime import date, datetime, timedelta
 import errno
-import fcntl
 import hashlib
+from itertools import count
 import json
 import math
 import os
@@ -71,6 +71,7 @@ from analysis_tools.model_v2.training_store import (
     open_regular_at as _open_secure_regular_at,
     open_root_handle as _open_secure_root_handle,
     publication_lock as _secure_publication_lock,
+    publication_locks as _secure_publication_locks,
     publication_read_lock as _secure_publication_read_lock,
     read_descriptor as _read_open_descriptor,
     verify_entry as _verify_open_entry,
@@ -90,6 +91,9 @@ CALIBRATION_MANIFEST = "calibration-training-manifest-v1.json"
 CALIBRATION_CURRENT = "current"
 _PREFLIGHT_TRANSACTION = ".calibration-preflight-transaction-v1.json"
 _PREFLIGHT_TRANSACTION_SCHEMA = "calibration-preflight-transaction.v1"
+_PREFLIGHT_MARKER_SCHEMA = "calibration-preflight-transaction-marker.v1"
+_PREFLIGHT_JOURNAL_PREFIX = ".calibration-transaction-"
+_PREFLIGHT_JOURNAL_SUFFIX = ".json"
 MAX_JSON_BYTES = 32 * 1024 * 1024
 MAX_CALIBRATION_REPORT_BYTES = 25 * 1024 * 1024
 # Every valid pointer has this exact canonical shape and byte length.
@@ -108,7 +112,9 @@ MAX_CALIBRATION_TRANSACTION_BYTES = (
     + 4 * ((MAX_CALIBRATION_POINTER_BYTES + 2) // 3)
     + _MAX_TRANSACTION_JSON_OVERHEAD
 )
+MAX_CALIBRATION_TRANSACTION_MARKER_BYTES = 16 * 1024
 MAX_SOURCE_FILES = 250_000
+_INTERNAL_NAME_COUNTER = count()
 
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 _GENERATION_ID = re.compile(r"^g-[0-9a-f]{64}$")
@@ -1791,6 +1797,14 @@ def _preflight_transaction_hook(stage: str, report: Mapping[str, Any]) -> None:
     """Synchronization point for deterministic preflight transaction tests."""
 
 
+def _preflight_lock_hook(
+    stage: str,
+    report_target: _AnchoredReportTarget,
+    generation_root: Path,
+) -> None:
+    """Synchronization point for deterministic multi-authority lock tests."""
+
+
 def _validate_output_root_separation(
     output_root: str | os.PathLike[str],
     source_training_root: Path | None,
@@ -1948,20 +1962,6 @@ class _AnchoredReportTarget:
         self.close()
 
 
-@contextmanager
-def _report_target_lock(report_target: _AnchoredReportTarget):
-    descriptor = report_target.parent.root_fd
-    fcntl.flock(descriptor, fcntl.LOCK_EX)
-    try:
-        report_target.verify()
-        yield
-    finally:
-        try:
-            report_target.verify()
-        finally:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-
-
 def _open_anchored_report_target(path: Path) -> _AnchoredReportTarget:
     if not path.name or path.name in {".", ".."} or os.sep in path.name:
         raise ValueError("calibration report filename is invalid")
@@ -1969,7 +1969,27 @@ def _open_anchored_report_target(path: Path) -> _AnchoredReportTarget:
         parent = _open_secure_root_handle(path.parent, create=True)
     except TrainingStoreError as error:
         raise ValueError(str(error)) from error
+    try:
+        name_limit = os.fpathconf(parent.root_fd, "PC_NAME_MAX")
+        if name_limit >= 0 and len(os.fsencode(path.name)) > name_limit:
+            raise ValueError("calibration report filename exceeds filesystem limit")
+    except BaseException:
+        parent.close()
+        raise
     return _AnchoredReportTarget(parent.path / path.name, parent, path.name)
+
+
+def _bounded_internal_name(prefix: str, target_name: str) -> str:
+    digest = hashlib.sha256(os.fsencode(target_name)).hexdigest()[:24]
+    return (
+        f".{prefix}-{digest}-{os.getpid():x}-{time.time_ns():x}-"
+        f"{next(_INTERNAL_NAME_COUNTER):x}"
+    )
+
+
+def _report_transaction_name(report_name: str) -> str:
+    digest = hashlib.sha256(os.fsencode(report_name)).hexdigest()
+    return f"{_PREFLIGHT_JOURNAL_PREFIX}{digest}{_PREFLIGHT_JOURNAL_SUFFIX}"
 
 
 def _read_optional_anchored_bytes(
@@ -1997,7 +2017,7 @@ def _replace_anchored_bytes(
     name: str,
     data: bytes,
 ) -> None:
-    temporary = f".{name}-{os.getpid()}-{time.time_ns()}.tmp"
+    temporary = _bounded_internal_name("calibration-tmp", name)
     try:
         _write_regular_bytes(parent.root_fd, temporary, data)
         parent.verify()
@@ -2137,22 +2157,76 @@ def _restore_calibration_pointer(
         )
 
 
-def _remove_preflight_transaction(root_handle: RootHandle) -> None:
-    root_handle.verify()
+def _remove_anchored_entry(parent: RootHandle, name: str) -> None:
+    parent.verify()
     try:
-        os.unlink(_PREFLIGHT_TRANSACTION, dir_fd=root_handle.root_fd)
-        os.fsync(root_handle.root_fd)
+        os.unlink(name, dir_fd=parent.root_fd)
+        os.fsync(parent.root_fd)
     except FileNotFoundError:
         pass
-    root_handle.verify()
+    parent.verify()
 
 
-def _read_preflight_transaction(
+def _remove_preflight_transaction(root_handle: RootHandle) -> None:
+    _remove_anchored_entry(root_handle, _PREFLIGHT_TRANSACTION)
+
+
+def _read_preflight_marker(
     root_handle: RootHandle,
 ) -> tuple[dict[str, Any], bytes] | None:
     data = _read_optional_anchored_bytes(
         root_handle,
         _PREFLIGHT_TRANSACTION,
+        maximum=MAX_CALIBRATION_TRANSACTION_MARKER_BYTES,
+    )
+    if data is None:
+        return None
+    value = _json_from_descriptor(data, "calibration preflight marker")
+    fields = {
+        "schema_version",
+        "journal_name",
+        "journal_hash",
+        "generation_root",
+        "generation_root_device",
+        "generation_root_inode",
+        "report_parent",
+        "report_parent_device",
+        "report_parent_inode",
+        "report_name",
+    }
+    if (
+        set(value) != fields
+        or data != _canonical_bytes(value) + b"\n"
+        or value["schema_version"] != _PREFLIGHT_MARKER_SCHEMA
+        or type(value["report_name"]) is not str
+        or type(value["journal_name"]) is not str
+        or value["journal_name"] != _report_transaction_name(value["report_name"])
+        or type(value["journal_hash"]) is not str
+        or not _SHA256.fullmatch(value["journal_hash"])
+        or type(value["generation_root"]) is not str
+        or not os.path.isabs(value["generation_root"])
+        or type(value["generation_root_device"]) is not int
+        or value["generation_root_device"] < 0
+        or type(value["generation_root_inode"]) is not int
+        or value["generation_root_inode"] < 0
+        or type(value["report_parent"]) is not str
+        or not os.path.isabs(value["report_parent"])
+        or type(value["report_parent_device"]) is not int
+        or value["report_parent_device"] < 0
+        or type(value["report_parent_inode"]) is not int
+        or value["report_parent_inode"] < 0
+    ):
+        raise ValueError("incomplete calibration preflight transaction is invalid")
+    return value, data
+
+
+def _read_report_transaction(
+    report_target: _AnchoredReportTarget,
+) -> tuple[dict[str, Any], bytes] | None:
+    name = _report_transaction_name(report_target.name)
+    data = _read_optional_anchored_bytes(
+        report_target.parent,
+        name,
         maximum=MAX_CALIBRATION_TRANSACTION_BYTES,
     )
     if data is None:
@@ -2162,6 +2236,7 @@ def _read_preflight_transaction(
         "schema_version",
         "generation_id",
         "manifest_hash",
+        "generation_root",
         "generation_root_device",
         "generation_root_inode",
         "report_parent",
@@ -2181,67 +2256,26 @@ def _read_preflight_transaction(
         or not _GENERATION_ID.fullmatch(value["generation_id"])
         or type(value["manifest_hash"]) is not str
         or not _SHA256.fullmatch(value["manifest_hash"])
+        or type(value["generation_root"]) is not str
+        or not os.path.isabs(value["generation_root"])
         or type(value["generation_root_device"]) is not int
         or value["generation_root_device"] < 0
         or type(value["generation_root_inode"]) is not int
         or value["generation_root_inode"] < 0
         or type(value["report_parent"]) is not str
+        or not os.path.isabs(value["report_parent"])
         or type(value["report_parent_device"]) is not int
         or value["report_parent_device"] < 0
         or type(value["report_parent_inode"]) is not int
         or value["report_parent_inode"] < 0
         or type(value["report_name"]) is not str
+        or value["report_name"] != report_target.name
         or type(value["new_report_hash"]) is not str
         or not _SHA256.fullmatch(value["new_report_hash"])
         or type(value["new_pointer_hash"]) is not str
         or not _SHA256.fullmatch(value["new_pointer_hash"])
     ):
         raise ValueError("incomplete calibration preflight transaction is invalid")
-    return value, data
-
-
-def _reject_incomplete_preflight_transaction(root_handle: RootHandle) -> None:
-    try:
-        transaction = _read_preflight_transaction(root_handle)
-    except (OSError, TrainingStoreError, ValueError) as error:
-        raise ValueError("incomplete calibration preflight transaction is invalid") from error
-    if transaction is not None:
-        raise ValueError("incomplete calibration preflight transaction exists")
-
-
-def _recover_preflight_transaction(
-    root_handle: RootHandle,
-    report_target: _AnchoredReportTarget,
-) -> None:
-    transaction = _read_preflight_transaction(root_handle)
-    if transaction is None:
-        return
-    value, _data = transaction
-    if (
-        value["report_parent"] != str(report_target.parent.path)
-        or value["report_name"] != report_target.name
-    ):
-        raise ValueError(
-            "incomplete calibration preflight transaction targets another report"
-        )
-    root_handle.verify()
-    report_target.verify()
-    root_info = os.fstat(root_handle.root_fd)
-    report_parent_info = os.fstat(report_target.parent.root_fd)
-    if (
-        value["generation_root_device"] != root_info.st_dev
-        or value["generation_root_inode"] != root_info.st_ino
-    ):
-        raise ValueError(
-            "incomplete calibration preflight transaction generation root identity changed"
-        )
-    if (
-        value["report_parent_device"] != report_parent_info.st_dev
-        or value["report_parent_inode"] != report_parent_info.st_ino
-    ):
-        raise ValueError(
-            "incomplete calibration preflight transaction report parent identity changed"
-        )
     previous_report = _decoded_previous(
         value["previous_report"],
         "previous report",
@@ -2254,6 +2288,75 @@ def _recover_preflight_transaction(
     )
     if previous_pointer is not None:
         _parse_calibration_pointer_bytes(previous_pointer)
+    return value, data
+
+
+def _reject_incomplete_preflight_transaction(root_handle: RootHandle) -> None:
+    try:
+        marker = _read_preflight_marker(root_handle)
+    except (OSError, TrainingStoreError, ValueError) as error:
+        raise ValueError("incomplete calibration preflight transaction is invalid") from error
+    if marker is not None:
+        raise ValueError("incomplete calibration preflight transaction exists")
+
+
+def _verify_transaction_authorities(
+    transaction: Mapping[str, Any],
+    root_handle: RootHandle,
+    report_target: _AnchoredReportTarget,
+) -> None:
+    root_handle.verify()
+    report_target.verify()
+    root_info = os.fstat(root_handle.root_fd)
+    report_parent_info = os.fstat(report_target.parent.root_fd)
+    if (
+        transaction["generation_root"] != str(root_handle.path)
+        or transaction["generation_root_device"] != root_info.st_dev
+        or transaction["generation_root_inode"] != root_info.st_ino
+    ):
+        raise ValueError(
+            "incomplete calibration preflight transaction generation root identity changed"
+        )
+    if (
+        transaction["report_parent"] != str(report_target.parent.path)
+        or transaction["report_parent_device"] != report_parent_info.st_dev
+        or transaction["report_parent_inode"] != report_parent_info.st_ino
+    ):
+        raise ValueError(
+            "incomplete calibration preflight transaction report parent identity changed"
+        )
+    if transaction["report_name"] != report_target.name:
+        raise ValueError(
+            "incomplete calibration preflight transaction targets another report"
+        )
+
+
+def _recover_preflight_transaction(
+    root_handle: RootHandle,
+    report_target: _AnchoredReportTarget,
+    transaction: tuple[dict[str, Any], bytes],
+) -> None:
+    value, journal_bytes = transaction
+    _verify_transaction_authorities(value, root_handle, report_target)
+    marker = _read_preflight_marker(root_handle)
+    if marker is not None:
+        marker_value, _marker_bytes = marker
+        _verify_transaction_authorities(marker_value, root_handle, report_target)
+        if (
+            marker_value["journal_name"] != _report_transaction_name(report_target.name)
+            or marker_value["journal_hash"] != _sha256_bytes(journal_bytes)
+        ):
+            raise ValueError("incomplete calibration preflight transaction is invalid")
+    previous_report = _decoded_previous(
+        value["previous_report"],
+        "previous report",
+        maximum=MAX_CALIBRATION_REPORT_BYTES,
+    )
+    previous_pointer = _decoded_previous(
+        value["previous_pointer"],
+        "previous pointer",
+        maximum=MAX_CALIBRATION_POINTER_BYTES,
+    )
     current_report = _read_optional_anchored_bytes(
         report_target.parent,
         report_target.name,
@@ -2288,6 +2391,9 @@ def _recover_preflight_transaction(
         )
         _restore_calibration_pointer(root_handle, previous_pointer)
         _remove_preflight_transaction(root_handle)
+        _remove_anchored_entry(
+            report_target.parent, _report_transaction_name(report_target.name),
+        )
     except Exception as error:
         raise ValueError(
             "incomplete calibration preflight transaction could not be recovered"
@@ -2307,7 +2413,9 @@ def _publish_preflight_pair_locked(
         or report.get("output_manifest_hash") != publication.manifest_hash
     ):
         raise ValueError("preflight report does not bind the calibration publication")
-    if _read_preflight_transaction(root_handle) is not None:
+    if _read_preflight_marker(root_handle) is not None:
+        raise ValueError("incomplete calibration preflight transaction exists")
+    if _read_report_transaction(report_target) is not None:
         raise ValueError("incomplete calibration preflight transaction exists")
     report_bytes = _canonical_bytes(dict(report)) + b"\n"
     if len(report_bytes) > MAX_CALIBRATION_REPORT_BYTES:
@@ -2331,6 +2439,7 @@ def _publish_preflight_pair_locked(
         "schema_version": _PREFLIGHT_TRANSACTION_SCHEMA,
         "generation_id": publication.generation_id,
         "manifest_hash": publication.manifest_hash,
+        "generation_root": str(root_handle.path),
         "generation_root_device": root_info.st_dev,
         "generation_root_inode": root_info.st_ino,
         "report_parent": str(report_target.parent.path),
@@ -2345,10 +2454,29 @@ def _publish_preflight_pair_locked(
     journal_bytes = _canonical_bytes(transaction) + b"\n"
     if len(journal_bytes) > MAX_CALIBRATION_TRANSACTION_BYTES:
         raise ValueError("calibration preflight transaction exceeds size limit")
+    journal_name = _report_transaction_name(report_target.name)
     _replace_anchored_bytes(
-        root_handle, _PREFLIGHT_TRANSACTION, journal_bytes,
+        report_target.parent, journal_name, journal_bytes,
     )
     try:
+        marker = {
+            "schema_version": _PREFLIGHT_MARKER_SCHEMA,
+            "journal_name": journal_name,
+            "journal_hash": _sha256_bytes(journal_bytes),
+            "generation_root": str(root_handle.path),
+            "generation_root_device": root_info.st_dev,
+            "generation_root_inode": root_info.st_ino,
+            "report_parent": str(report_target.parent.path),
+            "report_parent_device": report_parent_info.st_dev,
+            "report_parent_inode": report_parent_info.st_ino,
+            "report_name": report_target.name,
+        }
+        marker_bytes = _canonical_bytes(marker) + b"\n"
+        if len(marker_bytes) > MAX_CALIBRATION_TRANSACTION_MARKER_BYTES:
+            raise ValueError("calibration preflight transaction marker exceeds size limit")
+        _replace_anchored_bytes(
+            root_handle, _PREFLIGHT_TRANSACTION, marker_bytes,
+        )
         _preflight_transaction_hook("before_report", report)
         _replace_anchored_bytes(
             report_target.parent, report_target.name, report_bytes,
@@ -2373,6 +2501,7 @@ def _publish_preflight_pair_locked(
         root_handle.verify()
         report_target.verify()
         _remove_preflight_transaction(root_handle)
+        _remove_anchored_entry(report_target.parent, journal_name)
     except Exception:
         try:
             _restore_anchored_bytes(
@@ -2380,6 +2509,7 @@ def _publish_preflight_pair_locked(
             )
             _restore_calibration_pointer(root_handle, previous_pointer)
             _remove_preflight_transaction(root_handle)
+            _remove_anchored_entry(report_target.parent, journal_name)
         except Exception as rollback_error:
             raise ValueError(
                 "calibration preflight rollback failed; transaction remains incomplete"
@@ -2392,23 +2522,17 @@ def _publish_preflight_pair_locked(
 
 def _publish_preflight_report_only(
     *,
-    root: Path,
     report_target: _AnchoredReportTarget,
     report: Mapping[str, Any],
 ) -> None:
-    try:
-        with _secure_publication_lock(root, create=True) as root_handle:
-            _recover_preflight_transaction(root_handle, report_target)
-            report_bytes = _canonical_bytes(dict(report)) + b"\n"
-            if len(report_bytes) > MAX_CALIBRATION_REPORT_BYTES:
-                raise ValueError("calibration preflight report exceeds size limit")
-            _replace_anchored_bytes(
-                report_target.parent,
-                report_target.name,
-                report_bytes,
-            )
-    except TrainingStoreError as error:
-        raise ValueError(str(error)) from error
+    report_bytes = _canonical_bytes(dict(report)) + b"\n"
+    if len(report_bytes) > MAX_CALIBRATION_REPORT_BYTES:
+        raise ValueError("calibration preflight report exceeds size limit")
+    _replace_anchored_bytes(
+        report_target.parent,
+        report_target.name,
+        report_bytes,
+    )
 
 
 def _copy_file_to_descriptor(source: Path, descriptor: int) -> None:
@@ -4058,16 +4182,99 @@ def _run_calibration_preflight(
         output_generation_root,
     )
     with report_target:
-        with _report_target_lock(report_target):
-            return _run_calibration_preflight_anchored(
-                pointer=pointer,
-                source_cache=source_cache,
-                frozen_pregame_root=frozen_pregame_root,
-                official_postgame_root=official_postgame_root,
-                generation_root=generation_root,
-                report_target=report_target,
-                builder_revision=builder_revision,
+        try:
+            generation_handle = _open_secure_root_handle(
+                generation_root, create=True,
             )
+        except TrainingStoreError as error:
+            raise ValueError(str(error)) from error
+        try:
+            for _attempt in range(8):
+                journal_before = _read_report_transaction(report_target)
+                marker_before = _read_preflight_marker(generation_handle)
+                recorded_handle = generation_handle
+                close_recorded = False
+                if journal_before is not None:
+                    recorded_path = Path(journal_before[0]["generation_root"])
+                    if recorded_path != generation_handle.path:
+                        try:
+                            recorded_handle = _open_secure_root_handle(recorded_path)
+                        except TrainingStoreError as error:
+                            raise ValueError(
+                                "incomplete calibration preflight transaction "
+                                "generation root cannot be opened"
+                            ) from error
+                        close_recorded = True
+                retry = False
+                try:
+                    _preflight_lock_hook(
+                        "before_lock_acquire", report_target, generation_root,
+                    )
+                    with _secure_publication_locks((
+                        report_target.parent,
+                        generation_handle,
+                        recorded_handle,
+                    )):
+                        journal_after = _read_report_transaction(report_target)
+                        marker_after = _read_preflight_marker(generation_handle)
+                        if (
+                            _transaction_record_bytes(journal_before)
+                            != _transaction_record_bytes(journal_after)
+                            or _transaction_record_bytes(marker_before)
+                            != _transaction_record_bytes(marker_after)
+                        ):
+                            retry = True
+                        else:
+                            if journal_after is not None:
+                                if (
+                                    marker_after is not None
+                                    and recorded_handle is not generation_handle
+                                ):
+                                    raise ValueError(
+                                        "incomplete calibration preflight transaction "
+                                        "state is inconsistent"
+                                    )
+                                _recover_preflight_transaction(
+                                    recorded_handle,
+                                    report_target,
+                                    journal_after,
+                                )
+                            elif marker_after is not None:
+                                _verify_transaction_authorities(
+                                    marker_after[0], generation_handle, report_target,
+                                )
+                                raise ValueError(
+                                    "incomplete calibration preflight transaction "
+                                    "journal is missing"
+                                )
+                            return _run_calibration_preflight_anchored(
+                                pointer=pointer,
+                                source_cache=source_cache,
+                                frozen_pregame_root=frozen_pregame_root,
+                                official_postgame_root=official_postgame_root,
+                                generation_root=generation_root,
+                                root_handle=generation_handle,
+                                report_target=report_target,
+                                builder_revision=builder_revision,
+                            )
+                finally:
+                    if close_recorded:
+                        recorded_handle.close()
+                if not retry:
+                    break
+            raise ValueError(
+                "calibration preflight transaction changed during lock acquisition"
+            )
+        except TrainingStoreError as error:
+            raise ValueError(str(error)) from error
+        finally:
+            generation_handle.close()
+
+
+def _transaction_record_bytes(
+    value: tuple[dict[str, Any], bytes] | None,
+) -> bytes | None:
+    return None if value is None else value[1]
 
 
 def _run_calibration_preflight_anchored(
@@ -4077,6 +4284,7 @@ def _run_calibration_preflight_anchored(
     frozen_pregame_root: Path,
     official_postgame_root: Path,
     generation_root: Path,
+    root_handle: RootHandle,
     report_target: _AnchoredReportTarget,
     builder_revision: str,
 ) -> dict[str, Any]:
@@ -4115,7 +4323,6 @@ def _run_calibration_preflight_anchored(
     }
     if missing:
         _publish_preflight_report_only(
-            root=generation_root,
             report_target=report_target,
             report=report,
         )
@@ -4124,7 +4331,6 @@ def _run_calibration_preflight_anchored(
     end = min(INITIAL_VALIDATION_WINDOW[1], date.fromisoformat(pointer.manifest["max_game_date"]))
     if start > end:
         _publish_preflight_report_only(
-            root=generation_root,
             report_target=report_target,
             report=report,
         )
@@ -4137,7 +4343,6 @@ def _run_calibration_preflight_anchored(
     )
     if not games:
         _publish_preflight_report_only(
-            root=generation_root,
             report_target=report_target,
             report=report,
         )
@@ -4175,44 +4380,37 @@ def _run_calibration_preflight_anchored(
         conversion_exclusion_reasons=frozen.exclusion_reasons,
     )
     coverage = inspect_calibration_coverage(generation)
-    try:
-        with _secure_publication_lock(
-            generation_root, create=True,
-        ) as root_handle:
-            _recover_preflight_transaction(root_handle, report_target)
-            publication = publish_calibration_generation(
-                generation,
-                generation_root,
-                builder_revision=builder_revision,
-                update_current=False,
-                _root_handle=root_handle,
+    publication = publish_calibration_generation(
+        generation,
+        generation_root,
+        builder_revision=builder_revision,
+        update_current=False,
+        _root_handle=root_handle,
+    )
+    report.update({
+        "status": (
+            "ready"
+            if all(
+                value == "ready"
+                for value in coverage.family_statuses.values()
             )
-            report.update({
-                "status": (
-                    "ready"
-                    if all(
-                        value == "ready"
-                        for value in coverage.family_statuses.values()
-                    )
-                    else "deferred"
-                ),
-                "family_statuses": coverage.family_statuses,
-                "family_missing_source_sha256": {
-                    "first_five": [], "handoff": [], "run_conversion": [],
-                },
-                "coverage": coverage.to_dict(),
-                "output_generation_id": publication.generation_id,
-                "output_manifest_hash": publication.manifest_hash,
-            })
-            _publish_preflight_pair_locked(
-                root_handle=root_handle,
-                root=generation_root,
-                report_target=report_target,
-                report=report,
-                publication=publication,
-            )
-    except TrainingStoreError as error:
-        raise ValueError(str(error)) from error
+            else "deferred"
+        ),
+        "family_statuses": coverage.family_statuses,
+        "family_missing_source_sha256": {
+            "first_five": [], "handoff": [], "run_conversion": [],
+        },
+        "coverage": coverage.to_dict(),
+        "output_generation_id": publication.generation_id,
+        "output_manifest_hash": publication.manifest_hash,
+    })
+    _publish_preflight_pair_locked(
+        root_handle=root_handle,
+        root=generation_root,
+        report_target=report_target,
+        report=report,
+        publication=publication,
+    )
     return report
 
 

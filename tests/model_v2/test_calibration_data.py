@@ -2340,6 +2340,62 @@ class CalibrationPublicationTest(unittest.TestCase):
                 second_current["manifest_hash"],
             )
 
+    def test_crossed_report_and_generation_authorities_use_global_lock_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            case = self._preflight_case(root)
+            authority_a = root / "authority-a"
+            authority_b = root / "authority-b"
+            authority_a.mkdir()
+            authority_b.mkdir()
+            barrier = threading.Barrier(2, timeout=10)
+            reached = []
+
+            def lock_hook(stage, _report_target, _generation_root):
+                if stage == "before_lock_acquire":
+                    reached.append(stage)
+                    barrier.wait()
+
+            def run(generation_root, report_parent, revision):
+                return _run_calibration_preflight(
+                    training_pointer=case.pointer_path,
+                    source_cache=case.source_cache,
+                    frozen_pregame_root=case.frozen,
+                    official_postgame_root=case.postgame,
+                    output_generation_root=generation_root,
+                    output=report_parent / f"report-{revision[0]}.json",
+                    builder_revision=revision,
+                )
+
+            with patch.object(
+                calibration_data_module,
+                "_index_verified_source_cache",
+                return_value=case.indexed,
+            ), patch.object(
+                calibration_data_module,
+                "load_normalized_source_cache",
+                return_value=self.games,
+            ), patch.object(
+                calibration_data_module,
+                "build_training_rows",
+                return_value=case.rebuilt_dataset,
+            ), patch.object(
+                calibration_data_module,
+                "_preflight_lock_hook",
+                side_effect=lock_hook,
+                create=True,
+            ), ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(
+                    run, authority_a, authority_b, "b" * 40,
+                )
+                second = pool.submit(
+                    run, authority_b, authority_a, "c" * 40,
+                )
+                first.result(timeout=20)
+                second.result(timeout=20)
+
+            self.assertEqual(reached, ["before_lock_acquire"] * 2)
+
     def test_crash_after_report_is_detected_and_recovered_by_next_preflight(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2483,6 +2539,160 @@ class CalibrationPublicationTest(unittest.TestCase):
 
             self.assertEqual(report_path.read_bytes(), predecessor)
             self.assertTrue(journal.exists())
+
+    def test_cross_root_caller_recovers_report_journal_before_own_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            case = self._preflight_case(root)
+            first_root = root / "calibration-a"
+            second_root = root / "calibration-b"
+            report_parent = root / "reports"
+            report_parent.mkdir()
+            report_path = report_parent / "preflight.json"
+            predecessor = b'{"previous":true}\n'
+            report_path.write_bytes(predecessor)
+            crash_pending = True
+
+            def crash_first_after_report(stage, report):
+                nonlocal crash_pending
+                if (
+                    crash_pending
+                    and stage == "after_report"
+                    and report["builder_revision"] == "b" * 40
+                ):
+                    crash_pending = False
+                    raise KeyboardInterrupt("simulated cross-root crash")
+
+            def run(output_root, revision):
+                return _run_calibration_preflight(
+                    training_pointer=case.pointer_path,
+                    source_cache=case.source_cache,
+                    frozen_pregame_root=case.frozen,
+                    official_postgame_root=case.postgame,
+                    output_generation_root=output_root,
+                    output=report_path,
+                    builder_revision=revision,
+                )
+
+            with patch.object(
+                calibration_data_module,
+                "_index_verified_source_cache",
+                return_value=case.indexed,
+            ), patch.object(
+                calibration_data_module,
+                "load_normalized_source_cache",
+                return_value=self.games,
+            ), patch.object(
+                calibration_data_module,
+                "build_training_rows",
+                return_value=case.rebuilt_dataset,
+            ), patch.object(
+                calibration_data_module,
+                "_preflight_transaction_hook",
+                side_effect=crash_first_after_report,
+            ):
+                with self.assertRaisesRegex(KeyboardInterrupt, "cross-root crash"):
+                    run(first_root, "b" * 40)
+                report_journals = tuple(
+                    report_parent.glob(".calibration-transaction-*.json")
+                )
+                self.assertEqual(len(report_journals), 1)
+
+                second_report = run(second_root, "c" * 40)
+                second_current = json.loads(
+                    (second_root / "current").read_text(encoding="utf-8")
+                )
+                self.assertEqual(
+                    second_report["output_generation_id"],
+                    second_current["generation_id"],
+                )
+                final_report = run(first_root, "b" * 40)
+
+            first_current = json.loads(
+                (first_root / "current").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                final_report["output_generation_id"],
+                first_current["generation_id"],
+            )
+            self.assertEqual(
+                final_report["output_manifest_hash"],
+                first_current["manifest_hash"],
+            )
+            self.assertFalse(tuple(
+                report_parent.glob(".calibration-transaction-*.json")
+            ))
+            self.assertFalse(
+                (first_root / ".calibration-preflight-transaction-v1.json").exists()
+            )
+            self.assertFalse(
+                (second_root / ".calibration-preflight-transaction-v1.json").exists()
+            )
+
+    def test_245_byte_report_name_rolls_back_and_retries_without_stranded_journal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            case = self._preflight_case(root)
+            output_root = root / "calibration"
+            report_parent = root / "reports"
+            report_parent.mkdir()
+            report_path = report_parent / (("r" * 240) + ".json")
+            self.assertEqual(len(os.fsencode(report_path.name)), 245)
+            predecessor = b'{"previous":true}\n'
+            report_path.write_bytes(predecessor)
+            fail_once = True
+
+            def fail_after_report(stage, _report):
+                nonlocal fail_once
+                if fail_once and stage == "after_report":
+                    fail_once = False
+                    raise OSError("injected long-name failure")
+
+            def run():
+                return _run_calibration_preflight(
+                    training_pointer=case.pointer_path,
+                    source_cache=case.source_cache,
+                    frozen_pregame_root=case.frozen,
+                    official_postgame_root=case.postgame,
+                    output_generation_root=output_root,
+                    output=report_path,
+                    builder_revision="b" * 40,
+                )
+
+            with patch.object(
+                calibration_data_module,
+                "_index_verified_source_cache",
+                return_value=case.indexed,
+            ), patch.object(
+                calibration_data_module,
+                "load_normalized_source_cache",
+                return_value=self.games,
+            ), patch.object(
+                calibration_data_module,
+                "build_training_rows",
+                return_value=case.rebuilt_dataset,
+            ), patch.object(
+                calibration_data_module,
+                "_preflight_transaction_hook",
+                side_effect=fail_after_report,
+            ):
+                with self.assertRaisesRegex(OSError, "long-name failure"):
+                    run()
+                self.assertEqual(report_path.read_bytes(), predecessor)
+
+                report = run()
+
+            current = json.loads(
+                (output_root / "current").read_text(encoding="utf-8")
+            )
+            self.assertEqual(report["output_generation_id"], current["generation_id"])
+            self.assertEqual(report["output_manifest_hash"], current["manifest_hash"])
+            self.assertFalse(tuple(
+                report_parent.glob(".calibration-transaction-*.json")
+            ))
+            self.assertFalse(
+                (output_root / ".calibration-preflight-transaction-v1.json").exists()
+            )
 
     def test_25_mib_previous_current_is_rejected_before_visible_mutation(self):
         with tempfile.TemporaryDirectory() as directory:
