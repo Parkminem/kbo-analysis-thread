@@ -1652,6 +1652,7 @@ def _calibration_builder_revision(*, require_clean: bool) -> str:
     builder_files = [
         "analysis_tools/model_v2/calibration_data.py",
         "analysis_tools/model_v2/cli.py",
+        "analysis_tools/model_v2/handoff_residual.py",
         "tools/model_v2.py",
         "analysis_tools/model_v2/training_data.py",
         "analysis_tools/model_v2/training_store.py",

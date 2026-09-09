@@ -2849,6 +2849,23 @@ class LivePipelineCliTest(unittest.TestCase):
         self.assertEqual(revision, current)
         self.assertNotEqual(revision, old_calibration_revision)
 
+    def test_calibration_builder_revision_tracks_handoff_residual_implementation(self):
+        completed = subprocess.CompletedProcess(
+            args=(),
+            returncode=0,
+            stdout="a" * 40 + "\n",
+            stderr="",
+        )
+        with patch(
+            "analysis_tools.model_v2.cli.subprocess.run",
+            return_value=completed,
+        ) as run:
+            revision = cli_module._calibration_builder_revision(require_clean=False)
+
+        self.assertEqual(revision, "a" * 40)
+        command = run.call_args.args[0]
+        self.assertIn("analysis_tools/model_v2/handoff_residual.py", command)
+
     def test_calibration_builder_revision_rejects_dirty_calibration_data(self):
         self.assertTrue(hasattr(cli_module, "_calibration_builder_revision"))
         dirty = subprocess.CompletedProcess(
