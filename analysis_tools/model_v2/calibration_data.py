@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import base64
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, fields
 from datetime import date, datetime, timedelta
 import errno
+import fcntl
 import hashlib
 import json
 import math
@@ -90,7 +91,23 @@ CALIBRATION_CURRENT = "current"
 _PREFLIGHT_TRANSACTION = ".calibration-preflight-transaction-v1.json"
 _PREFLIGHT_TRANSACTION_SCHEMA = "calibration-preflight-transaction.v1"
 MAX_JSON_BYTES = 32 * 1024 * 1024
-_MAX_TRANSACTION_BYTES = 2 * MAX_JSON_BYTES
+MAX_CALIBRATION_REPORT_BYTES = 25 * 1024 * 1024
+# Every valid pointer has this exact canonical shape and byte length.
+MAX_CALIBRATION_POINTER_BYTES = len(
+    b'{"generation_id":"g-'
+    + (b"0" * 64)
+    + b'","manifest_hash":"sha256:'
+    + (b"0" * 64)
+    + b'"}\n'
+)
+# Filesystem path text and the fixed transaction metadata must fit this allowance;
+# the exact serialized journal is checked before it becomes visible.
+_MAX_TRANSACTION_JSON_OVERHEAD = 64 * 1024
+MAX_CALIBRATION_TRANSACTION_BYTES = (
+    4 * ((MAX_CALIBRATION_REPORT_BYTES + 2) // 3)
+    + 4 * ((MAX_CALIBRATION_POINTER_BYTES + 2) // 3)
+    + _MAX_TRANSACTION_JSON_OVERHEAD
+)
 MAX_SOURCE_FILES = 250_000
 
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -1598,16 +1615,12 @@ class _OpenedCalibrationGeneration:
                 self.pointer_fd = self._keep(_open_secure_regular_at(
                     root_handle.root_fd, CALIBRATION_CURRENT,
                 ))
+                if os.fstat(self.pointer_fd).st_size > MAX_CALIBRATION_POINTER_BYTES:
+                    raise ValueError("calibration current pointer exceeds size limit")
                 pointer_bytes = _read_open_descriptor(
-                    self.pointer_fd, MAX_JSON_BYTES,
+                    self.pointer_fd, MAX_CALIBRATION_POINTER_BYTES,
                 )
-                pointer = _json_from_descriptor(
-                    pointer_bytes, "calibration current pointer",
-                )
-                if set(pointer) != {"generation_id", "manifest_hash"}:
-                    raise ValueError("calibration current pointer fields are invalid")
-                if pointer_bytes != _canonical_bytes(pointer) + b"\n":
-                    raise ValueError("calibration current pointer must use canonical JSON")
+                pointer = _parse_calibration_pointer_bytes(pointer_bytes)
                 generation_id = pointer["generation_id"]
                 expected_manifest_hash = pointer["manifest_hash"]
                 _verify_open_entry(
@@ -1869,13 +1882,34 @@ def _read_optional_calibration_pointer(root_handle: RootHandle) -> bytes | None:
     except FileNotFoundError:
         return None
     try:
-        data = _read_open_descriptor(descriptor, MAX_JSON_BYTES)
+        if os.fstat(descriptor).st_size > MAX_CALIBRATION_POINTER_BYTES:
+            raise ValueError("calibration current pointer exceeds size limit")
+        data = _read_open_descriptor(
+            descriptor, MAX_CALIBRATION_POINTER_BYTES,
+        )
+        _parse_calibration_pointer_bytes(data)
         _verify_open_entry(
             root_handle.root_fd, CALIBRATION_CURRENT, descriptor,
         )
         return data
     finally:
         os.close(descriptor)
+
+
+def _parse_calibration_pointer_bytes(data: bytes) -> dict[str, str]:
+    if len(data) > MAX_CALIBRATION_POINTER_BYTES:
+        raise ValueError("calibration current pointer exceeds size limit")
+    pointer = _json_from_descriptor(data, "calibration current pointer")
+    if (
+        set(pointer) != {"generation_id", "manifest_hash"}
+        or type(pointer["generation_id"]) is not str
+        or not _GENERATION_ID.fullmatch(pointer["generation_id"])
+        or type(pointer["manifest_hash"]) is not str
+        or not _SHA256.fullmatch(pointer["manifest_hash"])
+        or data != _canonical_bytes(pointer) + b"\n"
+    ):
+        raise ValueError("calibration current pointer is invalid")
+    return pointer
 
 
 def _write_regular_bytes(parent_fd: int, name: str, data: bytes) -> None:
@@ -1912,6 +1946,20 @@ class _AnchoredReportTarget:
 
     def __exit__(self, exc_type, exc, traceback):
         self.close()
+
+
+@contextmanager
+def _report_target_lock(report_target: _AnchoredReportTarget):
+    descriptor = report_target.parent.root_fd
+    fcntl.flock(descriptor, fcntl.LOCK_EX)
+    try:
+        report_target.verify()
+        yield
+    finally:
+        try:
+            report_target.verify()
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
 
 
 def _open_anchored_report_target(path: Path) -> _AnchoredReportTarget:
@@ -2017,7 +2065,12 @@ def _encoded_previous(value: bytes | None) -> dict[str, str] | None:
     }
 
 
-def _decoded_previous(value: Any, label: str) -> bytes | None:
+def _decoded_previous(
+    value: Any,
+    label: str,
+    *,
+    maximum: int,
+) -> bytes | None:
     if value is None:
         return None
     if type(value) is not dict or set(value) != {"content_base64", "sha256"}:
@@ -2034,6 +2087,8 @@ def _decoded_previous(value: Any, label: str) -> bytes | None:
         ) from error
     if _sha256_bytes(data) != digest:
         raise ValueError(f"incomplete calibration transaction has invalid {label}")
+    if len(data) > maximum:
+        raise ValueError(f"incomplete calibration transaction has oversized {label}")
     return data
 
 
@@ -2098,7 +2153,7 @@ def _read_preflight_transaction(
     data = _read_optional_anchored_bytes(
         root_handle,
         _PREFLIGHT_TRANSACTION,
-        maximum=_MAX_TRANSACTION_BYTES,
+        maximum=MAX_CALIBRATION_TRANSACTION_BYTES,
     )
     if data is None:
         return None
@@ -2107,7 +2162,11 @@ def _read_preflight_transaction(
         "schema_version",
         "generation_id",
         "manifest_hash",
+        "generation_root_device",
+        "generation_root_inode",
         "report_parent",
+        "report_parent_device",
+        "report_parent_inode",
         "report_name",
         "previous_report",
         "previous_pointer",
@@ -2122,7 +2181,15 @@ def _read_preflight_transaction(
         or not _GENERATION_ID.fullmatch(value["generation_id"])
         or type(value["manifest_hash"]) is not str
         or not _SHA256.fullmatch(value["manifest_hash"])
+        or type(value["generation_root_device"]) is not int
+        or value["generation_root_device"] < 0
+        or type(value["generation_root_inode"]) is not int
+        or value["generation_root_inode"] < 0
         or type(value["report_parent"]) is not str
+        or type(value["report_parent_device"]) is not int
+        or value["report_parent_device"] < 0
+        or type(value["report_parent_inode"]) is not int
+        or value["report_parent_inode"] < 0
         or type(value["report_name"]) is not str
         or type(value["new_report_hash"]) is not str
         or not _SHA256.fullmatch(value["new_report_hash"])
@@ -2157,14 +2224,40 @@ def _recover_preflight_transaction(
         raise ValueError(
             "incomplete calibration preflight transaction targets another report"
         )
+    root_handle.verify()
+    report_target.verify()
+    root_info = os.fstat(root_handle.root_fd)
+    report_parent_info = os.fstat(report_target.parent.root_fd)
+    if (
+        value["generation_root_device"] != root_info.st_dev
+        or value["generation_root_inode"] != root_info.st_ino
+    ):
+        raise ValueError(
+            "incomplete calibration preflight transaction generation root identity changed"
+        )
+    if (
+        value["report_parent_device"] != report_parent_info.st_dev
+        or value["report_parent_inode"] != report_parent_info.st_ino
+    ):
+        raise ValueError(
+            "incomplete calibration preflight transaction report parent identity changed"
+        )
     previous_report = _decoded_previous(
-        value["previous_report"], "previous report",
+        value["previous_report"],
+        "previous report",
+        maximum=MAX_CALIBRATION_REPORT_BYTES,
     )
     previous_pointer = _decoded_previous(
-        value["previous_pointer"], "previous pointer",
+        value["previous_pointer"],
+        "previous pointer",
+        maximum=MAX_CALIBRATION_POINTER_BYTES,
     )
+    if previous_pointer is not None:
+        _parse_calibration_pointer_bytes(previous_pointer)
     current_report = _read_optional_anchored_bytes(
-        report_target.parent, report_target.name, maximum=MAX_JSON_BYTES,
+        report_target.parent,
+        report_target.name,
+        maximum=MAX_CALIBRATION_REPORT_BYTES,
     )
     current_pointer = _read_optional_calibration_pointer(root_handle)
     allowed_report_hashes = {
@@ -2217,19 +2310,32 @@ def _publish_preflight_pair_locked(
     if _read_preflight_transaction(root_handle) is not None:
         raise ValueError("incomplete calibration preflight transaction exists")
     report_bytes = _canonical_bytes(dict(report)) + b"\n"
+    if len(report_bytes) > MAX_CALIBRATION_REPORT_BYTES:
+        raise ValueError("calibration preflight report exceeds size limit")
     pointer_bytes = _canonical_bytes({
         "generation_id": publication.generation_id,
         "manifest_hash": publication.manifest_hash,
     }) + b"\n"
+    _parse_calibration_pointer_bytes(pointer_bytes)
     previous_report = _read_optional_anchored_bytes(
-        report_target.parent, report_target.name, maximum=MAX_JSON_BYTES,
+        report_target.parent,
+        report_target.name,
+        maximum=MAX_CALIBRATION_REPORT_BYTES,
     )
     previous_pointer = _read_optional_calibration_pointer(root_handle)
+    root_handle.verify()
+    report_target.verify()
+    root_info = os.fstat(root_handle.root_fd)
+    report_parent_info = os.fstat(report_target.parent.root_fd)
     transaction = {
         "schema_version": _PREFLIGHT_TRANSACTION_SCHEMA,
         "generation_id": publication.generation_id,
         "manifest_hash": publication.manifest_hash,
+        "generation_root_device": root_info.st_dev,
+        "generation_root_inode": root_info.st_ino,
         "report_parent": str(report_target.parent.path),
+        "report_parent_device": report_parent_info.st_dev,
+        "report_parent_inode": report_parent_info.st_ino,
         "report_name": report_target.name,
         "previous_report": _encoded_previous(previous_report),
         "previous_pointer": _encoded_previous(previous_pointer),
@@ -2237,6 +2343,8 @@ def _publish_preflight_pair_locked(
         "new_pointer_hash": _sha256_bytes(pointer_bytes),
     }
     journal_bytes = _canonical_bytes(transaction) + b"\n"
+    if len(journal_bytes) > MAX_CALIBRATION_TRANSACTION_BYTES:
+        raise ValueError("calibration preflight transaction exceeds size limit")
     _replace_anchored_bytes(
         root_handle, _PREFLIGHT_TRANSACTION, journal_bytes,
     )
@@ -2257,7 +2365,7 @@ def _publish_preflight_pair_locked(
             or _read_optional_anchored_bytes(
                 report_target.parent,
                 report_target.name,
-                maximum=MAX_JSON_BYTES,
+                maximum=MAX_CALIBRATION_REPORT_BYTES,
             ) != report_bytes
         ):
             raise ValueError("preflight report/current publication binding failed")
@@ -2291,10 +2399,13 @@ def _publish_preflight_report_only(
     try:
         with _secure_publication_lock(root, create=True) as root_handle:
             _recover_preflight_transaction(root_handle, report_target)
+            report_bytes = _canonical_bytes(dict(report)) + b"\n"
+            if len(report_bytes) > MAX_CALIBRATION_REPORT_BYTES:
+                raise ValueError("calibration preflight report exceeds size limit")
             _replace_anchored_bytes(
                 report_target.parent,
                 report_target.name,
-                _canonical_bytes(dict(report)) + b"\n",
+                report_bytes,
             )
     except TrainingStoreError as error:
         raise ValueError(str(error)) from error
@@ -3947,15 +4058,16 @@ def _run_calibration_preflight(
         output_generation_root,
     )
     with report_target:
-        return _run_calibration_preflight_anchored(
-            pointer=pointer,
-            source_cache=source_cache,
-            frozen_pregame_root=frozen_pregame_root,
-            official_postgame_root=official_postgame_root,
-            generation_root=generation_root,
-            report_target=report_target,
-            builder_revision=builder_revision,
-        )
+        with _report_target_lock(report_target):
+            return _run_calibration_preflight_anchored(
+                pointer=pointer,
+                source_cache=source_cache,
+                frozen_pregame_root=frozen_pregame_root,
+                official_postgame_root=official_postgame_root,
+                generation_root=generation_root,
+                report_target=report_target,
+                builder_revision=builder_revision,
+            )
 
 
 def _run_calibration_preflight_anchored(

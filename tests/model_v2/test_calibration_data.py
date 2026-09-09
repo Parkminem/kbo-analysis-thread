@@ -848,6 +848,35 @@ class CalibrationPublicationTest(unittest.TestCase):
         (root / "CURRENT").rename(root / "current")
         return root / "current"
 
+    def _preflight_case(self, root: Path):
+        pointer_path = self._canonical_pointer(root / "canonical")
+        pointer = resolve_training_pointer(pointer_path)
+        rebuilt_dataset = replace(
+            pointer.source_dataset.with_rows(
+                row
+                for row in pointer.source_dataset.all_rows
+                if calibration_data_module._in_calibration_partition(row.game_date)
+            ),
+            builder_commit=None,
+        )
+        source_cache = root / "sources"
+        frozen = root / "pregame"
+        postgame = root / "postgame"
+        for path in (source_cache, frozen, postgame):
+            path.mkdir()
+        indexed = {
+            source: (source_cache / f"{index}.json",)
+            for index, source in enumerate(pointer.manifest["source_hashes"])
+        }
+        return SimpleNamespace(
+            pointer_path=pointer_path,
+            rebuilt_dataset=rebuilt_dataset,
+            source_cache=source_cache,
+            frozen=frozen,
+            postgame=postgame,
+            indexed=indexed,
+        )
+
     def test_lowercase_pointer_verifies_generation_and_manifest_hash(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "training"
@@ -2238,6 +2267,79 @@ class CalibrationPublicationTest(unittest.TestCase):
             self.assertEqual(report["output_generation_id"], current["generation_id"])
             self.assertEqual(report["output_manifest_hash"], current["manifest_hash"])
 
+    def test_preflight_serializes_same_report_across_distinct_generation_roots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            case = self._preflight_case(root)
+            report_path = root / "preflight.json"
+            first_root = root / "calibration-a"
+            second_root = root / "calibration-b"
+            first_entered = threading.Event()
+            release_first = threading.Event()
+            second_entered = threading.Event()
+
+            def publication_hook(stage, report):
+                if stage == "before_report" and report["builder_revision"] == "b" * 40:
+                    first_entered.set()
+                    self.assertTrue(release_first.wait(10))
+                elif stage == "after_report" and report["builder_revision"] == "b" * 40:
+                    raise OSError("injected first-writer failure")
+                elif stage == "before_report" and report["builder_revision"] == "c" * 40:
+                    second_entered.set()
+
+            def run(output_root, revision):
+                return _run_calibration_preflight(
+                    training_pointer=case.pointer_path,
+                    source_cache=case.source_cache,
+                    frozen_pregame_root=case.frozen,
+                    official_postgame_root=case.postgame,
+                    output_generation_root=output_root,
+                    output=report_path,
+                    builder_revision=revision,
+                )
+
+            with patch.object(
+                calibration_data_module,
+                "_index_verified_source_cache",
+                return_value=case.indexed,
+            ), patch.object(
+                calibration_data_module,
+                "load_normalized_source_cache",
+                return_value=self.games,
+            ), patch.object(
+                calibration_data_module,
+                "build_training_rows",
+                return_value=case.rebuilt_dataset,
+            ), patch.object(
+                calibration_data_module,
+                "_preflight_transaction_hook",
+                side_effect=publication_hook,
+            ), ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(run, first_root, "b" * 40)
+                self.assertTrue(first_entered.wait(10))
+                second = pool.submit(run, second_root, "c" * 40)
+                serialized = not second_entered.wait(1)
+                release_first.set()
+                with self.assertRaisesRegex(OSError, "first-writer failure"):
+                    first.result(timeout=20)
+                second_report = second.result(timeout=20)
+
+            self.assertTrue(serialized)
+            self.assertFalse((first_root / "current").exists())
+            second_current = json.loads(
+                (second_root / "current").read_text(encoding="utf-8")
+            )
+            final_report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(final_report, second_report)
+            self.assertEqual(
+                final_report["output_generation_id"],
+                second_current["generation_id"],
+            )
+            self.assertEqual(
+                final_report["output_manifest_hash"],
+                second_current["manifest_hash"],
+            )
+
     def test_crash_after_report_is_detected_and_recovered_by_next_preflight(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2319,6 +2421,213 @@ class CalibrationPublicationTest(unittest.TestCase):
             )
             self.assertEqual(report["output_generation_id"], current["generation_id"])
             self.assertEqual(report["output_manifest_hash"], current["manifest_hash"])
+
+    def test_recovery_rejects_replaced_report_parent_by_descriptor_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            case = self._preflight_case(root)
+            output_root = root / "calibration"
+            report_parent = root / "reports"
+            report_parent.mkdir()
+            report_path = report_parent / "preflight.json"
+            predecessor = b'{"previous":true}\n'
+            report_path.write_bytes(predecessor)
+            crash_once = True
+
+            def crash_after_report(stage, _report):
+                nonlocal crash_once
+                if crash_once and stage == "after_report":
+                    crash_once = False
+                    raise KeyboardInterrupt("simulated crash")
+
+            def run():
+                return _run_calibration_preflight(
+                    training_pointer=case.pointer_path,
+                    source_cache=case.source_cache,
+                    frozen_pregame_root=case.frozen,
+                    official_postgame_root=case.postgame,
+                    output_generation_root=output_root,
+                    output=report_path,
+                    builder_revision="b" * 40,
+                )
+
+            with patch.object(
+                calibration_data_module,
+                "_index_verified_source_cache",
+                return_value=case.indexed,
+            ), patch.object(
+                calibration_data_module,
+                "load_normalized_source_cache",
+                return_value=self.games,
+            ), patch.object(
+                calibration_data_module,
+                "build_training_rows",
+                return_value=case.rebuilt_dataset,
+            ), patch.object(
+                calibration_data_module,
+                "_preflight_transaction_hook",
+                side_effect=crash_after_report,
+            ):
+                with self.assertRaisesRegex(KeyboardInterrupt, "simulated crash"):
+                    run()
+                journal = (
+                    output_root / ".calibration-preflight-transaction-v1.json"
+                )
+                self.assertTrue(journal.exists())
+                report_parent.rename(root / "displaced-reports")
+                report_parent.mkdir()
+                report_path.write_bytes(predecessor)
+
+                with self.assertRaisesRegex(ValueError, "report parent identity"):
+                    run()
+
+            self.assertEqual(report_path.read_bytes(), predecessor)
+            self.assertTrue(journal.exists())
+
+    def test_25_mib_previous_current_is_rejected_before_visible_mutation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            case = self._preflight_case(root)
+            output_root = root / "calibration"
+            output_root.mkdir()
+            current = output_root / "current"
+            predecessor = b"x" * (25 * 1024 * 1024)
+            current.write_bytes(predecessor)
+            report_path = root / "preflight.json"
+            report_predecessor = b'{"previous":true}\n'
+            report_path.write_bytes(report_predecessor)
+
+            with patch.object(
+                calibration_data_module,
+                "_index_verified_source_cache",
+                return_value=case.indexed,
+            ), patch.object(
+                calibration_data_module,
+                "load_normalized_source_cache",
+                return_value=self.games,
+            ), patch.object(
+                calibration_data_module,
+                "build_training_rows",
+                return_value=case.rebuilt_dataset,
+            ), self.assertRaisesRegex(ValueError, "current pointer"):
+                _run_calibration_preflight(
+                    training_pointer=case.pointer_path,
+                    source_cache=case.source_cache,
+                    frozen_pregame_root=case.frozen,
+                    official_postgame_root=case.postgame,
+                    output_generation_root=output_root,
+                    output=report_path,
+                    builder_revision="b" * 40,
+                )
+
+            self.assertEqual(current.read_bytes(), predecessor)
+            self.assertEqual(report_path.read_bytes(), report_predecessor)
+            self.assertFalse(
+                (output_root / ".calibration-preflight-transaction-v1.json").exists()
+            )
+
+    def test_previous_report_size_boundary_is_enforced_before_mutation(self):
+        limit = 25 * 1024 * 1024
+        for excess in (0, 1):
+            with self.subTest(excess=excess), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                case = self._preflight_case(root)
+                output_root = root / "calibration"
+                output_root.mkdir()
+                current = output_root / "current"
+                current_predecessor = _json_bytes({
+                    "generation_id": "g-" + "9" * 64,
+                    "manifest_hash": "sha256:" + "8" * 64,
+                })
+                current.write_bytes(current_predecessor)
+                report_path = root / "preflight.json"
+                report_predecessor = b"r" * (limit + excess)
+                report_path.write_bytes(report_predecessor)
+
+                crash_pending = excess == 0
+
+                def fail_transaction(stage, _report):
+                    nonlocal crash_pending
+                    if crash_pending and stage == "after_report":
+                        crash_pending = False
+                        raise KeyboardInterrupt("simulated boundary crash")
+                    if excess == 0 and not crash_pending and stage == "before_report":
+                        raise OSError("injected report transaction failure")
+
+                patches = (
+                    patch.object(
+                        calibration_data_module,
+                        "_index_verified_source_cache",
+                        return_value=case.indexed,
+                    ),
+                    patch.object(
+                        calibration_data_module,
+                        "load_normalized_source_cache",
+                        return_value=self.games,
+                    ),
+                    patch.object(
+                        calibration_data_module,
+                        "build_training_rows",
+                        return_value=case.rebuilt_dataset,
+                    ),
+                    patch.object(
+                        calibration_data_module,
+                        "_preflight_transaction_hook",
+                        side_effect=fail_transaction,
+                    ),
+                )
+                with patches[0], patches[1], patches[2], patches[3]:
+                    if excess == 0:
+                        with self.assertRaisesRegex(
+                            KeyboardInterrupt, "boundary crash",
+                        ):
+                            _run_calibration_preflight(
+                                training_pointer=case.pointer_path,
+                                source_cache=case.source_cache,
+                                frozen_pregame_root=case.frozen,
+                                official_postgame_root=case.postgame,
+                                output_generation_root=output_root,
+                                output=report_path,
+                                builder_revision="b" * 40,
+                            )
+                        journal = (
+                            output_root
+                            / ".calibration-preflight-transaction-v1.json"
+                        )
+                        self.assertLessEqual(
+                            journal.stat().st_size,
+                            calibration_data_module.MAX_CALIBRATION_TRANSACTION_BYTES,
+                        )
+                        with self.assertRaisesRegex(OSError, "transaction failure"):
+                            _run_calibration_preflight(
+                                training_pointer=case.pointer_path,
+                                source_cache=case.source_cache,
+                                frozen_pregame_root=case.frozen,
+                                official_postgame_root=case.postgame,
+                                output_generation_root=output_root,
+                                output=report_path,
+                                builder_revision="b" * 40,
+                            )
+                    else:
+                        with self.assertRaisesRegex(ValueError, "bounded read|size limit"):
+                            _run_calibration_preflight(
+                                training_pointer=case.pointer_path,
+                                source_cache=case.source_cache,
+                                frozen_pregame_root=case.frozen,
+                                official_postgame_root=case.postgame,
+                                output_generation_root=output_root,
+                                output=report_path,
+                                builder_revision="b" * 40,
+                            )
+
+                self.assertEqual(report_path.read_bytes(), report_predecessor)
+                self.assertEqual(current.read_bytes(), current_predecessor)
+                self.assertFalse(
+                    (
+                        output_root
+                        / ".calibration-preflight-transaction-v1.json"
+                    ).exists()
+                )
 
     def test_verified_normalization_corruption_is_not_reported_as_scarcity(self):
         with tempfile.TemporaryDirectory() as directory:
