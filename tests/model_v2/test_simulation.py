@@ -239,6 +239,232 @@ def simulate_with_team_component_trace(payload):
 
 
 class SimulationReproducibilityTest(unittest.TestCase):
+    def test_handoff_bridge_uses_exact_centered_contract(self):
+        offense = simulation_module._SideInputs(
+            "HOME", {}, {"first_five_runs": 0.0, "uncertainty": 0.0}, {}
+        )
+        pitching = simulation_module._SideInputs(
+            "AWAY",
+            {
+                "pitcher_only_traffic_ratio": 1.0,
+                "pitcher_only_damage_ratio": 1.0,
+                "collapse_probability": 0.0,
+                "uncertainty": 0.0,
+            },
+            {},
+            {
+                "bridge_runs": 1.0,
+                "uncertainty": 0.1,
+                "handoff_cluster": {
+                    "residual_mean_delta_runs": 0.2,
+                    "residual_sigma_delta": 0.2,
+                    "residual_upper_tail_probability": 0.4,
+                    "residual_cluster_increment_runs": 1.5,
+                },
+            },
+        )
+        context = {
+            "traffic_multiplier": 1.0,
+            "damage_multiplier": 1.0,
+            "uncertainty": 0.0,
+        }
+        rng = simulation_module._StableRandom("handoff-base")
+        handoff_rng = simulation_module._StableRandom("handoff-cluster")
+        calls = []
+
+        def identity(mean, sigma, _rng):
+            calls.append((mean, sigma, _rng.material))
+            return mean
+
+        with (
+            patch.object(simulation_module, "_mean_preserving_lognormal", side_effect=identity),
+            patch.object(rng, "poisson", side_effect=lambda mean: mean),
+            patch.object(handoff_rng, "uniform", return_value=0.1),
+        ):
+            score = simulation_module._first_five_score(
+                offense,
+                pitching,
+                12.0,
+                context,
+                5.0 / 9.0,
+                rng,
+                simulation_module._StableRandom("handoff-risk"),
+                handoff_rng,
+            )
+
+        exposure = 0.5
+        bridge_mean = (1.0 + 0.2) * exposure
+        probability = 0.4 * exposure
+        increment = 1.5 * exposure
+        noncluster_mean = bridge_mean - probability * increment
+        self.assertAlmostEqual(calls[1][0], noncluster_mean)
+        self.assertAlmostEqual(
+            calls[1][1], math.tanh(0.1) + 0.2 * exposure
+        )
+        self.assertAlmostEqual(score, noncluster_mean + increment)
+
+    def test_handoff_rejects_negative_noncluster_mean_before_random_draws(self):
+        offense = simulation_module._SideInputs(
+            "HOME", {}, {"first_five_runs": 0.0}, {}
+        )
+        pitching = simulation_module._SideInputs(
+            "AWAY",
+            {"collapse_probability": 0.0},
+            {},
+            {
+                "bridge_runs": 0.0,
+                "uncertainty": 0.0,
+                "handoff_cluster": {
+                    "residual_mean_delta_runs": 0.0,
+                    "residual_sigma_delta": 0.0,
+                    "residual_upper_tail_probability": 1.0,
+                    "residual_cluster_increment_runs": 1.0,
+                },
+            },
+        )
+        with patch.object(
+            simulation_module._StableRandom,
+            "uniform",
+            side_effect=AssertionError("RNG must not run"),
+        ):
+            with self.assertRaisesRegex(ValueError, "noncluster_mean"):
+                simulation_module._first_five_score(
+                    offense,
+                    pitching,
+                    12.0,
+                    {"traffic_multiplier": 1.0, "damage_multiplier": 1.0, "uncertainty": 0.0},
+                    5.0 / 9.0,
+                    simulation_module._StableRandom("negative-base"),
+                    simulation_module._StableRandom("negative-risk"),
+                    simulation_module._StableRandom("negative-handoff"),
+                )
+
+    def test_handoff_is_exactly_inactive_at_fifteen_outs(self):
+        offense = simulation_module._SideInputs(
+            "HOME", {}, {"first_five_runs": 2.0, "uncertainty": 0.0}, {}
+        )
+        starter = {
+            "pitcher_only_traffic_ratio": 1.0,
+            "pitcher_only_damage_ratio": 1.0,
+            "collapse_probability": 0.0,
+            "uncertainty": 0.0,
+        }
+        baseline = simulation_module._SideInputs(
+            "AWAY", starter, {}, {"bridge_runs": 1.0, "uncertainty": 0.1}
+        )
+        changed = simulation_module._SideInputs(
+            "AWAY",
+            starter,
+            {},
+            {
+                "bridge_runs": 1.0,
+                "uncertainty": 0.1,
+                "handoff_cluster": {
+                    "residual_mean_delta_runs": 1.0,
+                    "residual_sigma_delta": 2.0,
+                    "residual_upper_tail_probability": 1.0,
+                    "residual_cluster_increment_runs": 3.0,
+                },
+            },
+        )
+        context = {
+            "traffic_multiplier": 1.0,
+            "damage_multiplier": 1.0,
+            "uncertainty": 0.0,
+        }
+
+        first = simulation_module._first_five_score(
+            offense,
+            baseline,
+            15.0,
+            context,
+            5.0 / 9.0,
+            simulation_module._StableRandom("inactive-base"),
+            simulation_module._StableRandom("inactive-risk"),
+            simulation_module._StableRandom("inactive-handoff-a"),
+        )
+        second = simulation_module._first_five_score(
+            offense,
+            changed,
+            15.0,
+            context,
+            5.0 / 9.0,
+            simulation_module._StableRandom("inactive-base"),
+            simulation_module._StableRandom("inactive-risk"),
+            simulation_module._StableRandom("inactive-handoff-b"),
+        )
+        self.assertEqual(first, second)
+
+    def test_handoff_change_preserves_every_late_draw_byte(self):
+        baseline = fixture()
+        changed = copy.deepcopy(baseline)
+        changed["baseball_input"]["bullpen"]["away"]["handoff_cluster"] = {
+            "residual_mean_delta_runs": 0.1,
+            "residual_sigma_delta": 0.15,
+            "residual_upper_tail_probability": 0.2,
+            "residual_cluster_increment_runs": 0.5,
+        }
+
+        first, first_trace = simulate_with_component_trace(baseline)
+        second, second_trace = simulate_with_component_trace(changed)
+        self.assertEqual(first_trace["duration"], second_trace["duration"])
+        self.assertEqual(first_trace["late"], second_trace["late"])
+        self.assertNotEqual(first["first_five"], second["first_five"])
+        self.assertNotEqual(first["full_game"], second["full_game"])
+
+    def test_handoff_cluster_preserves_the_declared_bridge_mean(self):
+        offense = simulation_module._SideInputs(
+            "HOME", {}, {"first_five_runs": 0.0, "uncertainty": 0.0}, {}
+        )
+        starter = {
+            "pitcher_only_traffic_ratio": 1.0,
+            "pitcher_only_damage_ratio": 1.0,
+            "collapse_probability": 0.0,
+            "uncertainty": 0.0,
+        }
+        context = {
+            "traffic_multiplier": 1.0,
+            "damage_multiplier": 1.0,
+            "uncertainty": 0.0,
+        }
+        neutral = simulation_module._SideInputs(
+            "AWAY", starter, {}, {"bridge_runs": 1.0, "uncertainty": 0.0}
+        )
+        clustered = simulation_module._SideInputs(
+            "AWAY",
+            starter,
+            {},
+            {
+                "bridge_runs": 1.0,
+                "uncertainty": 0.0,
+                "handoff_cluster": {
+                    "residual_mean_delta_runs": 0.0,
+                    "residual_sigma_delta": 0.0,
+                    "residual_upper_tail_probability": 0.2,
+                    "residual_cluster_increment_runs": 0.5,
+                },
+            },
+        )
+
+        def draw(pitching, index):
+            rng = simulation_module._StableRandom(f"mean-base:{index}")
+            with patch.object(rng, "poisson", side_effect=lambda mean: mean):
+                return simulation_module._first_five_score(
+                    offense,
+                    pitching,
+                    12.0,
+                    context,
+                    5.0 / 9.0,
+                    rng,
+                    simulation_module._StableRandom(f"mean-risk:{index}"),
+                    simulation_module._StableRandom(f"mean-handoff:{index}"),
+                )
+
+        neutral_mean = sum(draw(neutral, index) for index in range(5_000)) / 5_000
+        clustered_mean = sum(draw(clustered, index) for index in range(5_000)) / 5_000
+        self.assertAlmostEqual(neutral_mean, 0.5, delta=0.02)
+        self.assertAlmostEqual(clustered_mean, neutral_mean, delta=0.02)
+
     def test_same_snapshot_reproduces_ordered_draw_hash_and_summaries(self):
         payload = fixture()
 

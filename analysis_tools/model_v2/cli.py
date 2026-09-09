@@ -38,9 +38,16 @@ from analysis_tools.model_v2.market import (
 from analysis_tools.model_v2.config import load_config, load_config_bytes
 from analysis_tools.model_v2.calibration_data import (
     FirstFiveTrainingRow,
+    HandoffTrainingRow,
     _run_calibration_preflight,
     load_first_five_park_trust,
     validate_calibration_generation,
+)
+from analysis_tools.model_v2.handoff_residual import (
+    HandoffResidualFitError,
+    fit_handoff_residual,
+    load_handoff_residual,
+    open_handoff_residual_output,
 )
 from analysis_tools.model_v2.first_five_calibration import (
     FirstFiveCalibrationFitError,
@@ -165,6 +172,16 @@ def build_parser() -> argparse.ArgumentParser:
     first_five_fit.add_argument("--implementation-revision", required=True)
     first_five_fit.add_argument("--seed", type=int, required=True)
     first_five_fit.add_argument("--output", type=Path, required=True)
+
+    handoff_fit = commands.add_parser(
+        "fit-handoff-residual",
+        help="fit a training-only bullpen handoff residual artifact",
+    )
+    handoff_fit.add_argument("--config", type=Path, required=True)
+    handoff_fit.add_argument("--training-pointer", type=Path, required=True)
+    handoff_fit.add_argument("--implementation-revision", required=True)
+    handoff_fit.add_argument("--seed", type=int, required=True)
+    handoff_fit.add_argument("--output", type=Path, required=True)
 
     manifest = commands.add_parser("build-manifest", help="build the locked audit candidate manifest")
     _date_arguments(manifest)
@@ -343,6 +360,8 @@ def main(argv: list[str] | None = None) -> int:
             return _calibration_preflight(args)
         if args.command == "fit-first-five-calibration":
             return _fit_first_five_calibration(args)
+        if args.command == "fit-handoff-residual":
+            return _fit_handoff_residual(args)
         if args.command == "build-manifest":
             return _build_manifest(args)
         if args.command == "backfill":
@@ -614,6 +633,102 @@ def _fit_first_five_calibration(args: argparse.Namespace) -> int:
                 separators=(",", ":"),
             )
         )
+        return EXIT_OK
+
+
+def _fit_handoff_residual(args: argparse.Namespace) -> int:
+    with open_handoff_residual_output(args.output) as output_target:
+        config_bytes = output_target.hold_input_bytes(
+            "config", args.config, required=True,
+        )
+        training_is_current = args.training_pointer.name == "current"
+        pointer_bytes = output_target.hold_input_bytes(
+            "training pointer" if training_is_current else "training manifest",
+            args.training_pointer,
+            required=True,
+        )
+        assert config_bytes is not None
+        assert pointer_bytes is not None
+        config = load_config_bytes(config_bytes, source=str(args.config))
+        revision, revision_created_at = resolve_first_five_calibration_revision(
+            args.implementation_revision
+        )
+        generation = validate_calibration_generation(
+            args.training_pointer,
+            current_pointer_bytes=pointer_bytes if training_is_current else None,
+            manifest_snapshot_bytes=None if training_is_current else pointer_bytes,
+        )
+        manifest = dict(generation.manifest)
+        consumed_files = getattr(generation, "consumed_files", None)
+        if consumed_files is not None:
+            output_target.hold_verified_inputs(
+                "calibration generation input", consumed_files,
+            )
+        else:
+            manifest_path = getattr(generation, "manifest_path", None)
+            output_target.hold_inputs(
+                [] if not isinstance(manifest_path, Path) else [
+                    ("training manifest", manifest_path)
+                ]
+            )
+        base_summary = {
+            "artifact_hash": None,
+            "exclusions": manifest.get("exclusions", {}),
+            "output": str(args.output),
+            "row_counts": manifest.get("row_counts", {}),
+        }
+        if manifest.get("family_statuses", {}).get("handoff") != "ready":
+            print(json.dumps(
+                {
+                    **base_summary,
+                    "reason": "handoff_residual_coverage_insufficient",
+                    "schema_version": "bullpen-handoff-residual-fit-report.v1",
+                    "status": "deferred",
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ))
+            return EXIT_NOT_READY
+        rows = tuple(
+            row for row in generation.rows if type(row) is HandoffTrainingRow
+        )
+        try:
+            artifact = fit_handoff_residual(
+                rows,
+                revision=revision,
+                seed=args.seed,
+            )
+        except HandoffResidualFitError:
+            print(json.dumps(
+                {
+                    **base_summary,
+                    "reason": "handoff_residual_coverage_insufficient",
+                    "schema_version": "bullpen-handoff-residual-fit-report.v1",
+                    "status": "deferred",
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ))
+            return EXIT_NOT_READY
+        load_handoff_residual(
+            artifact,
+            scheduled_first_pitch=revision_created_at,
+            max_age_days=config.live.calibration_artifact_max_age_days,
+        )
+        output_target.write(artifact)
+        print(json.dumps(
+            {
+                **base_summary,
+                "artifact_hash": artifact["sha256"],
+                "schema_version": "bullpen-handoff-residual-fit-report.v1",
+                "status": "ready",
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ))
         return EXIT_OK
 
 

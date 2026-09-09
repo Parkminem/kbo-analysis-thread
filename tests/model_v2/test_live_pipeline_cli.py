@@ -2182,6 +2182,58 @@ class LivePipelineCliTest(unittest.TestCase):
         self.assertIn("build-first-five-monitor", COMMANDS)
         self.assertIn("calibration-preflight", COMMANDS)
         self.assertIn("fit-first-five-calibration", COMMANDS)
+        self.assertIn("fit-handoff-residual", COMMANDS)
+
+    def test_fit_handoff_residual_cli_writes_only_explicit_output(self):
+        artifact = {
+            "schema_version": "bullpen-handoff-residual.v1",
+            "sha256": "sha256:" + "d" * 64,
+        }
+        generation = SimpleNamespace(
+            manifest={
+                "family_statuses": {"handoff": "ready"},
+                "row_counts": {"handoff-training": 24},
+                "exclusions": {"missing_handoff_relay_interval": 2},
+            },
+            rows=(),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = root / "current"
+            pointer_bytes = _write_mock_calibration_pointer(pointer)
+            output = root / "nested" / "handoff.json"
+            config_before = Path("config/model_v2.yaml").read_bytes()
+            with patch(
+                "analysis_tools.model_v2.cli.validate_calibration_generation",
+                return_value=generation,
+            ) as validate, patch(
+                "analysis_tools.model_v2.cli.fit_handoff_residual",
+                return_value=artifact,
+            ) as fit, patch(
+                "analysis_tools.model_v2.cli.load_handoff_residual",
+                return_value=object(),
+            ) as load:
+                code, summary, error = self._run_cli(
+                    "fit-handoff-residual",
+                    "--config", "config/model_v2.yaml",
+                    "--training-pointer", str(pointer),
+                    "--implementation-revision", REVISION,
+                    "--seed", "20260910",
+                    "--output", str(output),
+                )
+
+            self.assertEqual((code, error), (0, ""))
+            self.assertEqual(summary["status"], "ready")
+            self.assertEqual(summary["artifact_hash"], artifact["sha256"])
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8")), artifact)
+            self.assertEqual(Path("config/model_v2.yaml").read_bytes(), config_before)
+            validate.assert_called_once_with(
+                pointer,
+                current_pointer_bytes=pointer_bytes,
+                manifest_snapshot_bytes=None,
+            )
+            fit.assert_called_once_with((), revision=REVISION, seed=20260910)
+            load.assert_called_once()
 
     def test_fit_first_five_calibration_requires_independent_park_trust_inputs(self):
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):

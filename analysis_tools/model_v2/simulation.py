@@ -54,6 +54,8 @@ _MAX_MULTIPLIER = 4.0
 _MAX_UNCERTAINTY = 5.0
 _MAX_LATE_TAIL_SIGMA = 2.0
 _MAX_INTERMEDIATE_RATE = 1_000_000.0
+_MAX_HANDOFF_SIGMA_DELTA = 2.0
+_MAX_HANDOFF_CLUSTER_RUNS = 30.0
 
 
 @dataclass(frozen=True)
@@ -454,6 +456,41 @@ def _first_five_score(
 ) -> int:
     offense = offense_side.offense
     starter = pitching_side.starter
+    handoff = _handoff_contract(pitching_side.bullpen)
+    bridge_exposure = max(0.0, min(1.5, (15.0 - starter_outs) / 6.0))
+    existing_bridge = _number(
+        pitching_side.bullpen, "bridge_runs", "bridge_mean", default=0.55
+    )
+    bridge_uncertainty = _number(
+        pitching_side.bullpen, "uncertainty", default=0.12
+    )
+    existing_sigma = _bounded_uncertainty_sigma(
+        bridge_uncertainty + 1.5 * context["uncertainty"]
+    )
+    if bridge_exposure == 0.0:
+        bridge_mean = existing_bridge * bridge_exposure
+        bridge_sigma = existing_sigma
+        cluster_probability = 0.0
+        cluster_increment = 0.0
+    else:
+        bridge_mean = max(
+            0.0,
+            (existing_bridge + handoff["residual_mean_delta_runs"])
+            * bridge_exposure,
+        )
+        bridge_sigma = (
+            existing_sigma
+            + handoff["residual_sigma_delta"] * bridge_exposure
+        )
+        cluster_probability = handoff["residual_upper_tail_probability"] * min(
+            1.0, bridge_exposure
+        )
+        cluster_increment = (
+            handoff["residual_cluster_increment_runs"] * bridge_exposure
+        )
+    noncluster_mean = bridge_mean - cluster_probability * cluster_increment
+    if noncluster_mean < 0.0:
+        raise ValueError("handoff noncluster_mean must be nonnegative")
     if "full_lineup_expected_runs" in offense:
         base = max(
             0.0,
@@ -501,23 +538,66 @@ def _first_five_score(
         ),
         rng,
     )
-    bridge = _number(pitching_side.bullpen, "bridge_runs", "bridge_mean", default=0.55)
-    bridge_exposure = max(0.0, min(1.5, (15.0 - starter_outs) / 6.0))
-    bridge_uncertainty = _number(pitching_side.bullpen, "uncertainty", default=0.12)
-    bridge *= bridge_exposure
     bridge = _mean_preserving_lognormal(
-        bridge,
-        _bounded_uncertainty_sigma(
-            bridge_uncertainty + 1.5 * context["uncertainty"]
-        ),
+        noncluster_mean,
+        bridge_sigma,
         rng,
     )
-    # Reserved for the Task 6 handoff residual without coupling its draws to
-    # the base first-five or late streams.
-    _ = handoff_rng
+    if (
+        cluster_probability > 0.0
+        and handoff_rng.uniform() < cluster_probability
+    ):
+        bridge += cluster_increment
     return rng.poisson(
         _validated_rate(rate + bridge, "first-five combined rate")
     )
+
+
+def _handoff_contract(bullpen: Mapping[str, Any]) -> dict[str, float]:
+    raw = bullpen.get("handoff_cluster")
+    if raw is None:
+        return {name: 0.0 for name in (
+            "residual_mean_delta_runs",
+            "residual_sigma_delta",
+            "residual_upper_tail_probability",
+            "residual_cluster_increment_runs",
+        )}
+    if not isinstance(raw, Mapping):
+        raise ValueError("bullpen handoff_cluster must be a mapping")
+    return {
+        "residual_mean_delta_runs": _contract_number(
+            raw,
+            ("residual_mean_delta_runs",),
+            "handoff.residual_mean_delta_runs",
+            default=0.0,
+            minimum=-_MAX_EXPECTED_RUNS,
+            maximum=_MAX_EXPECTED_RUNS,
+        ),
+        "residual_sigma_delta": _contract_number(
+            raw,
+            ("residual_sigma_delta",),
+            "handoff.residual_sigma_delta",
+            default=0.0,
+            minimum=0.0,
+            maximum=_MAX_HANDOFF_SIGMA_DELTA,
+        ),
+        "residual_upper_tail_probability": _contract_number(
+            raw,
+            ("residual_upper_tail_probability",),
+            "handoff.residual_upper_tail_probability",
+            default=0.0,
+            minimum=0.0,
+            maximum=1.0,
+        ),
+        "residual_cluster_increment_runs": _contract_number(
+            raw,
+            ("residual_cluster_increment_runs",),
+            "handoff.residual_cluster_increment_runs",
+            default=0.0,
+            minimum=0.0,
+            maximum=_MAX_HANDOFF_CLUSTER_RUNS,
+        ),
+    }
 
 
 def _late_score(
@@ -1155,6 +1235,7 @@ def _validate_simulation_numeric_contract(
                 minimum=0.0,
                 maximum=maximum,
             )
+        _handoff_contract(bullpen)
 
 
 def _contract_number(

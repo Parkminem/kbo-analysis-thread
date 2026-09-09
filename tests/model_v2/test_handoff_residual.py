@@ -1,13 +1,30 @@
 from copy import deepcopy
+from datetime import date, datetime, timedelta
+import hashlib
+import json
+from pathlib import Path
+import subprocess
 import unittest
 
+from analysis_tools.model_v2.calibration_data import HandoffTrainingRow
 from analysis_tools.model_v2.handoff_residual import (
+    HandoffResidualArtifact,
     HandoffEvidenceError,
     compile_handoff_evidence,
+    fit_handoff_residual,
+    load_handoff_residual,
 )
 
 
 FIRST_PITCH = "2026-07-21T18:30:00+09:00"
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+REVISION = subprocess.run(
+    ["git", "rev-parse", "HEAD"],
+    cwd=REPOSITORY_ROOT,
+    text=True,
+    capture_output=True,
+    check=True,
+).stdout.strip()
 
 
 def starter(expected_outs=14.5):
@@ -74,6 +91,147 @@ def priors():
         "prior_candidate_availability": 0.65,
         "prior_candidate_quality": 0.5,
     }
+
+
+def training_row(index, *, game_date=None, official_runs=None, base_runs=0.5):
+    game_date = game_date or date(2024, 4, 1) + timedelta(days=index)
+    first_pitch = datetime.fromisoformat(
+        f"{game_date.isoformat()}T18:30:00+09:00"
+    )
+    return HandoffTrainingRow(
+        "handoff-training-row.v1",
+        f"{game_date:%Y%m%d}-AWY-HOM",
+        game_date,
+        first_pitch,
+        ("sha256:" + hashlib.sha256(f"source-{index}".encode()).hexdigest(),),
+        first_pitch - timedelta(hours=2),
+        first_pitch + timedelta(hours=4),
+        (),
+        "HOME",
+        12,
+        3,
+        index % 4 if official_runs is None else official_runs,
+        base_runs,
+    )
+
+
+def training_rows():
+    return tuple(training_row(index) for index in range(24))
+
+
+def rehash_artifact(artifact):
+    value = deepcopy(artifact)
+    value.pop("sha256", None)
+    encoded = json.dumps(
+        value,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    artifact["sha256"] = "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+class HandoffResidualFitTest(unittest.TestCase):
+    def test_target_is_official_bridge_runs_minus_unchanged_base_offset(self):
+        rows = training_rows()
+        artifact = fit_handoff_residual(rows, revision=REVISION, seed=20260910)
+
+        expected = sum(
+            row.official_bridge_runs - row.base_bridge_expected_runs
+            for row in rows
+        ) / len(rows)
+        self.assertEqual(
+            artifact["target_definition"],
+            "official_bridge_runs_minus_existing_bridge_mean_same_exposure",
+        )
+        self.assertAlmostEqual(artifact["training_residual_mean_runs"], expected)
+
+    def test_validation_labels_cannot_change_artifact_bytes(self):
+        training = list(training_rows())
+        validation_date = date(2026, 4, 1)
+        validation = [
+            training_row(100 + index, game_date=validation_date + timedelta(days=index))
+            for index in range(8)
+        ]
+        changed = [
+            training_row(
+                100 + index,
+                game_date=validation_date + timedelta(days=index),
+                official_runs=25,
+            )
+            for index in range(8)
+        ]
+
+        first = fit_handoff_residual(
+            tuple(training + validation), revision=REVISION, seed=91
+        )
+        second = fit_handoff_residual(
+            tuple(training + changed), revision=REVISION, seed=91
+        )
+        self.assertEqual(
+            json.dumps(first, sort_keys=True, separators=(",", ":")),
+            json.dumps(second, sort_keys=True, separators=(",", ":")),
+        )
+
+    def test_artifact_loader_is_exact_and_rejects_base_bridge_main_effects(self):
+        artifact = fit_handoff_residual(training_rows(), revision=REVISION, seed=7)
+        created_at = datetime.fromisoformat(artifact["created_at"])
+        loaded = load_handoff_residual(
+            artifact,
+            scheduled_first_pitch=created_at + timedelta(days=1),
+            max_age_days=365,
+        )
+        self.assertIsInstance(loaded, HandoffResidualArtifact)
+        self.assertEqual(loaded.sha256, artifact["sha256"])
+
+        invalid = deepcopy(artifact)
+        invalid["feature_names"] = ["base_bridge_expected_runs"]
+        rehash_artifact(invalid)
+        with self.assertRaisesRegex(ValueError, "base bridge main effect"):
+            load_handoff_residual(
+                invalid,
+                scheduled_first_pitch=created_at + timedelta(days=1),
+                max_age_days=365,
+            )
+
+        unknown = deepcopy(artifact)
+        unknown["unexpected"] = True
+        rehash_artifact(unknown)
+        with self.assertRaisesRegex(ValueError, "fields"):
+            load_handoff_residual(
+                unknown,
+                scheduled_first_pitch=created_at + timedelta(days=1),
+                max_age_days=365,
+            )
+
+    def test_runtime_values_use_narrower_artifact_and_yaml_bounds(self):
+        artifact = fit_handoff_residual(training_rows(), revision=REVISION, seed=11)
+        created_at = datetime.fromisoformat(artifact["created_at"])
+        loaded = load_handoff_residual(
+            artifact,
+            scheduled_first_pitch=created_at + timedelta(days=1),
+            max_age_days=365,
+        )
+        fitted_mean = loaded.residual_mean_delta_runs
+        fitted_lower = loaded.fitted_bounds["residual_mean_delta_runs"]["lower"]
+        yaml_mean_max = (fitted_lower + fitted_mean) / 2.0
+        caps = {
+            "handoff_residual_mean_min": -1.0,
+            "handoff_residual_mean_max": yaml_mean_max,
+            "handoff_residual_sigma_max": 2.0,
+            "handoff_upper_tail_probability_max": 0.5,
+            "handoff_cluster_increment_runs_max": 3.0,
+        }
+        values = loaded.runtime_values(caps)
+        for name, value in values.items():
+            self.assertGreaterEqual(value, loaded.fitted_bounds[name]["lower"])
+            self.assertLessEqual(value, loaded.fitted_bounds[name]["upper"])
+        self.assertGreaterEqual(values["residual_mean_delta_runs"], -1.0)
+        self.assertEqual(values["residual_mean_delta_runs"], yaml_mean_max)
+        self.assertLessEqual(values["residual_sigma_delta"], 2.0)
+        self.assertLessEqual(values["residual_upper_tail_probability"], 0.5)
+        self.assertLessEqual(values["residual_cluster_increment_runs"], 3.0)
 
 
 class HandoffSourceSchemaTest(unittest.TestCase):

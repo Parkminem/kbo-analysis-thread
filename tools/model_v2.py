@@ -20,6 +20,7 @@ COMMANDS = (
     "build-training-data",
     "calibration-preflight",
     "fit-first-five-calibration",
+    "fit-handoff-residual",
     "build-reference-stats",
     "validate-reference-stats",
     "backfill",

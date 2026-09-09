@@ -3,17 +3,68 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+import hashlib
+import json
 import math
+from types import MappingProxyType
 from typing import Any
 
 from .bullpen import BULLPEN_TIERS, normalize_reliever_role
 
 
 HANDOFF_SOURCE_SCHEMA = "bullpen-handoff-source.v1"
+HANDOFF_RESIDUAL_SCHEMA = "bullpen-handoff-residual.v1"
 FROZEN_TRAINING_LEAGUE_IR_SCORE_RATE = 0.30
+MINIMUM_HANDOFF_TRAINING_ROWS = 8
+INITIAL_HANDOFF_TRAINING_WINDOW = (date(2024, 3, 1), date(2025, 12, 31))
 _KST_OFFSET = timedelta(hours=9)
 _MAX_BULLPEN_COUNT = 1_000_000
+_SHRINKAGE_CANDIDATES = (4.0, 8.0, 16.0, 32.0)
+_TAIL_QUANTILE_CANDIDATES = (0.70, 0.80, 0.90)
+_COMMIT_LENGTH = 40
+_SHA256_LENGTH = 71
+_TARGET_DEFINITION = "official_bridge_runs_minus_existing_bridge_mean_same_exposure"
+_PROHIBITED_BASE_MAIN_EFFECTS = frozenset(
+    {
+        "base_bridge_expected_runs",
+        "bridge_runs",
+        "bridge_mean",
+        "base_bridge_uncertainty",
+        "aggregate_bridge_quality",
+        "aggregate_availability",
+        "team_penalty",
+        "workload",
+    }
+)
+_RESIDUAL_PARAMETER_FIELDS = (
+    "residual_mean_delta_runs",
+    "residual_sigma_delta",
+    "residual_upper_tail_probability",
+    "residual_cluster_increment_runs",
+)
+_ARTIFACT_FIELDS = frozenset(
+    {
+        "schema_version",
+        "created_at",
+        "training_start",
+        "training_end",
+        "source_sha256",
+        "eligible_rows",
+        "forward_fold_count",
+        "target_definition",
+        "training_residual_mean_runs",
+        "feature_names",
+        "shrinkage_strength",
+        "tail_quantile",
+        *_RESIDUAL_PARAMETER_FIELDS,
+        "fitted_bounds",
+        "implementation_revision",
+        "seed",
+        "sha256",
+    }
+)
 _SOURCE_FIELDS = frozenset({"schema_version", "team_id", "as_of", "relievers"})
 _RELIEVER_FIELDS = frozenset(
     {
@@ -65,6 +116,547 @@ _SOURCE_ROLE_TIERS = {
 
 class HandoffEvidenceError(ValueError):
     """Raised when handoff evidence cannot be compiled safely."""
+
+
+class HandoffResidualFitError(ValueError):
+    """Raised when the training-only handoff cohort cannot support a fit."""
+
+
+@dataclass(frozen=True)
+class HandoffResidualArtifact:
+    schema_version: str
+    created_at: datetime
+    training_start: date
+    training_end: date
+    source_sha256: tuple[str, ...]
+    eligible_rows: int
+    forward_fold_count: int
+    target_definition: str
+    training_residual_mean_runs: float
+    feature_names: tuple[str, ...]
+    shrinkage_strength: float
+    tail_quantile: float
+    residual_mean_delta_runs: float
+    residual_sigma_delta: float
+    residual_upper_tail_probability: float
+    residual_cluster_increment_runs: float
+    fitted_bounds: Mapping[str, Mapping[str, float]]
+    implementation_revision: str
+    seed: int
+    sha256: str
+
+    def runtime_values(self, safety_caps: Any) -> dict[str, float]:
+        """Apply only the narrower intersection of fitted and YAML bounds."""
+
+        caps = _safety_caps(safety_caps)
+        yaml_bounds = {
+            "residual_mean_delta_runs": (
+                caps["handoff_residual_mean_min"],
+                caps["handoff_residual_mean_max"],
+            ),
+            "residual_sigma_delta": (0.0, caps["handoff_residual_sigma_max"]),
+            "residual_upper_tail_probability": (
+                0.0,
+                caps["handoff_upper_tail_probability_max"],
+            ),
+            "residual_cluster_increment_runs": (
+                0.0,
+                caps["handoff_cluster_increment_runs_max"],
+            ),
+        }
+        result = {}
+        for name in _RESIDUAL_PARAMETER_FIELDS:
+            fitted = self.fitted_bounds[name]
+            lower = max(float(fitted["lower"]), yaml_bounds[name][0])
+            upper = min(float(fitted["upper"]), yaml_bounds[name][1])
+            if lower > upper:
+                raise ValueError(f"{name} fitted and YAML bounds do not intersect")
+            result[name] = min(upper, max(lower, float(getattr(self, name))))
+        return result
+
+
+def _canonical_bytes(value: Mapping[str, Any]) -> bytes:
+    try:
+        return json.dumps(
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"handoff residual artifact is not canonical JSON: {error}") from error
+
+
+def _artifact_hash(value: Mapping[str, Any]) -> str:
+    payload = dict(value)
+    payload.pop("sha256", None)
+    return "sha256:" + hashlib.sha256(_canonical_bytes(payload)).hexdigest()
+
+
+def _rounded(value: float) -> float:
+    return round(float(value), 12)
+
+
+def _quantile(values: Sequence[float], probability: float) -> float:
+    ordered = sorted(float(value) for value in values)
+    if not ordered:
+        raise HandoffResidualFitError("handoff residual fit has no values")
+    position = (len(ordered) - 1) * probability
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    if lower == upper:
+        return ordered[lower]
+    fraction = position - lower
+    return ordered[lower] * (1.0 - fraction) + ordered[upper] * fraction
+
+
+def _temporal_folds(
+    rows: Sequence[Any],
+) -> tuple[tuple[tuple[Any, ...], tuple[Any, ...]], ...]:
+    dates = sorted({row.game_date for row in rows})
+    if len(dates) < 8:
+        return ()
+    boundaries = sorted(
+        {max(1, int(len(dates) * fraction)) for fraction in (0.4, 0.6, 0.8)}
+    )
+    folds = []
+    for index, boundary in enumerate(boundaries):
+        next_boundary = (
+            boundaries[index + 1] if index + 1 < len(boundaries) else len(dates)
+        )
+        training_dates = set(dates[:boundary])
+        validation_dates = set(dates[boundary:next_boundary])
+        training = tuple(row for row in rows if row.game_date in training_dates)
+        validation = tuple(row for row in rows if row.game_date in validation_dates)
+        if training and validation:
+            folds.append((training, validation))
+    return tuple(folds)
+
+
+def _target(row: Any) -> float:
+    if row.official_bridge_runs is None or row.base_bridge_expected_runs is None:
+        raise HandoffResidualFitError("eligible handoff row is missing its residual target")
+    return float(row.official_bridge_runs) - float(row.base_bridge_expected_runs)
+
+
+def _fit_terms(
+    targets: Sequence[float], *, strength: float, tail_quantile: float
+) -> dict[str, float]:
+    count = len(targets)
+    if count == 0:
+        raise HandoffResidualFitError("handoff residual fit has no targets")
+    raw_mean = sum(targets) / count
+    mean = sum(targets) / (count + strength)
+    variance = sum((value - mean) ** 2 for value in targets) / (count + strength)
+    sigma = math.sqrt(max(0.0, variance))
+    threshold = _quantile(targets, tail_quantile)
+    upper = [value for value in targets if value > threshold]
+    probability = len(upper) / (count + strength)
+    increment = sum(max(0.0, value - mean) for value in upper) / (
+        len(upper) + strength
+    )
+    return {
+        "training_residual_mean_runs": raw_mean,
+        "residual_mean_delta_runs": mean,
+        "residual_sigma_delta": sigma,
+        "residual_upper_tail_probability": probability,
+        "residual_cluster_increment_runs": increment,
+        "tail_threshold": threshold,
+    }
+
+
+def _candidate_loss(
+    folds: Sequence[
+        tuple[tuple[Any, ...], tuple[Any, ...]]
+    ],
+    *,
+    strength: float,
+    tail_quantile: float,
+) -> float:
+    losses = []
+    for training, validation in folds:
+        fitted = _fit_terms(
+            tuple(_target(row) for row in training),
+            strength=strength,
+            tail_quantile=tail_quantile,
+        )
+        threshold = fitted["tail_threshold"]
+        probability = fitted["residual_upper_tail_probability"]
+        increment = fitted["residual_cluster_increment_runs"]
+        mean = fitted["residual_mean_delta_runs"]
+        for row in validation:
+            value = _target(row)
+            squared_error = (value - mean) ** 2
+            tail = 1.0 if value > threshold else 0.0
+            brier = (tail - probability) ** 2
+            excess_error = (
+                abs(max(0.0, value - mean) - increment) if tail else 0.0
+            )
+            losses.append(squared_error + 0.10 * brier + 0.05 * excess_error)
+    if not losses:
+        raise HandoffResidualFitError(
+            "handoff residual fit has no forward temporal validation evidence"
+        )
+    return sum(losses) / len(losses)
+
+
+def _select_fit_contract(
+    folds: Sequence[
+        tuple[tuple[Any, ...], tuple[Any, ...]]
+    ],
+) -> tuple[float, float]:
+    candidates = []
+    for strength in _SHRINKAGE_CANDIDATES:
+        for tail_quantile in _TAIL_QUANTILE_CANDIDATES:
+            candidates.append(
+                (
+                    _candidate_loss(
+                        folds,
+                        strength=strength,
+                        tail_quantile=tail_quantile,
+                    ),
+                    strength,
+                    tail_quantile,
+                )
+            )
+    _, strength, tail_quantile = min(candidates)
+    return strength, tail_quantile
+
+
+def _forward_fit_bounds(
+    folds: Sequence[
+        tuple[tuple[Any, ...], tuple[Any, ...]]
+    ],
+    final: Mapping[str, float],
+    *,
+    strength: float,
+    tail_quantile: float,
+) -> dict[str, dict[str, float]]:
+    estimates = [
+        _fit_terms(
+            tuple(_target(row) for row in training),
+            strength=strength,
+            tail_quantile=tail_quantile,
+        )
+        for training, _validation in folds
+    ]
+    result = {}
+    for name in _RESIDUAL_PARAMETER_FIELDS:
+        values = [estimate[name] for estimate in estimates]
+        values.append(float(final[name]))
+        lower = min(float(final[name]), _quantile(values, 0.05))
+        upper = max(float(final[name]), _quantile(values, 0.95))
+        if name != "residual_mean_delta_runs":
+            lower = max(0.0, lower)
+        result[name] = {"lower": _rounded(lower), "upper": _rounded(upper)}
+    return result
+
+
+def fit_handoff_residual(
+    rows: Sequence[Any], *, revision: str, seed: int
+) -> dict[str, Any]:
+    """Fit a deterministic training-only residual distribution."""
+
+    from .calibration_data import HandoffTrainingRow
+    from .first_five_calibration import resolve_first_five_calibration_revision
+
+    if type(rows) not in (tuple, list) or any(
+        type(row) is not HandoffTrainingRow for row in rows
+    ):
+        raise ValueError("rows must contain strict HandoffTrainingRow values")
+    full_revision, created_at = resolve_first_five_calibration_revision(revision)
+    if type(seed) is not int:
+        raise ValueError("seed must be an integer")
+    identities = set()
+    training = []
+    for row in rows:
+        if not INITIAL_HANDOFF_TRAINING_WINDOW[0] <= row.game_date <= INITIAL_HANDOFF_TRAINING_WINDOW[1]:
+            continue
+        if row.exclusion_reasons or row.starter_outs is None or row.starter_outs >= 15:
+            continue
+        identity = (row.game_id, row.pitching_team_id)
+        if identity in identities:
+            raise ValueError("duplicate handoff residual training row identity")
+        identities.add(identity)
+        training.append(row)
+    training.sort(
+        key=lambda row: (
+            row.game_date,
+            row.scheduled_first_pitch,
+            row.game_id,
+            row.pitching_team_id,
+        )
+    )
+    if len(training) < MINIMUM_HANDOFF_TRAINING_ROWS:
+        raise HandoffResidualFitError(
+            f"handoff residual fit requires at least {MINIMUM_HANDOFF_TRAINING_ROWS} eligible rows"
+        )
+    folds = _temporal_folds(training)
+    if not folds:
+        raise HandoffResidualFitError("handoff residual fit requires forward temporal folds")
+    strength, tail_quantile = _select_fit_contract(folds)
+    targets = tuple(_target(row) for row in training)
+    fitted = _fit_terms(targets, strength=strength, tail_quantile=tail_quantile)
+    artifact: dict[str, Any] = {
+        "schema_version": HANDOFF_RESIDUAL_SCHEMA,
+        "created_at": created_at.isoformat(),
+        "training_start": INITIAL_HANDOFF_TRAINING_WINDOW[0].isoformat(),
+        "training_end": INITIAL_HANDOFF_TRAINING_WINDOW[1].isoformat(),
+        "source_sha256": sorted(
+            {source for row in training for source in row.source_sha256}
+        ),
+        "eligible_rows": len(training),
+        "forward_fold_count": len(folds),
+        "target_definition": _TARGET_DEFINITION,
+        "training_residual_mean_runs": _rounded(fitted["training_residual_mean_runs"]),
+        "feature_names": [],
+        "shrinkage_strength": _rounded(strength),
+        "tail_quantile": _rounded(tail_quantile),
+        **{name: _rounded(fitted[name]) for name in _RESIDUAL_PARAMETER_FIELDS},
+        "fitted_bounds": _forward_fit_bounds(
+            folds,
+            fitted,
+            strength=strength,
+            tail_quantile=tail_quantile,
+        ),
+        "implementation_revision": full_revision,
+        "seed": seed,
+    }
+    artifact["sha256"] = _artifact_hash(artifact)
+    return artifact
+
+
+def _snapshot_object(snapshot: Mapping[str, Any] | bytes) -> dict[str, Any]:
+    if isinstance(snapshot, Mapping):
+        return dict(snapshot)
+    if type(snapshot) is not bytes:
+        raise ValueError("handoff residual snapshot must be bytes or a mapping")
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate handoff residual artifact key: {key}")
+            result[key] = value
+        return result
+
+    try:
+        value = json.loads(
+            snapshot.decode("utf-8"),
+            object_pairs_hook=unique,
+            parse_constant=lambda constant: (_ for _ in ()).throw(
+                ValueError(f"nonfinite JSON constant: {constant}")
+            ),
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("handoff residual snapshot is malformed") from error
+    if type(value) is not dict:
+        raise ValueError("handoff residual snapshot must contain an object")
+    return value
+
+
+def _artifact_number(value: Any, label: str) -> float:
+    if type(value) not in (int, float):
+        raise ValueError(f"{label} must be finite")
+    try:
+        parsed = float(value)
+    except (OverflowError, TypeError, ValueError) as error:
+        raise ValueError(f"{label} must be finite") from error
+    if not math.isfinite(parsed):
+        raise ValueError(f"{label} must be finite")
+    return parsed
+
+
+def _parse_bounds(value: Any) -> dict[str, Mapping[str, float]]:
+    if type(value) is not dict or set(value) != set(_RESIDUAL_PARAMETER_FIELDS):
+        raise ValueError("handoff residual fitted_bounds fields are invalid")
+    result = {}
+    for name in _RESIDUAL_PARAMETER_FIELDS:
+        raw = value[name]
+        if type(raw) is not dict or set(raw) != {"lower", "upper"}:
+            raise ValueError(f"{name} fitted bounds are invalid")
+        lower = _artifact_number(raw["lower"], f"{name}.lower")
+        upper = _artifact_number(raw["upper"], f"{name}.upper")
+        if lower > upper or (name != "residual_mean_delta_runs" and lower < 0.0):
+            raise ValueError(f"{name} fitted bounds are invalid")
+        if name == "residual_upper_tail_probability" and upper > 1.0:
+            raise ValueError(f"{name} fitted bounds are invalid")
+        result[name] = MappingProxyType({"lower": lower, "upper": upper})
+    return result
+
+
+def _reject_nonfinite(value: Any) -> None:
+    if type(value) is float and not math.isfinite(value):
+        raise ValueError("handoff residual artifact values must be finite")
+    if type(value) is dict:
+        for item in value.values():
+            _reject_nonfinite(item)
+    elif type(value) is list:
+        for item in value:
+            _reject_nonfinite(item)
+
+
+def load_handoff_residual(
+    snapshot: Mapping[str, Any] | bytes,
+    *,
+    scheduled_first_pitch: datetime,
+    max_age_days: int,
+) -> HandoffResidualArtifact:
+    artifact = _snapshot_object(snapshot)
+    if set(artifact) != _ARTIFACT_FIELDS:
+        raise ValueError("handoff residual artifact fields are invalid")
+    _reject_nonfinite(artifact)
+    if artifact["schema_version"] != HANDOFF_RESIDUAL_SCHEMA:
+        raise ValueError("handoff residual schema_version is invalid")
+    sha256 = artifact["sha256"]
+    if not _valid_sha256(sha256):
+        raise ValueError("handoff residual sha256 is malformed")
+    if _artifact_hash(artifact) != sha256:
+        raise ValueError("handoff residual checksum mismatch")
+    if type(scheduled_first_pitch) is not datetime or scheduled_first_pitch.tzinfo is None:
+        raise ValueError("scheduled_first_pitch must be timezone-aware")
+    if type(max_age_days) is not int or max_age_days < 0:
+        raise ValueError("max_age_days must be a nonnegative integer")
+    try:
+        created_at = datetime.fromisoformat(artifact["created_at"])
+        training_start = date.fromisoformat(artifact["training_start"])
+        training_end = date.fromisoformat(artifact["training_end"])
+    except (TypeError, ValueError) as error:
+        raise ValueError("handoff residual timestamp or date is invalid") from error
+    if created_at.tzinfo is None:
+        raise ValueError("handoff residual created_at must be timezone-aware")
+    age = scheduled_first_pitch - created_at
+    if age < timedelta(0):
+        raise ValueError("handoff residual artifact is future-dated")
+    if age > timedelta(days=max_age_days):
+        raise ValueError("handoff residual artifact is stale")
+    if (training_start, training_end) != INITIAL_HANDOFF_TRAINING_WINDOW:
+        raise ValueError("handoff residual training boundary is invalid")
+    sources = artifact["source_sha256"]
+    if (
+        type(sources) is not list
+        or not sources
+        or sources != sorted(set(sources))
+        or any(not _valid_sha256(value) for value in sources)
+    ):
+        raise ValueError("handoff residual source_sha256 is invalid")
+    eligible_rows = artifact["eligible_rows"]
+    folds = artifact["forward_fold_count"]
+    if type(eligible_rows) is not int or eligible_rows < MINIMUM_HANDOFF_TRAINING_ROWS:
+        raise ValueError("handoff residual eligible_rows is invalid")
+    if type(folds) is not int or folds < 1:
+        raise ValueError("handoff residual forward_fold_count is invalid")
+    if artifact["target_definition"] != _TARGET_DEFINITION:
+        raise ValueError("handoff residual target_definition is invalid")
+    features = artifact["feature_names"]
+    if (
+        type(features) is not list
+        or features != sorted(set(features))
+        or any(type(value) is not str or not value for value in features)
+    ):
+        raise ValueError("handoff residual feature_names are invalid")
+    if set(features) & _PROHIBITED_BASE_MAIN_EFFECTS:
+        raise ValueError("handoff residual feature set repeats a base bridge main effect")
+    shrinkage = _artifact_number(artifact["shrinkage_strength"], "shrinkage_strength")
+    tail_quantile = _artifact_number(artifact["tail_quantile"], "tail_quantile")
+    if shrinkage < 0.0 or not 0.0 < tail_quantile < 1.0:
+        raise ValueError("handoff residual fitted selection is invalid")
+    training_mean = _artifact_number(
+        artifact["training_residual_mean_runs"], "training_residual_mean_runs"
+    )
+    bounds = _parse_bounds(artifact["fitted_bounds"])
+    parameters = {}
+    for name in _RESIDUAL_PARAMETER_FIELDS:
+        value = _artifact_number(artifact[name], name)
+        if not bounds[name]["lower"] <= value <= bounds[name]["upper"]:
+            raise ValueError(f"{name} falls outside fitted bounds")
+        parameters[name] = value
+    if parameters["residual_sigma_delta"] < 0.0:
+        raise ValueError("residual_sigma_delta must be nonnegative")
+    if not 0.0 <= parameters["residual_upper_tail_probability"] <= 1.0:
+        raise ValueError("residual_upper_tail_probability must be a probability")
+    if parameters["residual_cluster_increment_runs"] < 0.0:
+        raise ValueError("residual_cluster_increment_runs must be nonnegative")
+    revision = artifact["implementation_revision"]
+    if (
+        type(revision) is not str
+        or len(revision) != _COMMIT_LENGTH
+        or any(character not in "0123456789abcdef" for character in revision)
+    ):
+        raise ValueError("handoff residual implementation_revision is invalid")
+    seed = artifact["seed"]
+    if type(seed) is not int:
+        raise ValueError("handoff residual seed is invalid")
+    return HandoffResidualArtifact(
+        HANDOFF_RESIDUAL_SCHEMA,
+        created_at,
+        training_start,
+        training_end,
+        tuple(sources),
+        eligible_rows,
+        folds,
+        _TARGET_DEFINITION,
+        training_mean,
+        tuple(features),
+        shrinkage,
+        tail_quantile,
+        parameters["residual_mean_delta_runs"],
+        parameters["residual_sigma_delta"],
+        parameters["residual_upper_tail_probability"],
+        parameters["residual_cluster_increment_runs"],
+        MappingProxyType(bounds),
+        revision,
+        seed,
+        sha256,
+    )
+
+
+def _valid_sha256(value: Any) -> bool:
+    return (
+        type(value) is str
+        and len(value) == _SHA256_LENGTH
+        and value.startswith("sha256:")
+        and all(character in "0123456789abcdef" for character in value[7:])
+    )
+
+
+def _safety_caps(value: Any) -> dict[str, float]:
+    names = {
+        "handoff_residual_mean_min",
+        "handoff_residual_mean_max",
+        "handoff_residual_sigma_max",
+        "handoff_upper_tail_probability_max",
+        "handoff_cluster_increment_runs_max",
+    }
+    raw = (
+        dict(value)
+        if isinstance(value, Mapping)
+        else {name: getattr(value, name, None) for name in names}
+    )
+    if set(raw) != names:
+        raise ValueError("handoff residual YAML safety caps are invalid")
+    result = {name: _artifact_number(raw[name], name) for name in names}
+    if result["handoff_residual_mean_min"] > result["handoff_residual_mean_max"]:
+        raise ValueError("handoff residual YAML mean bounds are invalid")
+    if any(
+        result[name] < 0.0
+        for name in (
+            "handoff_residual_sigma_max",
+            "handoff_upper_tail_probability_max",
+            "handoff_cluster_increment_runs_max",
+        )
+    ) or result["handoff_upper_tail_probability_max"] > 1.0:
+        raise ValueError("handoff residual YAML safety caps are invalid")
+    return result
+
+
+def open_handoff_residual_output(path: Any) -> Any:
+    """Reuse the pinned and atomic fitted-output implementation."""
+
+    from .first_five_calibration import FirstFiveCalibrationOutput
+
+    return FirstFiveCalibrationOutput(path)
 
 
 def compile_handoff_evidence(
@@ -629,7 +1221,13 @@ def _kst_datetime(value: Any, label: str) -> datetime:
 
 
 __all__ = [
+    "HANDOFF_RESIDUAL_SCHEMA",
     "HANDOFF_SOURCE_SCHEMA",
     "HandoffEvidenceError",
+    "HandoffResidualArtifact",
+    "HandoffResidualFitError",
     "compile_handoff_evidence",
+    "fit_handoff_residual",
+    "load_handoff_residual",
+    "open_handoff_residual_output",
 ]
