@@ -19,6 +19,7 @@ COMMANDS = (
     "preflight-sources",
     "build-training-data",
     "calibration-preflight",
+    "fit-first-five-calibration",
     "build-reference-stats",
     "validate-reference-stats",
     "backfill",

@@ -1,0 +1,658 @@
+"""Training-only first-five scoring-share calibration artifact."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import subprocess
+import tempfile
+from types import MappingProxyType
+from typing import Any, Mapping, Sequence
+
+from analysis_tools.model_v2.calibration_data import (
+    INITIAL_TRAINING_WINDOW,
+    FirstFiveTrainingRow,
+)
+
+
+SCHEMA_VERSION = "first-five-calibration.v1"
+BOOTSTRAP_SAMPLES = 2_000
+MINIMUM_ELIGIBLE_GAMES = 30
+_MINIMUM_SPLIT_LEVEL_ROWS = 20
+_MINIMUM_FORWARD_GAIN = 0.0005
+_MINIMUM_POSITIVE_FOLD_SHARE = 2 / 3
+_MINIMUM_SIGN_STABILITY = 0.75
+_SHRINKAGE_CANDIDATES = (5.0, 15.0, 30.0, 60.0)
+_SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
+_COMMIT = re.compile(r"^[0-9a-f]{40}$")
+_FIELDS = frozenset(
+    {
+        "schema_version",
+        "created_at",
+        "training_start",
+        "training_end",
+        "source_sha256",
+        "eligible_games",
+        "global_first_five_share",
+        "bootstrap_standard_error",
+        "calibration_confidence",
+        "minimum_calibration_confidence",
+        "park_adjustments",
+        "starter_entry_band_adjustments",
+        "shrinkage_strength",
+        "share_min",
+        "share_max",
+        "implementation_revision",
+        "sha256",
+    }
+)
+
+
+class FirstFiveCalibrationFitError(ValueError):
+    """The verified training cohort is not sufficient for fitting."""
+
+
+@dataclass(frozen=True)
+class FirstFiveCalibration:
+    schema_version: str
+    created_at: datetime
+    training_start: date
+    training_end: date
+    source_sha256: tuple[str, ...]
+    eligible_games: int
+    global_first_five_share: float
+    bootstrap_standard_error: float
+    calibration_confidence: float
+    minimum_calibration_confidence: float
+    park_adjustments: Mapping[str, float]
+    starter_entry_band_adjustments: Mapping[str, float]
+    shrinkage_strength: float
+    share_min: float
+    share_max: float
+    implementation_revision: str
+    sha256: str
+
+    def effective_share(
+        self,
+        park_id: str | None,
+        starter_entry_band: str | None,
+    ) -> float:
+        value = self.global_first_five_share
+        if park_id is not None:
+            value += self.park_adjustments.get(park_id, 0.0)
+        if starter_entry_band is not None:
+            value += self.starter_entry_band_adjustments.get(
+                starter_entry_band, 0.0
+            )
+        return min(self.share_max, max(self.share_min, value))
+
+
+def _canonical_bytes(value: Mapping[str, Any]) -> bytes:
+    try:
+        return json.dumps(
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"first-five artifact is not canonical JSON: {error}") from error
+
+
+def _payload_hash(value: Mapping[str, Any]) -> str:
+    payload = dict(value)
+    payload.pop("sha256", None)
+    return "sha256:" + hashlib.sha256(_canonical_bytes(payload)).hexdigest()
+
+
+def _reject_nonfinite(value: Any) -> None:
+    if type(value) is float and not math.isfinite(value):
+        raise ValueError("first-five calibration values must be finite")
+    if type(value) is dict:
+        for item in value.values():
+            _reject_nonfinite(item)
+    elif type(value) is list:
+        for item in value:
+            _reject_nonfinite(item)
+
+
+def _rounded(value: float) -> float:
+    return round(float(value), 12)
+
+
+def _ratio(row: FirstFiveTrainingRow) -> float:
+    assert row.first_five_runs is not None
+    assert row.full_game_runs is not None
+    return row.first_five_runs / row.full_game_runs
+
+
+def _aggregate_share(rows: Sequence[FirstFiveTrainingRow]) -> float:
+    denominator = sum(int(row.full_game_runs or 0) for row in rows)
+    if denominator <= 0:
+        raise FirstFiveCalibrationFitError(
+            "first-five calibration has no positive full-game run denominator"
+        )
+    return sum(int(row.first_five_runs or 0) for row in rows) / denominator
+
+
+def _quantile(values: Sequence[float], probability: float) -> float:
+    ordered = sorted(values)
+    if not ordered:
+        raise FirstFiveCalibrationFitError("first-five calibration has no ratios")
+    position = (len(ordered) - 1) * probability
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    if lower == upper:
+        return ordered[lower]
+    fraction = position - lower
+    return ordered[lower] * (1 - fraction) + ordered[upper] * fraction
+
+
+def _game_groups(
+    rows: Sequence[FirstFiveTrainingRow],
+) -> tuple[tuple[FirstFiveTrainingRow, ...], ...]:
+    grouped: dict[str, list[FirstFiveTrainingRow]] = defaultdict(list)
+    for row in rows:
+        grouped[row.game_id].append(row)
+    return tuple(
+        tuple(sorted(grouped[game_id], key=lambda item: item.team_id))
+        for game_id in sorted(grouped)
+    )
+
+
+def _bootstrap_standard_error(
+    rows: Sequence[FirstFiveTrainingRow], *, seed: int
+) -> float:
+    groups = _game_groups(rows)
+    rng = random.Random(seed)
+    estimates: list[float] = []
+    for _ in range(BOOTSTRAP_SAMPLES):
+        sample = [groups[rng.randrange(len(groups))] for _ in groups]
+        flat = tuple(row for group in sample for row in group)
+        estimates.append(_aggregate_share(flat))
+    mean = sum(estimates) / len(estimates)
+    variance = sum((value - mean) ** 2 for value in estimates) / (
+        len(estimates) - 1
+    )
+    return math.sqrt(max(0.0, variance))
+
+
+def _temporal_folds(
+    rows: Sequence[FirstFiveTrainingRow],
+) -> tuple[tuple[tuple[FirstFiveTrainingRow, ...], tuple[FirstFiveTrainingRow, ...]], ...]:
+    dates = sorted({row.game_date for row in rows})
+    if len(dates) < 8:
+        return ()
+    boundaries = sorted({max(1, int(len(dates) * fraction)) for fraction in (0.4, 0.6, 0.8)})
+    folds = []
+    for index, boundary in enumerate(boundaries):
+        next_boundary = boundaries[index + 1] if index + 1 < len(boundaries) else len(dates)
+        training_dates = set(dates[:boundary])
+        validation_dates = set(dates[boundary:next_boundary])
+        training = tuple(row for row in rows if row.game_date in training_dates)
+        validation = tuple(row for row in rows if row.game_date in validation_dates)
+        if training and validation:
+            folds.append((training, validation))
+    return tuple(folds)
+
+
+def _group_adjustments(
+    rows: Sequence[FirstFiveTrainingRow],
+    attribute: str,
+    *,
+    strength: float,
+) -> dict[str, float]:
+    observed = tuple(row for row in rows if getattr(row, attribute) is not None)
+    if not observed:
+        return {}
+    global_share = _aggregate_share(observed)
+    grouped: dict[str, list[FirstFiveTrainingRow]] = defaultdict(list)
+    for row in observed:
+        grouped[str(getattr(row, attribute))].append(row)
+    result = {}
+    for key, group in sorted(grouped.items()):
+        weight = len(group) / (len(group) + strength)
+        result[key] = (_aggregate_share(group) - global_share) * weight
+    return result
+
+
+def _split_evidence(
+    rows: Sequence[FirstFiveTrainingRow], attribute: str, *, strength: float
+) -> tuple[float, float, float]:
+    folds = _temporal_folds(rows)
+    if not folds:
+        return (0.0, 0.0, 0.0)
+    gains: list[float] = []
+    signs: dict[str, list[int]] = defaultdict(list)
+    for training, validation in folds:
+        global_share = _aggregate_share(training)
+        adjustments = _group_adjustments(training, attribute, strength=strength)
+        base_error = 0.0
+        candidate_error = 0.0
+        count = 0
+        for row in validation:
+            key = getattr(row, attribute)
+            if key is None:
+                continue
+            target = _ratio(row)
+            adjustment = adjustments.get(str(key), 0.0)
+            base_error += (target - global_share) ** 2
+            candidate_error += (target - global_share - adjustment) ** 2
+            count += 1
+        if count:
+            gains.append((base_error - candidate_error) / count)
+        for key, adjustment in adjustments.items():
+            if adjustment:
+                signs[key].append(1 if adjustment > 0 else -1)
+    if not gains:
+        return (0.0, 0.0, 0.0)
+    positive_share = sum(gain > 0 for gain in gains) / len(gains)
+    expected_keys = {
+        str(getattr(row, attribute))
+        for row in rows
+        if getattr(row, attribute) is not None
+    }
+    stable = []
+    for key in sorted(expected_keys):
+        values = signs.get(key, [])
+        if len(values) < 2:
+            return (sum(gains) / len(gains), positive_share, 0.0)
+        stable.append(max(values.count(1), values.count(-1)) / len(values))
+    sign_stability = min(stable) if stable else 0.0
+    return (sum(gains) / len(gains), positive_share, sign_stability)
+
+
+def _split_is_eligible(
+    rows: Sequence[FirstFiveTrainingRow], attribute: str, *, strength: float
+) -> bool:
+    counts: dict[str, int] = defaultdict(int)
+    for row in rows:
+        value = getattr(row, attribute)
+        if value is not None:
+            counts[str(value)] += 1
+    if len(counts) < 2 or min(counts.values()) < _MINIMUM_SPLIT_LEVEL_ROWS:
+        return False
+    for training, _validation in _temporal_folds(rows):
+        fold_counts: dict[str, int] = defaultdict(int)
+        for row in training:
+            value = getattr(row, attribute)
+            if value is not None:
+                fold_counts[str(value)] += 1
+        if set(fold_counts) != set(counts) or min(fold_counts.values()) < _MINIMUM_SPLIT_LEVEL_ROWS:
+            return False
+    gain, positive_share, sign_stability = _split_evidence(
+        rows, attribute, strength=strength
+    )
+    return (
+        gain >= _MINIMUM_FORWARD_GAIN
+        and positive_share >= _MINIMUM_POSITIVE_FOLD_SHARE
+        and sign_stability >= _MINIMUM_SIGN_STABILITY
+    )
+
+
+def _select_shrinkage(
+    rows: Sequence[FirstFiveTrainingRow],
+) -> tuple[float, tuple[str, ...]]:
+    attributes = ("park_id", "starter_entry_band")
+    candidates = []
+    for strength in _SHRINKAGE_CANDIDATES:
+        retained = tuple(
+            attribute
+            for attribute in attributes
+            if _split_is_eligible(rows, attribute, strength=strength)
+        )
+        total_gain = sum(
+            max(0.0, _split_evidence(rows, attribute, strength=strength)[0])
+            for attribute in retained
+        )
+        candidates.append((total_gain, -strength, retained))
+    _gain, negative_strength, retained = max(candidates)
+    return (-negative_strength, retained)
+
+
+def _forward_fold_predictions(
+    rows: Sequence[FirstFiveTrainingRow],
+    retained: Sequence[str],
+    *,
+    strength: float,
+) -> tuple[float, ...]:
+    predictions = []
+    for training, validation in _temporal_folds(rows):
+        global_share = _aggregate_share(training)
+        adjustments = {
+            attribute: _group_adjustments(
+                training, attribute, strength=strength
+            )
+            for attribute in retained
+        }
+        for row in validation:
+            prediction = global_share
+            for attribute, values in adjustments.items():
+                key = getattr(row, attribute)
+                if key is not None:
+                    prediction += values.get(str(key), 0.0)
+            predictions.append(min(1.0, max(0.0, prediction)))
+    return tuple(predictions)
+
+
+def _revision_timestamp(revision: str) -> datetime:
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        ["git", "show", "-s", "--format=%cI", revision],
+        cwd=root,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode == 0:
+        try:
+            value = datetime.fromisoformat(result.stdout.strip())
+            if value.tzinfo is not None:
+                return value.astimezone(timezone(timedelta(hours=9)))
+        except ValueError:
+            pass
+    return datetime(2026, 1, 1, tzinfo=timezone(timedelta(hours=9)))
+
+
+def fit_first_five_calibration(
+    rows: Sequence[FirstFiveTrainingRow], *, revision: str, seed: int
+) -> dict[str, Any]:
+    if type(rows) not in (tuple, list) or any(
+        type(row) is not FirstFiveTrainingRow for row in rows
+    ):
+        raise ValueError("rows must contain strict FirstFiveTrainingRow values")
+    if type(revision) is not str or not _COMMIT.fullmatch(revision):
+        raise ValueError("revision must be a lowercase 40-character git commit")
+    if type(seed) is not int:
+        raise ValueError("seed must be an integer")
+    identities: set[tuple[str, str]] = set()
+    training = []
+    for row in rows:
+        if not INITIAL_TRAINING_WINDOW[0] <= row.game_date <= INITIAL_TRAINING_WINDOW[1]:
+            continue
+        if row.exclusion_reasons or not row.full_game_runs:
+            continue
+        identity = (row.game_id, row.team_id)
+        if identity in identities:
+            raise ValueError("duplicate first-five training row identity")
+        identities.add(identity)
+        training.append(row)
+    training.sort(
+        key=lambda row: (
+            row.game_date,
+            row.scheduled_first_pitch,
+            row.game_id,
+            row.team_id,
+        )
+    )
+    eligible_games = len({row.game_id for row in training})
+    if eligible_games < MINIMUM_ELIGIBLE_GAMES:
+        raise FirstFiveCalibrationFitError(
+            f"first-five calibration requires at least {MINIMUM_ELIGIBLE_GAMES} eligible games"
+        )
+    global_share = _aggregate_share(training)
+    standard_error = _bootstrap_standard_error(training, seed=seed)
+    confidence = min(
+        1.0,
+        math.sqrt(eligible_games / 100.0) * max(0.0, 1.0 - standard_error / 0.25),
+    )
+    minimum_confidence = max(0.25, confidence - 0.15)
+    if confidence < minimum_confidence:
+        raise FirstFiveCalibrationFitError(
+            "first-five calibration confidence is below its training-fitted minimum"
+        )
+    strength, retained = _select_shrinkage(training)
+    park_adjustments = (
+        _group_adjustments(training, "park_id", strength=strength)
+        if "park_id" in retained
+        else {}
+    )
+    band_adjustments = (
+        _group_adjustments(training, "starter_entry_band", strength=strength)
+        if "starter_entry_band" in retained
+        else {}
+    )
+    fold_predictions = _forward_fold_predictions(
+        training, retained, strength=strength
+    )
+    if fold_predictions:
+        share_min = min(global_share, _quantile(fold_predictions, 0.05))
+        share_max = max(global_share, _quantile(fold_predictions, 0.95))
+    else:
+        share_min = share_max = global_share
+    artifact: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "created_at": _revision_timestamp(revision).isoformat(),
+        "training_start": INITIAL_TRAINING_WINDOW[0].isoformat(),
+        "training_end": INITIAL_TRAINING_WINDOW[1].isoformat(),
+        "source_sha256": sorted(
+            {source for row in training for source in row.source_sha256}
+        ),
+        "eligible_games": eligible_games,
+        "global_first_five_share": _rounded(global_share),
+        "bootstrap_standard_error": _rounded(standard_error),
+        "calibration_confidence": _rounded(confidence),
+        "minimum_calibration_confidence": _rounded(minimum_confidence),
+        "park_adjustments": {
+            key: _rounded(value) for key, value in sorted(park_adjustments.items())
+        },
+        "starter_entry_band_adjustments": {
+            key: _rounded(value) for key, value in sorted(band_adjustments.items())
+        },
+        "shrinkage_strength": _rounded(strength),
+        "share_min": _rounded(max(0.0, share_min)),
+        "share_max": _rounded(min(1.0, share_max)),
+        "implementation_revision": revision,
+    }
+    artifact["sha256"] = _payload_hash(artifact)
+    return artifact
+
+
+def _snapshot_object(snapshot: Mapping[str, Any] | bytes) -> dict[str, Any]:
+    if isinstance(snapshot, Mapping):
+        return dict(snapshot)
+    if type(snapshot) is not bytes:
+        raise ValueError("first-five calibration snapshot must be bytes or a mapping")
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate first-five artifact key: {key}")
+            result[key] = value
+        return result
+
+    try:
+        value = json.loads(
+            snapshot.decode("utf-8"),
+            object_pairs_hook=unique,
+            parse_constant=lambda constant: (_ for _ in ()).throw(
+                ValueError(f"nonfinite JSON constant: {constant}")
+            ),
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("first-five calibration snapshot is malformed") from error
+    if type(value) is not dict:
+        raise ValueError("first-five calibration snapshot must contain an object")
+    return value
+
+
+def _finite(value: Any, label: str) -> float:
+    if type(value) not in (int, float) or not math.isfinite(float(value)):
+        raise ValueError(f"{label} must be finite")
+    return float(value)
+
+
+def _probability(value: Any, label: str) -> float:
+    parsed = _finite(value, label)
+    if not 0 <= parsed <= 1:
+        raise ValueError(f"{label} share must be between zero and one")
+    return parsed
+
+
+def _parse_adjustments(value: Any, label: str) -> dict[str, float]:
+    if type(value) is not dict:
+        raise ValueError(f"{label} adjustment map is invalid")
+    parsed = {}
+    for key, raw in value.items():
+        if (
+            type(key) is not str
+            or not key.strip()
+            or key != key.strip()
+            or len(key) > 128
+            or any(ord(character) < 32 for character in key)
+        ):
+            raise ValueError(f"{label} adjustment key is invalid")
+        adjustment = _finite(raw, f"{label} adjustment")
+        if not -1 <= adjustment <= 1:
+            raise ValueError(f"{label} adjustment is invalid")
+        parsed[key] = adjustment
+    return dict(sorted(parsed.items()))
+
+
+def load_first_five_calibration(
+    snapshot: Mapping[str, Any] | bytes,
+    *,
+    scheduled_first_pitch: datetime,
+    max_age_days: int,
+) -> FirstFiveCalibration:
+    artifact = _snapshot_object(snapshot)
+    if set(artifact) != _FIELDS:
+        raise ValueError("first-five calibration fields are invalid")
+    _reject_nonfinite(artifact)
+    if artifact["schema_version"] != SCHEMA_VERSION:
+        raise ValueError("first-five calibration schema_version is invalid")
+    if type(artifact["sha256"]) is not str or not _SHA256.fullmatch(
+        artifact["sha256"]
+    ):
+        raise ValueError("first-five calibration sha256 is malformed")
+    if _payload_hash(artifact) != artifact["sha256"]:
+        raise ValueError("first-five calibration checksum mismatch")
+    if type(scheduled_first_pitch) is not datetime or scheduled_first_pitch.tzinfo is None:
+        raise ValueError("scheduled_first_pitch must be timezone-aware")
+    if type(max_age_days) is not int or max_age_days < 0:
+        raise ValueError("max_age_days must be a nonnegative integer")
+    try:
+        created_at = datetime.fromisoformat(artifact["created_at"])
+        training_start = date.fromisoformat(artifact["training_start"])
+        training_end = date.fromisoformat(artifact["training_end"])
+    except (TypeError, ValueError) as error:
+        raise ValueError("first-five calibration timestamp or date is invalid") from error
+    if created_at.tzinfo is None:
+        raise ValueError("first-five calibration created_at must be timezone-aware")
+    age = scheduled_first_pitch - created_at
+    if age < timedelta(0):
+        raise ValueError("first-five calibration artifact is future-dated")
+    if age > timedelta(days=max_age_days):
+        raise ValueError("first-five calibration artifact is stale")
+    if (training_start, training_end) != INITIAL_TRAINING_WINDOW:
+        raise ValueError("first-five calibration training date boundary is invalid")
+    sources = artifact["source_sha256"]
+    if (
+        type(sources) is not list
+        or not sources
+        or sources != sorted(set(sources))
+        or any(type(value) is not str or not _SHA256.fullmatch(value) for value in sources)
+    ):
+        raise ValueError("first-five calibration source_sha256 is invalid")
+    eligible_games = artifact["eligible_games"]
+    if type(eligible_games) is not int or eligible_games < MINIMUM_ELIGIBLE_GAMES:
+        raise ValueError("first-five calibration eligible_games is invalid")
+    global_share = _probability(
+        artifact["global_first_five_share"], "global_first_five_share"
+    )
+    standard_error = _finite(
+        artifact["bootstrap_standard_error"], "bootstrap_standard_error"
+    )
+    if standard_error < 0:
+        raise ValueError("bootstrap_standard_error must be nonnegative")
+    confidence = _probability(
+        artifact["calibration_confidence"], "calibration_confidence"
+    )
+    minimum_confidence = _probability(
+        artifact["minimum_calibration_confidence"],
+        "minimum_calibration_confidence",
+    )
+    if confidence < minimum_confidence:
+        raise ValueError("first-five calibration confidence is below fitted minimum")
+    shrinkage = _finite(artifact["shrinkage_strength"], "shrinkage_strength")
+    if shrinkage < 0:
+        raise ValueError("shrinkage_strength must be nonnegative")
+    share_min = _probability(artifact["share_min"], "share_min")
+    share_max = _probability(artifact["share_max"], "share_max")
+    if not share_min <= global_share <= share_max:
+        raise ValueError("first-five calibration share bounds are invalid")
+    parks = _parse_adjustments(artifact["park_adjustments"], "park")
+    bands = _parse_adjustments(
+        artifact["starter_entry_band_adjustments"], "starter-entry-band"
+    )
+    if any(key not in {"early", *map(str, range(1, 10))} for key in bands):
+        raise ValueError("starter-entry-band adjustment map is invalid")
+    revision = artifact["implementation_revision"]
+    if type(revision) is not str or not _COMMIT.fullmatch(revision):
+        raise ValueError("first-five calibration implementation_revision is invalid")
+    return FirstFiveCalibration(
+        SCHEMA_VERSION,
+        created_at,
+        training_start,
+        training_end,
+        tuple(sources),
+        eligible_games,
+        global_share,
+        standard_error,
+        confidence,
+        minimum_confidence,
+        MappingProxyType(parks),
+        MappingProxyType(bands),
+        shrinkage,
+        share_min,
+        share_max,
+        revision,
+        artifact["sha256"],
+    )
+
+
+def write_first_five_calibration(path: Path, artifact: Mapping[str, Any]) -> None:
+    """Atomically replace only the explicitly requested fitted output."""
+    encoded = _canonical_bytes(artifact) + b"\n"
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
+__all__ = [
+    "BOOTSTRAP_SAMPLES",
+    "FirstFiveCalibration",
+    "FirstFiveCalibrationFitError",
+    "fit_first_five_calibration",
+    "load_first_five_calibration",
+    "write_first_five_calibration",
+]

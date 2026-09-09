@@ -36,7 +36,16 @@ from analysis_tools.model_v2.market import (
     write_threshold_snapshot,
 )
 from analysis_tools.model_v2.config import load_config
-from analysis_tools.model_v2.calibration_data import _run_calibration_preflight
+from analysis_tools.model_v2.calibration_data import (
+    FirstFiveTrainingRow,
+    _run_calibration_preflight,
+    validate_calibration_generation,
+)
+from analysis_tools.model_v2.first_five_calibration import (
+    FirstFiveCalibrationFitError,
+    fit_first_five_calibration,
+    write_first_five_calibration,
+)
 from analysis_tools.model_v2.evaluate import evaluate_games, load_evaluation_games
 from analysis_tools.model_v2.first_five_monitor import (
     build_first_five_monitor_rows,
@@ -136,6 +145,16 @@ def build_parser() -> argparse.ArgumentParser:
     calibration_preflight.add_argument("--official-postgame-root", type=Path, required=True)
     calibration_preflight.add_argument("--output-generation-root", type=Path, required=True)
     calibration_preflight.add_argument("--output", type=Path, required=True)
+
+    first_five_fit = commands.add_parser(
+        "fit-first-five-calibration",
+        help="fit a training-only first-five scoring-share artifact",
+    )
+    first_five_fit.add_argument("--config", type=Path, required=True)
+    first_five_fit.add_argument("--training-pointer", type=Path, required=True)
+    first_five_fit.add_argument("--implementation-revision", required=True)
+    first_five_fit.add_argument("--seed", type=int, required=True)
+    first_five_fit.add_argument("--output", type=Path, required=True)
 
     manifest = commands.add_parser("build-manifest", help="build the locked audit candidate manifest")
     _date_arguments(manifest)
@@ -312,6 +331,8 @@ def main(argv: list[str] | None = None) -> int:
             return _validate_training_data(args)
         if args.command == "calibration-preflight":
             return _calibration_preflight(args)
+        if args.command == "fit-first-five-calibration":
+            return _fit_first_five_calibration(args)
         if args.command == "build-manifest":
             return _build_manifest(args)
         if args.command == "backfill":
@@ -465,6 +486,73 @@ def _calibration_preflight(args: argparse.Namespace) -> int:
     )
     print(json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     return EXIT_OK if report["status"] == "ready" else EXIT_NOT_READY
+
+
+def _fit_first_five_calibration(args: argparse.Namespace) -> int:
+    load_config(args.config)
+    generation = validate_calibration_generation(args.training_pointer)
+    manifest = dict(generation.manifest)
+    row_counts = manifest.get("row_counts", {})
+    exclusions = manifest.get("exclusions", {})
+    base_summary = {
+        "artifact_hash": None,
+        "exclusions": exclusions,
+        "output": str(args.output),
+        "row_counts": row_counts,
+    }
+    if manifest.get("family_statuses", {}).get("first_five") != "ready":
+        report = {
+            **base_summary,
+            "reason": "calibration_coverage_insufficient",
+            "schema_version": "first-five-calibration-fit-report.v1",
+            "status": "deferred",
+        }
+        write_first_five_calibration(args.output, report)
+        print(json.dumps(
+            report,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ))
+        return EXIT_NOT_READY
+    rows = tuple(
+        row for row in generation.rows if type(row) is FirstFiveTrainingRow
+    )
+    try:
+        artifact = fit_first_five_calibration(
+            rows,
+            revision=args.implementation_revision,
+            seed=args.seed,
+        )
+    except FirstFiveCalibrationFitError:
+        report = {
+            **base_summary,
+            "reason": "calibration_coverage_insufficient",
+            "schema_version": "first-five-calibration-fit-report.v1",
+            "status": "deferred",
+        }
+        write_first_five_calibration(args.output, report)
+        print(json.dumps(
+            report,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ))
+        return EXIT_NOT_READY
+    write_first_five_calibration(args.output, artifact)
+    print(
+        json.dumps(
+            {
+                **base_summary,
+                "artifact_hash": artifact["sha256"],
+                "status": "ready",
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    )
+    return EXIT_OK
 
 
 def _build_manifest(args: argparse.Namespace) -> int:

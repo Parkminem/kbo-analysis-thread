@@ -1,0 +1,281 @@
+import hashlib
+import json
+import math
+import unittest
+from copy import deepcopy
+from datetime import date, datetime, timedelta, timezone
+
+from analysis_tools.model_v2.calibration_data import FirstFiveTrainingRow
+from analysis_tools.model_v2.first_five_calibration import (
+    BOOTSTRAP_SAMPLES,
+    FirstFiveCalibration,
+    fit_first_five_calibration,
+    load_first_five_calibration,
+)
+
+
+KST = timezone(timedelta(hours=9))
+REVISION = "a" * 40
+FIELDS = {
+    "schema_version",
+    "created_at",
+    "training_start",
+    "training_end",
+    "source_sha256",
+    "eligible_games",
+    "global_first_five_share",
+    "bootstrap_standard_error",
+    "calibration_confidence",
+    "minimum_calibration_confidence",
+    "park_adjustments",
+    "starter_entry_band_adjustments",
+    "shrinkage_strength",
+    "share_min",
+    "share_max",
+    "implementation_revision",
+    "sha256",
+}
+
+
+def _hash(value):
+    return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _row(index, *, game_date, first_five, full_game=10, park="A", band="5"):
+    first_pitch = datetime.combine(game_date, datetime.min.time(), KST) + timedelta(
+        hours=18
+    )
+    return FirstFiveTrainingRow(
+        "first-five-training-row.v1",
+        f"{game_date:%Y%m%d}-AA-BB-G{1 + index % 2}",
+        game_date,
+        first_pitch,
+        (_hash(f"source-{game_date}-{index}"),),
+        first_pitch - timedelta(hours=2),
+        first_pitch + timedelta(hours=4),
+        (),
+        "AA",
+        first_five,
+        full_game,
+        park,
+        band,
+    )
+
+
+def _training_rows(count=72):
+    start = date(2024, 3, 1)
+    return tuple(
+        _row(
+            index,
+            game_date=start + timedelta(days=index * 7),
+            first_five=4 + (index % 3),
+            park="A" if index % 2 == 0 else "B",
+            band="4" if index % 2 == 0 else "6",
+        )
+        for index in range(count)
+    )
+
+
+def _rehash(artifact):
+    payload = deepcopy(artifact)
+    payload.pop("sha256", None)
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    artifact["sha256"] = "sha256:" + hashlib.sha256(encoded).hexdigest()
+    return artifact
+
+
+class FirstFiveCalibrationTest(unittest.TestCase):
+    def setUp(self):
+        self.rows = _training_rows()
+        self.artifact = fit_first_five_calibration(
+            self.rows, revision=REVISION, seed=20260714
+        )
+
+    def test_fitter_emits_exact_closed_checksum_bound_schema(self):
+        self.assertEqual(set(self.artifact), FIELDS)
+        self.assertEqual(self.artifact["schema_version"], "first-five-calibration.v1")
+        self.assertEqual(self.artifact["training_start"], "2024-03-01")
+        self.assertEqual(self.artifact["training_end"], "2025-12-31")
+        self.assertEqual(self.artifact["eligible_games"], len(self.rows))
+        self.assertEqual(
+            self.artifact["source_sha256"],
+            sorted(row.source_sha256[0] for row in self.rows),
+        )
+        self.assertTrue(self.artifact["source_sha256"])
+        self.assertEqual(BOOTSTRAP_SAMPLES, 2_000)
+        expected = _rehash(deepcopy(self.artifact))["sha256"]
+        self.assertEqual(self.artifact["sha256"], expected)
+        self.assertLessEqual(
+            self.artifact["share_min"], self.artifact["global_first_five_share"]
+        )
+        self.assertLessEqual(
+            self.artifact["global_first_five_share"], self.artifact["share_max"]
+        )
+
+    def test_loader_returns_runtime_projection_and_clamps_adjustments(self):
+        loaded = load_first_five_calibration(
+            self.artifact,
+            scheduled_first_pitch=datetime(2026, 1, 2, 18, tzinfo=KST),
+            max_age_days=800,
+        )
+
+        self.assertIsInstance(loaded, FirstFiveCalibration)
+        self.assertEqual(loaded.sha256, self.artifact["sha256"])
+        self.assertGreaterEqual(loaded.effective_share("A", "4"), loaded.share_min)
+        self.assertLessEqual(loaded.effective_share("A", "4"), loaded.share_max)
+        self.assertEqual(
+            loaded.effective_share("missing", "missing"),
+            loaded.global_first_five_share,
+        )
+
+    def test_loader_rejects_closed_schema_checksum_time_and_confidence_failures(self):
+        scheduled = datetime(2026, 1, 2, 18, tzinfo=KST)
+        cases = []
+        unknown = deepcopy(self.artifact)
+        unknown["unknown"] = True
+        cases.append((unknown, "fields"))
+        missing = deepcopy(self.artifact)
+        missing.pop("park_adjustments")
+        cases.append((missing, "fields"))
+        malformed_hash = deepcopy(self.artifact)
+        malformed_hash["sha256"] = "bad"
+        cases.append((malformed_hash, "sha256"))
+        bad_checksum = deepcopy(self.artifact)
+        bad_checksum["eligible_games"] += 1
+        cases.append((bad_checksum, "checksum"))
+        future = deepcopy(self.artifact)
+        future["created_at"] = "2026-01-03T00:00:00+09:00"
+        cases.append((_rehash(future), "future"))
+        low_confidence = deepcopy(self.artifact)
+        low_confidence["calibration_confidence"] = 0.1
+        low_confidence["minimum_calibration_confidence"] = 0.2
+        cases.append((_rehash(low_confidence), "confidence"))
+        nonfinite = deepcopy(self.artifact)
+        nonfinite["bootstrap_standard_error"] = math.nan
+        cases.append((nonfinite, "finite"))
+        invalid_bounds = deepcopy(self.artifact)
+        invalid_bounds["share_min"] = 0.9
+        cases.append((_rehash(invalid_bounds), "share"))
+        invalid_map = deepcopy(self.artifact)
+        invalid_map["park_adjustments"] = {"": 0.1}
+        cases.append((_rehash(invalid_map), "adjustment"))
+
+        for artifact, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(
+                ValueError, message
+            ):
+                load_first_five_calibration(
+                    artifact,
+                    scheduled_first_pitch=scheduled,
+                    max_age_days=800,
+                )
+
+        with self.assertRaisesRegex(ValueError, "stale"):
+            load_first_five_calibration(
+                self.artifact,
+                scheduled_first_pitch=datetime(2030, 1, 1, 18, tzinfo=KST),
+                max_age_days=1,
+            )
+
+        duplicate = json.dumps(self.artifact).replace(
+            '"schema_version": "first-five-calibration.v1"',
+            '"schema_version": "first-five-calibration.v1", '
+            '"schema_version": "first-five-calibration.v1"',
+            1,
+        ).encode("utf-8")
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            load_first_five_calibration(
+                duplicate,
+                scheduled_first_pitch=scheduled,
+                max_age_days=800,
+            )
+
+    def test_fit_is_deterministic_and_validation_labels_cannot_change_bytes(self):
+        validation_date = date(2026, 3, 1)
+        validation = tuple(
+            _row(
+                100 + index,
+                game_date=validation_date + timedelta(days=index),
+                first_five=0,
+                full_game=10,
+            )
+            for index in range(10)
+        )
+        changed_validation = tuple(
+            _row(
+                100 + index,
+                game_date=validation_date + timedelta(days=index),
+                first_five=10,
+                full_game=10,
+            )
+            for index in range(10)
+        )
+
+        first = fit_first_five_calibration(
+            (*self.rows, *validation), revision=REVISION, seed=7
+        )
+        second = fit_first_five_calibration(
+            tuple(reversed((*self.rows, *changed_validation))),
+            revision=REVISION,
+            seed=7,
+        )
+
+        self.assertEqual(first, second)
+
+    def test_predeclared_split_is_retained_only_with_forward_fold_evidence(self):
+        start = date(2024, 3, 1)
+        rows = tuple(
+            _row(
+                index,
+                game_date=start + timedelta(days=index * 3),
+                first_five=7 if index % 2 == 0 else 3,
+                park="HIGH" if index % 2 == 0 else "LOW",
+                band="5",
+            )
+            for index in range(120)
+        )
+
+        artifact = fit_first_five_calibration(rows, revision=REVISION, seed=11)
+
+        self.assertEqual(set(artifact["park_adjustments"]), {"HIGH", "LOW"})
+        self.assertGreater(artifact["park_adjustments"]["HIGH"], 0)
+        self.assertLess(artifact["park_adjustments"]["LOW"], 0)
+        self.assertEqual(artifact["starter_entry_band_adjustments"], {})
+
+    def test_split_is_not_retained_below_predeclared_sample_floor(self):
+        start = date(2024, 3, 1)
+        rows = tuple(
+            _row(
+                index,
+                game_date=start + timedelta(days=index * 5),
+                first_five=7 if index % 2 == 0 else 3,
+                park="HIGH" if index % 2 == 0 else "LOW",
+                band="5",
+            )
+            for index in range(38)
+        )
+
+        artifact = fit_first_five_calibration(rows, revision=REVISION, seed=11)
+
+        self.assertEqual(artifact["park_adjustments"], {})
+
+    def test_rejects_invalid_rows_revision_and_seed(self):
+        for rows, revision, seed in (
+            ((), REVISION, 1),
+            ((object(),), REVISION, 1),
+            (self.rows, "not-a-revision", 1),
+            (self.rows, REVISION, True),
+        ):
+            with self.subTest(rows=rows, revision=revision, seed=seed):
+                with self.assertRaises(ValueError):
+                    fit_first_five_calibration(rows, revision=revision, seed=seed)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -105,6 +105,24 @@ class ModelConfigTest(unittest.TestCase):
         self.assertEqual(config.live.bullpen_quality_run_weight, 0.35)
         self.assertEqual(config.live.context_base_confidence, 0.92)
         self.assertEqual(config.live.bullpen_late_tail_variance_weight, 0.45)
+        self.assertEqual(
+            config.live.first_five_calibration_artifact,
+            "data/fitted/first-five-calibration-v1.json",
+        )
+        self.assertEqual(
+            config.live.bullpen_handoff_residual_artifact,
+            "data/fitted/bullpen-handoff-residual-v1.json",
+        )
+        self.assertEqual(
+            config.live.run_conversion_support_artifact,
+            "data/fitted/run-conversion-support-v1.json",
+        )
+        self.assertEqual(config.live.calibration_artifact_max_age_days, 365)
+        self.assertEqual(config.live.handoff_residual_mean_min, -1.0)
+        self.assertEqual(config.live.handoff_residual_mean_max, 1.0)
+        self.assertEqual(config.live.handoff_residual_sigma_max, 2.0)
+        self.assertEqual(config.live.handoff_upper_tail_probability_max, 0.5)
+        self.assertEqual(config.live.handoff_cluster_increment_runs_max, 3.0)
         self.assertEqual(config.promotion.shadow_block_size, 30)
         self.assertEqual(config.promotion.minimum_shadow_games, 100)
         self.assertEqual(config.promotion.minimum_completed_blocks, 3)
@@ -323,6 +341,42 @@ class ModelConfigTest(unittest.TestCase):
                 "live context confidence",
                 ("live", "context_base_confidence"),
             ),
+            (
+                "live first-five artifact",
+                ("live", "first_five_calibration_artifact"),
+            ),
+            (
+                "live handoff artifact",
+                ("live", "bullpen_handoff_residual_artifact"),
+            ),
+            (
+                "live conversion artifact",
+                ("live", "run_conversion_support_artifact"),
+            ),
+            (
+                "live artifact age",
+                ("live", "calibration_artifact_max_age_days"),
+            ),
+            (
+                "live handoff mean minimum",
+                ("live", "handoff_residual_mean_min"),
+            ),
+            (
+                "live handoff mean maximum",
+                ("live", "handoff_residual_mean_max"),
+            ),
+            (
+                "live handoff sigma maximum",
+                ("live", "handoff_residual_sigma_max"),
+            ),
+            (
+                "live handoff tail maximum",
+                ("live", "handoff_upper_tail_probability_max"),
+            ),
+            (
+                "live handoff cluster maximum",
+                ("live", "handoff_cluster_increment_runs_max"),
+            ),
             ("promotion block size", ("promotion", "shadow_block_size")),
             ("promotion games", ("promotion", "minimum_shadow_games")),
             ("promotion completed blocks", ("promotion", "minimum_completed_blocks")),
@@ -534,6 +588,32 @@ class ModelConfigTest(unittest.TestCase):
                         for error in raised.exception.errors()
                     )
                 )
+
+    def test_rejects_invalid_calibration_live_configuration(self):
+        invalid_cases = (
+            ("first_five_calibration_artifact", ""),
+            ("bullpen_handoff_residual_artifact", ""),
+            ("run_conversion_support_artifact", ""),
+            ("calibration_artifact_max_age_days", -1),
+            ("calibration_artifact_max_age_days", 1.0),
+            ("handoff_residual_mean_min", math.nan),
+            ("handoff_residual_mean_max", math.inf),
+            ("handoff_residual_sigma_max", -0.1),
+            ("handoff_upper_tail_probability_max", 1.01),
+            ("handoff_cluster_increment_runs_max", -0.1),
+        )
+        for field, value in invalid_cases:
+            with self.subTest(field=field, value=value):
+                config_data = self.repository_config_data()
+                config_data["live"][field] = value
+                with self.assertRaises(ValidationError):
+                    ModelConfig.model_validate(config_data)
+
+        config_data = self.repository_config_data()
+        config_data["live"]["handoff_residual_mean_min"] = 0.2
+        config_data["live"]["handoff_residual_mean_max"] = 0.1
+        with self.assertRaisesRegex(ValidationError, "minimum"):
+            ModelConfig.model_validate(config_data)
 
     def test_pending_side_calibration_rejects_unapproved_thresholds(self):
         config_data = self.repository_config_data()

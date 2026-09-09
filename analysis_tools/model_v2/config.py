@@ -158,6 +158,23 @@ class LiveConfig(StrictModel):
     bullpen_quality_run_weight: float = Field(ge=0, le=1)
     context_base_confidence: float = Field(ge=0, le=1)
     bullpen_late_tail_variance_weight: float = Field(ge=0.0, le=1.0)
+    first_five_calibration_artifact: str = Field(min_length=1)
+    bullpen_handoff_residual_artifact: str = Field(min_length=1)
+    run_conversion_support_artifact: str = Field(min_length=1)
+    calibration_artifact_max_age_days: int = Field(ge=0)
+    handoff_residual_mean_min: float
+    handoff_residual_mean_max: float
+    handoff_residual_sigma_max: float = Field(ge=0)
+    handoff_upper_tail_probability_max: float = Field(ge=0, le=1)
+    handoff_cluster_increment_runs_max: float = Field(ge=0)
+
+    @model_validator(mode="after")
+    def handoff_mean_bounds_are_ordered(self):
+        if self.handoff_residual_mean_min > self.handoff_residual_mean_max:
+            raise ValueError(
+                "handoff residual mean minimum must not exceed maximum"
+            )
+        return self
 
 
 class SensitivityConfig(StrictModel):

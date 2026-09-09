@@ -60,6 +60,15 @@ live:
   bullpen_quality_run_weight: 0.35
   context_base_confidence: 0.92
   bullpen_late_tail_variance_weight: 0.45
+  first_five_calibration_artifact: data/fitted/first-five-calibration-v1.json
+  bullpen_handoff_residual_artifact: data/fitted/bullpen-handoff-residual-v1.json
+  run_conversion_support_artifact: data/fitted/run-conversion-support-v1.json
+  calibration_artifact_max_age_days: 365
+  handoff_residual_mean_min: -1.0
+  handoff_residual_mean_max: 1.0
+  handoff_residual_sigma_max: 2.0
+  handoff_upper_tail_probability_max: 0.5
+  handoff_cluster_increment_runs_max: 3.0
 promotion:
   shadow_block_size: 30
   minimum_shadow_games: 100
