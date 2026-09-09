@@ -16,6 +16,7 @@ from tests.model_v2.live_test_support import (
     fitted_artifact,
     repository_config,
     starter_pitcher_ratio_bounds_contract,
+    starter_pitcher_ratio_bounds_contract_v2,
     write_artifact,
 )
 
@@ -200,7 +201,10 @@ class FittedLivePriorsTest(unittest.TestCase):
         self.assertEqual(priors.pitcher_only_ratio_bounds_sample_size, 100)
 
     def test_missing_legacy_pitcher_ratio_bounds_use_neutral_contract(self):
-        artifact = fitted_artifact(include_starter_ratio_bounds=False)
+        artifact = fitted_artifact(
+            include_starter_ratio_bounds=False,
+            fit_schema_version="1.0",
+        )
 
         priors, _payload = load_live_prior_snapshot(
             write_artifact_bytes(artifact),
@@ -213,6 +217,49 @@ class FittedLivePriorsTest(unittest.TestCase):
             "legacy_neutral",
         )
         self.assertEqual(priors.pitcher_only_ratio_bounds_sample_size, 0)
+
+    def test_current_fit_schema_requires_ratio_bounds_even_after_reseal(self):
+        artifact = fitted_artifact(
+            include_starter_ratio_bounds=False,
+            fit_schema_version="1.1",
+        )
+
+        with self.assertRaisesRegex(
+            LivePriorError,
+            "fit schema 1.1 requires starter pitcher ratio bounds",
+        ):
+            load_live_prior_snapshot(
+                write_artifact_bytes(artifact),
+                repository_config(),
+            )
+
+    def test_current_fit_schema_loads_v2_ratio_lineage(self):
+        artifact = fitted_artifact(fit_schema_version="1.1")
+
+        priors, _payload = load_live_prior_snapshot(
+            write_artifact_bytes(artifact),
+            repository_config(),
+        )
+
+        self.assertEqual(priors.pitcher_only_ratio_bounds_status, "fitted")
+        self.assertEqual(
+            priors.pitcher_only_ratio_bounds_sample_counts,
+            {
+                "unique_game_team": 100,
+                "unique_pitchers": 30,
+                "traffic": 100,
+                "damage": 100,
+            },
+        )
+
+    def test_unknown_future_fit_schema_is_rejected(self):
+        artifact = fitted_artifact(fit_schema_version="9.9")
+
+        with self.assertRaisesRegex(LivePriorError, "fit_schema_version"):
+            load_live_prior_snapshot(
+                write_artifact_bytes(artifact),
+                repository_config(),
+            )
 
     def test_insufficient_sample_lineage_is_explicitly_neutral(self):
         artifact = fitted_artifact()

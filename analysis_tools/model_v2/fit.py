@@ -40,12 +40,12 @@ from analysis_tools.model_v2.training_data import (
 
 KST = timezone(timedelta(hours=9))
 MODEL_VERSION = "kbo-v2-fit-v1"
-FIT_SCHEMA_VERSION = "1.0"
+FIT_SCHEMA_VERSION = "1.1"
 AUDIT_WINDOW = (date(2026, 6, 19), date(2026, 7, 9))
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _MARKET_COLUMNS = frozenset({"odds", "payout", "line_movement", "price", "market"})
-_STARTER_RATIO_SCHEMA_VERSION = "starter-pitcher-ratio-bounds.v1"
+_STARTER_RATIO_SCHEMA_VERSION = "starter-pitcher-ratio-bounds.v2"
 _STARTER_RATIO_METHOD = "median-normalized-linear-quantile-v1"
 _STARTER_RATIO_SOURCE_FEATURES = (
     "prior_appearances",
@@ -55,6 +55,7 @@ _STARTER_RATIO_SOURCE_FEATURES = (
     "prior_runs",
 )
 _STARTER_RATIO_MINIMUM_SAMPLE = 20
+_STARTER_RATIO_MINIMUM_UNIQUE_PITCHERS = 5
 _STARTER_RATIO_LOWER_QUANTILE = 0.10
 _STARTER_RATIO_UPPER_QUANTILE = 0.90
 class FeatureLeakageError(ValueError):
@@ -271,6 +272,7 @@ def validate_fit_inputs(
         validated,
     )
     enrolled = _prospective_ids(prospective_ids)
+    starter_samples: dict[tuple[str, str], str] = {}
     for row in validated:
         if row.row_family not in FEATURE_ALLOWLISTS:
             raise FeatureLeakageError(f"row family is not declared: {row.row_family}")
@@ -288,6 +290,14 @@ def validate_fit_inputs(
             raise FeatureLeakageError(f"prospective ID cannot enter fitting: {row.game_id}")
         if audit_window is not None and audit_window[0] <= row.game_date <= audit_window[1]:
             raise FeatureLeakageError(f"audit-window row cannot enter tuning: {row.game_id}")
+        if row.row_family == "starter-appearance":
+            sample_key = (row.game_id, row.team_id)
+            if sample_key in starter_samples:
+                raise FeatureLeakageError(
+                    "duplicate starter game-team sample: "
+                    f"{row.game_id}/{row.team_id}"
+                )
+            starter_samples[sample_key] = row.player_id
     return tuple(sorted(validated, key=lambda row: (row.scheduled_first_pitch, row.natural_key)))
 
 
@@ -542,33 +552,50 @@ def _fit_starter_pitcher_ratio_bounds(
 ) -> dict[str, Any]:
     """Fit robust operational bounds from as-of starter priors only."""
 
+    starter_rows = [
+        row for row in rows if row.row_family == "starter-appearance"
+    ]
     traffic_rates: list[float] = []
     damage_rates: list[float] = []
-    for row in rows:
-        if row.row_family != "starter-appearance":
-            continue
+    for row in starter_rows:
         features = row.features
         appearances = features.prior_appearances
         batters_faced = features.prior_batters_faced
         traffic = features.prior_hits + features.prior_walks_hbp
         runs = features.prior_runs
-        if appearances <= 0 or batters_faced <= 0 or traffic <= 0 or runs <= 0:
+        if appearances <= 0:
             continue
-        traffic_rate = traffic / batters_faced
-        damage_rate = runs / traffic
-        if math.isfinite(traffic_rate) and math.isfinite(damage_rate):
-            traffic_rates.append(traffic_rate)
-            damage_rates.append(damage_rate)
+        if batters_faced > 0:
+            traffic_rate = traffic / batters_faced
+            if math.isfinite(traffic_rate):
+                traffic_rates.append(traffic_rate)
+        if traffic > 0:
+            damage_rate = runs / traffic
+            if math.isfinite(damage_rate):
+                damage_rates.append(damage_rate)
 
-    sample_size = len(traffic_rates)
+    sample_counts = {
+        "unique_game_team": len(
+            {(row.game_id, row.team_id) for row in starter_rows}
+        ),
+        "unique_pitchers": len({row.player_id for row in starter_rows}),
+        "traffic": len(traffic_rates),
+        "damage": len(damage_rates),
+    }
+    minimum_sample_sizes = {
+        "unique_game_team": _STARTER_RATIO_MINIMUM_SAMPLE,
+        "unique_pitchers": _STARTER_RATIO_MINIMUM_UNIQUE_PITCHERS,
+        "traffic": _STARTER_RATIO_MINIMUM_SAMPLE,
+        "damage": _STARTER_RATIO_MINIMUM_SAMPLE,
+    }
     contract: dict[str, Any] = {
         "schema_version": _STARTER_RATIO_SCHEMA_VERSION,
         "status": "unavailable_insufficient_sample",
         "method": _STARTER_RATIO_METHOD,
         "source_family": "starter-appearance",
         "source_features": list(_STARTER_RATIO_SOURCE_FEATURES),
-        "minimum_sample_size": _STARTER_RATIO_MINIMUM_SAMPLE,
-        "eligible_sample_size": sample_size,
+        "minimum_sample_sizes": minimum_sample_sizes,
+        "sample_counts": sample_counts,
         "lower_quantile": _STARTER_RATIO_LOWER_QUANTILE,
         "upper_quantile": _STARTER_RATIO_UPPER_QUANTILE,
         "safety_domain": {
@@ -579,11 +606,16 @@ def _fit_starter_pitcher_ratio_bounds(
         "traffic": None,
         "damage": None,
     }
-    if sample_size < _STARTER_RATIO_MINIMUM_SAMPLE:
+    if any(
+        sample_counts[name] < minimum
+        for name, minimum in minimum_sample_sizes.items()
+    ):
         return contract
 
     traffic_reference = float(statistics.median(traffic_rates))
     damage_reference = float(statistics.median(damage_rates))
+    if traffic_reference <= 0.0 or damage_reference <= 0.0:
+        return contract
     traffic_ratios = [value / traffic_reference for value in traffic_rates]
     damage_ratios = [value / damage_reference for value in damage_rates]
 

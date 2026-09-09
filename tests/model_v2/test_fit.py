@@ -55,6 +55,9 @@ def _rows_with_starter_prior_distribution(rows, distribution):
     )
     result = [row for row in rows if row.row_family != "starter-appearance"]
     for index, (hits, walks_hbp, runs) in enumerate(distribution):
+        game_id = (
+            f"{template.game_date:%Y%m%d}-{template.team_id}-R{index:02d}"
+        )
         source_player_id = f"ratio-{index:02d}"
         player_id = f"naver-player:{source_player_id}"
         features = replace(
@@ -70,7 +73,8 @@ def _rows_with_starter_prior_distribution(rows, distribution):
         result.append(
             replace(
                 template,
-                natural_key=f"{template.game_id}:starter:{player_id}",
+                natural_key=f"{game_id}:starter:{player_id}",
+                game_id=game_id,
                 player_id=player_id,
                 source_player_id=source_player_id,
                 features=features,
@@ -254,8 +258,28 @@ class FittedArtifactTest(unittest.TestCase):
         ]
 
         self.assertEqual(compact_bounds["status"], "fitted")
-        self.assertEqual(compact_bounds["eligible_sample_size"], 20)
-        self.assertEqual(compact_bounds["minimum_sample_size"], 20)
+        self.assertEqual(
+            compact_bounds["sample_counts"],
+            {
+                "unique_game_team": 20,
+                "unique_pitchers": 20,
+                "traffic": 20,
+                "damage": 20,
+            },
+        )
+        self.assertEqual(
+            compact_bounds["minimum_sample_sizes"],
+            {
+                "unique_game_team": 20,
+                "unique_pitchers": 5,
+                "traffic": 20,
+                "damage": 20,
+            },
+        )
+        self.assertEqual(
+            compact_bounds["schema_version"],
+            "starter-pitcher-ratio-bounds.v2",
+        )
         self.assertEqual(compact_bounds["lower_quantile"], 0.10)
         self.assertEqual(compact_bounds["upper_quantile"], 0.90)
         self.assertNotEqual(compact_bounds["traffic"], spread_bounds["traffic"])
@@ -264,6 +288,114 @@ class FittedArtifactTest(unittest.TestCase):
             compact_artifact.parameter_hash,
             spread_artifact.parameter_hash,
         )
+        self.assertEqual(
+            compact_artifact.parameters["fit_schema_version"], "1.1"
+        )
+
+    def test_shutout_rows_are_valid_damage_samples_without_lower_bound_bias(self):
+        rows = _rows_with_starter_prior_distribution(
+            self.rows,
+            [
+                (20, 5, 0 if index < 5 else 5)
+                for index in range(20)
+            ],
+        )
+        fitted_at = datetime(2026, 1, 1, 0, 0, tzinfo=KST)
+
+        artifact = fit_model(
+            rows,
+            known_source_hashes=self.known_hashes,
+            fitted_at=fitted_at,
+            generated_at=fitted_at,
+            git_commit="a" * 40,
+        )
+        bounds = artifact.parameters["starter_pitcher_ratio_bounds"]
+
+        self.assertEqual(bounds["status"], "fitted")
+        self.assertEqual(bounds["sample_counts"]["traffic"], 20)
+        self.assertEqual(bounds["sample_counts"]["damage"], 20)
+        self.assertEqual(bounds["damage"]["lower"], 0.25)
+
+    def test_traffic_and_damage_eligibility_counts_are_independent(self):
+        rows = _rows_with_starter_prior_distribution(
+            self.rows,
+            [(0, 0, 0)] * 4 + [(20, 5, 4)] * 20,
+        )
+        fitted_at = datetime(2026, 1, 1, 0, 0, tzinfo=KST)
+
+        artifact = fit_model(
+            rows,
+            known_source_hashes=self.known_hashes,
+            fitted_at=fitted_at,
+            generated_at=fitted_at,
+            git_commit="a" * 40,
+        )
+        counts = artifact.parameters["starter_pitcher_ratio_bounds"][
+            "sample_counts"
+        ]
+
+        self.assertEqual(counts["traffic"], 24)
+        self.assertEqual(counts["damage"], 20)
+
+    def test_duplicate_starter_game_team_under_fake_ids_is_rejected(self):
+        rows = list(
+            _rows_with_starter_prior_distribution(
+                self.rows,
+                [(20, 5, 4)] * 20,
+            )
+        )
+        starters = [
+            row for row in rows if row.row_family == "starter-appearance"
+        ]
+        first, second = starters[:2]
+        duplicate = replace(
+            second,
+            game_id=first.game_id,
+            natural_key=f"{first.game_id}:starter:{second.player_id}",
+        )
+        rows[rows.index(second)] = duplicate
+
+        with self.assertRaisesRegex(
+            FeatureLeakageError,
+            "duplicate starter game-team sample",
+        ):
+            fit_model(rows, known_source_hashes=self.known_hashes)
+
+    def test_ratio_bounds_require_minimum_unique_pitchers(self):
+        rows = list(
+            _rows_with_starter_prior_distribution(
+                self.rows,
+                [(20, 5, 4)] * 20,
+            )
+        )
+        starter_indexes = [
+            index
+            for index, row in enumerate(rows)
+            if row.row_family == "starter-appearance"
+        ]
+        first = rows[starter_indexes[0]]
+        for index in starter_indexes[1:]:
+            row = rows[index]
+            rows[index] = replace(
+                row,
+                player_id=first.player_id,
+                source_player_id=first.source_player_id,
+                natural_key=f"{row.game_id}:starter:{first.player_id}",
+            )
+        fitted_at = datetime(2026, 1, 1, 0, 0, tzinfo=KST)
+
+        artifact = fit_model(
+            rows,
+            known_source_hashes=self.known_hashes,
+            fitted_at=fitted_at,
+            generated_at=fitted_at,
+            git_commit="a" * 40,
+        )
+        bounds = artifact.parameters["starter_pitcher_ratio_bounds"]
+
+        self.assertEqual(bounds["status"], "unavailable_insufficient_sample")
+        self.assertEqual(bounds["sample_counts"]["unique_game_team"], 20)
+        self.assertEqual(bounds["sample_counts"]["unique_pitchers"], 1)
 
     def test_starter_ratio_bounds_ignore_all_current_game_labels(self):
         rows = _rows_with_starter_prior_distribution(
@@ -323,7 +455,8 @@ class FittedArtifactTest(unittest.TestCase):
         bounds = artifact.parameters["starter_pitcher_ratio_bounds"]
 
         self.assertEqual(bounds["status"], "unavailable_insufficient_sample")
-        self.assertLess(bounds["eligible_sample_size"], 20)
+        self.assertLess(bounds["sample_counts"]["traffic"], 20)
+        self.assertLess(bounds["sample_counts"]["damage"], 20)
         self.assertIsNone(bounds["traffic"])
         self.assertIsNone(bounds["damage"])
 

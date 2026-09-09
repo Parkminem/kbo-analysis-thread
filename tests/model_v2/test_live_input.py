@@ -25,6 +25,7 @@ from analysis_tools.model_v2.live_sources import (
     LiveSourceReference,
 )
 from analysis_tools.model_v2.starter import project_live_starter
+from analysis_tools.model_v2.simulation import baseball_input_hash, simulate_game
 from analysis_tools.model_v2.features import build_recency_features
 from tests.model_v2.live_test_support import (
     SHA_A,
@@ -1761,9 +1762,21 @@ class CompiledLiveGameTest(unittest.TestCase):
         )
         self.assertEqual(
             result.baseball_input["home_offense"][
-                "full_lineup_expected_runs_source_backed"
-            ],
-            1.0,
+                "full_lineup_expected_runs_lineage"
+            ]["team_id"],
+            result.baseball_input["home_team"],
+        )
+        simulated = simulate_game(
+            {
+                "game_id": "20260720-AWAY-HOME",
+                "model_version": "test-v2",
+                "config": {"draws": 10_000, "seed": 7},
+                "baseball_input": result.baseball_input,
+            }
+        )
+        self.assertEqual(
+            simulated["baseball_input_hash"],
+            baseball_input_hash(result.baseball_input),
         )
 
     def test_calibrated_compile_rejects_unbacked_full_lineup_runs(self):
@@ -3474,6 +3487,48 @@ class CompiledLiveGameTest(unittest.TestCase):
                 repository_config(),
                 "prospective",
             )
+
+    def test_market_only_final_source_hash_change_does_not_change_offense_lineage(self):
+        baseline_game = game(total=8.5, odds={"away": 1.95, "home": 1.85})
+        changed_game = game(total=11.5, odds={"away": 9.99, "home": 1.01})
+        baseline_bundle = _compiled_game_bundle(baseline_game)
+        changed_bundle = _compiled_game_bundle(changed_game)
+        changed_references = dict(changed_bundle.references)
+        changed_references["final"] = changed_references["final"].model_copy(
+            update={"sha256": "sha256:" + "e" * 64}
+        )
+        changed_references["market"] = changed_references["market"].model_copy(
+            update={"sha256": "sha256:" + "f" * 64}
+        )
+        changed_bundle = LiveSourceBundle(
+            manifest=changed_bundle.manifest.model_copy(
+                update={"sources": tuple(changed_references.values())}
+            ),
+            repository_root=changed_bundle.repository_root,
+            references=changed_references,
+            payloads={
+                source_id: changed_bundle.payload(source_id)
+                for source_id in changed_references
+            },
+        )
+
+        baseline = compile_live_game(
+            baseline_game,
+            baseline_bundle,
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+        changed = compile_live_game(
+            changed_game,
+            changed_bundle,
+            fitted_priors(),
+            repository_config(),
+            "prospective",
+        )
+
+        self.assertEqual(baseline.baseball_input, changed.baseball_input)
+        self.assertNotEqual(baseline.thresholds, changed.thresholds)
 
     def test_explicit_identity_name_and_global_id_must_match_evidence(self):
         wrong_name = game()

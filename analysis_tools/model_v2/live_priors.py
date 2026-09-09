@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import math
@@ -63,6 +63,9 @@ _STARTER_RATIO_SOURCE_FEATURES = [
     "prior_runs",
 ]
 _STARTER_RATIO_MINIMUM_SAMPLE = 20
+_STARTER_RATIO_MINIMUM_UNIQUE_PITCHERS = 5
+_CURRENT_FIT_SCHEMA_VERSION = "1.1"
+_LEGACY_FIT_SCHEMA_VERSION = "1.0"
 
 
 class LivePriorError(ValueError):
@@ -80,6 +83,9 @@ class FittedLivePriors:
     pitcher_only_ratio_bounds: Mapping[str, Mapping[str, float]] | None = None
     pitcher_only_ratio_bounds_status: str = "legacy_neutral"
     pitcher_only_ratio_bounds_sample_size: int = 0
+    pitcher_only_ratio_bounds_sample_counts: Mapping[str, int] = field(
+        default_factory=dict
+    )
 
     def __post_init__(self):
         strength = _positive_number(
@@ -117,6 +123,27 @@ class FittedLivePriors:
             raise LivePriorError(
                 "pitcher_only_ratio_bounds_sample_size must be a nonnegative integer"
             )
+        sample_counts = self.pitcher_only_ratio_bounds_sample_counts
+        if not isinstance(sample_counts, Mapping):
+            raise LivePriorError(
+                "pitcher_only_ratio_bounds_sample_counts must be a mapping"
+            )
+        frozen_sample_counts: dict[str, int] = {}
+        for name, value in sample_counts.items():
+            if (
+                name not in {
+                    "unique_game_team",
+                    "unique_pitchers",
+                    "traffic",
+                    "damage",
+                }
+                or type(value) is not int
+                or value < 0
+            ):
+                raise LivePriorError(
+                    "pitcher_only_ratio_bounds_sample_counts are invalid"
+                )
+            frozen_sample_counts[name] = value
         if status == "fitted":
             bounds = _operational_ratio_bounds(self.pitcher_only_ratio_bounds)
             if bounds is None:
@@ -140,6 +167,11 @@ class FittedLivePriors:
             self, "label_means", MappingProxyType(frozen_families)
         )
         object.__setattr__(self, "pitcher_only_ratio_bounds", frozen_bounds)
+        object.__setattr__(
+            self,
+            "pitcher_only_ratio_bounds_sample_counts",
+            MappingProxyType(frozen_sample_counts),
+        )
 
     def posterior_count(
         self,
@@ -226,6 +258,12 @@ def load_live_prior_snapshot(
         raise LivePriorError(
             "parameter_hash does not match canonical fitted parameters"
         )
+    fit_schema_version = _required_string(parameters, "fit_schema_version")
+    if fit_schema_version not in {
+        _LEGACY_FIT_SCHEMA_VERSION,
+        _CURRENT_FIT_SCHEMA_VERSION,
+    }:
+        raise LivePriorError("fit_schema_version is unsupported")
     selected = _required_mapping(parameters, "selected_prior_strengths")
     strength = _positive_number(
         _required(selected, "empirical_bayes_k"),
@@ -263,21 +301,40 @@ def load_live_prior_snapshot(
 
     if "starter_pitcher_ratio_bounds" in parameters:
         try:
-            (
-                pitcher_only_ratio_bounds,
-                pitcher_only_ratio_bounds_status,
-                pitcher_only_ratio_bounds_sample_size,
-            ) = _parse_starter_ratio_contract(
-                parameters["starter_pitcher_ratio_bounds"]
-            )
+            if fit_schema_version == _CURRENT_FIT_SCHEMA_VERSION:
+                (
+                    pitcher_only_ratio_bounds,
+                    pitcher_only_ratio_bounds_status,
+                    pitcher_only_ratio_bounds_sample_counts,
+                ) = _parse_starter_ratio_contract_v2(
+                    parameters["starter_pitcher_ratio_bounds"]
+                )
+                pitcher_only_ratio_bounds_sample_size = min(
+                    pitcher_only_ratio_bounds_sample_counts["traffic"],
+                    pitcher_only_ratio_bounds_sample_counts["damage"],
+                )
+            else:
+                (
+                    pitcher_only_ratio_bounds,
+                    pitcher_only_ratio_bounds_status,
+                    pitcher_only_ratio_bounds_sample_size,
+                ) = _parse_starter_ratio_contract(
+                    parameters["starter_pitcher_ratio_bounds"]
+                )
+                pitcher_only_ratio_bounds_sample_counts = {}
         except LivePriorError as error:
             raise LivePriorError(
                 f"starter pitcher ratio bounds are invalid: {error}"
             ) from error
     else:
+        if fit_schema_version != _LEGACY_FIT_SCHEMA_VERSION:
+            raise LivePriorError(
+                "fit schema 1.1 requires starter pitcher ratio bounds"
+            )
         pitcher_only_ratio_bounds = None
         pitcher_only_ratio_bounds_status = "legacy_neutral"
         pitcher_only_ratio_bounds_sample_size = 0
+        pitcher_only_ratio_bounds_sample_counts = {}
 
     fitted_artifact_hash = (
         "sha256:" + hashlib.sha256(artifact_bytes).hexdigest()
@@ -293,6 +350,9 @@ def load_live_prior_snapshot(
         pitcher_only_ratio_bounds_status=pitcher_only_ratio_bounds_status,
         pitcher_only_ratio_bounds_sample_size=(
             pitcher_only_ratio_bounds_sample_size
+        ),
+        pitcher_only_ratio_bounds_sample_counts=(
+            pitcher_only_ratio_bounds_sample_counts
         ),
     )
     return priors, artifact
@@ -471,6 +531,91 @@ def _operational_ratio_bounds(
             raise LivePriorError(f"{metric} bounds exceed safety domain")
         result[metric] = {"lower": lower, "upper": upper}
     return result
+
+
+def _parse_starter_ratio_contract_v2(
+    value: Any,
+) -> tuple[dict[str, dict[str, float]] | None, str, dict[str, int]]:
+    contract = _mapping(value, "starter_pitcher_ratio_bounds")
+    expected_fields = (
+        _STARTER_RATIO_CONTRACT_FIELDS
+        - {"minimum_sample_size", "eligible_sample_size"}
+        | {"minimum_sample_sizes", "sample_counts"}
+    )
+    if set(contract) != expected_fields:
+        raise LivePriorError("contract fields do not match the fitted schema")
+    if contract["schema_version"] != "starter-pitcher-ratio-bounds.v2":
+        raise LivePriorError("schema_version is unsupported")
+    if contract["method"] != "median-normalized-linear-quantile-v1":
+        raise LivePriorError("method is unsupported")
+    if contract["source_family"] != "starter-appearance":
+        raise LivePriorError("source_family is invalid")
+    if contract["source_features"] != _STARTER_RATIO_SOURCE_FEATURES:
+        raise LivePriorError("source_features are invalid")
+
+    expected_minimums = {
+        "unique_game_team": _STARTER_RATIO_MINIMUM_SAMPLE,
+        "unique_pitchers": _STARTER_RATIO_MINIMUM_UNIQUE_PITCHERS,
+        "traffic": _STARTER_RATIO_MINIMUM_SAMPLE,
+        "damage": _STARTER_RATIO_MINIMUM_SAMPLE,
+    }
+    minimums = _mapping(contract["minimum_sample_sizes"], "minimum_sample_sizes")
+    if dict(minimums) != expected_minimums:
+        raise LivePriorError("minimum_sample_sizes are invalid")
+    raw_counts = _mapping(contract["sample_counts"], "sample_counts")
+    if set(raw_counts) != set(expected_minimums):
+        raise LivePriorError("sample_counts fields are invalid")
+    counts: dict[str, int] = {}
+    for name, value in raw_counts.items():
+        if type(value) is not int or value < 0:
+            raise LivePriorError("sample_counts are invalid")
+        counts[name] = value
+
+    if _number(contract["lower_quantile"], "lower_quantile") != 0.10:
+        raise LivePriorError("lower_quantile is invalid")
+    if _number(contract["upper_quantile"], "upper_quantile") != 0.90:
+        raise LivePriorError("upper_quantile is invalid")
+    safety = _mapping(contract["safety_domain"], "safety_domain")
+    if set(safety) != {"lower", "upper"}:
+        raise LivePriorError("safety_domain fields are invalid")
+    if (
+        _number(safety["lower"], "safety_domain.lower")
+        != PITCHER_ONLY_RATIO_SAFETY_MIN
+        or _number(safety["upper"], "safety_domain.upper")
+        != PITCHER_ONLY_RATIO_SAFETY_MAX
+    ):
+        raise LivePriorError("safety_domain is invalid")
+
+    status = contract["status"]
+    sufficient = all(
+        counts[name] >= minimum
+        for name, minimum in expected_minimums.items()
+    )
+    if status == "fitted":
+        if not sufficient:
+            raise LivePriorError("fitted samples are below minimum")
+        references = _mapping(contract["reference_rates"], "reference_rates")
+        if set(references) != {"traffic", "damage"}:
+            raise LivePriorError("reference_rates fields are invalid")
+        _positive_number(references["traffic"], "reference_rates.traffic")
+        _positive_number(references["damage"], "reference_rates.damage")
+        bounds = _operational_ratio_bounds(
+            {
+                "traffic": contract["traffic"],
+                "damage": contract["damage"],
+            }
+        )
+        return bounds, status, counts
+    if status == "unavailable_insufficient_sample":
+        if sufficient:
+            raise LivePriorError("unavailable samples meet minimums")
+        if any(
+            contract[name] is not None
+            for name in ("reference_rates", "traffic", "damage")
+        ):
+            raise LivePriorError("unavailable bounds must be null")
+        return None, status, counts
+    raise LivePriorError("status is invalid")
 
 
 __all__ = [

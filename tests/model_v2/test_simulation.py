@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 import unittest
 from unittest.mock import patch
+from collections.abc import Mapping
 
 import analysis_tools.model_v2.simulation as simulation_module
 from analysis_tools.model_v2.simulation import (
@@ -26,7 +27,8 @@ def calibrated_fixture(share):
     for side in ("home", "away"):
         offense = baseball[f"{side}_offense"]
         offense["full_lineup_expected_runs"] = 4.0
-        offense["full_lineup_expected_runs_source_backed"] = 1.0
+        offense["conversion_mean"] = 0.40
+        _refresh_offense_lineage(offense, baseball[f"{side}_team"])
     baseball["first_five_calibration"] = {
         "schema_version": "first-five-calibration-runtime.v1",
         "status": "calibrated",
@@ -37,6 +39,63 @@ def calibrated_fixture(share):
         "source_quality_reason": None,
     }
     return payload
+
+
+def _refresh_offense_lineage(offense, team_id):
+    lineage = {
+        "schema_version": "compiled-offense-lineage.v1",
+        "team_id": team_id,
+        "sources": [
+            {
+                "source_id": "fixture-baseball-evidence",
+                "sha256": "sha256:" + "b" * 64,
+            }
+        ],
+        "fitted_artifact_hash": "sha256:" + "c" * 64,
+    }
+    material = {
+        **lineage,
+        "offense_evidence": {
+            name: offense[name]
+            for name in (
+                "full_lineup_expected_runs",
+                "traffic_mean",
+                "damage_mean",
+                "conversion_mean",
+            )
+        },
+    }
+    lineage["digest"] = "sha256:" + hashlib.sha256(
+        json.dumps(
+            material,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    offense["full_lineup_expected_runs_lineage"] = lineage
+
+
+class _MutatingMapping(Mapping):
+    def __init__(self, value):
+        self.value = value
+
+    def __getitem__(self, key):
+        return self.value[key]
+
+    def __iter__(self):
+        return iter(self.value)
+
+    def __len__(self):
+        return len(self.value)
+
+    def get(self, key, default=None):
+        value = self.value.get(key, default)
+        if key == "baseball_input":
+            self.value["baseball_input"]["home_offense"][
+                "first_five_runs"
+            ] = 99.0
+        return value
 
 
 def simulate_with_first_five_trace(payload):
@@ -134,6 +193,51 @@ def simulate_with_component_trace(payload):
     return result, trace
 
 
+def simulate_with_team_component_trace(payload):
+    trace = {"first": {}, "late": {}}
+    first_five = simulation_module._first_five_score
+    late = simulation_module._late_score
+
+    def capture_first(
+        offense_side,
+        pitching_side,
+        starter_outs,
+        context,
+        first_five_share,
+        rng,
+        risk_rng,
+        handoff_rng,
+    ):
+        trace["first"].setdefault(offense_side.team_id, []).append(
+            (rng.material, risk_rng.material, handoff_rng.material)
+        )
+        return first_five(
+            offense_side,
+            pitching_side,
+            starter_outs,
+            context,
+            first_five_share,
+            rng,
+            risk_rng,
+            handoff_rng,
+        )
+
+    def capture_late(offense_side, pitching_side, starter_outs, context, rng):
+        trace["late"].setdefault(offense_side.team_id, []).append(rng.material)
+        return late(offense_side, pitching_side, starter_outs, context, rng)
+
+    with (
+        patch.object(
+            simulation_module,
+            "_first_five_score",
+            side_effect=capture_first,
+        ),
+        patch.object(simulation_module, "_late_score", side_effect=capture_late),
+    ):
+        result = simulate_game(payload)
+    return result, trace
+
+
 class SimulationReproducibilityTest(unittest.TestCase):
     def test_same_snapshot_reproduces_ordered_draw_hash_and_summaries(self):
         payload = fixture()
@@ -181,35 +285,124 @@ class SimulationSegmentOwnershipTest(unittest.TestCase):
         missing["baseball_input"]["home_offense"].pop(
             "full_lineup_expected_runs"
         )
-        cases["missing"] = missing
+        cases["missing"] = (
+            missing,
+            "calibrated first-five home offense input is invalid",
+        )
         negative = calibrated_fixture(0.5)
         negative["baseball_input"]["home_offense"][
             "full_lineup_expected_runs"
         ] = -0.1
-        cases["negative"] = negative
+        cases["negative"] = (
+            negative,
+            "home_offense.full_lineup_expected_runs",
+        )
         nonfinite = calibrated_fixture(0.5)
         nonfinite["baseball_input"]["home_offense"][
             "full_lineup_expected_runs"
         ] = math.nan
-        cases["nonfinite"] = nonfinite
+        cases["nonfinite"] = (nonfinite, "simulation snapshot")
         malformed = calibrated_fixture(0.5)
         malformed["baseball_input"]["home_offense"][
             "full_lineup_expected_runs"
         ] = "4.0"
-        cases["malformed"] = malformed
+        cases["malformed"] = (
+            malformed,
+            "home_offense.full_lineup_expected_runs",
+        )
         unbacked = calibrated_fixture(0.5)
         unbacked["baseball_input"]["home_offense"].pop(
-            "full_lineup_expected_runs_source_backed"
+            "full_lineup_expected_runs_lineage"
         )
-        cases["unbacked"] = unbacked
+        cases["unbacked"] = (
+            unbacked,
+            "calibrated first-five home offense input is invalid",
+        )
 
-        for name, payload in cases.items():
+        for name, (payload, message) in cases.items():
             with self.subTest(name=name):
                 with self.assertRaisesRegex(
                     ValueError,
-                    "calibrated first-five home offense input is invalid",
+                    message,
                 ):
                     simulate_game(payload)
+
+    def test_forged_expected_runs_with_stale_lineage_digest_is_rejected(self):
+        payload = calibrated_fixture(0.5)
+        payload["baseball_input"]["home_offense"][
+            "full_lineup_expected_runs"
+        ] = 12.0
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "calibrated first-five home offense lineage mismatch",
+        ):
+            simulate_game(payload)
+
+    def test_mutating_mapping_cannot_diverge_hash_from_used_snapshot(self):
+        payload = _MutatingMapping(fixture())
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "simulation snapshot requires plain dictionaries",
+        ):
+            simulate_game(payload)
+
+    def test_snapshot_rejects_nonfinite_and_unsupported_values(self):
+        nonfinite = fixture()
+        nonfinite["baseball_input"]["context"]["uncertainty"] = math.nan
+        unsupported = fixture()
+        unsupported["baseball_input"]["unsupported"] = {"not-json"}
+
+        for name, payload in (("nonfinite", nonfinite), ("unsupported", unsupported)):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "simulation snapshot",
+                ):
+                    simulate_game(payload)
+
+    def test_numeric_contract_rejects_extreme_and_negative_multipliers_before_rng(self):
+        huge_runs = calibrated_fixture(0.5)
+        huge_runs["baseball_input"]["home_offense"][
+            "full_lineup_expected_runs"
+        ] = 1e308
+        _refresh_offense_lineage(
+            huge_runs["baseball_input"]["home_offense"],
+            huge_runs["baseball_input"]["home_team"],
+        )
+        negative_context = fixture()
+        negative_context["baseball_input"]["context"][
+            "traffic_multiplier"
+        ] = -1.0
+        huge_ratio = fixture()
+        huge_ratio["baseball_input"]["away_starter"][
+            "pitcher_only_damage_ratio"
+        ] = 1e308
+
+        cases = (
+            ("runs", huge_runs, "home_offense.full_lineup_expected_runs"),
+            ("context", negative_context, "context.traffic_multiplier"),
+            ("starter", huge_ratio, "away_starter.pitcher_only_damage_ratio"),
+        )
+        for name, payload, message in cases:
+            with self.subTest(name=name):
+                with patch.object(
+                    simulation_module._StableRandom,
+                    "uniform",
+                    side_effect=AssertionError("RNG must not run"),
+                ):
+                    with self.assertRaisesRegex(ValueError, message):
+                        simulate_game(payload)
+
+    def test_final_random_rates_reject_nonfinite_or_unbounded_values(self):
+        rng = simulation_module._StableRandom("unsafe-rate")
+
+        with self.assertRaisesRegex(ValueError, "simulation rate"):
+            rng.poisson(math.inf)
+        with patch.object(rng, "normal", return_value=1e308):
+            with self.assertRaisesRegex(ValueError, "lognormal rate"):
+                simulation_module._mean_preserving_lognormal(1.0, 1.0, rng)
 
     def test_missing_calibration_exposes_exact_legacy_runtime(self):
         result = simulate_game(fixture())
@@ -324,6 +517,81 @@ class SimulationSegmentOwnershipTest(unittest.TestCase):
             [row[2] for row in handoff_trace["first"]],
         )
 
+    def test_home_offense_change_preserves_away_first_five_random_bytes(self):
+        baseline = calibrated_fixture(0.5)
+        changed = copy.deepcopy(baseline)
+        changed_home = changed["baseball_input"]["home_offense"]
+        changed_home["full_lineup_expected_runs"] = 5.0
+        _refresh_offense_lineage(
+            changed_home,
+            changed["baseball_input"]["home_team"],
+        )
+
+        _, baseline_trace = simulate_with_team_component_trace(baseline)
+        _, changed_trace = simulate_with_team_component_trace(changed)
+        home_team = baseline["baseball_input"]["home_team"]
+        away_team = baseline["baseball_input"]["away_team"]
+
+        self.assertEqual(
+            baseline_trace["first"][away_team],
+            changed_trace["first"][away_team],
+        )
+        self.assertNotEqual(
+            baseline_trace["first"][home_team],
+            changed_trace["first"][home_team],
+        )
+
+    def test_home_late_bullpen_change_only_reseeds_away_late_stream(self):
+        baseline = fixture()
+        changed = copy.deepcopy(baseline)
+        changed["baseball_input"]["bullpen"]["home"]["late_runs"] = 3.0
+
+        _, baseline_trace = simulate_with_team_component_trace(baseline)
+        _, changed_trace = simulate_with_team_component_trace(changed)
+        home_team = baseline["baseball_input"]["home_team"]
+        away_team = baseline["baseball_input"]["away_team"]
+
+        self.assertEqual(
+            baseline_trace["late"][home_team],
+            changed_trace["late"][home_team],
+        )
+        self.assertNotEqual(
+            baseline_trace["late"][away_team],
+            changed_trace["late"][away_team],
+        )
+
+    def test_team_swap_preserves_team_scoped_draws_and_swaps_outputs(self):
+        baseline = calibrated_fixture(0.5)
+        swapped = copy.deepcopy(baseline)
+        baseball = swapped["baseball_input"]
+        for left, right in (
+            ("home_team", "away_team"),
+            ("home_starter", "away_starter"),
+            ("home_offense", "away_offense"),
+        ):
+            baseball[left], baseball[right] = baseball[right], baseball[left]
+        baseball["bullpen"]["home"], baseball["bullpen"]["away"] = (
+            baseball["bullpen"]["away"],
+            baseball["bullpen"]["home"],
+        )
+        shares = baseball["first_five_calibration"]["effective_share"]
+        shares["home"], shares["away"] = shares["away"], shares["home"]
+
+        original_result, original_trace = simulate_with_team_component_trace(
+            baseline
+        )
+        swapped_result, swapped_trace = simulate_with_team_component_trace(swapped)
+
+        self.assertEqual(original_trace, swapped_trace)
+        self.assertEqual(
+            original_result["first_five"]["home"],
+            swapped_result["first_five"]["away"],
+        )
+        self.assertEqual(
+            original_result["full_game"]["away"],
+            swapped_result["full_game"]["home"],
+        )
+
     def test_owned_response_inputs_do_not_reseed_first_five_base(self):
         baseline = fixture()
         for side in ("home", "away"):
@@ -384,7 +652,7 @@ class SimulationSegmentOwnershipTest(unittest.TestCase):
                 {
                     "late_runs": 2.0,
                     "late_tail_risk": 1.0,
-                    "late_tail_sigma": 0.45,
+                    "late_tail_sigma": 0.60,
                 }
             )
 

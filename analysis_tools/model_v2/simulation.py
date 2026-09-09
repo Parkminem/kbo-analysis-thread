@@ -4,6 +4,10 @@ The simulator keeps the first-five graph upstream of late relief.  Each draw
 uses the same starter-duration realization for both products, and the full
 game is constructed by adding the late segment to that draw's first-five
 score.
+
+Direct payloads are validated structural inputs, not authenticated source
+records. Live compilation binds calibrated offense evidence to source lineage;
+the complete public baseball-input hash remains the external trust anchor.
 """
 
 from collections.abc import Mapping
@@ -11,6 +15,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+from types import MappingProxyType
 from typing import Any
 
 
@@ -41,7 +46,14 @@ _FIRST_FIVE_CALIBRATED_RUNTIME_FIELDS = frozenset(
         "bootstrap_standard_error",
     }
 )
-_FULL_LINEUP_RUNS_SOURCE_BACKED = 1.0
+_OFFENSE_LINEAGE_SCHEMA = "compiled-offense-lineage.v1"
+_SHA256_PREFIX_LENGTH = 71
+_MAX_DRAWS = 1_000_000
+_MAX_EXPECTED_RUNS = 30.0
+_MAX_MULTIPLIER = 4.0
+_MAX_UNCERTAINTY = 5.0
+_MAX_LATE_TAIL_SIGMA = 2.0
+_MAX_INTERMEDIATE_RATE = 1_000_000.0
 
 
 @dataclass(frozen=True)
@@ -73,7 +85,7 @@ class _StableRandom:
         return math.sqrt(-2.0 * math.log(first)) * math.cos(2.0 * math.pi * second)
 
     def poisson(self, mean: float) -> int:
-        mean = max(0.0, float(mean))
+        mean = _validated_rate(mean, "simulation rate")
         if mean == 0.0:
             return 0
         if mean < 30.0:
@@ -118,8 +130,11 @@ class SimulationResult:
 def baseball_input_hash(payload: Mapping[str, Any]) -> str:
     """Hash baseball-only inputs, excluding all market and run metadata."""
 
-    if not isinstance(payload, Mapping):
-        raise TypeError("simulation payload must be a mapping")
+    snapshot = _simulation_snapshot(payload)
+    return _baseball_input_hash_from_snapshot(snapshot)
+
+
+def _baseball_input_hash_from_snapshot(payload: Mapping[str, Any]) -> str:
     source = payload.get("baseball_input", payload)
     if not isinstance(source, Mapping):
         raise ValueError("baseball_input must be a mapping")
@@ -131,18 +146,21 @@ def baseball_input_hash(payload: Mapping[str, Any]) -> str:
 def simulate_game(payload: Mapping[str, Any]) -> SimulationResult:
     """Run one reproducible joint first-five/full-game simulation."""
 
-    if not isinstance(payload, Mapping):
-        raise TypeError("simulation payload must be a mapping")
+    payload = _simulation_snapshot(payload)
     game_id = str(payload.get("game_id", "unknown-game"))
     model_version = str(payload.get("model_version", "unknown-model"))
     config = payload.get("config", {})
     if not isinstance(config, Mapping):
         raise ValueError("config must be a mapping")
-    draws = int(config.get("draws", payload.get("draws", MINIMUM_DRAWS)))
+    draws = config.get("draws", payload.get("draws", MINIMUM_DRAWS))
+    if type(draws) is not int or draws > _MAX_DRAWS:
+        raise ValueError("simulation draws must be a bounded integer")
     if draws < MINIMUM_DRAWS:
         raise ValueError(f"simulation requires at least {MINIMUM_DRAWS} draws")
-    config_seed = int(config.get("seed", payload.get("seed", 0)))
-    input_hash = baseball_input_hash(payload)
+    config_seed = config.get("seed", payload.get("seed", 0))
+    if type(config_seed) is not int:
+        raise ValueError("simulation seed must be an integer")
+    input_hash = _baseball_input_hash_from_snapshot(payload)
     seed_material = f"{config_seed}|{game_id}|{model_version}|{input_hash}"
     joint_seed = stable_seed(config_seed, game_id, model_version, input_hash)
     baseball = payload.get("baseball_input", payload)
@@ -152,43 +170,62 @@ def simulate_game(payload: Mapping[str, Any]) -> SimulationResult:
     context = _context_inputs(baseball.get("context"))
 
     calibration_runtime = _first_five_runtime(baseball)
+    _validate_simulation_numeric_contract(sides, context)
     if calibration_runtime["status"] == "calibrated":
         for side in ("home", "away"):
             _calibrated_full_lineup_expected_runs(
                 sides[side].offense,
                 side,
+                sides[side].team_id,
             )
-    duration_material = _stable_material(
-        config_seed,
-        game_id,
-        model_version,
-        "starter-duration|" + _canonical_json(_starter_duration_inputs(baseball)),
-    )
-    first_five_base_material = _stable_material(
-        config_seed,
-        game_id,
-        model_version,
-        "first-five-base|" + _canonical_json(_first_five_inputs(baseball)),
-    )
-    complete_first_five_material = _stable_material(
-        config_seed,
-        game_id,
-        model_version,
-        "first-five-complete|"
-        + _canonical_json(_complete_first_five_inputs(baseball)),
-    )
-    handoff_material = _stable_material(
-        config_seed,
-        game_id,
-        model_version,
-        "handoff|" + complete_first_five_material,
-    )
-    late_material = _stable_material(
-        config_seed,
-        game_id,
-        model_version,
-        "late|" + _canonical_json(_late_inputs(baseball)),
-    )
+    duration_materials = {
+        side: _stable_material(
+            config_seed,
+            game_id,
+            model_version,
+            "starter-duration|"
+            + _canonical_json(_starter_duration_inputs(baseball, side)),
+        )
+        for side in ("home", "away")
+    }
+    first_five_base_materials = {
+        side: _stable_material(
+            config_seed,
+            game_id,
+            model_version,
+            "first-five-base|"
+            + _canonical_json(_first_five_inputs(baseball, side)),
+        )
+        for side in ("home", "away")
+    }
+    complete_first_five_materials = {
+        side: _stable_material(
+            config_seed,
+            game_id,
+            model_version,
+            "first-five-complete|"
+            + _canonical_json(_complete_first_five_inputs(baseball, side)),
+        )
+        for side in ("home", "away")
+    }
+    handoff_materials = {
+        side: _stable_material(
+            config_seed,
+            game_id,
+            model_version,
+            "handoff|" + complete_first_five_materials[side],
+        )
+        for side in ("home", "away")
+    }
+    late_materials = {
+        side: _stable_material(
+            config_seed,
+            game_id,
+            model_version,
+            "late|" + _canonical_json(_late_inputs(baseball, side)),
+        )
+        for side in ("home", "away")
+    }
     first_home: list[int] = []
     first_away: list[int] = []
     full_home: list[int] = []
@@ -200,7 +237,10 @@ def simulate_game(payload: Mapping[str, Any]) -> SimulationResult:
             side: _starter_duration(
                 sides[side].starter,
                 context["uncertainty"],
-                _StableRandom(f"{duration_material}:{side}:{index}"),
+                _StableRandom(
+                    f"{duration_materials[side]}:team:"
+                    f"{sides[side].team_id}:{index}"
+                ),
             )
             for side in ("home", "away")
         }
@@ -214,13 +254,16 @@ def simulate_game(payload: Mapping[str, Any]) -> SimulationResult:
                 context,
                 _first_five_share(calibration_runtime, offense_side),
                 _StableRandom(
-                    f"{first_five_base_material}:first:{offense_side}:{index}"
+                    f"{first_five_base_materials[offense_side]}:first:team:"
+                    f"{sides[offense_side].team_id}:{index}"
                 ),
                 _StableRandom(
-                    f"{first_five_base_material}:first-risk:{offense_side}:{index}"
+                    f"{first_five_base_materials[offense_side]}:first-risk:team:"
+                    f"{sides[offense_side].team_id}:{index}"
                 ),
                 _StableRandom(
-                    f"{handoff_material}:{offense_side}:{index}"
+                    f"{handoff_materials[offense_side]}:team:"
+                    f"{sides[offense_side].team_id}:{index}"
                 ),
             )
         late_scores = {}
@@ -231,7 +274,10 @@ def simulate_game(payload: Mapping[str, Any]) -> SimulationResult:
                 sides[pitching_side],
                 durations[pitching_side],
                 context,
-                _StableRandom(f"{late_material}:{offense_side}:{index}"),
+                _StableRandom(
+                    f"{late_materials[offense_side]}:team:"
+                    f"{sides[offense_side].team_id}:{index}"
+                ),
             )
         full_scores = {
             side: first_scores[side] + late_scores[side]
@@ -356,13 +402,32 @@ def _side_inputs(baseball: Mapping[str, Any]) -> dict[str, _SideInputs]:
 def _context_inputs(raw: Any) -> dict[str, float]:
     context = _mapping(raw)
     return {
-        "traffic_multiplier": _number(
-            context, "traffic_multiplier", "traffic", default=1.0
+        "traffic_multiplier": _contract_number(
+            context,
+            ("traffic_multiplier", "traffic"),
+            "context.traffic_multiplier",
+            default=1.0,
+            minimum=0.0,
+            maximum=_MAX_MULTIPLIER,
+            strictly_positive=True,
         ),
-        "damage_multiplier": _number(
-            context, "damage_multiplier", "damage", "run_multiplier", default=1.0
+        "damage_multiplier": _contract_number(
+            context,
+            ("damage_multiplier", "damage", "run_multiplier"),
+            "context.damage_multiplier",
+            default=1.0,
+            minimum=0.0,
+            maximum=_MAX_MULTIPLIER,
+            strictly_positive=True,
         ),
-        "uncertainty": max(0.0, _number(context, "uncertainty", default=0.20)),
+        "uncertainty": _contract_number(
+            context,
+            ("uncertainty",),
+            "context.uncertainty",
+            default=0.20,
+            minimum=0.0,
+            maximum=_MAX_UNCERTAINTY,
+        ),
     }
 
 
@@ -412,6 +477,7 @@ def _first_five_score(
     starter_pressure = 1.0 + 0.45 * max(0.0, 15.0 - starter_outs) / 15.0
     rate = base * context["traffic_multiplier"] * context["damage_multiplier"]
     rate *= starter_pressure * pitcher_traffic_ratio * pitcher_damage_ratio
+    rate = _validated_rate(rate, "first-five rate", maximum=10_000.0)
     starter_uncertainty = _number(starter, "uncertainty", default=0.10)
     collapse_probability = max(
         0.0,
@@ -449,7 +515,9 @@ def _first_five_score(
     # Reserved for the Task 6 handoff residual without coupling its draws to
     # the base first-five or late streams.
     _ = handoff_rng
-    return rng.poisson(rate + bridge)
+    return rng.poisson(
+        _validated_rate(rate + bridge, "first-five combined rate")
+    )
 
 
 def _late_score(
@@ -467,6 +535,7 @@ def _late_score(
     offense_pressure = 1.0 + 0.45 * (offense_damage - 0.38) + 0.25 * (offense_traffic - 0.33)
     rate = late * late_exposure * offense_pressure * context["traffic_multiplier"]
     rate *= context["damage_multiplier"]
+    rate = _validated_rate(rate, "late rate", maximum=10_000.0)
     uncertainty = _number(bullpen, "uncertainty", default=0.12)
     late_tail_sigma = max(
         0.0, _number(bullpen, "late_tail_sigma", default=0.0)
@@ -587,10 +656,22 @@ def _entry_band_summary(
 
 
 def _mean_preserving_lognormal(mean: float, sigma: float, rng: _StableRandom) -> float:
-    if mean <= 0.0:
+    mean = _validated_rate(mean, "lognormal mean", maximum=10_000.0)
+    if mean == 0.0:
         return 0.0
-    sigma = max(0.0, float(sigma))
-    return mean * math.exp(-0.5 * sigma * sigma + sigma * rng.normal())
+    sigma = _bounded_number(
+        sigma,
+        "lognormal sigma",
+        minimum=0.0,
+        maximum=1.0 + _MAX_LATE_TAIL_SIGMA,
+    )
+    try:
+        result = mean * math.exp(
+            -0.5 * sigma * sigma + sigma * rng.normal()
+        )
+    except (OverflowError, ValueError) as error:
+        raise ValueError("lognormal rate is outside the safety domain") from error
+    return _validated_rate(result, "lognormal rate")
 
 
 def _mean_preserving_collapse_multiplier(
@@ -685,23 +766,19 @@ def _first_five_share(runtime: Mapping[str, Any], side: str) -> float:
 
 
 def _calibrated_full_lineup_expected_runs(
-    offense: Mapping[str, Any], side: str
+    offense: Mapping[str, Any], side: str, team_id: str
 ) -> float:
     value = offense.get("full_lineup_expected_runs")
-    source_backed = offense.get("full_lineup_expected_runs_source_backed")
     if (
         isinstance(value, bool)
         or not isinstance(value, (int, float))
         or not math.isfinite(float(value))
         or float(value) < 0.0
-        or isinstance(source_backed, bool)
-        or not isinstance(source_backed, (int, float))
-        or not math.isfinite(float(source_backed))
-        or float(source_backed) != _FULL_LINEUP_RUNS_SOURCE_BACKED
     ):
         raise ValueError(
             f"calibrated first-five {side} offense input is invalid"
         )
+    validate_compiled_offense_lineage(offense, team_id, side=side)
     return float(value)
 
 
@@ -710,16 +787,14 @@ def _selected(mapping: Any, names: tuple[str, ...]) -> dict[str, Any]:
     return {name: source[name] for name in names if name in source}
 
 
-def _starter_duration_inputs(baseball: Mapping[str, Any]) -> dict[str, Any]:
+def _starter_duration_inputs(
+    baseball: Mapping[str, Any], pitching_side: str
+) -> dict[str, Any]:
+    starter = baseball.get(f"{pitching_side}_starter")
     return {
-        "home_team": baseball.get("home_team"),
-        "away_team": baseball.get("away_team"),
-        "home_starter": _selected(
-            baseball.get("home_starter"),
-            ("starter_id", "expected_outs", "outs", "uncertainty"),
-        ),
-        "away_starter": _selected(
-            baseball.get("away_starter"),
+        "pitching_team": baseball.get(f"{pitching_side}_team"),
+        "starter": _selected(
+            starter,
             ("starter_id", "expected_outs", "outs", "uncertainty"),
         ),
         "context": _selected(baseball.get("context"), ("uncertainty",)),
@@ -733,7 +808,7 @@ def _first_five_offense_inputs(value: Any) -> dict[str, Any]:
             offense,
             (
                 "full_lineup_expected_runs",
-                "full_lineup_expected_runs_source_backed",
+                "full_lineup_expected_runs_lineage",
                 "uncertainty",
             ),
         )
@@ -749,102 +824,393 @@ def _first_five_offense_inputs(value: Any) -> dict[str, Any]:
     )
 
 
-def _first_five_inputs(baseball: Mapping[str, Any]) -> dict[str, Any]:
-    bullpen = _mapping(baseball.get("bullpen"))
-    return {
-        "home_team": baseball.get("home_team"),
-        "away_team": baseball.get("away_team"),
-        "home_starter": _selected(
-            baseball.get("home_starter"),
-            (
-                "starter_id",
-                "uncertainty",
-                "collapse_probability",
-                "pitcher_only_traffic_ratio",
-                "pitcher_only_damage_ratio",
-            ),
-        ),
-        "away_starter": _selected(
-            baseball.get("away_starter"),
-            (
-                "starter_id",
-                "uncertainty",
-                "collapse_probability",
-                "pitcher_only_traffic_ratio",
-                "pitcher_only_damage_ratio",
-            ),
-        ),
-        "home_offense": _first_five_offense_inputs(
-            baseball.get("home_offense")
-        ),
-        "away_offense": _first_five_offense_inputs(
-            baseball.get("away_offense")
-        ),
-        "bullpen": {
-            side: _selected(
-                bullpen.get(side),
-                ("bridge_runs", "bridge_mean", "uncertainty"),
-            )
-            for side in ("home", "away")
-        },
-        "context": _selected(
-            baseball.get("context"),
-            ("traffic_multiplier", "damage_multiplier", "uncertainty"),
-        ),
-        "first_five_calibration": baseball.get("first_five_calibration"),
-    }
-
-
-def _complete_first_five_inputs(baseball: Mapping[str, Any]) -> dict[str, Any]:
-    result = _first_five_inputs(baseball)
-    bullpen = _mapping(baseball.get("bullpen"))
-    result["handoff"] = baseball.get("handoff")
-    result["bullpen_handoff"] = {
-        side: _mapping(bullpen.get(side)).get("handoff_cluster")
-        for side in ("home", "away")
-    }
+def _side_first_five_calibration(value: Any, side: str) -> Any:
+    calibration = _mapping(value)
+    if not calibration:
+        return None
+    result = dict(calibration)
+    shares = calibration.get("effective_share")
+    if isinstance(shares, Mapping):
+        result["effective_share"] = shares.get(side)
     return result
 
 
-def _late_inputs(baseball: Mapping[str, Any]) -> dict[str, Any]:
+def _first_five_inputs(
+    baseball: Mapping[str, Any], offense_side: str
+) -> dict[str, Any]:
     bullpen = _mapping(baseball.get("bullpen"))
+    pitching_side = "away" if offense_side == "home" else "home"
     return {
-        "home_team": baseball.get("home_team"),
-        "away_team": baseball.get("away_team"),
-        "home_starter": _selected(
-            baseball.get("home_starter"),
+        "scoring_team": baseball.get(f"{offense_side}_team"),
+        "pitching_team": baseball.get(f"{pitching_side}_team"),
+        "opposing_starter": _selected(
+            baseball.get(f"{pitching_side}_starter"),
+            (
+                "starter_id",
+                "uncertainty",
+                "collapse_probability",
+                "pitcher_only_traffic_ratio",
+                "pitcher_only_damage_ratio",
+            ),
+        ),
+        "scoring_offense": _first_five_offense_inputs(
+            baseball.get(f"{offense_side}_offense")
+        ),
+        "opposing_bullpen": _selected(
+            bullpen.get(pitching_side),
+            ("bridge_runs", "bridge_mean", "uncertainty"),
+        ),
+        "context": _selected(
+            baseball.get("context"),
+            ("traffic_multiplier", "damage_multiplier", "uncertainty"),
+        ),
+        "first_five_calibration": _side_first_five_calibration(
+            baseball.get("first_five_calibration"), offense_side
+        ),
+    }
+
+
+def _complete_first_five_inputs(
+    baseball: Mapping[str, Any], offense_side: str
+) -> dict[str, Any]:
+    result = _first_five_inputs(baseball, offense_side)
+    bullpen = _mapping(baseball.get("bullpen"))
+    pitching_side = "away" if offense_side == "home" else "home"
+    result["handoff"] = _mapping(baseball.get("handoff")).get(offense_side)
+    result["bullpen_handoff"] = _mapping(bullpen.get(pitching_side)).get(
+        "handoff_cluster"
+    )
+    return result
+
+
+def _late_inputs(
+    baseball: Mapping[str, Any], offense_side: str
+) -> dict[str, Any]:
+    bullpen = _mapping(baseball.get("bullpen"))
+    pitching_side = "away" if offense_side == "home" else "home"
+    return {
+        "scoring_team": baseball.get(f"{offense_side}_team"),
+        "pitching_team": baseball.get(f"{pitching_side}_team"),
+        "opposing_starter": _selected(
+            baseball.get(f"{pitching_side}_starter"),
             ("starter_id", "expected_outs", "outs", "uncertainty"),
         ),
-        "away_starter": _selected(
-            baseball.get("away_starter"),
-            ("starter_id", "expected_outs", "outs", "uncertainty"),
-        ),
-        "home_offense": _selected(
-            baseball.get("home_offense"),
+        "scoring_offense": _selected(
+            baseball.get(f"{offense_side}_offense"),
             ("traffic_mean", "damage_mean"),
         ),
-        "away_offense": _selected(
-            baseball.get("away_offense"),
-            ("traffic_mean", "damage_mean"),
+        "opposing_bullpen": _selected(
+            bullpen.get(pitching_side),
+            (
+                "late_runs",
+                "late_mean",
+                "uncertainty",
+                "late_tail_risk",
+                "late_tail_sigma",
+            ),
         ),
-        "bullpen": {
-            side: _selected(
-                bullpen.get(side),
-                (
-                    "late_runs",
-                    "late_mean",
-                    "uncertainty",
-                    "late_tail_risk",
-                    "late_tail_sigma",
-                ),
-            )
-            for side in ("home", "away")
-        },
         "context": _selected(
             baseball.get("context"),
             ("traffic_multiplier", "damage_multiplier", "uncertainty"),
         ),
     }
+
+
+def build_compiled_offense_lineage(
+    offense: Mapping[str, Any],
+    team_id: str,
+    sources: Any,
+    fitted_artifact_hash: str,
+) -> dict[str, Any]:
+    """Bind compiled offense evidence to deterministic structural lineage."""
+
+    if type(team_id) is not str or not team_id:
+        raise ValueError("compiled offense lineage team_id is invalid")
+    normalized_sources = _normalized_lineage_sources(sources)
+    if not _valid_sha256(fitted_artifact_hash):
+        raise ValueError("compiled offense lineage fitted hash is invalid")
+    lineage = {
+        "schema_version": _OFFENSE_LINEAGE_SCHEMA,
+        "team_id": team_id,
+        "sources": normalized_sources,
+        "fitted_artifact_hash": fitted_artifact_hash,
+    }
+    try:
+        material = _offense_lineage_material(offense, lineage)
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError("compiled offense lineage evidence is invalid") from error
+    lineage["digest"] = "sha256:" + hashlib.sha256(
+        _canonical_json(material).encode("utf-8")
+    ).hexdigest()
+    return lineage
+
+
+def validate_compiled_offense_lineage(
+    offense: Mapping[str, Any], team_id: str, *, side: str
+) -> None:
+    raw = offense.get("full_lineup_expected_runs_lineage")
+    if not isinstance(raw, Mapping) or set(raw) != {
+        "schema_version",
+        "team_id",
+        "sources",
+        "fitted_artifact_hash",
+        "digest",
+    }:
+        raise ValueError(
+            f"calibrated first-five {side} offense input is invalid"
+        )
+    if raw.get("schema_version") != _OFFENSE_LINEAGE_SCHEMA:
+        raise ValueError(
+            f"calibrated first-five {side} offense input is invalid"
+        )
+    if raw.get("team_id") != team_id:
+        raise ValueError(
+            f"calibrated first-five {side} offense input is invalid"
+        )
+    try:
+        normalized_sources = _normalized_lineage_sources(raw.get("sources"))
+    except ValueError as error:
+        raise ValueError(
+            f"calibrated first-five {side} offense input is invalid"
+        ) from error
+    fitted_hash = raw.get("fitted_artifact_hash")
+    digest = raw.get("digest")
+    if not _valid_sha256(fitted_hash) or not _valid_sha256(digest):
+        raise ValueError(
+            f"calibrated first-five {side} offense input is invalid"
+        )
+    lineage = {
+        "schema_version": _OFFENSE_LINEAGE_SCHEMA,
+        "team_id": team_id,
+        "sources": normalized_sources,
+        "fitted_artifact_hash": fitted_hash,
+    }
+    try:
+        material = _offense_lineage_material(offense, lineage)
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(
+            f"calibrated first-five {side} offense input is invalid"
+        ) from error
+    expected = "sha256:" + hashlib.sha256(
+        _canonical_json(material).encode("utf-8")
+    ).hexdigest()
+    if digest != expected:
+        raise ValueError(
+            f"calibrated first-five {side} offense lineage mismatch"
+        )
+
+
+def _offense_lineage_material(
+    offense: Mapping[str, Any], lineage: Mapping[str, Any]
+) -> dict[str, Any]:
+    return {
+        **dict(lineage),
+        "offense_evidence": {
+            name: offense[name]
+            for name in (
+                "full_lineup_expected_runs",
+                "traffic_mean",
+                "damage_mean",
+                "conversion_mean",
+            )
+        },
+    }
+
+
+def _normalized_lineage_sources(value: Any) -> list[dict[str, str]]:
+    if type(value) not in (list, tuple) or not value:
+        raise ValueError("compiled offense lineage sources are invalid")
+    result: list[dict[str, str]] = []
+    for source in value:
+        if not isinstance(source, Mapping) or set(source) != {
+            "source_id",
+            "sha256",
+        }:
+            raise ValueError("compiled offense lineage source is invalid")
+        source_id = source.get("source_id")
+        source_hash = source.get("sha256")
+        if type(source_id) is not str or not source_id or not _valid_sha256(
+            source_hash
+        ):
+            raise ValueError("compiled offense lineage source is invalid")
+        result.append({"source_id": source_id, "sha256": source_hash})
+    result.sort(key=lambda item: (item["source_id"], item["sha256"]))
+    if len({item["source_id"] for item in result}) != len(result):
+        raise ValueError("compiled offense lineage source IDs must be unique")
+    return result
+
+
+def _valid_sha256(value: Any) -> bool:
+    return (
+        type(value) is str
+        and len(value) == _SHA256_PREFIX_LENGTH
+        and value.startswith("sha256:")
+        and all(character in "0123456789abcdef" for character in value[7:])
+    )
+
+
+def _validate_simulation_numeric_contract(
+    sides: Mapping[str, _SideInputs], context: Mapping[str, float]
+) -> None:
+    for name in ("traffic_multiplier", "damage_multiplier"):
+        _bounded_number(
+            context[name],
+            f"context.{name}",
+            minimum=0.0,
+            maximum=_MAX_MULTIPLIER,
+            strictly_positive=True,
+        )
+    _bounded_number(
+        context["uncertainty"],
+        "context.uncertainty",
+        minimum=0.0,
+        maximum=_MAX_UNCERTAINTY,
+    )
+    for side, inputs in sides.items():
+        offense = inputs.offense
+        starter = inputs.starter
+        bullpen = inputs.bullpen
+        for field in ("traffic_mean", "damage_mean", "conversion_mean"):
+            _contract_number(
+                offense,
+                (field,),
+                f"{side}_offense.{field}",
+                default=0.0,
+                minimum=0.0,
+                maximum=1.0,
+            )
+        _contract_number(
+            offense,
+            ("full_lineup_expected_runs",),
+            f"{side}_offense.full_lineup_expected_runs",
+            default=0.0,
+            minimum=0.0,
+            maximum=_MAX_EXPECTED_RUNS,
+        )
+        _contract_number(
+            offense,
+            ("first_five_runs", "expected_first_five_runs"),
+            f"{side}_offense.first_five_runs",
+            default=0.0,
+            minimum=0.0,
+            maximum=_MAX_EXPECTED_RUNS,
+        )
+        _contract_number(
+            offense,
+            ("uncertainty",),
+            f"{side}_offense.uncertainty",
+            default=0.0,
+            minimum=0.0,
+            maximum=_MAX_UNCERTAINTY,
+        )
+        _contract_number(
+            starter,
+            ("expected_outs", "outs"),
+            f"{side}_starter.expected_outs",
+            default=15.0,
+            minimum=0.0,
+            maximum=27.0,
+        )
+        _contract_number(
+            starter,
+            ("uncertainty",),
+            f"{side}_starter.uncertainty",
+            default=0.10,
+            minimum=0.0,
+            maximum=_MAX_UNCERTAINTY,
+        )
+        _contract_number(
+            starter,
+            ("collapse_probability",),
+            f"{side}_starter.collapse_probability",
+            default=0.0,
+            minimum=0.0,
+            maximum=1.0,
+        )
+        for field in (
+            "pitcher_only_traffic_ratio",
+            "pitcher_only_damage_ratio",
+        ):
+            _contract_number(
+                starter,
+                (field,),
+                f"{side}_starter.{field}",
+                default=1.0,
+                minimum=0.0,
+                maximum=_MAX_MULTIPLIER,
+                strictly_positive=True,
+            )
+        for fields, label, maximum in (
+            (("bridge_runs", "bridge_mean"), "bridge_runs", _MAX_EXPECTED_RUNS),
+            (("late_runs", "late_mean"), "late_runs", _MAX_EXPECTED_RUNS),
+            (("uncertainty",), "uncertainty", _MAX_UNCERTAINTY),
+            (("late_tail_risk",), "late_tail_risk", 1.0),
+            (("late_tail_sigma",), "late_tail_sigma", _MAX_LATE_TAIL_SIGMA),
+        ):
+            _contract_number(
+                bullpen,
+                fields,
+                f"bullpen.{side}.{label}",
+                default=0.0,
+                minimum=0.0,
+                maximum=maximum,
+            )
+
+
+def _contract_number(
+    mapping: Mapping[str, Any],
+    keys: tuple[str, ...],
+    label: str,
+    *,
+    default: float,
+    minimum: float,
+    maximum: float,
+    strictly_positive: bool = False,
+) -> float:
+    for key in keys:
+        if key in mapping:
+            return _bounded_number(
+                mapping[key],
+                label,
+                minimum=minimum,
+                maximum=maximum,
+                strictly_positive=strictly_positive,
+            )
+    return float(default)
+
+
+def _bounded_number(
+    value: Any,
+    label: str,
+    *,
+    minimum: float,
+    maximum: float,
+    strictly_positive: bool = False,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be numeric")
+    converted = float(value)
+    lower_invalid = converted <= minimum if strictly_positive else converted < minimum
+    if not math.isfinite(converted) or lower_invalid or converted > maximum:
+        qualifier = "positive and " if strictly_positive else ""
+        raise ValueError(
+            f"{label} must be {qualifier}between {minimum} and {maximum}"
+        )
+    return converted
+
+
+def _validated_rate(
+    value: Any, label: str, *, maximum: float = _MAX_INTERMEDIATE_RATE
+) -> float:
+    try:
+        return _bounded_number(
+            value,
+            label,
+            minimum=0.0,
+            maximum=maximum,
+        )
+    except (OverflowError, TypeError, ValueError) as error:
+        raise ValueError(f"{label} is outside the safety domain") from error
 
 
 def _without_late_bullpen(value: Any) -> Any:
@@ -890,7 +1256,71 @@ def _stable_material(seed: int, game_id: str, model_version: str, value: str) ->
 
 
 def _canonical_json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), default=str)
+    try:
+        return json.dumps(
+            _plain_json_value(value),
+            allow_nan=False,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(f"canonical JSON is invalid: {error}") from error
+
+
+def _simulation_snapshot(value: Any) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise TypeError("simulation payload must be a mapping")
+    frozen = _snapshot_value(value, path="simulation snapshot", depth=0)
+    if not isinstance(frozen, Mapping):
+        raise ValueError("simulation snapshot must be a mapping")
+    return frozen
+
+
+def _snapshot_value(value: Any, *, path: str, depth: int) -> Any:
+    if depth > 64:
+        raise ValueError("simulation snapshot nesting exceeds 64")
+    if isinstance(value, Mapping):
+        if type(value) is not dict and not isinstance(value, MappingProxyType):
+            raise ValueError("simulation snapshot requires plain dictionaries")
+        result: dict[str, Any] = {}
+        try:
+            items = tuple(value.items())
+        except (RuntimeError, TypeError, ValueError) as error:
+            raise ValueError("simulation snapshot mapping is unstable") from error
+        for key, item in items:
+            if type(key) is not str:
+                raise ValueError("simulation snapshot keys must be strings")
+            if key in result:
+                raise ValueError("simulation snapshot has duplicate keys")
+            result[key] = _snapshot_value(
+                item,
+                path=f"{path}.{key}",
+                depth=depth + 1,
+            )
+        return MappingProxyType(result)
+    if type(value) in (list, tuple):
+        return tuple(
+            _snapshot_value(item, path=f"{path}[{index}]", depth=depth + 1)
+            for index, item in enumerate(value)
+        )
+    if value is None or type(value) in (str, bool, int):
+        return value
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise ValueError(f"simulation snapshot number is not finite: {path}")
+        return value
+    raise ValueError(f"simulation snapshot contains unsupported type: {path}")
+
+
+def _plain_json_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(key): _plain_json_value(item) for key, item in value.items()}
+    if type(value) in (list, tuple):
+        return [_plain_json_value(item) for item in value]
+    if value is None or type(value) in (str, bool, int, float):
+        return value
+    raise TypeError(f"unsupported canonical JSON type: {type(value).__name__}")
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:
@@ -927,8 +1357,10 @@ __all__ = [
     "PERCENTILES",
     "SimulationResult",
     "baseball_input_hash",
+    "build_compiled_offense_lineage",
     "run_simulation",
     "simulate",
     "simulate_game",
     "stable_seed",
+    "validate_compiled_offense_lineage",
 ]

@@ -28,7 +28,12 @@ from .live_sources import (
     _mapping_items,
 )
 from .offense import _DEFAULT_LEAGUE, _RATE_FIELDS, project_lineup
+from .sources import canonical_json_hash
 from .starter import StarterProjectionError, project_live_starter
+from .simulation import (
+    build_compiled_offense_lineage,
+    validate_compiled_offense_lineage,
+)
 
 
 _LINEUP_SIZE = 9
@@ -65,7 +70,6 @@ _SYNTHETIC_MINIMUM_LIMITATIONS = (
     "not_historical_player_statistics",
 )
 _MAX_FIRST_FIVE_CALIBRATION_BYTES = 1024 * 1024
-_FULL_LINEUP_RUNS_SOURCE_BACKED = 1.0
 _MATERIALIZATION_STATE: ContextVar[dict[str, Any] | None] = ContextVar(
     "live_input_materialization_state", default=None
 )
@@ -670,6 +674,43 @@ def _compile_live_game(
             context = compile_context(raw_context, first_pitch, live_config)
 
     fitted_provenance = _fitted_provenance(priors, bundle)
+    away_offense_sources = _scoped_offense_sources(
+        game_id=game_id,
+        side="away",
+        team_id=away_team,
+        final_source_id=final_source_id,
+        evidence_source_id=evidence_source_id,
+        visual_source_id=visual_source_id,
+        lineup=away_lineup,
+        evidence=away_evidence,
+    )
+    home_offense_sources = _scoped_offense_sources(
+        game_id=game_id,
+        side="home",
+        team_id=home_team,
+        final_source_id=final_source_id,
+        evidence_source_id=evidence_source_id,
+        visual_source_id=visual_source_id,
+        lineup=home_lineup,
+        evidence=home_evidence,
+    )
+    try:
+        away_offense_simulation = _bind_offense_lineage(
+            away_offense.simulation,
+            "away",
+            away_team,
+            away_offense_sources,
+            fitted_provenance["fitted_artifact_hash"],
+        )
+        home_offense_simulation = _bind_offense_lineage(
+            home_offense.simulation,
+            "home",
+            home_team,
+            home_offense_sources,
+            fitted_provenance["fitted_artifact_hash"],
+        )
+    except ValueError as error:
+        raise LiveInputError(f"compiled offense lineage is invalid: {error}") from error
     quality_flags = [
         *(f"away_offense:{flag}" for flag in away_offense.quality_flags),
         *(f"home_offense:{flag}" for flag in home_offense.quality_flags),
@@ -699,8 +740,12 @@ def _compile_live_game(
         home_starter=home_starter.to_dict(),
     )
     if first_five_calibration["status"] == "calibrated":
-        _validate_calibrated_offense_input(away_offense.simulation, "away")
-        _validate_calibrated_offense_input(home_offense.simulation, "home")
+        _validate_calibrated_offense_input(
+            away_offense_simulation, "away", away_team
+        )
+        _validate_calibrated_offense_input(
+            home_offense_simulation, "home", home_team
+        )
     if first_five_calibration["status"] == "legacy_uncalibrated":
         quality_flags.append("first_five_calibration_artifact_unavailable")
 
@@ -718,8 +763,8 @@ def _compile_live_game(
         "away_team": away_team,
         "home_starter": home_starter.to_dict(),
         "away_starter": away_starter.to_dict(),
-        "home_offense": home_offense.simulation,
-        "away_offense": away_offense.simulation,
+        "home_offense": home_offense_simulation,
+        "away_offense": away_offense_simulation,
         "bullpen": {
             "home": home_bullpen.simulation,
             "away": away_bullpen.simulation,
@@ -2128,9 +2173,6 @@ def _compile_offense(
         "damage_mean": _bounded(full["damage_rate"] + cycle_damage),
         "conversion_mean": full["conversion_rate"],
         "full_lineup_expected_runs": max(0.0, full["expected_runs"]),
-        "full_lineup_expected_runs_source_backed": (
-            _FULL_LINEUP_RUNS_SOURCE_BACKED
-        ),
         "first_five_runs": max(0.0, full["expected_runs"] * 5.0 / 9.0),
         "uncertainty": max(0.0, 1.0 - confidence),
     }
@@ -2870,23 +2912,115 @@ def _compile_first_five_calibration(
 
 
 def _validate_calibrated_offense_input(
-    offense: Mapping[str, Any], side: str
+    offense: Mapping[str, Any], side: str, team_id: str
 ) -> None:
     value = offense.get("full_lineup_expected_runs")
-    source_backed = offense.get("full_lineup_expected_runs_source_backed")
     if (
         isinstance(value, bool)
         or not isinstance(value, (int, float))
         or not math.isfinite(float(value))
         or float(value) < 0.0
-        or isinstance(source_backed, bool)
-        or not isinstance(source_backed, (int, float))
-        or not math.isfinite(float(source_backed))
-        or float(source_backed) != _FULL_LINEUP_RUNS_SOURCE_BACKED
     ):
         raise LiveInputError(
             f"calibrated first-five {side} offense input is invalid"
         )
+    try:
+        validate_compiled_offense_lineage(offense, team_id, side=side)
+    except ValueError as error:
+        raise LiveInputError(str(error)) from error
+
+
+def _scoped_offense_sources(
+    *,
+    game_id: str,
+    side: str,
+    team_id: str,
+    final_source_id: str,
+    evidence_source_id: str,
+    visual_source_id: str | None,
+    lineup: Mapping[str, Any],
+    evidence: Mapping[str, Any],
+) -> tuple[dict[str, str], ...]:
+    """Bind offense lineage to source-derived, team-local input scopes."""
+
+    scoped = [
+        _scoped_offense_source(
+            final_source_id,
+            game_id,
+            side,
+            "lineup",
+            {
+                "team_id": team_id,
+                "lineup": [
+                    {"slot": row["slot"], "player_id": row["player_id"]}
+                    for row in lineup["players"]
+                ],
+            },
+        )
+    ]
+    evidence_material = {
+        "team_id": team_id,
+        "hitters": evidence.get("hitters"),
+        "batting_cycle": evidence.get("batting_cycle"),
+    }
+    if visual_source_id is None:
+        evidence_material["visual"] = evidence.get("visual")
+    scoped.append(
+        _scoped_offense_source(
+            evidence_source_id,
+            game_id,
+            side,
+            "offense",
+            evidence_material,
+        )
+    )
+    if visual_source_id is not None:
+        scoped.append(
+            _scoped_offense_source(
+                visual_source_id,
+                game_id,
+                side,
+                "visual",
+                {"team_id": team_id, "visual": evidence.get("visual")},
+            )
+        )
+    return tuple(scoped)
+
+
+def _scoped_offense_source(
+    source_id: str,
+    game_id: str,
+    side: str,
+    lane: str,
+    material: Mapping[str, Any],
+) -> dict[str, str]:
+    return {
+        "source_id": f"{source_id}#{game_id}:{side}:{lane}",
+        "sha256": canonical_json_hash(material),
+    }
+
+
+def _bind_offense_lineage(
+    offense: Mapping[str, Any],
+    side: str,
+    team_id: str,
+    sources: Sequence[Mapping[str, str]],
+    fitted_artifact_hash: str,
+) -> dict[str, Any]:
+    result = dict(offense)
+    if "full_lineup_expected_runs" not in result:
+        raise LiveInputError(
+            f"calibrated first-five {side} offense input is invalid"
+        )
+    result["full_lineup_expected_runs_lineage"] = (
+        build_compiled_offense_lineage(
+            result,
+            team_id,
+            list(sources),
+            fitted_artifact_hash,
+        )
+    )
+    return result
 
 
 def _read_first_five_calibration_bytes(
