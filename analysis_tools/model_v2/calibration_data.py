@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, fields
 from datetime import date, datetime, timedelta
 import errno
@@ -17,10 +17,11 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from types import MappingProxyType
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 import unicodedata
 
 import pyarrow as pa
@@ -118,11 +119,16 @@ MAX_CALIBRATION_TRANSACTION_BYTES = (
     + _MAX_TRANSACTION_JSON_OVERHEAD
 )
 MAX_SOURCE_FILES = 250_000
+MAX_LEGACY_REPORT_DIRECTORY_ENTRIES = 4_096
+MAX_LEGACY_REPORT_JOURNALS = 64
 _INTERNAL_NAME_COUNTER = count()
 
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 _GENERATION_ID = re.compile(r"^g-[0-9a-f]{64}$")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
+_LEGACY_REPORT_JOURNAL = re.compile(
+    r"^\.calibration-transaction-[0-9a-f]{64}\.json$"
+)
 _GAME_ID = re.compile(r"^\d{8}-[A-Z0-9]+-[A-Z0-9]+(?:-G[12])?$")
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _REASON = re.compile(r"^[a-z][a-z0-9_]{0,127}$")
@@ -1249,6 +1255,10 @@ def build_calibration_generation(
     bullpen_rows = {
         (row.game_id, row.team_id): row for row in source_dataset.bullpen_segments
     }
+    starter_rows = {
+        (row.game_id, row.team_id): row
+        for row in source_dataset.starter_appearances
+    }
     first_five_rows: list[FirstFiveTrainingRow] = []
     for game_id, game in sorted(games_by_id.items()):
         for team_id in (game.away_team_id, game.home_team_id):
@@ -1293,6 +1303,9 @@ def build_calibration_generation(
         ):
             if starter.outs >= 15:
                 continue
+            starter_row = starter_rows.get((game_id, starter.team_id))
+            if starter_row is None:
+                continue
             label = labels_by_side.get((game_id, starter.team_id))
             if label is None:
                 bullpen = bullpen_rows.get((game_id, starter.team_id))
@@ -1303,7 +1316,11 @@ def build_calibration_generation(
                     game_id,
                     game.game_date,
                     game.scheduled_first_pitch,
-                    tuple(sorted(set(game.source_hashes) | set(bullpen.source_hashes))),
+                    tuple(sorted(
+                        set(game.source_hashes)
+                        | set(starter_row.source_hashes)
+                        | set(bullpen.source_hashes)
+                    )),
                     bullpen.feature_as_of,
                     game.label_available_at,
                     handoff_exclusion_reasons.get(
@@ -1340,7 +1357,11 @@ def build_calibration_generation(
                 if base is None
                 else max(bullpen.feature_as_of, base[1])
             )
-            source_hashes = set(label.source_sha256) | set(bullpen.source_hashes)
+            source_hashes = (
+                set(label.source_sha256)
+                | set(starter_row.source_hashes)
+                | set(bullpen.source_hashes)
+            )
             if base is not None:
                 source_hashes.update(base[2])
             handoff_rows.append(HandoffTrainingRow(
@@ -1849,20 +1870,23 @@ def _commit_calibration_pointer(
     publication: CalibrationPublication,
 ) -> CalibrationPublication:
     try:
-        with _secure_publication_lock(root) as root_handle:
-            _reject_incomplete_preflight_transaction(root_handle)
-            return _commit_calibration_pointer_locked(
-                root_handle, root, publication,
-            )
+        with _calibration_coordinator(recover=True) as coordinator_context:
+            with _secure_publication_lock(root) as root_handle:
+                _reject_incomplete_preflight_transaction(root_handle)
+                return _commit_calibration_pointer_locked(
+                    coordinator_context, root_handle, root, publication,
+                )
     except TrainingStoreError as error:
         raise ValueError(str(error)) from error
 
 
 def _commit_calibration_pointer_locked(
+    coordinator_context: _CalibrationCoordinatorContext,
     root_handle: RootHandle,
     root: Path,
     publication: CalibrationPublication,
 ) -> CalibrationPublication:
+    _require_coordinator_context(coordinator_context)
     previous = _read_optional_calibration_pointer(root_handle)
     pointer_bytes = _canonical_bytes({
         "generation_id": publication.generation_id,
@@ -2252,11 +2276,16 @@ def _calibration_preflight_coordinator_root() -> Path:
 def _read_coordinator_transaction(
     coordinator: RootHandle,
 ) -> tuple[dict[str, Any], bytes] | None:
-    data = _read_optional_anchored_bytes(
-        coordinator,
-        _COORDINATOR_TRANSACTION,
-        maximum=MAX_CALIBRATION_TRANSACTION_BYTES,
-    )
+    try:
+        data = _read_optional_anchored_bytes(
+            coordinator,
+            _COORDINATOR_TRANSACTION,
+            maximum=MAX_CALIBRATION_TRANSACTION_BYTES,
+        )
+    except (OSError, TrainingStoreError) as error:
+        raise ValueError(
+            "calibration preflight coordinator is inaccessible"
+        ) from error
     if data is None:
         return None
     try:
@@ -2405,7 +2434,12 @@ def _write_coordinator_transaction(
     data = _canonical_bytes(dict(transaction)) + b"\n"
     if len(data) > MAX_CALIBRATION_TRANSACTION_BYTES:
         raise ValueError("calibration preflight transaction exceeds size limit")
-    _replace_anchored_bytes(coordinator, _COORDINATOR_TRANSACTION, data)
+    try:
+        _replace_anchored_bytes(coordinator, _COORDINATOR_TRANSACTION, data)
+    except (OSError, TrainingStoreError) as error:
+        raise ValueError(
+            "calibration preflight coordinator is inaccessible"
+        ) from error
     parsed = _read_coordinator_transaction(coordinator)
     if parsed is None or parsed[1] != data:
         raise ValueError("calibration preflight transaction publication failed")
@@ -2507,7 +2541,12 @@ def _recover_preflight_transaction_opened(
         ):
             raise ValueError("calibration preflight recovery verification failed")
         _remove_legacy_transaction_entries(value, root_handle, report_target)
-        _remove_anchored_entry(coordinator, _COORDINATOR_TRANSACTION)
+        try:
+            _remove_anchored_entry(coordinator, _COORDINATOR_TRANSACTION)
+        except (OSError, TrainingStoreError) as error:
+            raise ValueError(
+                "calibration preflight coordinator is inaccessible"
+            ) from error
     except Exception as error:
         raise ValueError(
             "incomplete calibration preflight transaction could not be recovered"
@@ -2540,6 +2579,74 @@ def _recover_global_preflight_transaction(coordinator: RootHandle) -> None:
             raise ValueError(
                 "incomplete calibration preflight transaction generation root "
                 "identity changed"
+            ) from error
+
+
+_COORDINATOR_CONTEXT_KEY = object()
+
+
+class _CalibrationCoordinatorContext:
+    __slots__ = ("coordinator", "_key", "_active")
+
+    def __init__(self, coordinator: RootHandle, key: object):
+        if key is not _COORDINATOR_CONTEXT_KEY:
+            raise TypeError("calibration coordinator context is internal")
+        self.coordinator = coordinator
+        self._key = key
+        self._active = True
+
+
+def _require_coordinator_context(
+    context: _CalibrationCoordinatorContext,
+) -> RootHandle:
+    if (
+        type(context) is not _CalibrationCoordinatorContext
+        or context._key is not _COORDINATOR_CONTEXT_KEY
+        or context._active is not True
+    ):
+        raise ValueError("authenticated calibration coordinator context is required")
+    context.coordinator.verify()
+    return context.coordinator
+
+
+@contextmanager
+def _calibration_coordinator(
+    *, recover: bool,
+) -> Iterator[_CalibrationCoordinatorContext]:
+    try:
+        lock = _secure_publication_lock(
+            _calibration_preflight_coordinator_root(), create=True,
+        )
+        coordinator = lock.__enter__()
+        try:
+            _validate_owned_authority(
+                coordinator, "calibration preflight coordinator",
+            )
+            if recover:
+                _recover_global_preflight_transaction(coordinator)
+            elif _read_coordinator_transaction(coordinator) is not None:
+                raise ValueError(
+                    "incomplete calibration preflight transaction exists"
+                )
+        except BaseException:
+            lock.__exit__(*sys.exc_info())
+            raise
+    except (OSError, TrainingStoreError) as error:
+        raise ValueError(
+            "calibration preflight coordinator is inaccessible"
+        ) from error
+    context = _CalibrationCoordinatorContext(
+        coordinator, _COORDINATOR_CONTEXT_KEY,
+    )
+    try:
+        yield context
+    finally:
+        context._active = False
+        try:
+            lock.__exit__(None, None, None)
+        except (OSError, TrainingStoreError) as error:
+            raise ValueError(
+                "calibration preflight coordinator is inaccessible"
             ) from error
 
 
@@ -2586,9 +2693,13 @@ def _legacy_transaction_value(
         or type(value["generation_root_device"]) is not int
         or type(value["generation_root_inode"]) is not int
         or type(value["report_parent"]) is not str
+        or not os.path.isabs(value["report_parent"])
         or type(value["report_parent_device"]) is not int
         or type(value["report_parent_inode"]) is not int
         or type(value["report_name"]) is not str
+        or not value["report_name"]
+        or value["report_name"] in {".", ".."}
+        or os.sep in value["report_name"]
         or type(value["new_report_hash"]) is not str
         or not _SHA256.fullmatch(value["new_report_hash"])
         or type(value["new_pointer_hash"]) is not str
@@ -2637,9 +2748,16 @@ def _legacy_transaction_value(
         "new_pointer_hash": value["new_pointer_hash"],
         "legacy_kind": legacy_kind,
     }
-    _verify_transaction_authorities(converted, root_handle, report_target)
+    legacy_report_target = _AnchoredReportTarget(
+        report_target.parent.path / value["report_name"],
+        report_target.parent,
+        value["report_name"],
+    )
+    _verify_transaction_authorities(
+        converted, root_handle, legacy_report_target,
+    )
     current_report = _read_optional_anchored_bytes(
-        report_target.parent, report_target.name,
+        report_target.parent, legacy_report_target.name,
         maximum=MAX_CALIBRATION_REPORT_BYTES,
     )
     current_pointer = _read_optional_calibration_pointer(root_handle)
@@ -2652,6 +2770,98 @@ def _legacy_transaction_value(
     return converted
 
 
+def _legacy_report_target_matches(
+    value: Any,
+    report_target: _AnchoredReportTarget,
+) -> bool:
+    if type(value) is not dict:
+        raise ValueError("legacy_journal_requires_manual_recovery")
+    required = {
+        "report_parent", "report_parent_device", "report_parent_inode",
+        "report_name",
+    }
+    if not required.issubset(value):
+        raise ValueError("legacy_journal_requires_manual_recovery")
+    if (
+        type(value["report_parent"]) is not str
+        or not os.path.isabs(value["report_parent"])
+        or type(value["report_name"]) is not str
+        or not value["report_name"]
+        or value["report_name"] in {".", ".."}
+        or os.sep in value["report_name"]
+    ):
+        raise ValueError("legacy_journal_requires_manual_recovery")
+    parent_info = os.fstat(report_target.parent.root_fd)
+    if (
+        value["report_parent_device"] != parent_info.st_dev
+        or value["report_parent_inode"] != parent_info.st_ino
+    ):
+        return False
+    stored_target = Path(value["report_parent"]) / value["report_name"]
+    if (
+        _normalized_transaction_path(stored_target)
+        != _normalized_transaction_path(report_target.path)
+    ):
+        return False
+    try:
+        stored = os.stat(
+            value["report_name"],
+            dir_fd=report_target.parent.root_fd,
+            follow_symlinks=False,
+        )
+        supplied = os.stat(
+            report_target.name,
+            dir_fd=report_target.parent.root_fd,
+            follow_symlinks=False,
+        )
+    except FileNotFoundError:
+        return True
+    return (
+        stat.S_ISREG(stored.st_mode)
+        and stat.S_ISREG(supplied.st_mode)
+        and (stored.st_dev, stored.st_ino) == (supplied.st_dev, supplied.st_ino)
+    )
+
+
+def _find_legacy_report_transaction(
+    report_target: _AnchoredReportTarget,
+) -> tuple[str, bytes, dict[str, Any]] | None:
+    matches: list[tuple[str, bytes, dict[str, Any]]] = []
+    candidates = 0
+    entries = 0
+    try:
+        with os.scandir(report_target.parent.root_fd) as directory:
+            for entry in directory:
+                entries += 1
+                if entries > MAX_LEGACY_REPORT_DIRECTORY_ENTRIES:
+                    raise ValueError("legacy_journal_requires_manual_recovery")
+                if not entry.name.startswith(_PREFLIGHT_JOURNAL_PREFIX):
+                    continue
+                candidates += 1
+                if (
+                    candidates > MAX_LEGACY_REPORT_JOURNALS
+                    or not _LEGACY_REPORT_JOURNAL.fullmatch(entry.name)
+                ):
+                    raise ValueError("legacy_journal_requires_manual_recovery")
+                data = _read_optional_anchored_bytes(
+                    report_target.parent,
+                    entry.name,
+                    maximum=MAX_CALIBRATION_TRANSACTION_BYTES,
+                )
+                if data is None:
+                    raise ValueError("legacy_journal_requires_manual_recovery")
+                value = _json_from_descriptor(
+                    data, "legacy calibration report transaction",
+                )
+                if _legacy_report_target_matches(value, report_target):
+                    matches.append((entry.name, data, value))
+    except (OSError, TrainingStoreError) as error:
+        raise ValueError("legacy_journal_requires_manual_recovery") from error
+    if len(matches) > 1:
+        raise ValueError("legacy_journal_requires_manual_recovery")
+    return None if not matches else matches[0]
+
+
 def _read_legacy_preflight_transaction(
     root_handle: RootHandle,
     report_target: _AnchoredReportTarget,
@@ -2661,17 +2871,19 @@ def _read_legacy_preflight_transaction(
             root_handle, _PREFLIGHT_TRANSACTION,
             maximum=MAX_CALIBRATION_TRANSACTION_BYTES,
         )
-        report_name = _report_transaction_name(report_target.name)
-        report_data = _read_optional_anchored_bytes(
-            report_target.parent, report_name,
-            maximum=MAX_CALIBRATION_TRANSACTION_BYTES,
+        report_transaction = _find_legacy_report_transaction(report_target)
+        report_name = (
+            None if report_transaction is None else report_transaction[0]
+        )
+        report_data = (
+            None if report_transaction is None else report_transaction[1]
+        )
+        report_value = (
+            None if report_transaction is None else report_transaction[2]
         )
         if root_data is None and report_data is None:
             return None
         if root_data is None:
-            report_value = _json_from_descriptor(
-                report_data, "legacy calibration report transaction",
-            )
             return _legacy_transaction_value(
                 report_value, report_data,
                 root_handle=root_handle,
@@ -2707,9 +2919,6 @@ def _read_legacy_preflight_transaction(
             or root_value["journal_hash"] != _sha256_bytes(report_data)
         ):
             raise ValueError("legacy_journal_requires_manual_recovery")
-        report_value = _json_from_descriptor(
-            report_data, "legacy calibration report transaction",
-        )
         converted = _legacy_transaction_value(
             report_value, report_data,
             root_handle=root_handle,
@@ -2743,8 +2952,13 @@ def _recover_legacy_preflight_transaction(
     if transaction is None:
         return
     _write_coordinator_transaction(coordinator, transaction)
+    legacy_report_target = _AnchoredReportTarget(
+        report_target.parent.path / transaction["report_name"],
+        report_target.parent,
+        transaction["report_name"],
+    )
     _recover_preflight_transaction_opened(
-        coordinator, root_handle, report_target,
+        coordinator, root_handle, legacy_report_target,
     )
 
 
@@ -2857,7 +3071,12 @@ def _publish_preflight_transaction_locked(
         report_target.verify()
         coordinator.verify()
         _preflight_transaction_hook("before_journal_cleanup", report)
-        _remove_anchored_entry(coordinator, _COORDINATOR_TRANSACTION)
+        try:
+            _remove_anchored_entry(coordinator, _COORDINATOR_TRANSACTION)
+        except (OSError, TrainingStoreError) as error:
+            raise ValueError(
+                "calibration preflight coordinator is inaccessible"
+            ) from error
     except Exception:
         try:
             _recover_preflight_transaction_opened(
@@ -2953,8 +3172,37 @@ def publish_calibration_generation(
     *,
     builder_revision: str,
     update_current: bool = True,
-    _root_handle: RootHandle | None = None,
 ) -> CalibrationPublication:
+    root = _validate_output_root_separation(
+        output_root,
+        generation.source_training_root,
+    )
+    try:
+        with _calibration_coordinator(recover=True) as coordinator_context:
+            with _secure_publication_lock(root, create=True) as root_handle:
+                return _publish_calibration_generation_locked(
+                    generation,
+                    root,
+                    builder_revision=builder_revision,
+                    update_current=update_current,
+                    coordinator_context=coordinator_context,
+                    root_handle=root_handle,
+                )
+    except TrainingStoreError as error:
+        raise ValueError(str(error)) from error
+
+
+def _publish_calibration_generation_locked(
+    generation: CalibrationGeneration,
+    output_root: str | os.PathLike[str],
+    *,
+    builder_revision: str,
+    update_current: bool,
+    coordinator_context: _CalibrationCoordinatorContext,
+    root_handle: RootHandle,
+) -> CalibrationPublication:
+    coordinator = _require_coordinator_context(coordinator_context)
+    coordinator.verify()
     if generation.base_dataset is None:
         raise ValueError("calibration publication requires freshly rebuilt base rows")
     if type(builder_revision) is not str or not _COMMIT.fullmatch(builder_revision):
@@ -2997,15 +3245,10 @@ def publish_calibration_generation(
             _BASE_MANIFEST_COPY,
             CALIBRATION_MANIFEST,
         }
-        lock_context = (
-            nullcontext(_root_handle)
-            if _root_handle is not None
-            else _secure_publication_lock(root, create=True)
-        )
+        lock_context = nullcontext(root_handle)
         try:
             with lock_context as root_handle:
-                if root_handle is None:
-                    raise ValueError("calibration publication lock is unavailable")
+                _require_coordinator_context(coordinator_context)
                 root_handle.verify()
                 _reject_incomplete_preflight_transaction(root_handle)
                 generations_fd = _open_secure_directory_at(
@@ -3146,7 +3389,7 @@ def publish_calibration_generation(
                 )
                 if update_current:
                     publication = _commit_calibration_pointer_locked(
-                        root_handle, root, publication,
+                        coordinator_context, root_handle, root, publication,
                     )
         except TrainingStoreError as error:
             raise ValueError(str(error)) from error
@@ -3265,20 +3508,23 @@ def _reconcile_calibration_rows(
         (row.game_id, row.team_id): row
         for row in base_dataset.starter_appearances
     }
-    bullpen_keys = {
-        (row.game_id, row.team_id) for row in base_dataset.bullpen_segments
+    bullpens = {
+        (row.game_id, row.team_id): row
+        for row in base_dataset.bullpen_segments
     }
     expected_handoff = {
         key
         for key, starter in starters.items()
-        if starter.labels.outs < 15 and key in bullpen_keys
+        if starter.labels.outs < 15 and key in bullpens
     }
     if set(handoff) != expected_handoff:
         raise ValueError("handoff calibration cohort does not match base rows")
     for key, row in handoff.items():
         starter = starters.get(key)
-        if starter is None:
+        bullpen = bullpens.get(key)
+        if starter is None or bullpen is None:
             raise ValueError("handoff calibration row has unknown base game-team")
+        base_lineage = set(starter.source_hashes) | set(bullpen.source_hashes)
         if (
             row.game_date != starter.game_date
             or row.scheduled_first_pitch != starter.scheduled_first_pitch
@@ -3287,6 +3533,12 @@ def _reconcile_calibration_rows(
             raise ValueError("handoff calibration identity disagrees with base starter")
         if row.starter_outs is not None and row.starter_outs != starter.labels.outs:
             raise ValueError("handoff starter_outs disagrees with base starter")
+        if not base_lineage.issubset(row.source_sha256):
+            raise ValueError("handoff calibration row is missing base source lineage")
+        if row.eligible and not (set(row.source_sha256) - base_lineage):
+            raise ValueError(
+                "eligible handoff calibration row lacks verified label source lineage"
+            )
 
     full_games = {
         (row.game_id, row.team_id): row
@@ -3326,14 +3578,7 @@ def validate_calibration_generation(
         use_current = False
         generation_id = requested.parent.name
     try:
-        with _secure_publication_lock(
-            _calibration_preflight_coordinator_root(), create=True,
-        ) as coordinator:
-            _validate_owned_authority(
-                coordinator, "calibration preflight coordinator",
-            )
-            if _read_coordinator_transaction(coordinator) is not None:
-                raise ValueError("incomplete calibration preflight transaction exists")
+        with _calibration_coordinator(recover=False):
             with _secure_publication_read_lock(root) as root_handle:
                 _reject_incomplete_preflight_transaction(root_handle)
                 with _OpenedCalibrationGeneration(
@@ -4569,22 +4814,17 @@ def _run_calibration_preflight(
         pointer.pointer_path.parent.resolve(strict=True),
         output_generation_root,
     )
-    coordinator_root = _calibration_preflight_coordinator_root()
     try:
-        with _secure_publication_lock(
-            coordinator_root, create=True,
-        ) as coordinator:
-            _validate_owned_authority(
-                coordinator, "calibration preflight coordinator",
-            )
-            _recover_global_preflight_transaction(coordinator)
+        with _calibration_coordinator(recover=True) as coordinator_context:
             report_target = _open_anchored_report_target(report_path)
             with report_target:
                 with _secure_publication_lock(
                     generation_root, create=True,
                 ) as root_handle:
                     _recover_legacy_preflight_transaction(
-                        coordinator, root_handle, report_target,
+                        coordinator_context.coordinator,
+                        root_handle,
+                        report_target,
                     )
                     return _run_calibration_preflight_anchored(
                         pointer=pointer,
@@ -4592,7 +4832,7 @@ def _run_calibration_preflight(
                         frozen_pregame_root=frozen_pregame_root,
                         official_postgame_root=official_postgame_root,
                         generation_root=generation_root,
-                        coordinator=coordinator,
+                        coordinator_context=coordinator_context,
                         root_handle=root_handle,
                         report_target=report_target,
                         builder_revision=builder_revision,
@@ -4608,11 +4848,12 @@ def _run_calibration_preflight_anchored(
     frozen_pregame_root: Path,
     official_postgame_root: Path,
     generation_root: Path,
-    coordinator: RootHandle,
+    coordinator_context: _CalibrationCoordinatorContext,
     root_handle: RootHandle,
     report_target: _AnchoredReportTarget,
     builder_revision: str,
 ) -> dict[str, Any]:
+    coordinator = _require_coordinator_context(coordinator_context)
     indexed = _index_verified_source_cache(source_cache)
     source_dataset = pointer.source_dataset.with_rows(
         row
@@ -4714,12 +4955,13 @@ def _run_calibration_preflight_anchored(
         conversion_exclusion_reasons=frozen.exclusion_reasons,
     )
     coverage = inspect_calibration_coverage(generation)
-    publication = publish_calibration_generation(
+    publication = _publish_calibration_generation_locked(
         generation,
         generation_root,
         builder_revision=builder_revision,
         update_current=False,
-        _root_handle=root_handle,
+        coordinator_context=coordinator_context,
+        root_handle=root_handle,
     )
     report.update({
         "status": (
