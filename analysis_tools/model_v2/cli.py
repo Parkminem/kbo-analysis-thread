@@ -35,7 +35,7 @@ from analysis_tools.model_v2.market import (
     run_projection,
     write_threshold_snapshot,
 )
-from analysis_tools.model_v2.config import load_config
+from analysis_tools.model_v2.config import load_config, load_config_bytes
 from analysis_tools.model_v2.calibration_data import (
     FirstFiveTrainingRow,
     _run_calibration_preflight,
@@ -500,12 +500,18 @@ def _calibration_preflight(args: argparse.Namespace) -> int:
 
 def _fit_first_five_calibration(args: argparse.Namespace) -> int:
     with open_first_five_calibration_output(args.output) as output_target:
-        output_target.hold_inputs((
-            ("config", args.config),
-            ("training pointer", args.training_pointer),
-            ("source training pointer", args.source_training_pointer),
-        ))
-        config = load_config(args.config)
+        config_bytes = output_target.hold_input_bytes(
+            "config", args.config, required=True,
+        )
+        training_is_current = args.training_pointer.name == "current"
+        training_pointer_bytes = output_target.hold_input_bytes(
+            "training pointer" if training_is_current else "training manifest",
+            args.training_pointer,
+            required=True,
+        )
+        assert config_bytes is not None
+        assert training_pointer_bytes is not None
+        config = load_config_bytes(config_bytes, source=str(args.config))
         revision, revision_created_at = resolve_first_five_calibration_revision(
             args.implementation_revision
         )
@@ -517,20 +523,32 @@ def _fit_first_five_calibration(args: argparse.Namespace) -> int:
             args.training_pointer,
             first_five_park_anchors=trust.park_anchors,
             source_training_pointer=trust.source_pointer,
+            current_pointer_bytes=(
+                training_pointer_bytes if training_is_current else None
+            ),
+            manifest_snapshot_bytes=(
+                None if training_is_current else training_pointer_bytes
+            ),
         )
         manifest = dict(generation.manifest)
         manifest_path = getattr(generation, "manifest_path", None)
-        resolved_inputs: list[tuple[str, Path]] = []
-        if isinstance(manifest_path, Path):
-            resolved_inputs.append(("training manifest", manifest_path))
-            file_hashes = manifest.get("file_hashes", {})
-            if isinstance(file_hashes, Mapping):
-                resolved_inputs.extend(
-                    ("training table", manifest_path.parent / filename)
-                    for filename in file_hashes
-                    if type(filename) is str
-                )
-        output_target.hold_inputs(resolved_inputs)
+        consumed_files = getattr(generation, "consumed_files", None)
+        if consumed_files is not None:
+            output_target.hold_verified_inputs(
+                "calibration generation input", consumed_files,
+            )
+        else:
+            resolved_inputs: list[tuple[str, Path]] = []
+            if isinstance(manifest_path, Path):
+                resolved_inputs.append(("training manifest", manifest_path))
+                file_hashes = manifest.get("file_hashes", {})
+                if isinstance(file_hashes, Mapping):
+                    resolved_inputs.extend(
+                        ("training table", manifest_path.parent / filename)
+                        for filename in file_hashes
+                        if type(filename) is str
+                    )
+            output_target.hold_inputs(resolved_inputs)
         row_counts = manifest.get("row_counts", {})
         exclusions = manifest.get("exclusions", {})
         base_summary = {

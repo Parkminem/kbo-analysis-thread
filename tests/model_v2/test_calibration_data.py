@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import resource
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -2085,6 +2086,110 @@ class CalibrationPublicationTest(unittest.TestCase):
                     "sha256:" + hashlib.sha256(record.path.read_bytes()).hexdigest(),
                 )
 
+    def test_first_five_trust_snapshot_modes_are_umask_independent(self):
+        for mask in (0o022, 0o077, 0o002, 0o000):
+            with self.subTest(mask=oct(mask)), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                pointer = resolve_training_pointer(
+                    self._canonical_pointer(root / "canonical")
+                )
+                game = next(
+                    game for game in self.games if game.game_id == "20240401-LG-HH"
+                )
+                _write_compilable_bridge_publication(root / "pregame", game)
+                inspected = False
+
+                def inspect_snapshot(stage, snapshot_root):
+                    nonlocal inspected
+                    if stage != "after-capture":
+                        return
+                    inspected = True
+                    self.assertEqual(stat.S_IMODE(snapshot_root.stat().st_mode), 0o700)
+                    for path in snapshot_root.rglob("*"):
+                        expected = 0o700 if path.is_dir() else 0o600
+                        self.assertEqual(
+                            stat.S_IMODE(path.stat().st_mode),
+                            expected,
+                            msg=str(path.relative_to(snapshot_root)),
+                        )
+
+                previous = os.umask(mask)
+                try:
+                    with patch.object(
+                        calibration_data_module,
+                        "_first_five_trust_snapshot_hook",
+                        side_effect=inspect_snapshot,
+                    ):
+                        calibration_data_module.load_first_five_park_trust(
+                            pointer.pointer_path, root / "pregame"
+                        )
+                finally:
+                    os.umask(previous)
+                self.assertTrue(inspected)
+
+    def test_calibration_validation_uses_exact_held_current_pointer_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
+            )
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+            output_root = root / "calibration"
+            first = publish_calibration_generation(
+                generation,
+                output_root,
+                builder_revision="b" * 40,
+            )
+            current = output_root / "current"
+            first_pointer_bytes = _json_bytes({
+                "generation_id": first.generation_id,
+                "manifest_hash": first.manifest_hash,
+            })
+            second = publish_calibration_generation(
+                generation,
+                output_root,
+                builder_revision="c" * 40,
+            )
+            current.write_bytes(_json_bytes({
+                "generation_id": second.generation_id,
+                "manifest_hash": second.manifest_hash,
+            }))
+            current.chmod(0o600)
+            self.assertNotEqual(first.generation_id, second.generation_id)
+            self.assertNotEqual(current.read_bytes(), first_pointer_bytes)
+
+            def restore_first_pointer(_opened):
+                current.write_bytes(first_pointer_bytes)
+
+            with patch.object(
+                calibration_data_module,
+                "_calibration_reader_hook",
+                side_effect=restore_first_pointer,
+            ):
+                validated = validate_calibration_generation(
+                    current,
+                    current_pointer_bytes=first_pointer_bytes,
+                )
+
+            self.assertEqual(validated.generation_id, first.generation_id)
+            expected = {
+                first.manifest_path,
+                *(
+                    first.manifest_path.parent / filename
+                    for filename in validated.manifest["file_hashes"]
+                ),
+            }
+            self.assertEqual(
+                {record.path for record in validated.consumed_files},
+                {path.absolute() for path in expected},
+            )
+            self.assertEqual(current.read_bytes(), first_pointer_bytes)
+
     def test_fit_cli_rejects_every_consumed_trust_input_as_output(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2103,6 +2208,13 @@ class CalibrationPublicationTest(unittest.TestCase):
                 pointer.generation_path / "training-manifest-v3.json",
                 source_table,
             )
+            calibration_pointer = root / "calibration" / "current"
+            calibration_pointer.parent.mkdir()
+            calibration_pointer.write_bytes(_json_bytes({
+                "generation_id": "g-" + "3" * 64,
+                "manifest_hash": "sha256:" + "4" * 64,
+            }))
+            calibration_pointer.chmod(0o600)
             revision = subprocess.run(
                 ["git", "rev-parse", "HEAD"],
                 cwd=Path(__file__).resolve().parents[2],
@@ -2141,7 +2253,7 @@ class CalibrationPublicationTest(unittest.TestCase):
                         code = model_v2_main([
                             "fit-first-five-calibration",
                             "--config", "config/model_v2.yaml",
-                            "--training-pointer", str(root / "calibration/current"),
+                            "--training-pointer", str(calibration_pointer),
                             "--source-training-pointer", str(pointer.pointer_path),
                             "--frozen-pregame-root", str(root / "pregame"),
                             "--implementation-revision", revision,
@@ -2179,7 +2291,7 @@ class CalibrationPublicationTest(unittest.TestCase):
             _rebind_live_bundle(final / "v2-input")
             _reseal_frozen_publication(final)
 
-            def restore_after_capture(stage):
+            def restore_after_capture(stage, _snapshot_root):
                 if stage != "after-capture":
                     return
                 for relative, data in original_files.items():
@@ -2205,6 +2317,13 @@ class CalibrationPublicationTest(unittest.TestCase):
                 "sha256": "sha256:" + "a" * 64,
             }
             output = root / "first-five.json"
+            calibration_pointer = root / "calibration" / "current"
+            calibration_pointer.parent.mkdir()
+            calibration_pointer.write_bytes(_json_bytes({
+                "generation_id": "g-" + "3" * 64,
+                "manifest_hash": "sha256:" + "4" * 64,
+            }))
+            calibration_pointer.chmod(0o600)
             stdout = StringIO()
             stderr = StringIO()
             with patch.object(
@@ -2225,7 +2344,7 @@ class CalibrationPublicationTest(unittest.TestCase):
                 code = model_v2_main([
                     "fit-first-five-calibration",
                     "--config", "config/model_v2.yaml",
-                    "--training-pointer", str(root / "calibration/current"),
+                    "--training-pointer", str(calibration_pointer),
                     "--source-training-pointer", str(pointer.pointer_path),
                     "--frozen-pregame-root", str(root / "pregame"),
                     "--implementation-revision", revision,

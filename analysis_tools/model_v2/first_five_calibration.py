@@ -21,12 +21,14 @@ from typing import Any, Iterable, Mapping, Sequence
 from analysis_tools.model_v2.calibration_data import (
     INITIAL_TRAINING_WINDOW,
     FirstFiveTrainingRow,
+    MAX_CALIBRATION_POINTER_BYTES,
+    MAX_JSON_BYTES,
     VerifiedFirstFiveTrustFile,
 )
+from analysis_tools.model_v2.training_data import MAX_PARQUET_FILE_BYTES
 from analysis_tools.model_v2.training_store import (
     RootHandle,
     TrainingStoreError,
-    hash_descriptor,
     open_regular_at,
     open_root_handle,
     read_descriptor,
@@ -43,6 +45,8 @@ _MINIMUM_POSITIVE_FOLD_SHARE = 2 / 3
 _MINIMUM_SIGN_STABILITY = 0.75
 _SHRINKAGE_CANDIDATES = (5.0, 15.0, 30.0, 60.0)
 _MINIMUM_CONFIDENCE_CANDIDATES = (0.25, 0.4, 0.55, 0.7)
+_MAX_CONFIG_BYTES = 1024 * 1024
+_INPUT_READ_CHUNK_BYTES = 1024 * 1024
 _CONFIDENCE_ERROR_SCALE = 0.25
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
@@ -811,6 +815,93 @@ class _HeldFirstFiveInput:
     size: int
     device: int
     inode: int
+    maximum: int
+    data: bytes | None
+
+
+def _input_maximum(
+    label: str,
+    path: Path,
+    expected: VerifiedFirstFiveTrustFile | None,
+) -> int:
+    if label == "config":
+        maximum = _MAX_CONFIG_BYTES
+    elif "pointer" in label or path.name == "current":
+        maximum = MAX_CALIBRATION_POINTER_BYTES
+    elif path.suffix == ".parquet":
+        maximum = MAX_PARQUET_FILE_BYTES
+    else:
+        maximum = MAX_JSON_BYTES
+    if expected is not None and (
+        type(expected.size) is not int
+        or expected.size <= 0
+        or expected.size > maximum
+    ):
+        raise ValueError("first-five input snapshot size is invalid")
+    return maximum
+
+
+def _read_bounded_input(
+    descriptor: int,
+    *,
+    label: str,
+    maximum: int,
+    retain: bool,
+) -> tuple[os.stat_result, str, bytes | None]:
+    before = os.fstat(descriptor)
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError(
+            f"first-five calibration {label} must be a regular file"
+        )
+    if before.st_nlink != 1:
+        raise ValueError(
+            f"first-five calibration {label} hardlink count is invalid"
+        )
+    if before.st_uid != os.geteuid() or before.st_mode & 0o022:
+        raise ValueError(
+            f"first-five calibration {label} ownership or mode is invalid"
+        )
+    if before.st_size <= 0 or before.st_size > maximum:
+        raise ValueError(
+            f"first-five calibration {label} size is outside bounded input limits"
+        )
+    digest = hashlib.sha256()
+    retained: list[bytes] | None = [] if retain else None
+    offset = 0
+    while offset < before.st_size:
+        chunk = os.pread(
+            descriptor,
+            min(_INPUT_READ_CHUNK_BYTES, before.st_size - offset),
+            offset,
+        )
+        if not chunk:
+            raise ValueError(
+                f"first-five calibration {label} changed during bounded read"
+            )
+        offset += len(chunk)
+        digest.update(chunk)
+        if retained is not None:
+            retained.append(chunk)
+    if os.pread(descriptor, 1, before.st_size):
+        raise ValueError(
+            f"first-five calibration {label} changed during bounded read"
+        )
+    after = os.fstat(descriptor)
+    if (
+        (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino)
+        or after.st_size != before.st_size
+        or after.st_mode != before.st_mode
+        or after.st_uid != before.st_uid
+        or after.st_nlink != before.st_nlink
+    ):
+        raise ValueError(
+            f"first-five calibration {label} changed during bounded read"
+        )
+    return (
+        before,
+        "sha256:" + digest.hexdigest(),
+        None if retained is None else b"".join(retained),
+    )
 
 
 class FirstFiveCalibrationOutput:
@@ -839,20 +930,61 @@ class FirstFiveCalibrationOutput:
 
     def hold_inputs(self, inputs: Iterable[tuple[str, Path]]) -> None:
         for label, raw_path in inputs:
-            self._hold_input(label, Path(raw_path), expected=None)
+            path = Path(raw_path)
+            self._hold_input(
+                label,
+                path,
+                expected=None,
+                maximum=_input_maximum(label, path, None),
+                retain=False,
+                required=False,
+            )
+        self.verify()
+
+    def hold_input_bytes(
+        self,
+        label: str,
+        raw_path: Path,
+        *,
+        required: bool = True,
+    ) -> bytes | None:
+        path = Path(raw_path)
+        held = self._hold_input(
+            label,
+            path,
+            expected=None,
+            maximum=_input_maximum(label, path, None),
+            retain=True,
+            required=required,
+        )
+        self.verify()
+        return None if held is None else held.data
+
+    def hold_verified_inputs(
+        self,
+        label: str,
+        consumed: tuple[VerifiedFirstFiveTrustFile, ...],
+    ) -> None:
+        if type(consumed) is not tuple:
+            raise ValueError("first-five input snapshot file closure is invalid")
+        for record in consumed:
+            if type(record) is not VerifiedFirstFiveTrustFile:
+                raise ValueError("first-five input snapshot file record is invalid")
+            self._hold_input(
+                label,
+                record.path,
+                expected=record,
+                maximum=_input_maximum(label, record.path, record),
+                retain=False,
+                required=True,
+            )
         self.verify()
 
     def hold_trust_snapshot(self, snapshot: Any) -> None:
         consumed = getattr(snapshot, "consumed_files", None)
         if type(consumed) is not tuple:
             raise ValueError("first-five trust snapshot file closure is invalid")
-        for record in consumed:
-            if type(record) is not VerifiedFirstFiveTrustFile:
-                raise ValueError("first-five trust snapshot file record is invalid")
-            self._hold_input(
-                "park trust input", record.path, expected=record,
-            )
-        self.verify()
+        self.hold_verified_inputs("park trust input", consumed)
 
     def _hold_input(
         self,
@@ -860,7 +992,10 @@ class FirstFiveCalibrationOutput:
         path: Path,
         *,
         expected: VerifiedFirstFiveTrustFile | None,
-    ) -> None:
+        maximum: int,
+        retain: bool,
+        required: bool,
+    ) -> _HeldFirstFiveInput | None:
         try:
             same_path = self.path.resolve(strict=False) == path.resolve(
                 strict=False
@@ -873,10 +1008,6 @@ class FirstFiveCalibrationOutput:
             raise ValueError(
                 f"first-five calibration output aliases {label} input"
             )
-        if not path.exists():
-            if expected is not None:
-                raise ValueError("first-five trust snapshot input is missing")
-            return
         parent: RootHandle | None = None
         descriptor: int | None = None
         try:
@@ -885,20 +1016,14 @@ class FirstFiveCalibrationOutput:
                 path.name,
                 os.O_RDONLY
                 | getattr(os, "O_CLOEXEC", 0)
-                | getattr(os, "O_NOFOLLOW", 0),
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0),
                 dir_fd=parent.root_fd,
             )
             opened = os.fstat(descriptor)
-            digest = hash_descriptor(descriptor)
-            if expected is not None and (
-                expected.path != path
-                or expected.sha256 != digest
-                or expected.size != opened.st_size
-                or (expected.device, expected.inode)
-                != (opened.st_dev, opened.st_ino)
-            ):
+            if not stat.S_ISREG(opened.st_mode):
                 raise ValueError(
-                    "first-five trust snapshot input identity or digest changed"
+                    f"first-five calibration {label} must be a regular file"
                 )
             try:
                 output = os.stat(
@@ -915,11 +1040,25 @@ class FirstFiveCalibrationOutput:
                 raise ValueError(
                     f"first-five calibration output aliases {label} input"
                 )
-            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+            opened, digest, data = _read_bounded_input(
+                descriptor,
+                label=label,
+                maximum=maximum,
+                retain=retain,
+            )
+            if expected is not None and (
+                expected.path != path
+                or expected.sha256 != digest
+                or expected.size != opened.st_size
+                or (expected.device, expected.inode)
+                != (opened.st_dev, opened.st_ino)
+            ):
                 raise ValueError(
-                    f"first-five calibration {label} must be a single-link regular file"
+                    "first-five trust snapshot input identity or digest changed"
                 )
-            self._inputs.append(_HeldFirstFiveInput(
+            verify_entry(parent.root_fd, path.name, descriptor)
+            parent.verify()
+            held = _HeldFirstFiveInput(
                 label=label,
                 parent=parent,
                 descriptor=descriptor,
@@ -928,9 +1067,19 @@ class FirstFiveCalibrationOutput:
                 size=opened.st_size,
                 device=opened.st_dev,
                 inode=opened.st_ino,
-            ))
+                maximum=maximum,
+                data=data,
+            )
+            self._inputs.append(held)
             parent = None
             descriptor = None
+            return held
+        except FileNotFoundError as error:
+            if required or expected is not None:
+                raise ValueError(
+                    f"first-five calibration {label} input is missing"
+                ) from error
+            return None
         except (OSError, TrainingStoreError) as error:
             raise ValueError(
                 f"first-five calibration {label} identity cannot be verified"
@@ -963,7 +1112,13 @@ class FirstFiveCalibrationOutput:
                     raise ValueError(
                         f"first-five calibration {held.label} changed during secured operation"
                     )
-                if hash_descriptor(held.descriptor) != held.sha256:
+                _, digest, _ = _read_bounded_input(
+                    held.descriptor,
+                    label=held.label,
+                    maximum=held.maximum,
+                    retain=False,
+                )
+                if digest != held.sha256:
                     raise ValueError(
                         f"first-five calibration {held.label} digest changed during secured operation"
                     )
@@ -976,8 +1131,17 @@ class FirstFiveCalibrationOutput:
                         (reopened_info.st_dev, reopened_info.st_ino)
                         != (held.device, held.inode)
                         or reopened_info.st_size != held.size
-                        or hash_descriptor(reopened) != held.sha256
                     ):
+                        raise ValueError(
+                            f"first-five calibration {held.label} digest changed during secured operation"
+                        )
+                    _, reopened_digest, _ = _read_bounded_input(
+                        reopened,
+                        label=held.label,
+                        maximum=held.maximum,
+                        retain=False,
+                    )
+                    if reopened_digest != held.sha256:
                         raise ValueError(
                             f"first-five calibration {held.label} digest changed during secured operation"
                         )

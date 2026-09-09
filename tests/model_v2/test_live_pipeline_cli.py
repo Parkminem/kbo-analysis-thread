@@ -84,6 +84,24 @@ ORIGINAL_SOURCE_HASHES = {
         "12065a4743ea143a8a07ea230a8ca5b8"
     ),
 }
+
+
+def _write_mock_calibration_pointer(path: Path) -> bytes:
+    data = (
+        json.dumps(
+            {
+                "generation_id": "g-" + "1" * 64,
+                "manifest_hash": "sha256:" + "2" * 64,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    path.chmod(0o600)
+    return data
 ACTUAL_PROFILE_GAP_FIXTURE = LIVE_SLATE_FIXTURE / "actual_profile_gap"
 ACTUAL_PROFILE_GAP_REASON = (
     "source_id=actual-baseball-evidence; lane=baseball_evidence; "
@@ -2184,6 +2202,7 @@ class LivePipelineCliTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             output = root / "nested" / "calibration.json"
+            pointer_bytes = _write_mock_calibration_pointer(root / "current")
             config_before = Path("config/model_v2.yaml").read_bytes()
             with patch(
                 "analysis_tools.model_v2.cli.validate_calibration_generation",
@@ -2214,17 +2233,81 @@ class LivePipelineCliTest(unittest.TestCase):
             self.assertEqual(Path("config/model_v2.yaml").read_bytes(), config_before)
             self.assertEqual(
                 sorted(path.relative_to(root).as_posix() for path in root.rglob("*")),
-                ["nested", "nested/calibration.json"],
+                ["current", "nested", "nested/calibration.json"],
             )
             validate.assert_called_once_with(
                 root / "current",
                 first_five_park_anchors={},
                 source_training_pointer=ANY,
+                current_pointer_bytes=pointer_bytes,
+                manifest_snapshot_bytes=None,
             )
             fit.assert_called_once_with(
                 (), revision=REVISION, seed=20260714
             )
             load_artifact.assert_called_once()
+
+    def test_fit_first_five_calibration_parses_held_config_bytes_during_aba(self):
+        artifact = {
+            "schema_version": "first-five-calibration.v1",
+            "sha256": "sha256:" + "a" * 64,
+        }
+        generation = SimpleNamespace(
+            manifest={
+                "family_statuses": {"first_five": "ready"},
+                "row_counts": {"first-five-training": 40},
+                "exclusions": {},
+            },
+            rows=(),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "model-v2.yaml"
+            original = Path("config/model_v2.yaml").read_bytes()
+            transient = original.replace(
+                b"calibration_artifact_max_age_days: 365",
+                b"calibration_artifact_max_age_days: 1",
+            )
+            self.assertNotEqual(original, transient)
+            config.write_bytes(original)
+            _write_mock_calibration_pointer(root / "current")
+            real_load_config = cli_module.load_config
+
+            def transient_path_parse(path):
+                path.write_bytes(transient)
+                try:
+                    return real_load_config(path)
+                finally:
+                    path.write_bytes(original)
+
+            with patch(
+                "analysis_tools.model_v2.cli.load_config",
+                side_effect=transient_path_parse,
+            ), patch(
+                "analysis_tools.model_v2.cli.validate_calibration_generation",
+                return_value=generation,
+            ), patch(
+                "analysis_tools.model_v2.cli.fit_first_five_calibration",
+                return_value=artifact,
+            ), patch(
+                "analysis_tools.model_v2.cli.load_first_five_calibration",
+                return_value=object(),
+            ) as load_artifact:
+                code, summary, error = self._run_cli(
+                    "fit-first-five-calibration",
+                    "--config", str(config),
+                    "--training-pointer", str(root / "current"),
+                    "--implementation-revision", REVISION,
+                    "--seed", "20260714",
+                    "--output", str(root / "first-five.json"),
+                )
+
+            self.assertEqual((code, error), (0, ""))
+            self.assertEqual(summary["status"], "ready")
+            self.assertEqual(config.read_bytes(), original)
+            self.assertEqual(
+                load_artifact.call_args.kwargs["max_age_days"], 365
+            )
 
     def test_fit_first_five_calibration_cli_defers_without_artifact(self):
         generation = SimpleNamespace(
@@ -2242,6 +2325,7 @@ class LivePipelineCliTest(unittest.TestCase):
             "analysis_tools.model_v2.cli.fit_first_five_calibration",
         ) as fit:
             output = Path(directory) / "calibration.json"
+            _write_mock_calibration_pointer(Path(directory) / "current")
             existing = b'{"existing":"artifact"}\n'
             output.write_bytes(existing)
             code, summary, error = self._run_cli(
@@ -2284,6 +2368,7 @@ class LivePipelineCliTest(unittest.TestCase):
             return_value=generation,
         ) as validate:
             output = Path(directory) / "fit-output.json"
+            _write_mock_calibration_pointer(Path(directory) / "current")
             code, summary, error = self._run_cli(
                 "fit-first-five-calibration",
                 "--config", "config/model_v2.yaml",
@@ -2316,6 +2401,7 @@ class LivePipelineCliTest(unittest.TestCase):
             side_effect=FirstFiveCalibrationFitError("too few games"),
         ):
             output = Path(directory) / "fit-output.json"
+            _write_mock_calibration_pointer(Path(directory) / "current")
             existing = b'{"existing":"artifact"}\n'
             output.write_bytes(existing)
             code, summary, error = self._run_cli(
@@ -2401,6 +2487,7 @@ class LivePipelineCliTest(unittest.TestCase):
             config = sensitive / "model-v2.yaml"
             original_config = Path("config/model_v2.yaml").read_bytes()
             config.write_bytes(original_config)
+            _write_mock_calibration_pointer(root / "current")
             output = output_parent / config.name
 
             def swap_output_parent(*_args, **_kwargs):
@@ -2460,6 +2547,7 @@ class LivePipelineCliTest(unittest.TestCase):
             side_effect=OSError("replace failed"),
         ):
             output = Path(directory) / "output" / "calibration.json"
+            _write_mock_calibration_pointer(Path(directory) / "current")
             code, summary, error = self._run_cli(
                 "fit-first-five-calibration",
                 "--config", "config/model_v2.yaml",
@@ -2497,6 +2585,7 @@ class LivePipelineCliTest(unittest.TestCase):
             )
             table_alias = root / "table-output.json"
             os.link(table_path, table_alias)
+            _write_mock_calibration_pointer(root / "current")
             cases = (
                 (manifest_path, manifest_bytes),
                 (table_alias, table_bytes),
@@ -2544,6 +2633,7 @@ class LivePipelineCliTest(unittest.TestCase):
             return_value=invalid_artifact,
         ):
             output = Path(directory) / "fit-output.json"
+            _write_mock_calibration_pointer(Path(directory) / "current")
             code, summary, error = self._run_cli(
                 "fit-first-five-calibration",
                 "--config", "config/model_v2.yaml",
@@ -2577,6 +2667,7 @@ class LivePipelineCliTest(unittest.TestCase):
             ),
         ):
             output = Path(directory) / "fit-output.json"
+            _write_mock_calibration_pointer(Path(directory) / "current")
             code, summary, error = self._run_cli(
                 "fit-first-five-calibration",
                 "--config", "config/model_v2.yaml",

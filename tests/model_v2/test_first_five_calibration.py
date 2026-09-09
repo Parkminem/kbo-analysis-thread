@@ -1,18 +1,24 @@
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import socket
 import subprocess
+import tempfile
 import unittest
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
+from unittest.mock import patch
 
+import analysis_tools.model_v2.first_five_calibration as first_five_module
 from analysis_tools.model_v2.calibration_data import FirstFiveTrainingRow
 from analysis_tools.model_v2.first_five_calibration import (
     BOOTSTRAP_SAMPLES,
     FirstFiveCalibration,
     fit_first_five_calibration,
     load_first_five_calibration,
+    open_first_five_calibration_output,
 )
 
 
@@ -397,6 +403,78 @@ class FirstFiveCalibrationTest(unittest.TestCase):
         artifact = fit_first_five_calibration(rows, revision=REVISION, seed=11)
 
         self.assertEqual(artifact["park_adjustments"], {})
+
+    def test_input_holder_opens_fifo_nonblocking_and_rejects_it(self):
+        if not hasattr(os, "mkfifo") or not getattr(os, "O_NONBLOCK", 0):
+            self.skipTest("nonblocking FIFO flags are unavailable")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fifo = root / "config.yaml"
+            os.mkfifo(fifo)
+            real_open = os.open
+
+            def require_nonblocking(path, flags, *args, **kwargs):
+                if path == fifo.name:
+                    self.assertTrue(flags & os.O_NONBLOCK)
+                return real_open(path, flags, *args, **kwargs)
+
+            with open_first_five_calibration_output(
+                root / "output.json"
+            ) as output, patch.object(
+                first_five_module.os,
+                "open",
+                side_effect=require_nonblocking,
+            ), self.assertRaisesRegex(ValueError, "regular file"):
+                output.hold_inputs((("config", fifo),))
+
+    def test_input_holder_rejects_special_links_empty_and_unsafe_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            regular = root / "regular.yaml"
+            regular.write_text("value: true\n", encoding="utf-8")
+            symlink = root / "symlink.yaml"
+            symlink.symlink_to(regular)
+            empty = root / "empty.yaml"
+            empty.touch()
+            unsafe = root / "unsafe.yaml"
+            unsafe.write_text("value: true\n", encoding="utf-8")
+            unsafe.chmod(0o666)
+            socket_path = root / "input.sock"
+            unix_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            unix_socket.bind(str(socket_path))
+            try:
+                cases = (
+                    (symlink, "identity|symlink"),
+                    (empty, "empty|size"),
+                    (unsafe, "ownership or mode"),
+                    (socket_path, "identity|regular file"),
+                    (Path("/dev/null"), "regular file"),
+                )
+                before = len(os.listdir("/dev/fd"))
+                for path, message in cases:
+                    with self.subTest(path=path), open_first_five_calibration_output(
+                        root / "output.json"
+                    ) as output, self.assertRaisesRegex(ValueError, message):
+                        output.hold_inputs((("config", path),))
+                self.assertEqual(len(os.listdir("/dev/fd")), before)
+            finally:
+                unix_socket.close()
+
+    def test_input_holder_rejects_sparse_file_before_hashing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sparse = root / "config.yaml"
+            with sparse.open("wb") as stream:
+                stream.truncate(8 * 1024**3)
+
+            with open_first_five_calibration_output(
+                root / "output.json"
+            ) as output, patch.object(
+                first_five_module.os,
+                "pread",
+                side_effect=AssertionError("oversized input was hashed"),
+            ), self.assertRaisesRegex(ValueError, "size|bounded"):
+                output.hold_inputs((("config", sparse),))
 
     def test_rejects_invalid_rows_revision_and_seed(self):
         for rows, revision, seed in (

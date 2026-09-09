@@ -2023,6 +2023,8 @@ class _OpenedCalibrationGeneration:
         generation_id: str | None = None,
         expected_manifest_hash: str | None = None,
         use_current: bool = False,
+        current_pointer_bytes: bytes | None = None,
+        manifest_snapshot_bytes: bytes | None = None,
     ):
         self.root_handle = root_handle
         self.root = display_root
@@ -2033,20 +2035,35 @@ class _OpenedCalibrationGeneration:
         try:
             root_handle.verify()
             if use_current:
-                self.pointer_fd = self._keep(_open_secure_regular_at(
-                    root_handle.root_fd, CALIBRATION_CURRENT,
-                ))
-                if os.fstat(self.pointer_fd).st_size > MAX_CALIBRATION_POINTER_BYTES:
-                    raise ValueError("calibration current pointer exceeds size limit")
-                pointer_bytes = _read_open_descriptor(
-                    self.pointer_fd, MAX_CALIBRATION_POINTER_BYTES,
-                )
+                if current_pointer_bytes is None:
+                    self.pointer_fd = self._keep(_open_secure_regular_at(
+                        root_handle.root_fd, CALIBRATION_CURRENT,
+                    ))
+                    if (
+                        os.fstat(self.pointer_fd).st_size
+                        > MAX_CALIBRATION_POINTER_BYTES
+                    ):
+                        raise ValueError(
+                            "calibration current pointer exceeds size limit"
+                        )
+                    pointer_bytes = _read_open_descriptor(
+                        self.pointer_fd, MAX_CALIBRATION_POINTER_BYTES,
+                    )
+                else:
+                    if type(current_pointer_bytes) is not bytes:
+                        raise ValueError(
+                            "calibration current pointer snapshot must be bytes"
+                        )
+                    pointer_bytes = current_pointer_bytes
                 pointer = _parse_calibration_pointer_bytes(pointer_bytes)
                 generation_id = pointer["generation_id"]
                 expected_manifest_hash = pointer["manifest_hash"]
-                _verify_open_entry(
-                    root_handle.root_fd, CALIBRATION_CURRENT, self.pointer_fd,
-                )
+                if self.pointer_fd is not None:
+                    _verify_open_entry(
+                        root_handle.root_fd,
+                        CALIBRATION_CURRENT,
+                        self.pointer_fd,
+                    )
             if type(generation_id) is not str or not _GENERATION_ID.fullmatch(generation_id):
                 raise ValueError("calibration generation_id is invalid")
             if (
@@ -2068,10 +2085,24 @@ class _OpenedCalibrationGeneration:
             self.manifest_fd = self._keep(_open_secure_regular_at(
                 self.generation_fd, CALIBRATION_MANIFEST,
             ))
-            self.manifest_bytes = _read_open_descriptor(
+            opened_manifest_bytes = _read_open_descriptor(
                 self.manifest_fd, MAX_JSON_BYTES,
             )
-            self.manifest_hash = _hash_open_descriptor(self.manifest_fd)
+            if manifest_snapshot_bytes is not None:
+                if type(manifest_snapshot_bytes) is not bytes:
+                    raise ValueError(
+                        "calibration manifest snapshot must be bytes"
+                    )
+                if opened_manifest_bytes != manifest_snapshot_bytes:
+                    raise ValueError(
+                        "calibration manifest changed after input snapshot"
+                    )
+                self.manifest_bytes = manifest_snapshot_bytes
+            else:
+                self.manifest_bytes = opened_manifest_bytes
+            self.manifest_hash = "sha256:" + hashlib.sha256(
+                self.manifest_bytes
+            ).hexdigest()
             if (
                 expected_manifest_hash is not None
                 and self.manifest_hash != expected_manifest_hash
@@ -2184,6 +2215,37 @@ class _OpenedCalibrationGeneration:
             self.root_handle.verify()
         except TrainingStoreError as error:
             raise ValueError(str(error)) from error
+
+    def consumed_files(self) -> tuple[VerifiedFirstFiveTrustFile, ...]:
+        records = [self._file_record(
+            self.manifest_path,
+            self.manifest_fd,
+            self.manifest_hash,
+        )]
+        for filename, descriptor in sorted(self.files.items()):
+            records.append(self._file_record(
+                self.root / "generations" / self.generation_id / filename,
+                descriptor,
+                self.manifest["file_hashes"][filename],
+            ))
+        return tuple(records)
+
+    @staticmethod
+    def _file_record(
+        path: Path,
+        descriptor: int | None,
+        digest: str,
+    ) -> VerifiedFirstFiveTrustFile:
+        if descriptor is None:
+            raise ValueError("calibration consumed input descriptor is missing")
+        info = os.fstat(descriptor)
+        return VerifiedFirstFiveTrustFile(
+            path=path.absolute(),
+            sha256=digest,
+            size=info.st_size,
+            device=info.st_dev,
+            inode=info.st_ino,
+        )
 
     def close(self) -> None:
         for descriptor in reversed(getattr(self, "descriptors", ())):
@@ -3899,6 +3961,7 @@ class ValidatedCalibrationGeneration:
     manifest_path: Path
     manifest: Mapping[str, Any]
     rows: tuple[CalibrationTrainingRow, ...]
+    consumed_files: tuple[VerifiedFirstFiveTrustFile, ...]
 
 
 def _read_rebuilt_base_generation(
@@ -4259,13 +4322,23 @@ def validate_calibration_generation(
     handoff_evidence_anchors: Mapping[
         tuple[str, str], _VerifiedHandoffEvidenceAnchor
     ] | None = None,
+    current_pointer_bytes: bytes | None = None,
+    manifest_snapshot_bytes: bytes | None = None,
 ) -> ValidatedCalibrationGeneration:
     requested = Path(path)
     if requested.name == CALIBRATION_CURRENT:
+        if manifest_snapshot_bytes is not None:
+            raise ValueError(
+                "calibration manifest snapshot requires a manifest path"
+            )
         root = requested.parent
         use_current = True
         generation_id = None
     else:
+        if current_pointer_bytes is not None:
+            raise ValueError(
+                "calibration current pointer snapshot requires a current path"
+            )
         if (
             requested.name != CALIBRATION_MANIFEST
             or requested.parent.parent.name != "generations"
@@ -4283,6 +4356,8 @@ def validate_calibration_generation(
                     root,
                     generation_id=generation_id,
                     use_current=use_current,
+                    current_pointer_bytes=current_pointer_bytes,
+                    manifest_snapshot_bytes=manifest_snapshot_bytes,
                 ) as opened:
                     return _validate_calibration_generation_opened(
                         opened,
@@ -4537,6 +4612,7 @@ def _validate_calibration_generation_opened(
         manifest_path,
         MappingProxyType(dict(manifest)),
         tuple(sorted(rows, key=_row_sort_key)),
+        opened.consumed_files(),
     )
 
 
@@ -5620,8 +5696,37 @@ _FIRST_FIVE_TRUST_CHUNK_BYTES = 1024 * 1024
 _PLAIN_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
-def _first_five_trust_snapshot_hook(stage: str) -> None:
+def _first_five_trust_snapshot_hook(stage: str, snapshot_root: Path) -> None:
     """Deterministic test hook at the capture/parse boundary."""
+
+
+def _open_first_five_snapshot_parent(
+    snapshot_root: Path,
+    destination: Path,
+) -> tuple[RootHandle, list[int], int, str]:
+    try:
+        relative = destination.relative_to(snapshot_root)
+    except ValueError as error:
+        raise ValueError("first-five trust destination escapes snapshot") from error
+    if not relative.name or any(part in {"", ".", ".."} for part in relative.parts):
+        raise ValueError("first-five trust destination is invalid")
+    root_handle = _open_secure_root_handle(snapshot_root)
+    descriptors: list[int] = []
+    parent_fd = root_handle.root_fd
+    try:
+        for component in relative.parent.parts:
+            descriptor = _open_secure_directory_at(
+                parent_fd, component, create=True,
+            )
+            os.fchmod(descriptor, 0o700)
+            descriptors.append(descriptor)
+            parent_fd = descriptor
+        return root_handle, descriptors, parent_fd, relative.name
+    except BaseException:
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
+        root_handle.close()
+        raise
 
 
 def _capture_first_five_trust_file(
@@ -5629,30 +5734,58 @@ def _capture_first_five_trust_file(
     destination: Path,
     *,
     maximum: int,
+    snapshot_root: Path,
 ) -> VerifiedFirstFiveTrustFile:
     parent: RootHandle | None = None
     descriptor: int | None = None
+    snapshot_handle: RootHandle | None = None
+    snapshot_directories: list[int] = []
+    target_descriptor: int | None = None
     try:
         parent = _open_secure_root_handle(source.parent)
         descriptor = _open_secure_regular_at(parent.root_fd, source.name)
         opened = os.fstat(descriptor)
         if opened.st_size > maximum:
             raise ValueError("first-five trust input exceeds size limit")
-        destination.parent.mkdir(parents=True, exist_ok=True)
+        (
+            snapshot_handle,
+            snapshot_directories,
+            destination_parent_fd,
+            destination_name,
+        ) = _open_first_five_snapshot_parent(snapshot_root, destination)
+        target_descriptor = os.open(
+            destination_name,
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+            dir_fd=destination_parent_fd,
+        )
+        os.fchmod(target_descriptor, 0o600)
         digest = hashlib.sha256()
         copied = 0
-        with destination.open("xb") as target:
-            while True:
-                chunk = os.pread(
-                    descriptor, _FIRST_FIVE_TRUST_CHUNK_BYTES, copied,
-                )
-                if not chunk:
-                    break
-                copied += len(chunk)
-                if copied > maximum:
-                    raise ValueError("first-five trust input exceeds size limit")
-                target.write(chunk)
-                digest.update(chunk)
+        while True:
+            chunk = os.pread(
+                descriptor, _FIRST_FIVE_TRUST_CHUNK_BYTES, copied,
+            )
+            if not chunk:
+                break
+            copied += len(chunk)
+            if copied > maximum:
+                raise ValueError("first-five trust input exceeds size limit")
+            offset = 0
+            while offset < len(chunk):
+                written = os.write(target_descriptor, chunk[offset:])
+                if written <= 0:
+                    raise OSError("short write for first-five trust snapshot")
+                offset += written
+            digest.update(chunk)
+        os.fsync(target_descriptor)
+        _verify_open_entry(
+            destination_parent_fd, destination_name, target_descriptor,
+        )
         source_digest = "sha256:" + digest.hexdigest()
         if (
             copied != opened.st_size
@@ -5682,6 +5815,12 @@ def _capture_first_five_trust_file(
     except TrainingStoreError as error:
         raise ValueError(str(error)) from error
     finally:
+        if target_descriptor is not None:
+            os.close(target_descriptor)
+        for snapshot_directory in reversed(snapshot_directories):
+            os.close(snapshot_directory)
+        if snapshot_handle is not None:
+            snapshot_handle.close()
         if descriptor is not None:
             os.close(descriptor)
         if parent is not None:
@@ -5729,6 +5868,7 @@ def _capture_first_five_training_source(
             pointer_path,
             pointer_destination,
             maximum=MAX_CALIBRATION_POINTER_BYTES,
+            snapshot_root=snapshot_root,
         )
     ]
     pointer = _parse_calibration_pointer_bytes(pointer_destination.read_bytes())
@@ -5738,7 +5878,10 @@ def _capture_first_five_training_source(
     manifest_source = source_generation / "training-manifest-v3.json"
     manifest_destination = destination_generation / "training-manifest-v3.json"
     manifest_record = _capture_first_five_trust_file(
-        manifest_source, manifest_destination, maximum=MAX_JSON_BYTES,
+        manifest_source,
+        manifest_destination,
+        maximum=MAX_JSON_BYTES,
+        snapshot_root=snapshot_root,
     )
     records.append(manifest_record)
     if manifest_record.sha256 != pointer["manifest_hash"]:
@@ -5757,6 +5900,7 @@ def _capture_first_five_training_source(
             source_generation / filename,
             destination_generation / filename,
             maximum=MAX_PARQUET_FILE_BYTES,
+            snapshot_root=snapshot_root,
         )
         if record.sha256 != file_hashes[filename]:
             raise ValueError(
@@ -5777,6 +5921,8 @@ def _capture_first_five_training_source(
 def _capture_first_five_final(
     source_final: Path,
     destination_final: Path,
+    *,
+    snapshot_root: Path,
 ) -> list[VerifiedFirstFiveTrustFile]:
     if source_final.is_symlink() or not source_final.is_dir():
         return []
@@ -5785,11 +5931,13 @@ def _capture_first_five_final(
             source_final / "SHA256SUMS",
             destination_final / "SHA256SUMS",
             maximum=MAX_JSON_BYTES,
+            snapshot_root=snapshot_root,
         ),
         _capture_first_five_trust_file(
             source_final / "FINALIZED",
             destination_final / "FINALIZED",
             maximum=MAX_JSON_BYTES,
+            snapshot_root=snapshot_root,
         ),
     ]
     declared = _parse_first_five_checksum_names(
@@ -5811,6 +5959,7 @@ def _capture_first_five_final(
             source_final / name,
             destination_final / name,
             maximum=_MAX_FIRST_FIVE_TRUST_FILE_BYTES,
+            snapshot_root=snapshot_root,
         )
         if record.sha256 != expected_digest:
             raise ValueError(f"first-five trust publication hash mismatch: {name}")
@@ -5833,6 +5982,7 @@ def load_first_five_park_trust(
 
     with tempfile.TemporaryDirectory(prefix="first-five-trust-") as directory:
         snapshot_root = Path(directory)
+        os.chmod(snapshot_root, 0o700)
         pointer, records = _capture_first_five_training_source(
             Path(source_training_pointer), snapshot_root,
         )
@@ -5891,7 +6041,9 @@ def load_first_five_park_trust(
                 snapshot_frozen_root / game_date.isoformat() / "final"
             )
             captured = _capture_first_five_final(
-                source_final, destination_final,
+                source_final,
+                destination_final,
+                snapshot_root=snapshot_root,
             )
             if captured:
                 binding_roots[game_date] = source_final
@@ -5899,7 +6051,7 @@ def load_first_five_park_trust(
         if len({record.path for record in records}) != len(records):
             raise ValueError("first-five trust snapshot contains duplicate inputs")
 
-        _first_five_trust_snapshot_hook("after-capture")
+        _first_five_trust_snapshot_hook("after-capture", snapshot_root)
         frozen = _load_frozen_publication_evidence(
             snapshot_frozen_root,
             tuple(games),
