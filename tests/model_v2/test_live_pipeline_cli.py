@@ -31,6 +31,7 @@ from analysis_tools.model_v2.live_report import (
     write_live_reports,
 )
 from analysis_tools.model_v2.live_sources import LiveSourceError
+from analysis_tools.model_v2.reference_stats import ReferenceStatsError
 from tests.model_v2.test_live_pipeline import _SlateFixture
 from tools.model_v2 import COMMANDS
 
@@ -2132,13 +2133,14 @@ class LivePipelineCliTest(unittest.TestCase):
             "status": "deferred",
         }
         with patch(
-            "analysis_tools.model_v2.cli.run_calibration_preflight",
+            "analysis_tools.model_v2.cli._run_calibration_preflight",
             return_value=expected,
         ) as preflight, patch(
             "analysis_tools.model_v2.cli.load_config",
         ) as load_config, patch(
-            "analysis_tools.model_v2.cli.subprocess.run",
-        ) as subprocess_run:
+            "analysis_tools.model_v2.cli._builder_revision",
+            return_value="b" * 40,
+        ) as builder_revision:
             code, summary, error = self._run_cli(
                 "calibration-preflight",
                 "--training-pointer", "data/training/current",
@@ -2147,13 +2149,12 @@ class LivePipelineCliTest(unittest.TestCase):
                 "--official-postgame-root", "data/postgame",
                 "--output-generation-root", "/tmp/calibration-training",
                 "--output", "/tmp/calibration-preflight.json",
-                "--builder-revision", "b" * 40,
             )
 
         self.assertEqual((code, error), (4, ""))
         self.assertEqual(summary, expected)
         load_config.assert_not_called()
-        subprocess_run.assert_not_called()
+        builder_revision.assert_called_once_with(require_clean=True)
         arguments = preflight.call_args.kwargs
         self.assertEqual(arguments["training_pointer"], Path("data/training/current"))
         self.assertEqual(arguments["source_cache"], Path("cache/model-v2-sources"))
@@ -2161,6 +2162,55 @@ class LivePipelineCliTest(unittest.TestCase):
             arguments["output_generation_root"], Path("/tmp/calibration-training")
         )
         self.assertEqual(arguments["builder_revision"], "b" * 40)
+
+    def test_calibration_preflight_cli_rejects_dirty_or_invalid_builder_revision(self):
+        arguments = (
+            "calibration-preflight",
+            "--training-pointer", "data/training/current",
+            "--source-cache", "cache/model-v2-sources",
+            "--frozen-pregame-root", "data/pregame",
+            "--official-postgame-root", "data/postgame",
+            "--output-generation-root", "/tmp/calibration-training",
+            "--output", "/tmp/calibration-preflight.json",
+        )
+        for actual_revision in (
+            ReferenceStatsError("builder implementation is dirty or uncommitted"),
+            "not-a-commit",
+        ):
+            with self.subTest(actual_revision=actual_revision), patch(
+                "analysis_tools.model_v2.cli._builder_revision",
+                side_effect=(
+                    actual_revision
+                    if isinstance(actual_revision, BaseException)
+                    else None
+                ),
+                return_value=(
+                    actual_revision
+                    if isinstance(actual_revision, str)
+                    else None
+                ),
+            ), patch(
+                "analysis_tools.model_v2.cli._run_calibration_preflight",
+            ) as preflight:
+                code, payload, error = self._run_cli(*arguments)
+
+            self.assertEqual(code, 2)
+            self.assertIsNone(payload)
+            self.assertTrue(error)
+            preflight.assert_not_called()
+
+    def test_calibration_preflight_cli_rejects_caller_asserted_revision(self):
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            main([
+                "calibration-preflight",
+                "--training-pointer", "data/training/current",
+                "--source-cache", "cache/model-v2-sources",
+                "--frozen-pregame-root", "data/pregame",
+                "--official-postgame-root", "data/postgame",
+                "--output-generation-root", "/tmp/calibration-training",
+                "--output", "/tmp/calibration-preflight.json",
+                "--builder-revision", "f" * 40,
+            ])
 
 
 if __name__ == "__main__":

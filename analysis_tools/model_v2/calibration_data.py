@@ -2277,7 +2277,6 @@ _SNAPSHOT_GAME_FIELDS = {
     "venue_id",
 }
 _LINEUP_FIELDS = {"team_id", "status", "final_lineup", "players"}
-_LINEUP_OPTIONAL_FIELDS = {"source_hash"}
 _LINEUP_PLAYER_FIELDS = {"team_id", "player_id", "name", "position", "slot"}
 _EVIDENCE_BUNDLE_FIELDS = {"schema_version", "game_date", "games", "source_provenance"}
 _EVIDENCE_GAME_FIELDS = {
@@ -2285,7 +2284,6 @@ _EVIDENCE_GAME_FIELDS = {
 }
 _BASEBALL_SIDE_FIELDS = {"batting_cycle", "bullpen", "hitters", "starter"}
 _HITTERS_FIELDS = {"team_id", "players"}
-_HITTERS_OPTIONAL_FIELDS = {"top_six_adjacency"}
 _HITTER_REQUIRED_FIELDS = {
     "team_id", "player_id", "name", "slot", "expected_pa", "observed_pa",
     "source", "stabilization", "obp", "bb_rate", "contact_rate", "slg",
@@ -2293,29 +2291,15 @@ _HITTER_REQUIRED_FIELDS = {
     "runner_out_rate",
 }
 _HITTER_OPTIONAL_FIELDS = {"lineup_slot", "missing_sample"}
-_HITTER_OPTIONAL_FIELDS.update({
-    "source_hash",
-    "ground_ball_double_play_rate",
-    "ground_ball_double_play_opportunities",
-    "runner_advancement_rate",
-    "runner_advancement_opportunities",
-})
 _VISUAL_SIDE_FIELDS = {"team_id", "players"}
 _VISUAL_REQUIRED_FIELDS = {
     "player_id", "source_player_code", "pitch_avg", "pitch_opportunities",
     "velocity_avg", "velocity_opportunities",
 }
-_VISUAL_OPTIONAL_FIELDS = {
-    "name", "slot", "opponent_starter_id", "pitch_types", "velocity_bands",
-    "source_hash",
-}
 _SOURCE_PROVENANCE_FIELDS = {"selected_sources"}
 _SOURCE_PROVENANCE_ROW_FIELDS = {
     "source_kind", "path", "observed_at", "statistics_through",
     "content_hash", "freshness_status",
-}
-_ADJACENCY_FIELDS = {
-    "connected_pairs", "lineup_break_count", "opportunities", "source_hash",
 }
 _FINAL_SOURCE_KINDS = {"final", "confirmed_lineups", "final_lineups"}
 _BASEBALL_CONVERSION_SOURCE_KINDS = {
@@ -2358,11 +2342,12 @@ def _strict_list(value: Any, label: str) -> list[Any]:
 def _game_map(value: Any, label: str) -> dict[str, dict[str, Any]]:
     result: dict[str, dict[str, Any]] = {}
     for item in _strict_list(value, label):
-        row = _strict_object(item, _EVIDENCE_GAME_FIELDS, f"{label} row")
-        game_id = row.get("game_id")
+        if type(item) is not dict:
+            raise ValueError(f"{label} row must be an object")
+        game_id = item.get("game_id")
         if type(game_id) is not str or game_id in result:
             raise ValueError(f"{label} game identity is invalid")
-        result[game_id] = row
+        result[game_id] = item
     return result
 
 
@@ -2371,29 +2356,23 @@ def _weighted_profile_rate(
     field: str,
 ) -> tuple[float | None, int | None]:
     weighted = 0.0
-    total_weight = 0.0
     opportunities = 0
     for profile in profiles:
         value = profile.get(field)
-        expected_pa = profile.get("expected_pa")
         observed_pa = profile.get("observed_pa")
         if (
             type(value) not in (int, float)
             or not math.isfinite(float(value))
             or not 0 <= float(value) <= 1
-            or type(expected_pa) not in (int, float)
-            or not math.isfinite(float(expected_pa))
-            or float(expected_pa) <= 0
             or type(observed_pa) is not int
-            or observed_pa < 0
+            or observed_pa <= 0
         ):
-            return None, None
-        weighted += float(value) * float(expected_pa)
-        total_weight += float(expected_pa)
+            raise ValueError(f"{field} profile evidence is invalid")
+        weighted += float(value) * observed_pa
         opportunities += observed_pa
-    if total_weight <= 0 or opportunities <= 0:
+    if opportunities <= 0:
         return None, None
-    return weighted / total_weight, opportunities
+    return weighted / opportunities, opportunities
 
 
 @dataclass(frozen=True)
@@ -2465,47 +2444,6 @@ def _conversion_sources(
     return tuple(result)
 
 
-def _bound_source_hash(
-    value: Any,
-    sources: Sequence[_ConversionSource],
-    label: str,
-) -> tuple[_ConversionSource, ...]:
-    if value is None:
-        return ()
-    if type(value) is not str or not _SHA256.fullmatch(value):
-        raise ValueError(f"{label} source_hash is invalid")
-    if value not in {source.content_hash for source in sources}:
-        raise ValueError(f"{label} source_hash is not in selected provenance")
-    return tuple(source for source in sources if source.content_hash == value)
-
-
-def _weighted_explicit_rate(
-    profiles: Sequence[Mapping[str, Any]],
-    rate_field: str,
-    opportunity_field: str,
-) -> tuple[float | None, int | None]:
-    weighted = 0.0
-    opportunities = 0
-    for profile in profiles:
-        rate = profile.get(rate_field)
-        count = profile.get(opportunity_field)
-        if rate is None and count is None:
-            return None, None
-        if (
-            type(rate) not in (int, float)
-            or not math.isfinite(float(rate))
-            or not 0 <= float(rate) <= 1
-            or type(count) is not int
-            or count <= 0
-        ):
-            raise ValueError(f"{rate_field} evidence is invalid")
-        weighted += float(rate) * count
-        opportunities += count
-    if opportunities <= 0:
-        return None, None
-    return weighted / opportunities, opportunities
-
-
 def _conversion_from_publication(
     *,
     game: NormalizedHistoricalGame,
@@ -2526,7 +2464,6 @@ def _conversion_from_publication(
         snapshot_game[f"{side}_lineup"],
         _LINEUP_FIELDS,
         f"{side} final lineup",
-        optional=_LINEUP_OPTIONAL_FIELDS,
     )
     if (
         lineup["team_id"] != team_id
@@ -2534,11 +2471,6 @@ def _conversion_from_publication(
         or lineup["final_lineup"] is not True
     ):
         raise ValueError(f"{side} lineup is not strict final evidence")
-    lineup_bound_sources = _bound_source_hash(
-        lineup.get("source_hash"), lineup_sources, f"{side} final lineup",
-    )
-    if not lineup_bound_sources:
-        raise ValueError(f"{side} final lineup source lineage is missing")
     lineup_rows = []
     for item in _strict_list(lineup["players"], f"{side} lineup players"):
         row = _strict_object(item, _LINEUP_PLAYER_FIELDS, f"{side} lineup player")
@@ -2562,12 +2494,10 @@ def _conversion_from_publication(
         baseball_side["hitters"],
         _HITTERS_FIELDS,
         f"{side} hitter evidence",
-        optional=_HITTERS_OPTIONAL_FIELDS,
     )
     if hitters["team_id"] != team_id:
         raise ValueError(f"{side} hitter team identity mismatch")
     profiles: dict[str, dict[str, Any]] = {}
-    profile_lineage: dict[str, tuple[_ConversionSource, ...]] = {}
     for item in _strict_list(hitters["players"], f"{side} hitter profiles"):
         profile = _strict_object(
             item,
@@ -2582,17 +2512,19 @@ def _conversion_from_publication(
             or player_id in profiles
         ):
             raise ValueError(f"{side} hitter profile identity is invalid")
-        profile_lineage[player_id] = _bound_source_hash(
-            profile.get("source_hash"),
-            baseball_sources,
-            f"{side} hitter profile",
-        )
+        expected_pa = profile["expected_pa"]
+        observed_pa = profile["observed_pa"]
+        if (
+            type(expected_pa) not in (int, float)
+            or not math.isfinite(float(expected_pa))
+            or float(expected_pa) <= 0
+            or type(observed_pa) is not int
+            or observed_pa < 0
+        ):
+            raise ValueError(f"{side} hitter profile opportunities are invalid")
         profiles[player_id] = profile
     ordered_profiles = [profiles.get(player_id) for player_id in lineup_ids]
-    complete_profiles = all(
-        profile is not None and profile_lineage.get(player_id)
-        for player_id, profile in zip(lineup_ids, ordered_profiles)
-    )
+    complete_profiles = all(profile is not None for profile in ordered_profiles)
     profile_rows = [profile for profile in ordered_profiles if profile is not None]
     if complete_profiles and any(
         profile["slot"] != slot
@@ -2606,13 +2538,11 @@ def _conversion_from_publication(
     if visual_side["team_id"] != team_id:
         raise ValueError(f"{side} visual team identity mismatch")
     visuals: dict[str, dict[str, Any]] = {}
-    visual_lineage: dict[str, tuple[_ConversionSource, ...]] = {}
     for item in _strict_list(visual_side["players"], f"{side} visual players"):
         visual = _strict_object(
             item,
             _VISUAL_REQUIRED_FIELDS,
             f"{side} visual player",
-            optional=_VISUAL_OPTIONAL_FIELDS,
         )
         player_id = visual["player_id"]
         if type(player_id) is not str or player_id in visuals:
@@ -2620,24 +2550,11 @@ def _conversion_from_publication(
         for name in ("pitch_opportunities", "velocity_opportunities"):
             if type(visual[name]) is not int or visual[name] < 0:
                 raise ValueError(f"{side} visual opportunities are invalid")
-        visual_lineage[player_id] = _bound_source_hash(
-            visual.get("source_hash"), visual_sources, f"{side} visual player",
-        )
         visuals[player_id] = visual
 
     if complete_profiles:
         top_six_xbh, top_six_xbh_opportunities = _weighted_profile_rate(
             profile_rows[:6], "xbh_rate",
-        )
-        gdp_rate, gdp_opportunities = _weighted_explicit_rate(
-            profile_rows,
-            "ground_ball_double_play_rate",
-            "ground_ball_double_play_opportunities",
-        )
-        runner_rate, runner_opportunities = _weighted_explicit_rate(
-            profile_rows,
-            "runner_advancement_rate",
-            "runner_advancement_opportunities",
         )
         observed_pa = [profile.get("observed_pa") for profile in profile_rows]
         effective_pa = (
@@ -2648,65 +2565,29 @@ def _conversion_from_publication(
         )
     else:
         top_six_xbh = top_six_xbh_opportunities = None
-        gdp_rate = gdp_opportunities = None
-        runner_rate = runner_opportunities = None
         effective_pa = None
+    gdp_rate = gdp_opportunities = None
+    runner_rate = runner_opportunities = None
 
     visual_status: list[bool] = []
-    used_visual_sources: list[_ConversionSource] = []
     for player_id in lineup_ids:
         visual = visuals.get(player_id)
-        lineage = visual_lineage.get(player_id, ())
-        if visual is None or not lineage:
+        if visual is None:
             visual_status.append(False)
             continue
-        used_visual_sources.extend(lineage)
         visual_status.append(
             visual["pitch_opportunities"] > 0
             and visual["velocity_opportunities"] > 0
         )
-    visual_players = sum(visual_status) if used_visual_sources else None
+    visual_players = sum(visual_status)
+    connected_pairs = lineup_breaks = adjacency_opportunities = None
 
-    adjacency = hitters.get("top_six_adjacency")
-    adjacency_sources: tuple[_ConversionSource, ...] = ()
-    if adjacency is None:
-        connected_pairs = lineup_breaks = adjacency_opportunities = None
-    else:
-        adjacency_row = _strict_object(
-            adjacency, _ADJACENCY_FIELDS, f"{side} top-six adjacency",
-        )
-        adjacency_sources = _bound_source_hash(
-            adjacency_row["source_hash"],
-            baseball_sources,
-            f"{side} top-six adjacency",
-        )
-        connected_pairs = _nonnegative_int(
-            adjacency_row["connected_pairs"], "connected_pairs",
-        )
-        lineup_breaks = _nonnegative_int(
-            adjacency_row["lineup_break_count"], "lineup_break_count",
-        )
-        adjacency_opportunities = _nonnegative_int(
-            adjacency_row["opportunities"], "adjacency opportunities",
-        )
-        if (
-            adjacency_opportunities != 5
-            or connected_pairs + lineup_breaks != adjacency_opportunities
-        ):
-            raise ValueError(f"{side} top-six adjacency is inconsistent")
-
-    used_profile_sources = tuple(
-        source
-        for player_id in lineup_ids
-        for source in profile_lineage.get(player_id, ())
-    ) if complete_profiles else ()
     contributing_sources = tuple({
         source
         for source in (
-            *lineup_bound_sources,
-            *used_profile_sources,
-            *adjacency_sources,
-            *used_visual_sources,
+            *lineup_sources,
+            *baseball_sources,
+            *visual_sources,
         )
     })
     feature_as_of = max(source.observed_at for source in contributing_sources)
@@ -2980,13 +2861,7 @@ def _load_frozen_publication_evidence(
                 or visual["game_date"] != date_text
             ):
                 raise ValueError("frozen publication bundle identity is invalid")
-            snapshot_rows: dict[str, dict[str, Any]] = {}
-            for item in _strict_list(snapshot["games"], "final snapshot games"):
-                row = _strict_object(item, _SNAPSHOT_GAME_FIELDS, "final snapshot game")
-                game_id = row["game_id"]
-                if type(game_id) is not str or game_id in snapshot_rows:
-                    raise ValueError("final snapshot game identity is invalid")
-                snapshot_rows[game_id] = row
+            snapshot_rows = _game_map(snapshot["games"], "final snapshot games")
             baseball_rows = _game_map(baseball["games"], "baseball evidence games")
             visual_rows = _game_map(visual["games"], "visual evidence games")
             publication_sources = tuple(sorted({
@@ -3010,12 +2885,37 @@ def _load_frozen_publication_evidence(
             sources.update(bridge_sources)
             generated_at = _parse_timestamp(snapshot["generated_at"], "generated_at")
             published_at = _parse_timestamp(marker.get("published_at"), "published_at")
-            for game in date_games:
-                snapshot_game = snapshot_rows.get(game.game_id)
-                baseball_game = baseball_rows.get(game.game_id)
-                visual_game = visual_rows.get(game.game_id)
-                if snapshot_game is None or baseball_game is None or visual_game is None:
-                    raise ValueError("frozen publication game evidence is missing")
+            sources.update(publication_sources)
+        except (KeyError, OSError, TypeError, UnicodeError, ValueError):
+            for key in keys:
+                exclusions[key] = ("invalid_bound_frozen_publication",)
+                if key not in bridges and key not in handoff_exclusions:
+                    handoff_exclusions[key] = (
+                        "invalid_bound_frozen_handoff_evidence",
+                    )
+            continue
+
+        for game in date_games:
+            game_keys = (
+                (game.game_id, game.away_team_id),
+                (game.game_id, game.home_team_id),
+            )
+            try:
+                snapshot_game = _strict_object(
+                    snapshot_rows.get(game.game_id),
+                    _SNAPSHOT_GAME_FIELDS,
+                    "final snapshot game",
+                )
+                baseball_game = _strict_object(
+                    baseball_rows.get(game.game_id),
+                    _EVIDENCE_GAME_FIELDS,
+                    "baseball evidence game",
+                )
+                visual_game = _strict_object(
+                    visual_rows.get(game.game_id),
+                    _EVIDENCE_GAME_FIELDS,
+                    "visual evidence game",
+                )
                 expected_identity = (
                     game.game_id,
                     game.away_team_id,
@@ -3058,13 +2958,24 @@ def _load_frozen_publication_evidence(
                     first_pitch=scheduled,
                     allowed_kinds=_VISUAL_SOURCE_KINDS,
                 )
+                game_sources = (
+                    *lineup_sources, *baseball_sources, *visual_sources,
+                )
                 sources.update(
                     source.content_hash
-                    for source in (
-                        *lineup_sources, *baseball_sources, *visual_sources,
-                    )
+                    for source in game_sources
                 )
-                for side in ("away", "home"):
+            except (KeyError, OSError, TypeError, UnicodeError, ValueError):
+                for key in game_keys:
+                    exclusions[key] = ("invalid_bound_frozen_publication",)
+                continue
+
+            for side, team_id in (
+                ("away", game.away_team_id),
+                ("home", game.home_team_id),
+            ):
+                key = (game.game_id, team_id)
+                try:
                     lineup_value, evidence = _conversion_from_publication(
                         game=game,
                         side=side,
@@ -3076,19 +2987,14 @@ def _load_frozen_publication_evidence(
                         visual_sources=visual_sources,
                         publication_sha256=publication_sources,
                     )
-                    key = (game.game_id, evidence.batting_team_id)
+                    if evidence.batting_team_id != team_id:
+                        raise ValueError("frozen conversion side identity mismatch")
                     lineups[key] = lineup_value
                     conversions[key] = evidence
-            sources.update(publication_sources)
-        except (OSError, UnicodeError, ValueError):
-            for key in keys:
-                lineups.pop(key, None)
-                conversions.pop(key, None)
-                exclusions[key] = ("invalid_bound_frozen_publication",)
-                if key not in bridges and key not in handoff_exclusions:
-                    handoff_exclusions[key] = (
-                        "invalid_bound_frozen_handoff_evidence",
-                    )
+                except (KeyError, OSError, TypeError, UnicodeError, ValueError):
+                    lineups.pop(key, None)
+                    conversions.pop(key, None)
+                    exclusions[key] = ("invalid_bound_frozen_publication",)
     return _FrozenPublicationEvidence(
         MappingProxyType(dict(sorted(bridges.items()))),
         MappingProxyType(dict(sorted(lineups.items()))),
@@ -3099,7 +3005,7 @@ def _load_frozen_publication_evidence(
     )
 
 
-def run_calibration_preflight(
+def _run_calibration_preflight(
     *,
     training_pointer: Path,
     source_cache: Path,
@@ -3264,6 +3170,5 @@ __all__ = [
     "inspect_calibration_coverage",
     "publish_calibration_generation",
     "resolve_training_pointer",
-    "run_calibration_preflight",
     "validate_calibration_generation",
 ]

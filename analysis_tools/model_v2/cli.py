@@ -36,7 +36,7 @@ from analysis_tools.model_v2.market import (
     write_threshold_snapshot,
 )
 from analysis_tools.model_v2.config import load_config
-from analysis_tools.model_v2.calibration_data import run_calibration_preflight
+from analysis_tools.model_v2.calibration_data import _run_calibration_preflight
 from analysis_tools.model_v2.evaluate import evaluate_games, load_evaluation_games
 from analysis_tools.model_v2.first_five_monitor import (
     build_first_five_monitor_rows,
@@ -136,7 +136,6 @@ def build_parser() -> argparse.ArgumentParser:
     calibration_preflight.add_argument("--official-postgame-root", type=Path, required=True)
     calibration_preflight.add_argument("--output-generation-root", type=Path, required=True)
     calibration_preflight.add_argument("--output", type=Path, required=True)
-    calibration_preflight.add_argument("--builder-revision", required=True)
 
     manifest = commands.add_parser("build-manifest", help="build the locked audit candidate manifest")
     _date_arguments(manifest)
@@ -449,14 +448,20 @@ def _build_training_data(args: argparse.Namespace, start: date, end: date) -> in
 
 
 def _calibration_preflight(args: argparse.Namespace) -> int:
-    report = run_calibration_preflight(
+    builder_revision = _builder_revision(require_clean=True)
+    if (
+        len(builder_revision) != 40
+        or any(character not in "0123456789abcdef" for character in builder_revision)
+    ):
+        raise ReferenceStatsError("cannot determine committed builder revision")
+    report = _run_calibration_preflight(
         training_pointer=args.training_pointer,
         source_cache=args.source_cache,
         frozen_pregame_root=args.frozen_pregame_root,
         official_postgame_root=args.official_postgame_root,
         output_generation_root=args.output_generation_root,
         output=args.output,
-        builder_revision=args.builder_revision,
+        builder_revision=builder_revision,
     )
     print(json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     return EXIT_OK if report["status"] == "ready" else EXIT_NOT_READY
