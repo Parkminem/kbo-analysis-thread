@@ -63,10 +63,41 @@ class _TemporaryFixture(dict):
         self._temporary_directory.cleanup()
 
 
+def starter_pitcher_ratio_bounds_contract(
+    *,
+    traffic_lower: float = 0.65,
+    traffic_upper: float = 1.35,
+    damage_lower: float = 0.65,
+    damage_upper: float = 1.35,
+) -> dict[str, Any]:
+    return {
+        "schema_version": "starter-pitcher-ratio-bounds.v1",
+        "status": "fitted",
+        "method": "median-normalized-linear-quantile-v1",
+        "source_family": "starter-appearance",
+        "source_features": [
+            "prior_appearances",
+            "prior_batters_faced",
+            "prior_hits",
+            "prior_walks_hbp",
+            "prior_runs",
+        ],
+        "minimum_sample_size": 20,
+        "eligible_sample_size": 100,
+        "lower_quantile": 0.10,
+        "upper_quantile": 0.90,
+        "safety_domain": {"lower": 0.25, "upper": 4.0},
+        "reference_rates": {"traffic": 0.33, "damage": 0.40},
+        "traffic": {"lower": traffic_lower, "upper": traffic_upper},
+        "damage": {"lower": damage_lower, "upper": damage_upper},
+    }
+
+
 def fitted_artifact(
     *,
     empirical_bayes_k: float = 40.0,
     starter_outs: float = 15.0,
+    include_starter_ratio_bounds: bool = True,
 ) -> dict[str, Any]:
     label_means = {
         "starter-appearance": {
@@ -134,6 +165,10 @@ def fitted_artifact(
             for family, means in label_means.items()
         },
     }
+    if include_starter_ratio_bounds:
+        parameters["starter_pitcher_ratio_bounds"] = (
+            starter_pitcher_ratio_bounds_contract()
+        )
     return {
         "schema_version": "2.0",
         "model_version": "kbo-v2-fit-v1",
@@ -377,6 +412,12 @@ def fitted_priors():
         fitted_artifact_hash=SHA_C,
         response_prior_strength=40.0,
         label_means=priors(),
+        pitcher_only_ratio_bounds={
+            "traffic": {"lower": 0.65, "upper": 1.35},
+            "damage": {"lower": 0.65, "upper": 1.35},
+        },
+        pitcher_only_ratio_bounds_status="fitted",
+        pitcher_only_ratio_bounds_sample_size=100,
     )
 
 

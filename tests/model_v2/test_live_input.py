@@ -1684,6 +1684,57 @@ class LiveContextInputTest(unittest.TestCase):
 
 
 class CompiledLiveGameTest(unittest.TestCase):
+    def test_live_starters_use_ratio_bounds_from_fitted_priors(self):
+        priors = replace(
+            fitted_priors(),
+            pitcher_only_ratio_bounds={
+                "traffic": {"lower": 1.0, "upper": 1.0},
+                "damage": {"lower": 1.0, "upper": 1.0},
+            },
+        )
+
+        result = compile_live_game(
+            game(),
+            _compiled_game_bundle(),
+            priors,
+            repository_config(),
+            "prospective",
+        )
+
+        for side in ("home", "away"):
+            starter = result.baseball_input[f"{side}_starter"]
+            self.assertEqual(starter["pitcher_only_traffic_ratio"], 1.0)
+            self.assertEqual(starter["pitcher_only_damage_ratio"], 1.0)
+            self.assertEqual(
+                starter["pitcher_only_ratio_bounds_status"],
+                "fitted",
+            )
+
+    def test_legacy_ratio_bounds_are_neutral_and_visible_in_quality(self):
+        priors = replace(
+            fitted_priors(),
+            pitcher_only_ratio_bounds=None,
+            pitcher_only_ratio_bounds_status="legacy_neutral",
+            pitcher_only_ratio_bounds_sample_size=0,
+        )
+
+        result = compile_live_game(
+            game(),
+            _compiled_game_bundle(),
+            priors,
+            repository_config(),
+            "prospective",
+        )
+
+        self.assertIn(
+            "starter_pitcher_ratio_bounds_unavailable:legacy_neutral",
+            result.quality["flags"],
+        )
+        for side in ("home", "away"):
+            starter = result.baseball_input[f"{side}_starter"]
+            self.assertEqual(starter["pitcher_only_traffic_ratio"], 1.0)
+            self.assertEqual(starter["pitcher_only_damage_ratio"], 1.0)
+
     def test_valid_first_five_artifact_compiles_bounded_runtime_evidence(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1708,6 +1759,43 @@ class CompiledLiveGameTest(unittest.TestCase):
             "full_lineup_expected_runs",
             result.baseball_input["home_offense"],
         )
+        self.assertEqual(
+            result.baseball_input["home_offense"][
+                "full_lineup_expected_runs_source_backed"
+            ],
+            1.0,
+        )
+
+    def test_calibrated_compile_rejects_unbacked_full_lineup_runs(self):
+        original = compile_offense
+
+        def unbacked(*args, **kwargs):
+            component = original(*args, **kwargs)
+            simulation = dict(component.simulation)
+            simulation.pop("full_lineup_expected_runs", None)
+            return replace(component, simulation=simulation)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with patch.object(
+                live_input_module,
+                "compile_offense",
+                side_effect=unbacked,
+            ):
+                with self.assertRaisesRegex(
+                    LiveInputError,
+                    "calibrated first-five away offense input is invalid",
+                ):
+                    compile_live_game(
+                        game(),
+                        _bundle_with_first_five_artifact(
+                            root,
+                            _first_five_artifact(),
+                        ),
+                        fitted_priors(),
+                        repository_config(),
+                        "prospective",
+                    )
 
     def test_unavailable_first_five_artifact_uses_exact_legacy_runtime(self):
         expected = {

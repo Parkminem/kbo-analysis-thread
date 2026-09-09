@@ -41,6 +41,7 @@ _FIRST_FIVE_CALIBRATED_RUNTIME_FIELDS = frozenset(
         "bootstrap_standard_error",
     }
 )
+_FULL_LINEUP_RUNS_SOURCE_BACKED = 1.0
 
 
 @dataclass(frozen=True)
@@ -151,6 +152,12 @@ def simulate_game(payload: Mapping[str, Any]) -> SimulationResult:
     context = _context_inputs(baseball.get("context"))
 
     calibration_runtime = _first_five_runtime(baseball)
+    if calibration_runtime["status"] == "calibrated":
+        for side in ("home", "away"):
+            _calibrated_full_lineup_expected_runs(
+                sides[side].offense,
+                side,
+            )
     duration_material = _stable_material(
         config_seed,
         game_id,
@@ -677,6 +684,27 @@ def _first_five_share(runtime: Mapping[str, Any], side: str) -> float:
     return float(value)
 
 
+def _calibrated_full_lineup_expected_runs(
+    offense: Mapping[str, Any], side: str
+) -> float:
+    value = offense.get("full_lineup_expected_runs")
+    source_backed = offense.get("full_lineup_expected_runs_source_backed")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or float(value) < 0.0
+        or isinstance(source_backed, bool)
+        or not isinstance(source_backed, (int, float))
+        or not math.isfinite(float(source_backed))
+        or float(source_backed) != _FULL_LINEUP_RUNS_SOURCE_BACKED
+    ):
+        raise ValueError(
+            f"calibrated first-five {side} offense input is invalid"
+        )
+    return float(value)
+
+
 def _selected(mapping: Any, names: tuple[str, ...]) -> dict[str, Any]:
     source = _mapping(mapping)
     return {name: source[name] for name in names if name in source}
@@ -703,7 +731,11 @@ def _first_five_offense_inputs(value: Any) -> dict[str, Any]:
     if "full_lineup_expected_runs" in offense:
         return _selected(
             offense,
-            ("full_lineup_expected_runs", "uncertainty"),
+            (
+                "full_lineup_expected_runs",
+                "full_lineup_expected_runs_source_backed",
+                "uncertainty",
+            ),
         )
     return _selected(
         offense,

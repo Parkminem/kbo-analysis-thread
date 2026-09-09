@@ -9,13 +9,19 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 import importlib.metadata
 import json
+import math
 from pathlib import Path
 import platform
 import re
+import statistics
 import subprocess
 from typing import Any
 
 from analysis_tools.model_v2.schemas import FittedArtifact
+from analysis_tools.model_v2.starter import (
+    PITCHER_ONLY_RATIO_SAFETY_MAX,
+    PITCHER_ONLY_RATIO_SAFETY_MIN,
+)
 from analysis_tools.model_v2.v1_shadow import shadow_start_time
 from analysis_tools.model_v2.training_data import (
     FEATURE_SCHEMA_HASH,
@@ -39,6 +45,18 @@ AUDIT_WINDOW = (date(2026, 6, 19), date(2026, 7, 9))
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _MARKET_COLUMNS = frozenset({"odds", "payout", "line_movement", "price", "market"})
+_STARTER_RATIO_SCHEMA_VERSION = "starter-pitcher-ratio-bounds.v1"
+_STARTER_RATIO_METHOD = "median-normalized-linear-quantile-v1"
+_STARTER_RATIO_SOURCE_FEATURES = (
+    "prior_appearances",
+    "prior_batters_faced",
+    "prior_hits",
+    "prior_walks_hbp",
+    "prior_runs",
+)
+_STARTER_RATIO_MINIMUM_SAMPLE = 20
+_STARTER_RATIO_LOWER_QUANTILE = 0.10
+_STARTER_RATIO_UPPER_QUANTILE = 0.90
 class FeatureLeakageError(ValueError):
     """Raised when a candidate row cannot be used for fitting or tuning."""
 
@@ -454,6 +472,9 @@ def fit_model(
         },
         "selected_prior_strengths": prior_strengths,
         "estimators": estimators,
+        "starter_pitcher_ratio_bounds": _fit_starter_pitcher_ratio_bounds(
+            validated
+        ),
     }
     all_source_hashes = tuple(sorted({source_hash for row in validated for source_hash in row.source_hashes}))
     # The artifact contract intentionally bounds inline source references. The
@@ -514,6 +535,96 @@ def fit_model(
         })
     except ValueError as error:
         raise FeatureLeakageError(str(error)) from error
+
+
+def _fit_starter_pitcher_ratio_bounds(
+    rows: Sequence[TrainingRow],
+) -> dict[str, Any]:
+    """Fit robust operational bounds from as-of starter priors only."""
+
+    traffic_rates: list[float] = []
+    damage_rates: list[float] = []
+    for row in rows:
+        if row.row_family != "starter-appearance":
+            continue
+        features = row.features
+        appearances = features.prior_appearances
+        batters_faced = features.prior_batters_faced
+        traffic = features.prior_hits + features.prior_walks_hbp
+        runs = features.prior_runs
+        if appearances <= 0 or batters_faced <= 0 or traffic <= 0 or runs <= 0:
+            continue
+        traffic_rate = traffic / batters_faced
+        damage_rate = runs / traffic
+        if math.isfinite(traffic_rate) and math.isfinite(damage_rate):
+            traffic_rates.append(traffic_rate)
+            damage_rates.append(damage_rate)
+
+    sample_size = len(traffic_rates)
+    contract: dict[str, Any] = {
+        "schema_version": _STARTER_RATIO_SCHEMA_VERSION,
+        "status": "unavailable_insufficient_sample",
+        "method": _STARTER_RATIO_METHOD,
+        "source_family": "starter-appearance",
+        "source_features": list(_STARTER_RATIO_SOURCE_FEATURES),
+        "minimum_sample_size": _STARTER_RATIO_MINIMUM_SAMPLE,
+        "eligible_sample_size": sample_size,
+        "lower_quantile": _STARTER_RATIO_LOWER_QUANTILE,
+        "upper_quantile": _STARTER_RATIO_UPPER_QUANTILE,
+        "safety_domain": {
+            "lower": PITCHER_ONLY_RATIO_SAFETY_MIN,
+            "upper": PITCHER_ONLY_RATIO_SAFETY_MAX,
+        },
+        "reference_rates": None,
+        "traffic": None,
+        "damage": None,
+    }
+    if sample_size < _STARTER_RATIO_MINIMUM_SAMPLE:
+        return contract
+
+    traffic_reference = float(statistics.median(traffic_rates))
+    damage_reference = float(statistics.median(damage_rates))
+    traffic_ratios = [value / traffic_reference for value in traffic_rates]
+    damage_ratios = [value / damage_reference for value in damage_rates]
+
+    def fitted_bounds(values: Sequence[float]) -> dict[str, float]:
+        lower = max(
+            PITCHER_ONLY_RATIO_SAFETY_MIN,
+            min(1.0, _linear_quantile(values, _STARTER_RATIO_LOWER_QUANTILE)),
+        )
+        upper = min(
+            PITCHER_ONLY_RATIO_SAFETY_MAX,
+            max(1.0, _linear_quantile(values, _STARTER_RATIO_UPPER_QUANTILE)),
+        )
+        return {"lower": float(lower), "upper": float(upper)}
+
+    contract.update(
+        {
+            "status": "fitted",
+            "reference_rates": {
+                "traffic": traffic_reference,
+                "damage": damage_reference,
+            },
+            "traffic": fitted_bounds(traffic_ratios),
+            "damage": fitted_bounds(damage_ratios),
+        }
+    )
+    return contract
+
+
+def _linear_quantile(values: Sequence[float], quantile: float) -> float:
+    ordered = sorted(float(value) for value in values)
+    if not ordered:
+        raise FeatureLeakageError("cannot fit a quantile from an empty sample")
+    position = (len(ordered) - 1) * quantile
+    lower_index = math.floor(position)
+    upper_index = math.ceil(position)
+    if lower_index == upper_index:
+        return ordered[lower_index]
+    fraction = position - lower_index
+    return ordered[lower_index] + fraction * (
+        ordered[upper_index] - ordered[lower_index]
+    )
 
 
 def serialize_fitted_artifact(artifact: FittedArtifact) -> bytes:

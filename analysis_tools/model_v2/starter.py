@@ -66,8 +66,8 @@ _DEFAULT_LEAGUE = {
     "opponent_traffic": 0.32,
     "opponent_damage": 0.36,
 }
-_PITCHER_ONLY_RATIO_MIN = 0.65
-_PITCHER_ONLY_RATIO_MAX = 1.35
+PITCHER_ONLY_RATIO_SAFETY_MIN = 0.25
+PITCHER_ONLY_RATIO_SAFETY_MAX = 4.0
 
 
 class StarterProjectionError(ValueError):
@@ -94,6 +94,7 @@ class StarterProjection:
     traffic_survivor: float
     pitcher_only_traffic_ratio: float
     pitcher_only_damage_ratio: float
+    pitcher_only_ratio_bounds_status: str
     uncertainty: float
     pitch_mix_adjustment: float
     pitch_mix_uncertainty: float
@@ -157,6 +158,9 @@ class StarterProjection:
             "traffic_survivor": self.traffic_survivor,
             "pitcher_only_traffic_ratio": self.pitcher_only_traffic_ratio,
             "pitcher_only_damage_ratio": self.pitcher_only_damage_ratio,
+            "pitcher_only_ratio_bounds_status": (
+                self.pitcher_only_ratio_bounds_status
+            ),
             "uncertainty": self.uncertainty,
             "pitch_mix_adjustment": self.pitch_mix_adjustment,
             "pitch_mix_uncertainty": self.pitch_mix_uncertainty,
@@ -172,6 +176,7 @@ class StarterModel:
     league_priors: dict[str, float]
     profiles: dict[str, dict[str, Any]]
     uncertainty: dict[str, float]
+    pitcher_only_ratio_bounds: Mapping[str, Mapping[str, float]] | None = None
     feature_names: tuple[str, ...] = _COEFFICIENT_KEYS
     prior_strength: float = 6.0
     ridge_alpha: float = 4.0
@@ -183,13 +188,18 @@ class StarterModel:
         opponent: Mapping[str, Any] | None = None,
     ) -> StarterProjection:
         profile = self._profile(starter)
+        ratio_bounds = _validated_pitcher_only_ratio_bounds(
+            self.pitcher_only_ratio_bounds
+        )
         pitcher_only_traffic_ratio, pitcher_only_damage_ratio = (
             _pitcher_only_posterior_ratios(
                 profile,
                 self.league_priors,
                 prior_strength=self.prior_strength,
+                ratio_bounds=ratio_bounds,
             )
         )
+        ratio_bounds_status = "fitted" if ratio_bounds is not None else "legacy_neutral"
         opponent_values = _opponent_values(opponent, self.league_priors)
         features = _feature_vector(profile, opponent_values, self.league_priors)
         role = profile["role"]
@@ -287,6 +297,7 @@ class StarterModel:
             traffic_survivor=traffic_survivor,
             pitcher_only_traffic_ratio=pitcher_only_traffic_ratio,
             pitcher_only_damage_ratio=pitcher_only_damage_ratio,
+            pitcher_only_ratio_bounds_status=ratio_bounds_status,
             uncertainty=uncertainty,
             pitch_mix_adjustment=pitch_mix_adjustment,
             pitch_mix_uncertainty=pitch_mix_uncertainty,
@@ -310,6 +321,7 @@ class StarterModel:
             "role_priors": self.role_priors,
             "league_priors": self.league_priors,
             "uncertainty": self.uncertainty,
+            "pitcher_only_ratio_bounds": self.pitcher_only_ratio_bounds,
         }
 
 
@@ -327,12 +339,16 @@ def fit_starter_model(
     *,
     prior_strength: float = 6.0,
     ridge_alpha: float = 4.0,
+    pitcher_only_ratio_bounds: Mapping[str, Mapping[str, float]] | None = None,
 ) -> StarterModel:
     """Fit regularized count and ordered exit estimators from starter rows."""
     if not rows:
         raise ValueError("starter training must contain at least one row")
     if prior_strength <= 0 or ridge_alpha <= 0:
         raise ValueError("regularization strengths must be positive")
+    validated_ratio_bounds = _validated_pitcher_only_ratio_bounds(
+        pitcher_only_ratio_bounds
+    )
     normalized = tuple(
         _normalize_row(row, starter_index=index) for index, row in enumerate(rows)
     )
@@ -395,6 +411,7 @@ def fit_starter_model(
         league_priors=league,
         profiles=profiles,
         uncertainty=uncertainty,
+        pitcher_only_ratio_bounds=validated_ratio_bounds,
         prior_strength=prior_strength,
         ridge_alpha=ridge_alpha,
     )
@@ -414,6 +431,8 @@ def project_live_starter(
     prior_means: Mapping[str, Any],
     prior_strength: float,
     opponent: Mapping[str, Any],
+    *,
+    pitcher_only_ratio_bounds: Mapping[str, Mapping[str, float]] | None = None,
 ) -> StarterProjection:
     """Project one live starter from aggregate counts and fitted priors."""
 
@@ -421,12 +440,21 @@ def project_live_starter(
         profile = _materialize_live_value(profile)
         prior_means = _materialize_live_value(prior_means)
         opponent = _materialize_live_value(opponent)
+        pitcher_only_ratio_bounds = _materialize_live_value(
+            pitcher_only_ratio_bounds
+        )
     except _MaterializationError as error:
         raise StarterProjectionError(
             "could not materialize live starter projection input: "
             f"{error}"
         ) from error
-    return _project_live_starter(profile, prior_means, prior_strength, opponent)
+    return _project_live_starter(
+        profile,
+        prior_means,
+        prior_strength,
+        opponent,
+        pitcher_only_ratio_bounds=pitcher_only_ratio_bounds,
+    )
 
 
 def _project_live_starter(
@@ -434,6 +462,8 @@ def _project_live_starter(
     prior_means: Mapping[str, Any],
     prior_strength: float,
     opponent: Mapping[str, Any],
+    *,
+    pitcher_only_ratio_bounds: Mapping[str, Mapping[str, float]] | None,
 ) -> StarterProjection:
     if not isinstance(profile, Mapping):
         raise StarterProjectionError("profile must be a mapping")
@@ -443,6 +473,9 @@ def _project_live_starter(
         raise StarterProjectionError("opponent must be a mapping")
 
     strength = _live_positive_number(prior_strength, "prior_strength")
+    ratio_bounds = _validated_pitcher_only_ratio_bounds(
+        pitcher_only_ratio_bounds
+    )
     appearances = profile.get("appearances")
     if type(appearances) is not int or appearances <= 0:
         raise StarterProjectionError("appearances must be a positive integer")
@@ -493,8 +526,10 @@ def _project_live_starter(
             profile,
             priors,
             prior_strength=strength,
+            ratio_bounds=ratio_bounds,
         )
     )
+    ratio_bounds_status = "fitted" if ratio_bounds is not None else "legacy_neutral"
     expected_outs = min(27.0, predicted["outs"])
     expected_bf = max(expected_outs, predicted["batters_faced"])
     expected_hits = min(expected_bf, predicted["hits"])
@@ -632,6 +667,7 @@ def _project_live_starter(
         traffic_survivor=traffic_survivor,
         pitcher_only_traffic_ratio=pitcher_only_traffic_ratio,
         pitcher_only_damage_ratio=pitcher_only_damage_ratio,
+        pitcher_only_ratio_bounds_status=ratio_bounds_status,
         uncertainty=uncertainty,
         pitch_mix_adjustment=0.0,
         pitch_mix_uncertainty=pitch_mix_uncertainty,
@@ -664,8 +700,12 @@ def _pitcher_only_posterior_ratios(
     priors: Mapping[str, Any],
     *,
     prior_strength: float,
+    ratio_bounds: Mapping[str, Mapping[str, float]] | None,
 ) -> tuple[float, float]:
     """Return bounded starter-only traffic and damage ratios."""
+
+    if ratio_bounds is None:
+        return 1.0, 1.0
 
     appearances = float(profile["appearances"])
 
@@ -693,9 +733,52 @@ def _pitcher_only_posterior_ratios(
         posterior_runs / max(posterior_traffic, 1e-12)
     ) / (float(priors["runs"]) / prior_traffic)
     return (
-        max(_PITCHER_ONLY_RATIO_MIN, min(_PITCHER_ONLY_RATIO_MAX, traffic_ratio)),
-        max(_PITCHER_ONLY_RATIO_MIN, min(_PITCHER_ONLY_RATIO_MAX, damage_ratio)),
+        max(
+            ratio_bounds["traffic"]["lower"],
+            min(ratio_bounds["traffic"]["upper"], traffic_ratio),
+        ),
+        max(
+            ratio_bounds["damage"]["lower"],
+            min(ratio_bounds["damage"]["upper"], damage_ratio),
+        ),
     )
+
+
+def _validated_pitcher_only_ratio_bounds(
+    value: Mapping[str, Mapping[str, float]] | None,
+) -> dict[str, dict[str, float]] | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping) or set(value) != {"traffic", "damage"}:
+        raise StarterProjectionError(
+            "pitcher-only ratio bounds must define traffic and damage"
+        )
+    result: dict[str, dict[str, float]] = {}
+    for metric in ("traffic", "damage"):
+        raw = value[metric]
+        if not isinstance(raw, Mapping) or set(raw) != {"lower", "upper"}:
+            raise StarterProjectionError(
+                f"pitcher-only ratio bounds.{metric} must define lower and upper"
+            )
+        lower = _live_positive_number(
+            raw["lower"], f"pitcher-only ratio bounds.{metric}.lower"
+        )
+        upper = _live_positive_number(
+            raw["upper"], f"pitcher-only ratio bounds.{metric}.upper"
+        )
+        if lower > 1.0 or upper < 1.0 or lower > upper:
+            raise StarterProjectionError(
+                f"pitcher-only ratio bounds.{metric} must be ordered around 1"
+            )
+        if (
+            lower < PITCHER_ONLY_RATIO_SAFETY_MIN
+            or upper > PITCHER_ONLY_RATIO_SAFETY_MAX
+        ):
+            raise StarterProjectionError(
+                f"pitcher-only ratio bounds.{metric} exceeds safety domain"
+            )
+        result[metric] = {"lower": lower, "upper": upper}
+    return result
 
 
 def _validate_live_count_ledger(
@@ -1061,6 +1144,8 @@ def _default_role_certainty(role: str) -> float:
 
 __all__ = [
     "COLLAPSE_PATHS",
+    "PITCHER_ONLY_RATIO_SAFETY_MAX",
+    "PITCHER_ONLY_RATIO_SAFETY_MIN",
     "StarterModel",
     "StarterProjection",
     "fit_starter_model",

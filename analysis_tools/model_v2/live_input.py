@@ -65,6 +65,7 @@ _SYNTHETIC_MINIMUM_LIMITATIONS = (
     "not_historical_player_statistics",
 )
 _MAX_FIRST_FIVE_CALIBRATION_BYTES = 1024 * 1024
+_FULL_LINEUP_RUNS_SOURCE_BACKED = 1.0
 _MATERIALIZATION_STATE: ContextVar[dict[str, Any] | None] = ContextVar(
     "live_input_materialization_state", default=None
 )
@@ -634,18 +635,26 @@ def _compile_live_game(
         "response_prior_strength",
     )
     starter_priors = _prior_family(priors, "starter-appearance")
+    pitcher_only_ratio_bounds = getattr(
+        priors, "pitcher_only_ratio_bounds", None
+    )
+    pitcher_only_ratio_bounds_status = getattr(
+        priors, "pitcher_only_ratio_bounds_status", "legacy_neutral"
+    )
     with _source_lane_context(evidence_source_id, "baseball_evidence"):
         away_starter = project_live_starter(
             away_starter_profile,
             starter_priors,
             prior_strength,
             home_offense.detail["starter_opponent_baseline"],
+            pitcher_only_ratio_bounds=pitcher_only_ratio_bounds,
         )
         home_starter = project_live_starter(
             home_starter_profile,
             starter_priors,
             prior_strength,
             away_offense.detail["starter_opponent_baseline"],
+            pitcher_only_ratio_bounds=pitcher_only_ratio_bounds,
         )
         away_bullpen = compile_bullpen(
             away_evidence["bullpen"], away_starter, priors, live_config
@@ -668,6 +677,11 @@ def _compile_live_game(
         *(f"home_bullpen:{flag}" for flag in home_bullpen.quality_flags),
         *(f"context:{flag}" for flag in context.quality_flags),
     ]
+    if pitcher_only_ratio_bounds_status != "fitted":
+        quality_flags.append(
+            "starter_pitcher_ratio_bounds_unavailable:"
+            f"{pitcher_only_ratio_bounds_status}"
+        )
     prospective_eligible = (
         mode == "prospective" and not data_quality["synthetic"]
     )
@@ -684,6 +698,9 @@ def _compile_live_game(
         away_starter=away_starter.to_dict(),
         home_starter=home_starter.to_dict(),
     )
+    if first_five_calibration["status"] == "calibrated":
+        _validate_calibrated_offense_input(away_offense.simulation, "away")
+        _validate_calibrated_offense_input(home_offense.simulation, "home")
     if first_five_calibration["status"] == "legacy_uncalibrated":
         quality_flags.append("first_five_calibration_artifact_unavailable")
 
@@ -2111,12 +2128,14 @@ def _compile_offense(
         "damage_mean": _bounded(full["damage_rate"] + cycle_damage),
         "conversion_mean": full["conversion_rate"],
         "full_lineup_expected_runs": max(0.0, full["expected_runs"]),
+        "full_lineup_expected_runs_source_backed": (
+            _FULL_LINEUP_RUNS_SOURCE_BACKED
+        ),
         "first_five_runs": max(0.0, full["expected_runs"] * 5.0 / 9.0),
         "uncertainty": max(0.0, 1.0 - confidence),
     }
     if not all(math.isfinite(float(value)) for value in simulation.values()):
         raise LiveInputError("compiled offense simulation must be finite")
-
     quality_flags = list(cycle_flags)
     if secured_profiles < _LINEUP_SIZE:
         quality_flags.append(
@@ -2848,6 +2867,26 @@ def _compile_first_five_calibration(
         "bootstrap_standard_error": calibration.bootstrap_standard_error,
         "source_quality_reason": None,
     }
+
+
+def _validate_calibrated_offense_input(
+    offense: Mapping[str, Any], side: str
+) -> None:
+    value = offense.get("full_lineup_expected_runs")
+    source_backed = offense.get("full_lineup_expected_runs_source_backed")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or float(value) < 0.0
+        or isinstance(source_backed, bool)
+        or not isinstance(source_backed, (int, float))
+        or not math.isfinite(float(source_backed))
+        or float(source_backed) != _FULL_LINEUP_RUNS_SOURCE_BACKED
+    ):
+        raise LiveInputError(
+            f"calibrated first-five {side} offense input is invalid"
+        )
 
 
 def _read_first_five_calibration_bytes(

@@ -12,7 +12,12 @@ from analysis_tools.model_v2.live_priors import (
 )
 from analysis_tools.model_v2.schemas import FittedArtifact
 from analysis_tools.model_v2.training_data import _jsonable
-from tests.model_v2.live_test_support import fitted_artifact, repository_config, write_artifact
+from tests.model_v2.live_test_support import (
+    fitted_artifact,
+    repository_config,
+    starter_pitcher_ratio_bounds_contract,
+    write_artifact,
+)
 
 
 EXPECTED_LABEL_MEAN_TARGETS = {
@@ -59,6 +64,18 @@ def parameter_hash(parameters):
         ensure_ascii=True,
     ).encode("utf-8")
     return "sha256:" + hashlib.sha256(canonical).hexdigest()
+
+
+def write_artifact_bytes(artifact):
+    return (
+        json.dumps(
+            _jsonable(artifact),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+        + b"\n"
+    )
 
 
 class FittedLivePriorsTest(unittest.TestCase):
@@ -156,8 +173,113 @@ class FittedLivePriorsTest(unittest.TestCase):
                 "feature_schema_hash": artifact["feature_schema_hash"],
                 "parameter_hash": artifact["parameter_hash"],
                 "fitted_artifact_hash": priors.fitted_artifact_hash,
+                "pitcher_only_ratio_bounds_status": "fitted",
+                "pitcher_only_ratio_bounds_sample_size": "100",
             },
         )
+
+    def test_loads_strict_pitcher_ratio_bounds_from_hashed_parameters(self):
+        artifact = fitted_artifact()
+
+        priors, _payload = load_live_prior_snapshot(
+            write_artifact_bytes(artifact),
+            repository_config(),
+        )
+
+        self.assertEqual(
+            {
+                metric: dict(bounds)
+                for metric, bounds in priors.pitcher_only_ratio_bounds.items()
+            },
+            {
+                "traffic": {"lower": 0.65, "upper": 1.35},
+                "damage": {"lower": 0.65, "upper": 1.35},
+            },
+        )
+        self.assertEqual(priors.pitcher_only_ratio_bounds_status, "fitted")
+        self.assertEqual(priors.pitcher_only_ratio_bounds_sample_size, 100)
+
+    def test_missing_legacy_pitcher_ratio_bounds_use_neutral_contract(self):
+        artifact = fitted_artifact(include_starter_ratio_bounds=False)
+
+        priors, _payload = load_live_prior_snapshot(
+            write_artifact_bytes(artifact),
+            repository_config(),
+        )
+
+        self.assertIsNone(priors.pitcher_only_ratio_bounds)
+        self.assertEqual(
+            priors.pitcher_only_ratio_bounds_status,
+            "legacy_neutral",
+        )
+        self.assertEqual(priors.pitcher_only_ratio_bounds_sample_size, 0)
+
+    def test_insufficient_sample_lineage_is_explicitly_neutral(self):
+        artifact = fitted_artifact()
+        contract = starter_pitcher_ratio_bounds_contract()
+        contract.update(
+            {
+                "status": "unavailable_insufficient_sample",
+                "eligible_sample_size": 4,
+                "reference_rates": None,
+                "traffic": None,
+                "damage": None,
+            }
+        )
+        artifact["parameters"]["starter_pitcher_ratio_bounds"] = contract
+        artifact["parameter_hash"] = parameter_hash(artifact["parameters"])
+
+        priors, _payload = load_live_prior_snapshot(
+            write_artifact_bytes(artifact),
+            repository_config(),
+        )
+
+        self.assertIsNone(priors.pitcher_only_ratio_bounds)
+        self.assertEqual(
+            priors.pitcher_only_ratio_bounds_status,
+            "unavailable_insufficient_sample",
+        )
+        self.assertEqual(priors.pitcher_only_ratio_bounds_sample_size, 4)
+
+    def test_rejects_malformed_pitcher_ratio_bound_lineage(self):
+        invalid = []
+        for name, mutate in (
+            (
+                "zero lower",
+                lambda contract: contract["traffic"].update(lower=0.0),
+            ),
+            (
+                "reversed",
+                lambda contract: contract["damage"].update(
+                    lower=1.4,
+                    upper=0.8,
+                ),
+            ),
+            (
+                "outside safety domain",
+                lambda contract: contract["traffic"].update(upper=4.1),
+            ),
+            (
+                "unknown field",
+                lambda contract: contract.update(unexpected=True),
+            ),
+        ):
+            artifact = fitted_artifact()
+            contract = artifact["parameters"]["starter_pitcher_ratio_bounds"]
+            mutate(contract)
+            artifact["parameter_hash"] = parameter_hash(artifact["parameters"])
+            invalid.append((name, artifact))
+
+        for name, artifact in invalid:
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(
+                    LivePriorError,
+                    "starter pitcher ratio bounds",
+                ):
+                    load_live_prior_snapshot(
+                        write_artifact_bytes(artifact),
+                        repository_config(),
+                    )
 
     def test_rejects_prior_strength_that_disagrees_with_repository_config(self):
         artifact = fitted_artifact(empirical_bayes_k=30.0)

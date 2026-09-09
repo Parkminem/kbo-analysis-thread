@@ -20,6 +20,25 @@ def fixture():
     return json.loads(FIXTURE.read_text(encoding="utf-8"))
 
 
+def calibrated_fixture(share):
+    payload = fixture()
+    baseball = payload["baseball_input"]
+    for side in ("home", "away"):
+        offense = baseball[f"{side}_offense"]
+        offense["full_lineup_expected_runs"] = 4.0
+        offense["full_lineup_expected_runs_source_backed"] = 1.0
+    baseball["first_five_calibration"] = {
+        "schema_version": "first-five-calibration-runtime.v1",
+        "status": "calibrated",
+        "artifact_sha256": "sha256:" + "a" * 64,
+        "effective_share": {"home": share, "away": share},
+        "calibration_confidence": 0.8,
+        "bootstrap_standard_error": 0.01,
+        "source_quality_reason": None,
+    }
+    return payload
+
+
 def simulate_with_first_five_trace(payload):
     trace = []
     first_five_score = simulation_module._first_five_score
@@ -147,6 +166,51 @@ class SimulationReproducibilityTest(unittest.TestCase):
 
 
 class SimulationSegmentOwnershipTest(unittest.TestCase):
+    def test_calibrated_share_controls_first_five_mean(self):
+        low = simulate_game(calibrated_fixture(0.2))
+        high = simulate_game(calibrated_fixture(0.8))
+
+        self.assertGreater(
+            high["first_five"]["total"]["mean"],
+            2.0 * low["first_five"]["total"]["mean"],
+        )
+
+    def test_calibrated_runtime_requires_source_backed_full_lineup_runs(self):
+        cases = {}
+        missing = calibrated_fixture(0.5)
+        missing["baseball_input"]["home_offense"].pop(
+            "full_lineup_expected_runs"
+        )
+        cases["missing"] = missing
+        negative = calibrated_fixture(0.5)
+        negative["baseball_input"]["home_offense"][
+            "full_lineup_expected_runs"
+        ] = -0.1
+        cases["negative"] = negative
+        nonfinite = calibrated_fixture(0.5)
+        nonfinite["baseball_input"]["home_offense"][
+            "full_lineup_expected_runs"
+        ] = math.nan
+        cases["nonfinite"] = nonfinite
+        malformed = calibrated_fixture(0.5)
+        malformed["baseball_input"]["home_offense"][
+            "full_lineup_expected_runs"
+        ] = "4.0"
+        cases["malformed"] = malformed
+        unbacked = calibrated_fixture(0.5)
+        unbacked["baseball_input"]["home_offense"].pop(
+            "full_lineup_expected_runs_source_backed"
+        )
+        cases["unbacked"] = unbacked
+
+        for name, payload in cases.items():
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "calibrated first-five home offense input is invalid",
+                ):
+                    simulate_game(payload)
+
     def test_missing_calibration_exposes_exact_legacy_runtime(self):
         result = simulate_game(fixture())
 
@@ -222,7 +286,7 @@ class SimulationSegmentOwnershipTest(unittest.TestCase):
 
     def test_component_streams_follow_their_canonical_allowlists(self):
         baseline = fixture()
-        calibration = copy.deepcopy(baseline)
+        calibration = calibrated_fixture(0.51)
         calibration["baseball_input"]["first_five_calibration"] = {
             "schema_version": "first-five-calibration-runtime.v1",
             "status": "calibrated",

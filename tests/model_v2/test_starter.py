@@ -134,6 +134,10 @@ class StarterProjectionTest(unittest.TestCase):
 
     def test_pitcher_only_ratios_use_training_fitted_bounds(self):
         priors = starter_prior_means()
+        fitted_bounds = {
+            "traffic": {"lower": 0.80, "upper": 1.10},
+            "damage": {"lower": 0.75, "upper": 1.20},
+        }
         weak = starter_profile()
         weak.update(
             {
@@ -166,30 +170,72 @@ class StarterProjectionTest(unittest.TestCase):
             priors,
             40.0,
             {"traffic_rate": 0.34, "damage_rate": 0.39},
+            pitcher_only_ratio_bounds=fitted_bounds,
         )
         high = project_live_starter(
             exposed,
             priors,
             40.0,
             {"traffic_rate": 0.34, "damage_rate": 0.39},
+            pitcher_only_ratio_bounds=fitted_bounds,
         )
         damage_floor = project_live_starter(
             low_damage,
             priors,
             40.0,
             {"traffic_rate": 0.34, "damage_rate": 0.39},
+            pitcher_only_ratio_bounds=fitted_bounds,
         )
         damage_ceiling = project_live_starter(
             high_damage,
             priors,
             40.0,
             {"traffic_rate": 0.34, "damage_rate": 0.39},
+            pitcher_only_ratio_bounds=fitted_bounds,
         )
 
-        self.assertEqual(low.pitcher_only_traffic_ratio, 0.65)
-        self.assertEqual(high.pitcher_only_traffic_ratio, 1.35)
-        self.assertEqual(damage_floor.pitcher_only_damage_ratio, 0.65)
-        self.assertEqual(damage_ceiling.pitcher_only_damage_ratio, 1.35)
+        self.assertEqual(low.pitcher_only_traffic_ratio, 0.80)
+        self.assertEqual(high.pitcher_only_traffic_ratio, 1.10)
+        self.assertEqual(damage_floor.pitcher_only_damage_ratio, 0.75)
+        self.assertEqual(damage_ceiling.pitcher_only_damage_ratio, 1.20)
+        self.assertEqual(low.pitcher_only_ratio_bounds_status, "fitted")
+
+    def test_missing_fitted_ratio_bounds_use_explicit_neutral_compatibility(self):
+        projection = project_live_starter(
+            starter_profile(),
+            starter_prior_means(),
+            40.0,
+            {"traffic_rate": 0.55, "damage_rate": 0.65},
+        )
+
+        self.assertEqual(projection.pitcher_only_traffic_ratio, 1.0)
+        self.assertEqual(projection.pitcher_only_damage_ratio, 1.0)
+        self.assertEqual(
+            projection.pitcher_only_ratio_bounds_status,
+            "legacy_neutral",
+        )
+
+    def test_starter_model_applies_supplied_fitted_ratio_bounds(self):
+        bounds = {
+            "traffic": {"lower": 0.92, "upper": 1.08},
+            "damage": {"lower": 0.90, "upper": 1.10},
+        }
+        model = fit_starter_model(
+            self.rows,
+            pitcher_only_ratio_bounds=bounds,
+        )
+
+        projection = project_starter(
+            model,
+            "stable-sp",
+            opponent={"traffic_rate": 0.31, "damage_rate": 0.35},
+        )
+
+        self.assertGreaterEqual(projection.pitcher_only_traffic_ratio, 0.92)
+        self.assertLessEqual(projection.pitcher_only_traffic_ratio, 1.08)
+        self.assertGreaterEqual(projection.pitcher_only_damage_ratio, 0.90)
+        self.assertLessEqual(projection.pitcher_only_damage_ratio, 1.10)
+        self.assertEqual(projection.pitcher_only_ratio_bounds_status, "fitted")
 
     def test_live_starter_uses_exit_opportunities_as_exit_denominator(self):
         profile = starter_profile()

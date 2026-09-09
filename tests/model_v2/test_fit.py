@@ -46,6 +46,39 @@ def _dated_row(row, game_date: date, index: int):
     )
 
 
+def _rows_with_starter_prior_distribution(rows, distribution):
+    template = next(
+        row
+        for row in rows
+        if row.row_family == "starter-appearance"
+        and row.features.prior_appearances == 1
+    )
+    result = [row for row in rows if row.row_family != "starter-appearance"]
+    for index, (hits, walks_hbp, runs) in enumerate(distribution):
+        source_player_id = f"ratio-{index:02d}"
+        player_id = f"naver-player:{source_player_id}"
+        features = replace(
+            template.features,
+            prior_outs=18,
+            prior_batters_faced=100,
+            prior_hits=hits,
+            prior_walks_hbp=walks_hbp,
+            prior_home_runs=min(2, hits),
+            prior_strikeouts=6,
+            prior_runs=runs,
+        )
+        result.append(
+            replace(
+                template,
+                natural_key=f"{template.game_id}:starter:{player_id}",
+                player_id=player_id,
+                source_player_id=source_player_id,
+                features=features,
+            )
+        )
+    return tuple(result)
+
+
 class WalkForwardTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -176,6 +209,123 @@ class FittedArtifactTest(unittest.TestCase):
         )
 
         self.assertEqual(artifact.training_data_hash, historical.training_hash)
+
+    def test_starter_ratio_bounds_are_fitted_from_pregame_prior_features(self):
+        compact = _rows_with_starter_prior_distribution(
+            self.rows,
+            [(18 + index % 4, 4, 4 + index % 3) for index in range(20)],
+        )
+        spread = _rows_with_starter_prior_distribution(
+            self.rows,
+            [
+                (6 + index, 2 + index % 3, 1 + (index * index) % 13)
+                for index in range(20)
+            ],
+        )
+        fitted_at = datetime(2026, 1, 1, 0, 0, tzinfo=KST)
+
+        compact_artifact = fit_model(
+            compact,
+            known_source_hashes=self.known_hashes,
+            fitted_at=fitted_at,
+            generated_at=fitted_at,
+            git_commit="a" * 40,
+        )
+        spread_artifact = fit_model(
+            spread,
+            known_source_hashes=self.known_hashes,
+            fitted_at=fitted_at,
+            generated_at=fitted_at,
+            git_commit="a" * 40,
+        )
+        self.assertIn(
+            "starter_pitcher_ratio_bounds",
+            compact_artifact.parameters,
+        )
+        self.assertIn(
+            "starter_pitcher_ratio_bounds",
+            spread_artifact.parameters,
+        )
+        compact_bounds = compact_artifact.parameters[
+            "starter_pitcher_ratio_bounds"
+        ]
+        spread_bounds = spread_artifact.parameters[
+            "starter_pitcher_ratio_bounds"
+        ]
+
+        self.assertEqual(compact_bounds["status"], "fitted")
+        self.assertEqual(compact_bounds["eligible_sample_size"], 20)
+        self.assertEqual(compact_bounds["minimum_sample_size"], 20)
+        self.assertEqual(compact_bounds["lower_quantile"], 0.10)
+        self.assertEqual(compact_bounds["upper_quantile"], 0.90)
+        self.assertNotEqual(compact_bounds["traffic"], spread_bounds["traffic"])
+        self.assertNotEqual(compact_bounds["damage"], spread_bounds["damage"])
+        self.assertNotEqual(
+            compact_artifact.parameter_hash,
+            spread_artifact.parameter_hash,
+        )
+
+    def test_starter_ratio_bounds_ignore_all_current_game_labels(self):
+        rows = _rows_with_starter_prior_distribution(
+            self.rows,
+            [(12 + index, 3, 2 + index % 7) for index in range(20)],
+        )
+        changed_labels = tuple(
+            replace(row, labels=replace(row.labels, runs=row.labels.runs + 20))
+            if row.row_family == "starter-appearance"
+            else row
+            for row in rows
+        )
+        fitted_at = datetime(2026, 1, 1, 0, 0, tzinfo=KST)
+
+        baseline = fit_model(
+            rows,
+            known_source_hashes=self.known_hashes,
+            fitted_at=fitted_at,
+            generated_at=fitted_at,
+            git_commit="a" * 40,
+        )
+        relabeled = fit_model(
+            changed_labels,
+            known_source_hashes=self.known_hashes,
+            fitted_at=fitted_at,
+            generated_at=fitted_at,
+            git_commit="a" * 40,
+        )
+
+        self.assertIn(
+            "starter_pitcher_ratio_bounds",
+            baseline.parameters,
+        )
+        self.assertIn(
+            "starter_pitcher_ratio_bounds",
+            relabeled.parameters,
+        )
+        self.assertEqual(
+            baseline.parameters["starter_pitcher_ratio_bounds"],
+            relabeled.parameters["starter_pitcher_ratio_bounds"],
+        )
+
+    def test_insufficient_starter_prior_sample_persists_unavailable_lineage(self):
+        fitted_at = datetime(2026, 1, 1, 0, 0, tzinfo=KST)
+
+        artifact = fit_model(
+            self.rows,
+            known_source_hashes=self.known_hashes,
+            fitted_at=fitted_at,
+            generated_at=fitted_at,
+            git_commit="a" * 40,
+        )
+        self.assertIn(
+            "starter_pitcher_ratio_bounds",
+            artifact.parameters,
+        )
+        bounds = artifact.parameters["starter_pitcher_ratio_bounds"]
+
+        self.assertEqual(bounds["status"], "unavailable_insufficient_sample")
+        self.assertLess(bounds["eligible_sample_size"], 20)
+        self.assertIsNone(bounds["traffic"])
+        self.assertIsNone(bounds["damage"])
 
 
 def _row_json(row):
