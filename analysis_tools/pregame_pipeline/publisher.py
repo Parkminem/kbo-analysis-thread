@@ -134,6 +134,7 @@ def verify_publication_binding(
     run_id,
     game_date,
     expected_build_root=None,
+    expected_staging_root=None,
 ) -> bool:
     """Verify FINALIZED and pipeline identity against one publication build."""
 
@@ -214,7 +215,9 @@ def verify_publication_binding(
             or publication.get("config_hash")
             != inputs.get("config_hash")
             or Path(str(pipeline.get("staging_root"))).resolve()
-            != root.resolve(strict=True)
+            != Path(
+                root if expected_staging_root is None else expected_staging_root
+            ).resolve(strict=True)
         ):
             return False
         published_at = datetime.fromisoformat(marker["published_at"])

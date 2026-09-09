@@ -4832,11 +4832,24 @@ class _FrozenPublicationEvidence:
 
 
 @dataclass(frozen=True)
-class FirstFiveParkTrust:
+class VerifiedFirstFiveTrustFile:
+    path: Path
+    sha256: str
+    size: int
+    device: int
+    inode: int
+
+
+@dataclass(frozen=True)
+class VerifiedFirstFiveTrustSnapshot:
     source_pointer: VerifiedTrainingPointer
     park_anchors: Mapping[str, _VerifiedParkEvidenceAnchor]
     source_sha256: tuple[str, ...]
-    input_paths: tuple[Path, ...]
+    consumed_files: tuple[VerifiedFirstFiveTrustFile, ...]
+
+    @property
+    def input_paths(self) -> tuple[Path, ...]:
+        return tuple(record.path for record in self.consumed_files)
 
 
 _SNAPSHOT_FIELDS = {
@@ -5361,7 +5374,10 @@ def _bridge_expectations_from_publication(
 def _load_frozen_publication_evidence(
     frozen_root: Path,
     games: Sequence[NormalizedHistoricalGame],
+    *,
+    publication_binding_roots: Mapping[date, Path] | None = None,
 ) -> _FrozenPublicationEvidence:
+    publication_binding_roots = publication_binding_roots or {}
     games_by_date: dict[date, list[NormalizedHistoricalGame]] = {}
     for game in games:
         games_by_date.setdefault(game.game_date, []).append(game)
@@ -5396,6 +5412,9 @@ def _load_frozen_publication_evidence(
                     final,
                     run_id=marker.get("run_id"),
                     game_date=game_date,
+                    expected_staging_root=publication_binding_roots.get(
+                        game_date, final,
+                    ),
                 )
             ):
                 raise ValueError("frozen publication binding is invalid")
@@ -5594,92 +5613,305 @@ def _load_frozen_publication_evidence(
     )
 
 
+_MAX_FIRST_FIVE_TRUST_FILES = 512
+_MAX_FIRST_FIVE_TRUST_FILE_BYTES = 32 * 1024 * 1024
+_MAX_FIRST_FIVE_TRUST_TOTAL_BYTES = 128 * 1024 * 1024
+_FIRST_FIVE_TRUST_CHUNK_BYTES = 1024 * 1024
+_PLAIN_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _first_five_trust_snapshot_hook(stage: str) -> None:
+    """Deterministic test hook at the capture/parse boundary."""
+
+
+def _capture_first_five_trust_file(
+    source: Path,
+    destination: Path,
+    *,
+    maximum: int,
+) -> VerifiedFirstFiveTrustFile:
+    parent: RootHandle | None = None
+    descriptor: int | None = None
+    try:
+        parent = _open_secure_root_handle(source.parent)
+        descriptor = _open_secure_regular_at(parent.root_fd, source.name)
+        opened = os.fstat(descriptor)
+        if opened.st_size > maximum:
+            raise ValueError("first-five trust input exceeds size limit")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256()
+        copied = 0
+        with destination.open("xb") as target:
+            while True:
+                chunk = os.pread(
+                    descriptor, _FIRST_FIVE_TRUST_CHUNK_BYTES, copied,
+                )
+                if not chunk:
+                    break
+                copied += len(chunk)
+                if copied > maximum:
+                    raise ValueError("first-five trust input exceeds size limit")
+                target.write(chunk)
+                digest.update(chunk)
+        source_digest = "sha256:" + digest.hexdigest()
+        if (
+            copied != opened.st_size
+            or _hash_open_descriptor(descriptor) != source_digest
+        ):
+            raise ValueError(
+                "first-five trust input changed during immutable capture"
+            )
+        _verify_open_entry(parent.root_fd, source.name, descriptor)
+        parent.verify()
+        current = os.fstat(descriptor)
+        if (
+            current.st_size != copied
+            or (current.st_dev, current.st_ino)
+            != (opened.st_dev, opened.st_ino)
+        ):
+            raise ValueError(
+                "first-five trust input changed during immutable capture"
+            )
+        return VerifiedFirstFiveTrustFile(
+            path=source.absolute(),
+            sha256=source_digest,
+            size=copied,
+            device=opened.st_dev,
+            inode=opened.st_ino,
+        )
+    except TrainingStoreError as error:
+        raise ValueError(str(error)) from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if parent is not None:
+            parent.close()
+
+
+def _parse_first_five_checksum_names(data: bytes) -> dict[str, str]:
+    try:
+        lines = data.decode("ascii").splitlines()
+    except UnicodeDecodeError as error:
+        raise ValueError("first-five trust checksum file is invalid") from error
+    if not lines or len(lines) > _MAX_FIRST_FIVE_TRUST_FILES - 2:
+        raise ValueError("first-five trust checksum file count is invalid")
+    declared: dict[str, str] = {}
+    for line in lines:
+        try:
+            digest, name = line.split("  ", 1)
+        except ValueError as error:
+            raise ValueError("first-five trust checksum file is invalid") from error
+        relative = Path(name)
+        if (
+            not _PLAIN_SHA256.fullmatch(digest)
+            or not name
+            or name in declared
+            or relative.is_absolute()
+            or name != relative.as_posix()
+            or any(part in {"", ".", ".."} for part in relative.parts)
+            or name in {"FINALIZED", "SHA256SUMS"}
+        ):
+            raise ValueError("first-five trust checksum file is invalid")
+        declared[name] = "sha256:" + digest
+    return declared
+
+
+def _capture_first_five_training_source(
+    pointer_path: Path,
+    snapshot_root: Path,
+) -> tuple[VerifiedTrainingPointer, list[VerifiedFirstFiveTrustFile]]:
+    if pointer_path.name != CALIBRATION_CURRENT:
+        raise ValueError("training pointer must be the lowercase current JSON pointer")
+    destination_root = snapshot_root / "source-training"
+    pointer_destination = destination_root / CALIBRATION_CURRENT
+    records = [
+        _capture_first_five_trust_file(
+            pointer_path,
+            pointer_destination,
+            maximum=MAX_CALIBRATION_POINTER_BYTES,
+        )
+    ]
+    pointer = _parse_calibration_pointer_bytes(pointer_destination.read_bytes())
+    generation_id = pointer["generation_id"]
+    source_generation = pointer_path.parent / "generations" / generation_id
+    destination_generation = destination_root / "generations" / generation_id
+    manifest_source = source_generation / "training-manifest-v3.json"
+    manifest_destination = destination_generation / "training-manifest-v3.json"
+    manifest_record = _capture_first_five_trust_file(
+        manifest_source, manifest_destination, maximum=MAX_JSON_BYTES,
+    )
+    records.append(manifest_record)
+    if manifest_record.sha256 != pointer["manifest_hash"]:
+        raise ValueError("first-five trust training manifest hash mismatch")
+    manifest = _json_from_descriptor(
+        manifest_destination.read_bytes(), "first-five trust training manifest",
+    )
+    file_hashes = manifest.get("file_hashes")
+    if (
+        type(file_hashes) is not dict
+        or set(file_hashes) != set(TRAINING_GENERATION_FILES)
+    ):
+        raise ValueError("first-five trust training file set is invalid")
+    for filename in sorted(file_hashes):
+        record = _capture_first_five_trust_file(
+            source_generation / filename,
+            destination_generation / filename,
+            maximum=MAX_PARQUET_FILE_BYTES,
+        )
+        if record.sha256 != file_hashes[filename]:
+            raise ValueError(
+                f"first-five trust training file hash mismatch: {filename}"
+            )
+        records.append(record)
+    parsed = resolve_training_pointer(pointer_destination)
+    return VerifiedTrainingPointer(
+        pointer_path=records[0].path,
+        generation_id=parsed.generation_id,
+        manifest_hash=parsed.manifest_hash,
+        generation_path=records[0].path.parent / "generations" / parsed.generation_id,
+        manifest=parsed.manifest,
+        source_dataset=parsed.source_dataset,
+    ), records
+
+
+def _capture_first_five_final(
+    source_final: Path,
+    destination_final: Path,
+) -> list[VerifiedFirstFiveTrustFile]:
+    if source_final.is_symlink() or not source_final.is_dir():
+        return []
+    records = [
+        _capture_first_five_trust_file(
+            source_final / "SHA256SUMS",
+            destination_final / "SHA256SUMS",
+            maximum=MAX_JSON_BYTES,
+        ),
+        _capture_first_five_trust_file(
+            source_final / "FINALIZED",
+            destination_final / "FINALIZED",
+            maximum=MAX_JSON_BYTES,
+        ),
+    ]
+    declared = _parse_first_five_checksum_names(
+        (destination_final / "SHA256SUMS").read_bytes()
+    )
+    actual_files: set[str] = set()
+    for path in source_final.rglob("*"):
+        mode = os.lstat(path).st_mode
+        if stat.S_ISLNK(mode) or not (
+            stat.S_ISREG(mode) or stat.S_ISDIR(mode)
+        ):
+            raise ValueError("first-five trust publication tree is invalid")
+        if stat.S_ISREG(mode):
+            actual_files.add(path.relative_to(source_final).as_posix())
+    if actual_files != {*declared, "FINALIZED", "SHA256SUMS"}:
+        raise ValueError("first-five trust publication file set is not closed")
+    for name, expected_digest in sorted(declared.items()):
+        record = _capture_first_five_trust_file(
+            source_final / name,
+            destination_final / name,
+            maximum=_MAX_FIRST_FIVE_TRUST_FILE_BYTES,
+        )
+        if record.sha256 != expected_digest:
+            raise ValueError(f"first-five trust publication hash mismatch: {name}")
+        records.append(record)
+    if len(records) > _MAX_FIRST_FIVE_TRUST_FILES:
+        raise ValueError("first-five trust publication file count is invalid")
+    if sum(record.size for record in records) > _MAX_FIRST_FIVE_TRUST_TOTAL_BYTES:
+        raise ValueError("first-five trust publication exceeds size limit")
+    return records
+
+
 def load_first_five_park_trust(
     source_training_pointer: str | os.PathLike[str],
     frozen_pregame_root: str | os.PathLike[str],
-) -> FirstFiveParkTrust:
-    """Rebuild independent park anchors from canonical Task 2 trust inputs."""
-    pointer = resolve_training_pointer(source_training_pointer)
+) -> VerifiedFirstFiveTrustSnapshot:
+    """Capture and verify one closed, independent Task 2 trust snapshot."""
     frozen_root = Path(frozen_pregame_root)
     if frozen_root.is_symlink() or not frozen_root.is_dir():
         raise ValueError("frozen pregame root must be a non-symlink directory")
 
-    rows_by_game: dict[str, list[Any]] = {}
-    for row in pointer.source_dataset.all_rows:
-        if _in_calibration_partition(row.game_date):
-            rows_by_game.setdefault(row.game_id, []).append(row)
+    with tempfile.TemporaryDirectory(prefix="first-five-trust-") as directory:
+        snapshot_root = Path(directory)
+        pointer, records = _capture_first_five_training_source(
+            Path(source_training_pointer), snapshot_root,
+        )
+        rows_by_game: dict[str, list[Any]] = {}
+        for row in pointer.source_dataset.all_rows:
+            if _in_calibration_partition(row.game_date):
+                rows_by_game.setdefault(row.game_id, []).append(row)
 
-    games: list[NormalizedHistoricalGame] = []
-    for game_id, rows in sorted(rows_by_game.items()):
-        full_game_teams = {
-            row.team_id
-            for row in rows
-            if type(row) is TeamGameSegmentRow and row.segment_id == "full_game"
-        }
-        parts = game_id.split("-")
-        if len(parts) not in {3, 4} or set(parts[1:3]) != full_game_teams:
-            raise ValueError(
-                "source training game identity cannot anchor frozen park evidence"
-            )
-        game_dates = {row.game_date for row in rows}
-        first_pitches = {row.scheduled_first_pitch for row in rows}
-        if (
-            len(game_dates) != 1
-            or len(first_pitches) != 1
-            or next(iter(game_dates)).strftime("%Y%m%d") != parts[0]
-        ):
-            raise ValueError(
-                "source training game timing cannot anchor frozen park evidence"
-            )
-        games.append(NormalizedHistoricalGame(
-            schema_version="task6-normalized-v2",
-            game_id=game_id,
-            source_game_id=game_id,
-            game_date=next(iter(game_dates)),
-            scheduled_first_pitch=next(iter(first_pitches)),
-            label_available_at=max(row.label_available_at for row in rows),
-            season_type="regular",
-            completion_status="final",
-            away_team_id=parts[1],
-            home_team_id=parts[2],
-            source_hashes=tuple(sorted({
-                source for row in rows for source in row.source_hashes
-            })),
-            team_segments=(),
-            pitchers=(),
-            bullpens=(),
-            pitch_events=(),
-        ))
+        games: list[NormalizedHistoricalGame] = []
+        for game_id, rows in sorted(rows_by_game.items()):
+            full_game_teams = {
+                row.team_id
+                for row in rows
+                if type(row) is TeamGameSegmentRow and row.segment_id == "full_game"
+            }
+            parts = game_id.split("-")
+            if len(parts) not in {3, 4} or set(parts[1:3]) != full_game_teams:
+                raise ValueError(
+                    "source training game identity cannot anchor frozen park evidence"
+                )
+            game_dates = {row.game_date for row in rows}
+            first_pitches = {row.scheduled_first_pitch for row in rows}
+            if (
+                len(game_dates) != 1
+                or len(first_pitches) != 1
+                or next(iter(game_dates)).strftime("%Y%m%d") != parts[0]
+            ):
+                raise ValueError(
+                    "source training game timing cannot anchor frozen park evidence"
+                )
+            games.append(NormalizedHistoricalGame(
+                schema_version="task6-normalized-v2",
+                game_id=game_id,
+                source_game_id=game_id,
+                game_date=next(iter(game_dates)),
+                scheduled_first_pitch=next(iter(first_pitches)),
+                label_available_at=max(row.label_available_at for row in rows),
+                season_type="regular",
+                completion_status="final",
+                away_team_id=parts[1],
+                home_team_id=parts[2],
+                source_hashes=tuple(sorted({
+                    source for row in rows for source in row.source_hashes
+                })),
+                team_segments=(),
+                pitchers=(),
+                bullpens=(),
+                pitch_events=(),
+            ))
 
-    frozen = _load_frozen_publication_evidence(frozen_root, tuple(games))
-    input_paths = {
-        pointer.pointer_path,
-        pointer.generation_path / "training-manifest-v3.json",
-        *(
-            pointer.generation_path / filename
-            for filename in pointer.manifest["file_hashes"]
-        ),
-    }
-    for game_id in frozen.park_anchors:
-        final = frozen_root / (
-            f"{game_id[:4]}-{game_id[4:6]}-{game_id[6:8]}"
-        ) / "final"
-        input_paths.update({
-            final / "FINALIZED",
-            final / "PUBLICATION-BUILD.json",
-            final / "pipeline-run.json",
-            final / "SHA256SUMS",
-            final / "v2-input" / "final-snapshot.json",
-            final / "v2-input" / "baseball-evidence.json",
-            final / "v2-input" / "visual-response.json",
-            final / "v2-input" / "SHA256SUMS",
-        })
-    return FirstFiveParkTrust(
-        pointer,
-        MappingProxyType(dict(sorted(frozen.park_anchors.items()))),
-        frozen.source_sha256,
-        tuple(sorted(input_paths)),
-    )
+        snapshot_frozen_root = snapshot_root / "pregame"
+        binding_roots: dict[date, Path] = {}
+        for game_date in sorted({game.game_date for game in games}):
+            source_final = frozen_root / game_date.isoformat() / "final"
+            destination_final = (
+                snapshot_frozen_root / game_date.isoformat() / "final"
+            )
+            captured = _capture_first_five_final(
+                source_final, destination_final,
+            )
+            if captured:
+                binding_roots[game_date] = source_final
+                records.extend(captured)
+        if len({record.path for record in records}) != len(records):
+            raise ValueError("first-five trust snapshot contains duplicate inputs")
+
+        _first_five_trust_snapshot_hook("after-capture")
+        frozen = _load_frozen_publication_evidence(
+            snapshot_frozen_root,
+            tuple(games),
+            publication_binding_roots=binding_roots,
+        )
+        consumed = tuple(sorted(records, key=lambda record: record.path))
+        return VerifiedFirstFiveTrustSnapshot(
+            source_pointer=pointer,
+            park_anchors=MappingProxyType(dict(sorted(frozen.park_anchors.items()))),
+            source_sha256=frozen.source_sha256,
+            consumed_files=consumed,
+        )
 
 
 def _run_calibration_preflight(
@@ -5908,9 +6140,10 @@ __all__ = [
     "CalibrationGeneration",
     "ConversionSupportTrainingRow",
     "FirstFiveTrainingRow",
-    "FirstFiveParkTrust",
     "HandoffTrainingRow",
     "HistoricalConversionEvidence",
+    "VerifiedFirstFiveTrustFile",
+    "VerifiedFirstFiveTrustSnapshot",
     "VerifiedTrainingPointer",
     "build_calibration_cohort",
     "build_calibration_generation",

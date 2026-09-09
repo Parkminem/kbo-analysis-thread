@@ -1518,7 +1518,7 @@ class LivePipelineCliTest(unittest.TestCase):
                 "analysis_tools.model_v2.cli.load_first_five_park_trust",
                 return_value=SimpleNamespace(
                     source_pointer=object(), park_anchors={}, source_sha256=(),
-                    input_paths=(),
+                    consumed_files=(), input_paths=(),
                 ),
             )
         stdout = StringIO()

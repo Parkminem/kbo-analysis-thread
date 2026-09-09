@@ -2024,6 +2024,228 @@ class CalibrationPublicationTest(unittest.TestCase):
                     first_five_park_anchors=None,
                 )
 
+    def test_first_five_trust_snapshot_closes_exact_consumed_file_set(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
+            )
+            game = next(
+                game for game in self.games if game.game_id == "20240401-LG-HH"
+            )
+            final = _write_compilable_bridge_publication(root / "pregame", game)
+            before = len(os.listdir("/dev/fd"))
+
+            trust = calibration_data_module.load_first_five_park_trust(
+                pointer.pointer_path, root / "pregame"
+            )
+
+            after = len(os.listdir("/dev/fd"))
+            final_names = {
+                line.split("  ", 1)[1]
+                for line in (final / "SHA256SUMS").read_text(
+                    encoding="ascii"
+                ).splitlines()
+            }
+            expected = {
+                pointer.pointer_path,
+                pointer.generation_path / "training-manifest-v3.json",
+                *(
+                    pointer.generation_path / filename
+                    for filename in pointer.manifest["file_hashes"]
+                ),
+                final / "FINALIZED",
+                final / "SHA256SUMS",
+                *(final / name for name in final_names),
+            }
+            expected = {path.absolute() for path in expected}
+            records = trust.consumed_files
+            self.assertIs(type(records), tuple)
+            self.assertEqual(
+                tuple(record.path for record in records),
+                tuple(sorted(expected)),
+            )
+            self.assertEqual(len(records), len({record.path for record in records}))
+            self.assertEqual(before, after)
+            self.assertIn(
+                (final / "v2-input" / "game-context.json").absolute(),
+                expected,
+            )
+            self.assertIn(
+                (final / "sources" / "runtime" / "config-snapshot.yaml").absolute(),
+                expected,
+            )
+            self.assertIn(
+                (final / "sources" / "runtime" / "fitted-artifact.json").absolute(),
+                expected,
+            )
+            for record in records:
+                self.assertEqual(
+                    record.sha256,
+                    "sha256:" + hashlib.sha256(record.path.read_bytes()).hexdigest(),
+                )
+
+    def test_fit_cli_rejects_every_consumed_trust_input_as_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
+            )
+            game = next(
+                game for game in self.games if game.game_id == "20240401-LG-HH"
+            )
+            final = _write_compilable_bridge_publication(root / "pregame", game)
+            source_table = pointer.generation_path / sorted(
+                pointer.manifest["file_hashes"]
+            )[0]
+            candidates = (
+                final / "v2-input" / "game-context.json",
+                pointer.generation_path / "training-manifest-v3.json",
+                source_table,
+            )
+            revision = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=Path(__file__).resolve().parents[2],
+                check=True,
+                text=True,
+                capture_output=True,
+            ).stdout.strip()
+            generation = SimpleNamespace(
+                manifest={
+                    "family_statuses": {"first_five": "ready"},
+                    "row_counts": {"first-five-training": 40},
+                    "exclusions": {},
+                },
+                rows=(),
+            )
+            artifact = {
+                "schema_version": "first-five-calibration.v1",
+                "sha256": "sha256:" + "a" * 64,
+            }
+
+            for output in candidates:
+                with self.subTest(output=output.name):
+                    original = output.read_bytes()
+                    stdout = StringIO()
+                    stderr = StringIO()
+                    with patch(
+                        "analysis_tools.model_v2.cli.validate_calibration_generation",
+                        return_value=generation,
+                    ) as validate, patch(
+                        "analysis_tools.model_v2.cli.fit_first_five_calibration",
+                        return_value=artifact,
+                    ), patch(
+                        "analysis_tools.model_v2.cli.load_first_five_calibration",
+                        return_value=object(),
+                    ), redirect_stdout(stdout), redirect_stderr(stderr):
+                        code = model_v2_main([
+                            "fit-first-five-calibration",
+                            "--config", "config/model_v2.yaml",
+                            "--training-pointer", str(root / "calibration/current"),
+                            "--source-training-pointer", str(pointer.pointer_path),
+                            "--frozen-pregame-root", str(root / "pregame"),
+                            "--implementation-revision", revision,
+                            "--seed", "20260909",
+                            "--output", str(output),
+                        ])
+
+                    self.assertEqual(code, 2, msg=stdout.getvalue())
+                    self.assertIn("aliases", stderr.getvalue())
+                    validate.assert_not_called()
+                    self.assertEqual(output.read_bytes(), original)
+
+    def test_fit_cli_rejects_transient_final_park_aba_before_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
+            )
+            game = next(
+                game for game in self.games if game.game_id == "20240401-LG-HH"
+            )
+            final = _write_compilable_bridge_publication(root / "pregame", game)
+            original_files = {
+                path.relative_to(final): path.read_bytes()
+                for path in final.rglob("*")
+                if path.is_file()
+            }
+            snapshot_path = final / "v2-input" / "final-snapshot.json"
+            snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+            target = next(
+                row for row in snapshot["games"] if row["game_id"] == game.game_id
+            )
+            target["venue_id"] = "WRONG-PARK"
+            snapshot_path.write_bytes(_json_bytes(snapshot))
+            _rebind_live_bundle(final / "v2-input")
+            _reseal_frozen_publication(final)
+
+            def restore_after_capture(stage):
+                if stage != "after-capture":
+                    return
+                for relative, data in original_files.items():
+                    (final / relative).write_bytes(data)
+
+            revision = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=Path(__file__).resolve().parents[2],
+                check=True,
+                text=True,
+                capture_output=True,
+            ).stdout.strip()
+            generation = SimpleNamespace(
+                manifest={
+                    "family_statuses": {"first_five": "ready"},
+                    "row_counts": {"first-five-training": 40},
+                    "exclusions": {},
+                },
+                rows=(),
+            )
+            artifact = {
+                "schema_version": "first-five-calibration.v1",
+                "sha256": "sha256:" + "a" * 64,
+            }
+            output = root / "first-five.json"
+            stdout = StringIO()
+            stderr = StringIO()
+            with patch.object(
+                calibration_data_module,
+                "_first_five_trust_snapshot_hook",
+                side_effect=restore_after_capture,
+                create=True,
+            ), patch(
+                "analysis_tools.model_v2.cli.validate_calibration_generation",
+                return_value=generation,
+            ) as validate, patch(
+                "analysis_tools.model_v2.cli.fit_first_five_calibration",
+                return_value=artifact,
+            ), patch(
+                "analysis_tools.model_v2.cli.load_first_five_calibration",
+                return_value=object(),
+            ), redirect_stdout(stdout), redirect_stderr(stderr):
+                code = model_v2_main([
+                    "fit-first-five-calibration",
+                    "--config", "config/model_v2.yaml",
+                    "--training-pointer", str(root / "calibration/current"),
+                    "--source-training-pointer", str(pointer.pointer_path),
+                    "--frozen-pregame-root", str(root / "pregame"),
+                    "--implementation-revision", revision,
+                    "--seed", "20260909",
+                    "--output", str(output),
+                ])
+
+            self.assertEqual(code, 2, msg=stdout.getvalue())
+            self.assertIn("digest", stderr.getvalue())
+            validate.assert_not_called()
+            self.assertFalse(output.exists())
+            self.assertEqual(
+                {
+                    path.relative_to(final): path.read_bytes()
+                    for path in final.rglob("*")
+                    if path.is_file()
+                },
+                original_files,
+            )
+
     def test_resealed_foreign_park_claim_fails_against_frozen_source_records(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -21,10 +21,12 @@ from typing import Any, Iterable, Mapping, Sequence
 from analysis_tools.model_v2.calibration_data import (
     INITIAL_TRAINING_WINDOW,
     FirstFiveTrainingRow,
+    VerifiedFirstFiveTrustFile,
 )
 from analysis_tools.model_v2.training_store import (
     RootHandle,
     TrainingStoreError,
+    hash_descriptor,
     open_regular_at,
     open_root_handle,
     read_descriptor,
@@ -799,6 +801,18 @@ def load_first_five_calibration(
     )
 
 
+@dataclass
+class _HeldFirstFiveInput:
+    label: str
+    parent: RootHandle
+    descriptor: int
+    name: str
+    sha256: str
+    size: int
+    device: int
+    inode: int
+
+
 class FirstFiveCalibrationOutput:
     """A fitted-artifact target pinned before any untrusted input validation."""
 
@@ -812,7 +826,7 @@ class FirstFiveCalibrationOutput:
             raise ValueError(str(error)) from error
         self.name = path.name
         self.path = self.parent.path / self.name
-        self._inputs: list[tuple[str, RootHandle, int, str]] = []
+        self._inputs: list[_HeldFirstFiveInput] = []
         try:
             limit = os.fpathconf(self.parent.root_fd, "PC_NAME_MAX")
             if limit >= 0 and len(os.fsencode(self.name)) > limit:
@@ -825,83 +839,151 @@ class FirstFiveCalibrationOutput:
 
     def hold_inputs(self, inputs: Iterable[tuple[str, Path]]) -> None:
         for label, raw_path in inputs:
-            path = Path(raw_path)
-            try:
-                same_path = self.path.resolve(strict=False) == path.resolve(
-                    strict=False
-                )
-            except (OSError, RuntimeError) as error:
+            self._hold_input(label, Path(raw_path), expected=None)
+        self.verify()
+
+    def hold_trust_snapshot(self, snapshot: Any) -> None:
+        consumed = getattr(snapshot, "consumed_files", None)
+        if type(consumed) is not tuple:
+            raise ValueError("first-five trust snapshot file closure is invalid")
+        for record in consumed:
+            if type(record) is not VerifiedFirstFiveTrustFile:
+                raise ValueError("first-five trust snapshot file record is invalid")
+            self._hold_input(
+                "park trust input", record.path, expected=record,
+            )
+        self.verify()
+
+    def _hold_input(
+        self,
+        label: str,
+        path: Path,
+        *,
+        expected: VerifiedFirstFiveTrustFile | None,
+    ) -> None:
+        try:
+            same_path = self.path.resolve(strict=False) == path.resolve(
+                strict=False
+            )
+        except (OSError, RuntimeError) as error:
+            raise ValueError(
+                f"first-five calibration {label} path is invalid"
+            ) from error
+        if same_path:
+            raise ValueError(
+                f"first-five calibration output aliases {label} input"
+            )
+        if not path.exists():
+            if expected is not None:
+                raise ValueError("first-five trust snapshot input is missing")
+            return
+        parent: RootHandle | None = None
+        descriptor: int | None = None
+        try:
+            parent = open_root_handle(path.parent)
+            descriptor = os.open(
+                path.name,
+                os.O_RDONLY
+                | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=parent.root_fd,
+            )
+            opened = os.fstat(descriptor)
+            digest = hash_descriptor(descriptor)
+            if expected is not None and (
+                expected.path != path
+                or expected.sha256 != digest
+                or expected.size != opened.st_size
+                or (expected.device, expected.inode)
+                != (opened.st_dev, opened.st_ino)
+            ):
                 raise ValueError(
-                    f"first-five calibration {label} path is invalid"
-                ) from error
-            if same_path:
+                    "first-five trust snapshot input identity or digest changed"
+                )
+            try:
+                output = os.stat(
+                    self.name,
+                    dir_fd=self.parent.root_fd,
+                    follow_symlinks=False,
+                )
+            except FileNotFoundError:
+                output = None
+            if output is not None and (
+                output.st_dev,
+                output.st_ino,
+            ) == (opened.st_dev, opened.st_ino):
                 raise ValueError(
                     f"first-five calibration output aliases {label} input"
                 )
-            if not path.exists():
-                continue
-            parent: RootHandle | None = None
-            descriptor: int | None = None
-            try:
-                parent = open_root_handle(path.parent)
-                descriptor = os.open(
-                    path.name,
-                    os.O_RDONLY
-                    | getattr(os, "O_CLOEXEC", 0)
-                    | getattr(os, "O_NOFOLLOW", 0),
-                    dir_fd=parent.root_fd,
-                )
-                opened = os.fstat(descriptor)
-                if not stat.S_ISREG(opened.st_mode):
-                    raise ValueError(
-                        f"first-five calibration {label} must be a regular file"
-                    )
-                try:
-                    output = os.stat(
-                        self.name,
-                        dir_fd=self.parent.root_fd,
-                        follow_symlinks=False,
-                    )
-                except FileNotFoundError:
-                    output = None
-                if output is not None and (
-                    output.st_dev,
-                    output.st_ino,
-                ) == (opened.st_dev, opened.st_ino):
-                    raise ValueError(
-                        f"first-five calibration output aliases {label} input"
-                    )
-                self._inputs.append((label, parent, descriptor, path.name))
-                parent = None
-                descriptor = None
-            except (OSError, TrainingStoreError) as error:
+            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
                 raise ValueError(
-                    f"first-five calibration {label} identity cannot be verified"
-                ) from error
-            finally:
-                if descriptor is not None:
-                    os.close(descriptor)
-                if parent is not None:
-                    parent.close()
-        self.verify()
+                    f"first-five calibration {label} must be a single-link regular file"
+                )
+            self._inputs.append(_HeldFirstFiveInput(
+                label=label,
+                parent=parent,
+                descriptor=descriptor,
+                name=path.name,
+                sha256=digest,
+                size=opened.st_size,
+                device=opened.st_dev,
+                inode=opened.st_ino,
+            ))
+            parent = None
+            descriptor = None
+        except (OSError, TrainingStoreError) as error:
+            raise ValueError(
+                f"first-five calibration {label} identity cannot be verified"
+            ) from error
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            if parent is not None:
+                parent.close()
 
     def verify(self) -> None:
         try:
             self.parent.verify()
-            for label, parent, descriptor, name in self._inputs:
-                parent.verify()
-                opened = os.fstat(descriptor)
+            for held in self._inputs:
+                held.parent.verify()
+                opened = os.fstat(held.descriptor)
                 current = os.stat(
-                    name, dir_fd=parent.root_fd, follow_symlinks=False,
+                    held.name,
+                    dir_fd=held.parent.root_fd,
+                    follow_symlinks=False,
                 )
                 if (
                     not stat.S_ISREG(current.st_mode)
                     or (current.st_dev, current.st_ino)
-                    != (opened.st_dev, opened.st_ino)
+                    != (held.device, held.inode)
+                    or (opened.st_dev, opened.st_ino)
+                    != (held.device, held.inode)
+                    or current.st_size != held.size
                 ):
                     raise ValueError(
-                        f"first-five calibration {label} changed during secured operation"
+                        f"first-five calibration {held.label} changed during secured operation"
                     )
+                if hash_descriptor(held.descriptor) != held.sha256:
+                    raise ValueError(
+                        f"first-five calibration {held.label} digest changed during secured operation"
+                    )
+                reopened = open_regular_at(
+                    held.parent.root_fd, held.name,
+                )
+                try:
+                    reopened_info = os.fstat(reopened)
+                    if (
+                        (reopened_info.st_dev, reopened_info.st_ino)
+                        != (held.device, held.inode)
+                        or reopened_info.st_size != held.size
+                        or hash_descriptor(reopened) != held.sha256
+                    ):
+                        raise ValueError(
+                            f"first-five calibration {held.label} digest changed during secured operation"
+                        )
+                    verify_entry(held.parent.root_fd, held.name, reopened)
+                finally:
+                    os.close(reopened)
         except (FileNotFoundError, TrainingStoreError) as error:
             raise ValueError(str(error)) from error
 
@@ -957,11 +1039,11 @@ class FirstFiveCalibrationOutput:
                 pass
 
     def close(self) -> None:
-        for _label, parent, descriptor, _name in reversed(self._inputs):
+        for held in reversed(self._inputs):
             try:
-                os.close(descriptor)
+                os.close(held.descriptor)
             finally:
-                parent.close()
+                held.parent.close()
         self._inputs = []
         parent = getattr(self, "parent", None)
         if parent is not None:

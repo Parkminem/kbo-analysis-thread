@@ -512,9 +512,7 @@ def _fit_first_five_calibration(args: argparse.Namespace) -> int:
         trust = load_first_five_park_trust(
             args.source_training_pointer, args.frozen_pregame_root,
         )
-        output_target.hold_inputs(
-            ("park trust input", path) for path in trust.input_paths
-        )
+        output_target.hold_trust_snapshot(trust)
         generation = validate_calibration_generation(
             args.training_pointer,
             first_five_park_anchors=trust.park_anchors,
