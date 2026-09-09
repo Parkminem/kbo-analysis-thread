@@ -36,6 +36,8 @@ _CONFIDENCE_ERROR_SCALE = 0.25
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _REVISION = re.compile(r"^[0-9a-f]{7,40}$")
+_SPLIT_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_SPLIT_ATTRIBUTES = ("park_id", "starter_entry_band")
 _FIELDS = frozenset(
     {
         "schema_version",
@@ -177,7 +179,11 @@ def _game_groups(
 
 
 def _bootstrap_standard_error(
-    rows: Sequence[FirstFiveTrainingRow], *, seed: int
+    rows: Sequence[FirstFiveTrainingRow],
+    retained: Sequence[str],
+    *,
+    strength: float,
+    seed: int,
 ) -> float:
     groups = _game_groups(rows)
     rng = random.Random(seed)
@@ -185,7 +191,12 @@ def _bootstrap_standard_error(
     for _ in range(BOOTSTRAP_SAMPLES):
         sample = [groups[rng.randrange(len(groups))] for _ in groups]
         flat = tuple(row for group in sample for row in group)
-        estimates.append(_aggregate_share(flat))
+        global_share, adjustments = _fit_selected_model(
+            flat, retained, strength=strength
+        )
+        estimates.append(
+            _weighted_prediction_share(flat, global_share, adjustments)
+        )
     mean = sum(estimates) / len(estimates)
     variance = sum((value - mean) ** 2 for value in estimates) / (
         len(estimates) - 1
@@ -216,24 +227,111 @@ def _group_adjustments(
     rows: Sequence[FirstFiveTrainingRow],
     attribute: str,
     *,
+    global_share: float,
+    prior_adjustments: Mapping[str, Mapping[str, float]],
     strength: float,
 ) -> dict[str, float]:
     observed = tuple(row for row in rows if getattr(row, attribute) is not None)
     if not observed:
         return {}
-    global_share = _aggregate_share(observed)
     grouped: dict[str, list[FirstFiveTrainingRow]] = defaultdict(list)
     for row in observed:
         grouped[str(getattr(row, attribute))].append(row)
     result = {}
     for key, group in sorted(grouped.items()):
         weight = len(group) / (len(group) + strength)
-        result[key] = (_aggregate_share(group) - global_share) * weight
+        denominator = sum(int(row.full_game_runs or 0) for row in group)
+        if denominator <= 0:
+            continue
+        residual = sum(
+            int(row.first_five_runs or 0)
+            - _prediction(row, global_share, prior_adjustments)
+            * int(row.full_game_runs or 0)
+            for row in group
+        ) / denominator
+        result[key] = residual * weight
     return result
 
 
-def _split_evidence(
-    rows: Sequence[FirstFiveTrainingRow], attribute: str, *, strength: float
+def _prediction(
+    row: FirstFiveTrainingRow,
+    global_share: float,
+    adjustments: Mapping[str, Mapping[str, float]],
+) -> float:
+    prediction = global_share
+    for attribute, values in adjustments.items():
+        key = getattr(row, attribute)
+        if key is not None:
+            prediction += values.get(str(key), 0.0)
+    return min(1.0, max(0.0, prediction))
+
+
+def _fit_selected_model(
+    rows: Sequence[FirstFiveTrainingRow],
+    retained: Sequence[str],
+    *,
+    strength: float,
+) -> tuple[float, dict[str, dict[str, float]]]:
+    global_share = _aggregate_share(rows)
+    adjustments: dict[str, dict[str, float]] = {}
+    for attribute in retained:
+        adjustments[attribute] = _group_adjustments(
+            rows,
+            attribute,
+            global_share=global_share,
+            prior_adjustments=adjustments,
+            strength=strength,
+        )
+    return global_share, adjustments
+
+
+def _weighted_prediction_share(
+    rows: Sequence[FirstFiveTrainingRow],
+    global_share: float,
+    adjustments: Mapping[str, Mapping[str, float]],
+) -> float:
+    denominator = sum(int(row.full_game_runs or 0) for row in rows)
+    if denominator <= 0:
+        raise FirstFiveCalibrationFitError(
+            "first-five calibration has no positive full-game run denominator"
+        )
+    return sum(
+        _prediction(row, global_share, adjustments)
+        * int(row.full_game_runs or 0)
+        for row in rows
+    ) / denominator
+
+
+def _split_has_sample_floor(
+    rows: Sequence[FirstFiveTrainingRow], attribute: str
+) -> bool:
+    counts: dict[str, int] = defaultdict(int)
+    for row in rows:
+        value = getattr(row, attribute)
+        if value is not None:
+            counts[str(value)] += 1
+    if len(counts) < 2 or min(counts.values()) < _MINIMUM_SPLIT_LEVEL_ROWS:
+        return False
+    for training, _validation in _temporal_folds(rows):
+        fold_counts: dict[str, int] = defaultdict(int)
+        for row in training:
+            value = getattr(row, attribute)
+            if value is not None:
+                fold_counts[str(value)] += 1
+        if (
+            set(fold_counts) != set(counts)
+            or min(fold_counts.values()) < _MINIMUM_SPLIT_LEVEL_ROWS
+        ):
+            return False
+    return True
+
+
+def _incremental_split_evidence(
+    rows: Sequence[FirstFiveTrainingRow],
+    retained: Sequence[str],
+    attribute: str,
+    *,
+    strength: float,
 ) -> tuple[float, float, float]:
     folds = _temporal_folds(rows)
     if not folds:
@@ -241,8 +339,17 @@ def _split_evidence(
     gains: list[float] = []
     signs: dict[str, list[int]] = defaultdict(list)
     for training, validation in folds:
-        global_share = _aggregate_share(training)
-        adjustments = _group_adjustments(training, attribute, strength=strength)
+        global_share, base_adjustments = _fit_selected_model(
+            training, retained, strength=strength
+        )
+        candidate_adjustments = _group_adjustments(
+            training,
+            attribute,
+            global_share=global_share,
+            prior_adjustments=base_adjustments,
+            strength=strength,
+        )
+        combined = {**base_adjustments, attribute: candidate_adjustments}
         base_error = 0.0
         candidate_error = 0.0
         count = 0
@@ -251,13 +358,16 @@ def _split_evidence(
             if key is None:
                 continue
             target = _ratio(row)
-            adjustment = adjustments.get(str(key), 0.0)
-            base_error += (target - global_share) ** 2
-            candidate_error += (target - global_share - adjustment) ** 2
+            base_error += (
+                target - _prediction(row, global_share, base_adjustments)
+            ) ** 2
+            candidate_error += (
+                target - _prediction(row, global_share, combined)
+            ) ** 2
             count += 1
         if count:
             gains.append((base_error - candidate_error) / count)
-        for key, adjustment in adjustments.items():
+        for key, adjustment in candidate_adjustments.items():
             if adjustment:
                 signs[key].append(1 if adjustment > 0 else -1)
     if not gains:
@@ -278,51 +388,61 @@ def _split_evidence(
     return (sum(gains) / len(gains), positive_share, sign_stability)
 
 
-def _split_is_eligible(
-    rows: Sequence[FirstFiveTrainingRow], attribute: str, *, strength: float
-) -> bool:
-    counts: dict[str, int] = defaultdict(int)
-    for row in rows:
-        value = getattr(row, attribute)
-        if value is not None:
-            counts[str(value)] += 1
-    if len(counts) < 2 or min(counts.values()) < _MINIMUM_SPLIT_LEVEL_ROWS:
-        return False
-    for training, _validation in _temporal_folds(rows):
-        fold_counts: dict[str, int] = defaultdict(int)
-        for row in training:
-            value = getattr(row, attribute)
-            if value is not None:
-                fold_counts[str(value)] += 1
-        if set(fold_counts) != set(counts) or min(fold_counts.values()) < _MINIMUM_SPLIT_LEVEL_ROWS:
-            return False
-    gain, positive_share, sign_stability = _split_evidence(
-        rows, attribute, strength=strength
-    )
-    return (
-        gain >= _MINIMUM_FORWARD_GAIN
-        and positive_share >= _MINIMUM_POSITIVE_FOLD_SHARE
-        and sign_stability >= _MINIMUM_SIGN_STABILITY
-    )
-
-
 def _select_shrinkage(
     rows: Sequence[FirstFiveTrainingRow],
 ) -> tuple[float, tuple[str, ...]]:
-    attributes = ("park_id", "starter_entry_band")
     candidates = []
     for strength in _SHRINKAGE_CANDIDATES:
-        retained = tuple(
-            attribute
-            for attribute in attributes
-            if _split_is_eligible(rows, attribute, strength=strength)
+        retained: list[str] = []
+        remaining = list(_SPLIT_ATTRIBUTES)
+        while remaining:
+            eligible = []
+            for attribute in remaining:
+                if not _split_has_sample_floor(rows, attribute):
+                    continue
+                evidence = _incremental_split_evidence(
+                    rows, retained, attribute, strength=strength
+                )
+                gain, positive_share, sign_stability = evidence
+                if (
+                    gain >= _MINIMUM_FORWARD_GAIN
+                    and positive_share >= _MINIMUM_POSITIVE_FOLD_SHARE
+                    and sign_stability >= _MINIMUM_SIGN_STABILITY
+                ):
+                    eligible.append((gain, -_SPLIT_ATTRIBUTES.index(attribute), attribute))
+            if not eligible:
+                break
+            _gain, _priority, selected = max(eligible)
+            retained.append(selected)
+            remaining.remove(selected)
+        predictions = _forward_fold_predictions(
+            rows, retained, strength=strength
         )
-        total_gain = sum(
-            max(0.0, _split_evidence(rows, attribute, strength=strength)[0])
-            for attribute in retained
+        targets = tuple(
+            _ratio(row)
+            for _training, validation in _temporal_folds(rows)
+            for row in validation
         )
-        candidates.append((total_gain, -strength, retained))
-    _gain, negative_strength, retained = max(candidates)
+        global_predictions = tuple(
+            _aggregate_share(training)
+            for training, validation in _temporal_folds(rows)
+            for _row in validation
+        )
+        total_gain = (
+            sum(
+                (target - baseline) ** 2 - (target - prediction) ** 2
+                for target, baseline, prediction in zip(
+                    targets, global_predictions, predictions
+                )
+            )
+            / len(targets)
+            if targets
+            else 0.0
+        )
+        candidates.append(
+            (total_gain, -strength, -len(retained), tuple(retained))
+        )
+    _gain, negative_strength, _negative_count, retained = max(candidates)
     return (-negative_strength, retained)
 
 
@@ -334,31 +454,30 @@ def _forward_fold_predictions(
 ) -> tuple[float, ...]:
     predictions = []
     for training, validation in _temporal_folds(rows):
-        global_share = _aggregate_share(training)
-        adjustments = {
-            attribute: _group_adjustments(
-                training, attribute, strength=strength
-            )
-            for attribute in retained
-        }
+        global_share, adjustments = _fit_selected_model(
+            training, retained, strength=strength
+        )
         for row in validation:
-            prediction = global_share
-            for attribute, values in adjustments.items():
-                key = getattr(row, attribute)
-                if key is not None:
-                    prediction += values.get(str(key), 0.0)
-            predictions.append(min(1.0, max(0.0, prediction)))
+            predictions.append(_prediction(row, global_share, adjustments))
     return tuple(predictions)
 
 
 def _select_minimum_calibration_confidence(
     rows: Sequence[FirstFiveTrainingRow],
+    retained: Sequence[str],
+    *,
+    strength: float,
 ) -> float:
     fold_scores = []
     for training, validation in _temporal_folds(rows):
-        training_share = _aggregate_share(training)
+        training_share, adjustments = _fit_selected_model(
+            training, retained, strength=strength
+        )
+        predicted_share = _weighted_prediction_share(
+            validation, training_share, adjustments
+        )
         validation_share = _aggregate_share(validation)
-        absolute_error = abs(training_share - validation_share)
+        absolute_error = abs(predicted_share - validation_share)
         fold_scores.append(
             max(0.0, 1.0 - absolute_error / _CONFIDENCE_ERROR_SCALE)
         )
@@ -457,27 +576,26 @@ def fit_first_five_calibration(
             f"first-five calibration requires at least {MINIMUM_ELIGIBLE_GAMES} eligible games"
         )
     global_share = _aggregate_share(training)
-    standard_error = _bootstrap_standard_error(training, seed=seed)
+    strength, retained = _select_shrinkage(training)
+    standard_error = _bootstrap_standard_error(
+        training, retained, strength=strength, seed=seed
+    )
     confidence = min(
         1.0,
         math.sqrt(eligible_games / 100.0) * max(0.0, 1.0 - standard_error / 0.25),
     )
-    minimum_confidence = _select_minimum_calibration_confidence(training)
+    minimum_confidence = _select_minimum_calibration_confidence(
+        training, retained, strength=strength
+    )
     if confidence < minimum_confidence:
         raise FirstFiveCalibrationFitError(
             "first-five calibration confidence is below its training-fitted minimum"
         )
-    strength, retained = _select_shrinkage(training)
-    park_adjustments = (
-        _group_adjustments(training, "park_id", strength=strength)
-        if "park_id" in retained
-        else {}
+    _share, fitted_adjustments = _fit_selected_model(
+        training, retained, strength=strength
     )
-    band_adjustments = (
-        _group_adjustments(training, "starter_entry_band", strength=strength)
-        if "starter_entry_band" in retained
-        else {}
-    )
+    park_adjustments = fitted_adjustments.get("park_id", {})
+    band_adjustments = fitted_adjustments.get("starter_entry_band", {})
     fold_predictions = _forward_fold_predictions(
         training, retained, strength=strength
     )
@@ -561,13 +679,7 @@ def _parse_adjustments(value: Any, label: str) -> dict[str, float]:
         raise ValueError(f"{label} adjustment map is invalid")
     parsed = {}
     for key, raw in value.items():
-        if (
-            type(key) is not str
-            or not key.strip()
-            or key != key.strip()
-            or len(key) > 128
-            or any(ord(character) < 32 for character in key)
-        ):
+        if type(key) is not str or not _SPLIT_KEY.fullmatch(key):
             raise ValueError(f"{label} adjustment key is invalid")
         adjustment = _finite(raw, f"{label} adjustment")
         if not -1 <= adjustment <= 1:

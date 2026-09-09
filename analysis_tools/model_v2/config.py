@@ -1,13 +1,60 @@
 """Typed configuration contract for the KBO V2 audit model."""
 
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from yaml.constructor import ConstructorError
 from yaml.resolver import BaseResolver
+
+
+_REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+_CALIBRATION_ARTIFACT_FILENAMES = {
+    "first_five_calibration_artifact": "first-five-calibration-v1.json",
+    "bullpen_handoff_residual_artifact": "bullpen-handoff-residual-v1.json",
+    "run_conversion_support_artifact": "run-conversion-support-v1.json",
+}
+
+
+def _validate_calibration_artifact_path(value: str, field_name: str) -> str:
+    expected_filename = _CALIBRATION_ARTIFACT_FILENAMES[field_name]
+    raw_parts = value.split("/")
+    if (
+        not value
+        or any(ord(character) < 32 or ord(character) == 127 for character in value)
+        or "\\" in value
+        or any(part in {"", ".", ".."} for part in raw_parts)
+    ):
+        raise ValueError("calibration artifact path must be normalized")
+
+    path = PurePosixPath(value)
+    if (
+        path.is_absolute()
+        or path.as_posix() != value
+        or len(path.parts) < 3
+        or path.parts[:2] != ("data", "fitted")
+        or path.name != expected_filename
+    ):
+        raise ValueError(
+            "calibration artifact path must be a versioned repository-relative "
+            "path under data/fitted"
+        )
+
+    fitted_root = (_REPOSITORY_ROOT / "data" / "fitted").resolve(strict=False)
+    resolved = (_REPOSITORY_ROOT / path).resolve(strict=False)
+    if not resolved.is_relative_to(fitted_root):
+        raise ValueError("calibration artifact path escapes data/fitted")
+    return value
 
 
 class StrictModel(BaseModel):
@@ -167,6 +214,13 @@ class LiveConfig(StrictModel):
     handoff_residual_sigma_max: float = Field(ge=0)
     handoff_upper_tail_probability_max: float = Field(ge=0, le=1)
     handoff_cluster_increment_runs_max: float = Field(ge=0)
+
+    @field_validator(*_CALIBRATION_ARTIFACT_FILENAMES)
+    @classmethod
+    def calibration_artifact_path_is_safe(
+        cls, value: str, info: ValidationInfo
+    ) -> str:
+        return _validate_calibration_artifact_path(value, info.field_name)
 
     @model_validator(mode="after")
     def handoff_mean_bounds_are_ordered(self):

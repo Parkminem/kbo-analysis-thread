@@ -2165,7 +2165,10 @@ class LivePipelineCliTest(unittest.TestCase):
             ) as validate, patch(
                 "analysis_tools.model_v2.cli.fit_first_five_calibration",
                 return_value=artifact,
-            ) as fit:
+            ) as fit, patch(
+                "analysis_tools.model_v2.cli.load_first_five_calibration",
+                return_value=object(),
+            ) as load_artifact:
                 code, summary, error = self._run_cli(
                     "fit-first-five-calibration",
                     "--config", "config/model_v2.yaml",
@@ -2191,6 +2194,7 @@ class LivePipelineCliTest(unittest.TestCase):
             fit.assert_called_once_with(
                 (), revision=REVISION, seed=20260714
             )
+            load_artifact.assert_called_once()
 
     def test_fit_first_five_calibration_cli_defers_without_artifact(self):
         generation = SimpleNamespace(
@@ -2208,6 +2212,8 @@ class LivePipelineCliTest(unittest.TestCase):
             "analysis_tools.model_v2.cli.fit_first_five_calibration",
         ) as fit:
             output = Path(directory) / "calibration.json"
+            existing = b'{"existing":"artifact"}\n'
+            output.write_bytes(existing)
             code, summary, error = self._run_cli(
                 "fit-first-five-calibration",
                 "--config", "config/model_v2.yaml",
@@ -2228,9 +2234,7 @@ class LivePipelineCliTest(unittest.TestCase):
             )
             self.assertIsNone(summary["artifact_hash"])
             self.assertEqual(summary["output"], str(output))
-            self.assertEqual(
-                json.loads(output.read_text(encoding="utf-8")), summary
-            )
+            self.assertEqual(output.read_bytes(), existing)
             self.assertNotEqual(
                 summary["schema_version"], "first-five-calibration.v1"
             )
@@ -2282,6 +2286,8 @@ class LivePipelineCliTest(unittest.TestCase):
             side_effect=FirstFiveCalibrationFitError("too few games"),
         ):
             output = Path(directory) / "fit-output.json"
+            existing = b'{"existing":"artifact"}\n'
+            output.write_bytes(existing)
             code, summary, error = self._run_cli(
                 "fit-first-five-calibration",
                 "--config", "config/model_v2.yaml",
@@ -2293,10 +2299,138 @@ class LivePipelineCliTest(unittest.TestCase):
 
             self.assertEqual((code, error), (4, ""))
             self.assertEqual(summary["status"], "deferred")
-            self.assertEqual(
-                json.loads(output.read_text(encoding="utf-8")), summary
+            self.assertEqual(output.read_bytes(), existing)
+            self.assertNotIn("too few games", json.dumps(summary))
+
+    def test_fit_first_five_calibration_cli_rejects_config_and_pointer_output_aliases(self):
+        generation = SimpleNamespace(
+            manifest={
+                "family_statuses": {"first_five": "ready"},
+                "row_counts": {"first-five-training": 40},
+                "exclusions": {},
+            },
+            rows=(),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "model-v2.yaml"
+            config.write_bytes(Path("config/model_v2.yaml").read_bytes())
+            pointer = root / "current"
+            pointer_bytes = b'{"generation_id":"sentinel"}\n'
+            pointer.write_bytes(pointer_bytes)
+            pointer_alias = root / "pointer-output.json"
+            os.link(pointer, pointer_alias)
+
+            cases = (
+                ("config", config, config, config.read_bytes()),
+                ("pointer", pointer, pointer_alias, pointer_bytes),
             )
-            self.assertNotIn("too few games", output.read_text(encoding="utf-8"))
+            for label, training_pointer, output, expected in cases:
+                with self.subTest(label=label), patch(
+                    "analysis_tools.model_v2.cli.validate_calibration_generation",
+                    return_value=generation,
+                ) as validate, patch(
+                    "analysis_tools.model_v2.cli.fit_first_five_calibration",
+                ) as fit:
+                    code, summary, error = self._run_cli(
+                        "fit-first-five-calibration",
+                        "--config", str(config),
+                        "--training-pointer", str(training_pointer),
+                        "--implementation-revision", REVISION,
+                        "--seed", "20260714",
+                        "--output", str(output),
+                    )
+
+                self.assertEqual(code, 2)
+                self.assertIsNone(summary)
+                self.assertIn("output", error)
+                self.assertEqual(output.read_bytes(), expected)
+                validate.assert_not_called()
+                fit.assert_not_called()
+
+    def test_fit_first_five_calibration_cli_rejects_resolved_generation_aliases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            generation_root = root / "generation"
+            generation_root.mkdir()
+            manifest_path = generation_root / "calibration-training-manifest-v1.json"
+            table_path = generation_root / "first-five-training-v1.parquet"
+            manifest_bytes = b'{"manifest":"sentinel"}\n'
+            table_bytes = b"PAR1-sentinel"
+            manifest_path.write_bytes(manifest_bytes)
+            table_path.write_bytes(table_bytes)
+            generation = SimpleNamespace(
+                manifest_path=manifest_path,
+                manifest={
+                    "family_statuses": {"first_five": "ready"},
+                    "row_counts": {"first-five-training": 40},
+                    "exclusions": {},
+                    "file_hashes": {table_path.name: "sha256:" + "a" * 64},
+                },
+                rows=(),
+            )
+            table_alias = root / "table-output.json"
+            os.link(table_path, table_alias)
+            cases = (
+                (manifest_path, manifest_bytes),
+                (table_alias, table_bytes),
+            )
+            for output, expected in cases:
+                with self.subTest(output=output.name), patch(
+                    "analysis_tools.model_v2.cli.validate_calibration_generation",
+                    return_value=generation,
+                ), patch(
+                    "analysis_tools.model_v2.cli.fit_first_five_calibration",
+                ) as fit:
+                    code, summary, error = self._run_cli(
+                        "fit-first-five-calibration",
+                        "--config", "config/model_v2.yaml",
+                        "--training-pointer", str(root / "current"),
+                        "--implementation-revision", REVISION,
+                        "--seed", "20260714",
+                        "--output", str(output),
+                    )
+
+                self.assertEqual(code, 2)
+                self.assertIsNone(summary)
+                self.assertIn("output", error)
+                self.assertEqual(output.read_bytes(), expected)
+                fit.assert_not_called()
+
+    def test_fit_first_five_calibration_cli_validates_fitted_artifact_before_write(self):
+        generation = SimpleNamespace(
+            manifest={
+                "family_statuses": {"first_five": "ready"},
+                "row_counts": {"first-five-training": 40},
+                "exclusions": {},
+            },
+            rows=(),
+        )
+        invalid_artifact = {
+            "schema_version": "first-five-calibration.v1",
+            "sha256": "sha256:" + "a" * 64,
+        }
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "analysis_tools.model_v2.cli.validate_calibration_generation",
+            return_value=generation,
+        ), patch(
+            "analysis_tools.model_v2.cli.fit_first_five_calibration",
+            return_value=invalid_artifact,
+        ):
+            output = Path(directory) / "fit-output.json"
+            code, summary, error = self._run_cli(
+                "fit-first-five-calibration",
+                "--config", "config/model_v2.yaml",
+                "--training-pointer", str(Path(directory) / "current"),
+                "--implementation-revision", REVISION,
+                "--seed", "20260714",
+                "--output", str(output),
+            )
+
+            self.assertEqual(code, 2)
+            self.assertIsNone(summary)
+            self.assertIn("fields", error)
+            self.assertFalse(output.exists())
 
     def test_fit_first_five_calibration_cli_rejects_unresolvable_revision_without_output(self):
         generation = SimpleNamespace(

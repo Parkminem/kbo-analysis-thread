@@ -153,7 +153,8 @@ _CALIBRATION_MANIFEST_FIELDS = frozenset({
     "rebuilt_training_generation_id", "rebuilt_training_manifest_hash",
     "canonical_training_hash", "date_boundaries", "row_counts",
     "table_schema_hashes", "file_hashes", "file_row_groups",
-    "source_sha256", "handoff_evidence_bindings", "exclusions",
+    "source_sha256", "first_five_evidence_bindings",
+    "handoff_evidence_bindings", "exclusions",
     "family_statuses", "coverage_hash",
 })
 
@@ -336,8 +337,7 @@ class FirstFiveTrainingRow(_CalibrationRow):
             raise ValueError("first_five_runs cannot exceed full_game_runs")
         if self.park_id is not None and (
             type(self.park_id) is not str
-            or not self.park_id.strip()
-            or len(self.park_id) > 128
+            or not _SAFE_ID.fullmatch(self.park_id)
         ):
             raise ValueError("park_id must be bounded text when observed")
         if self.starter_entry_band is not None and (
@@ -723,6 +723,86 @@ def resolve_training_pointer(pointer_path: str | os.PathLike[str]) -> VerifiedTr
     )
 
 
+def _starter_entry_band(outs: int) -> str:
+    _nonnegative_int(outs, "starter outs")
+    if outs < 15:
+        return "early"
+    return str(min(9, outs // 3 + 1))
+
+
+@dataclass(frozen=True)
+class _VerifiedParkEvidenceAnchor:
+    game_id: str
+    park_id: str
+    source_sha256: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.game_id) is not str or not _GAME_ID.fullmatch(self.game_id):
+            raise ValueError("park evidence game_id is invalid")
+        if type(self.park_id) is not str or not _SAFE_ID.fullmatch(self.park_id):
+            raise ValueError("park evidence park_id is invalid")
+        if (
+            type(self.source_sha256) is not tuple
+            or not self.source_sha256
+            or self.source_sha256 != tuple(sorted(set(self.source_sha256)))
+            or any(
+                type(value) is not str or not _SHA256.fullmatch(value)
+                for value in self.source_sha256
+            )
+        ):
+            raise ValueError("park evidence source hashes are invalid")
+
+
+@dataclass(frozen=True)
+class _FirstFiveEvidenceBinding:
+    game_id: str
+    batting_team_id: str
+    park_id: str | None
+    starter_entry_band: str | None
+    park_source_sha256: tuple[str, ...]
+    starter_source_sha256: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.game_id) is not str or not _GAME_ID.fullmatch(self.game_id):
+            raise ValueError("first-five evidence game_id is invalid")
+        _team(self.batting_team_id, "first-five evidence batting_team_id")
+        if self.park_id is not None and (
+            type(self.park_id) is not str or not _SAFE_ID.fullmatch(self.park_id)
+        ):
+            raise ValueError("first-five evidence park_id is invalid")
+        if self.starter_entry_band is not None and (
+            type(self.starter_entry_band) is not str
+            or self.starter_entry_band not in {"early", *map(str, range(1, 10))}
+        ):
+            raise ValueError("first-five evidence starter_entry_band is invalid")
+        for values, label, observed in (
+            (self.park_source_sha256, "park", self.park_id is not None),
+            (
+                self.starter_source_sha256,
+                "starter",
+                self.starter_entry_band is not None,
+            ),
+        ):
+            if (
+                type(values) is not tuple
+                or values != tuple(sorted(set(values)))
+                or any(
+                    type(value) is not str or not _SHA256.fullmatch(value)
+                    for value in values
+                )
+                or bool(values) != observed
+            ):
+                raise ValueError(
+                    f"first-five {label} evidence missingness is invalid"
+                )
+
+    @property
+    def source_sha256(self) -> tuple[str, ...]:
+        return tuple(sorted(
+            set(self.park_source_sha256) | set(self.starter_source_sha256)
+        ))
+
+
 @dataclass(frozen=True)
 class _HandoffEvidenceBinding:
     game_id: str
@@ -855,6 +935,10 @@ class CalibrationGeneration:
     verified_handoff_evidence_anchors: tuple[
         _VerifiedHandoffEvidenceAnchor, ...
     ] = ()
+    first_five_evidence_bindings: tuple[_FirstFiveEvidenceBinding, ...] = ()
+    verified_first_five_park_anchors: tuple[
+        _VerifiedParkEvidenceAnchor, ...
+    ] = ()
 
     def __post_init__(self) -> None:
         if (
@@ -914,6 +998,37 @@ class CalibrationGeneration:
             }) != len(self.verified_handoff_evidence_anchors)
         ):
             raise ValueError("verified handoff evidence anchors are invalid")
+        if (
+            type(self.first_five_evidence_bindings) is not tuple
+            or any(
+                type(value) is not _FirstFiveEvidenceBinding
+                for value in self.first_five_evidence_bindings
+            )
+            or self.first_five_evidence_bindings != tuple(sorted(
+                self.first_five_evidence_bindings,
+                key=lambda value: (value.game_id, value.batting_team_id),
+            ))
+            or len({
+                (value.game_id, value.batting_team_id)
+                for value in self.first_five_evidence_bindings
+            }) != len(self.first_five_evidence_bindings)
+        ):
+            raise ValueError("first_five_evidence_bindings are invalid")
+        if (
+            type(self.verified_first_five_park_anchors) is not tuple
+            or any(
+                type(value) is not _VerifiedParkEvidenceAnchor
+                for value in self.verified_first_five_park_anchors
+            )
+            or self.verified_first_five_park_anchors != tuple(sorted(
+                self.verified_first_five_park_anchors,
+                key=lambda value: value.game_id,
+            ))
+            or len({
+                value.game_id for value in self.verified_first_five_park_anchors
+            }) != len(self.verified_first_five_park_anchors)
+        ):
+            raise ValueError("verified first-five park evidence anchors are invalid")
         for rows, row_type, label in (
             (self.first_five_rows, FirstFiveTrainingRow, "first_five_rows"),
             (self.handoff_rows, HandoffTrainingRow, "handoff_rows"),
@@ -1367,6 +1482,9 @@ def build_calibration_generation(
     historical_conversion_evidence: Mapping[
         tuple[str, str], HistoricalConversionEvidence
     ] | None = None,
+    first_five_park_anchors: Mapping[
+        str, _VerifiedParkEvidenceAnchor
+    ] | None = None,
     handoff_evidence_anchors: Mapping[
         tuple[str, str], _VerifiedHandoffEvidenceAnchor
     ] | None = None,
@@ -1423,27 +1541,69 @@ def build_calibration_generation(
         (row.game_id, row.team_id): row
         for row in source_dataset.starter_appearances
     }
+    if first_five_park_anchors is None:
+        first_five_park_anchors = {}
+    elif not isinstance(first_five_park_anchors, Mapping):
+        raise ValueError("verified first-five park evidence anchors are invalid")
+    else:
+        first_five_park_anchors = dict(first_five_park_anchors)
+    for game_id, anchor in first_five_park_anchors.items():
+        if (
+            type(game_id) is not str
+            or type(anchor) is not _VerifiedParkEvidenceAnchor
+            or game_id != anchor.game_id
+            or game_id not in games_by_id
+            or not set(anchor.source_sha256).issubset(set(verified))
+        ):
+            raise ValueError(
+                "verified first-five park evidence anchor is not bound to source generation"
+            )
     first_five_rows: list[FirstFiveTrainingRow] = []
+    first_five_evidence_bindings: list[_FirstFiveEvidenceBinding] = []
     for game_id, game in sorted(games_by_id.items()):
         for team_id in (game.away_team_id, game.home_team_id):
             first = team_rows.get((game_id, team_id, "first_five"))
             full = team_rows.get((game_id, team_id, "full_game"))
             if first is None or full is None:
                 continue
+            opposing_team_id = (
+                game.home_team_id
+                if team_id == game.away_team_id
+                else game.away_team_id
+            )
+            opposing_starter = starter_rows.get((game_id, opposing_team_id))
+            park_anchor = first_five_park_anchors.get(game_id)
+            binding = _FirstFiveEvidenceBinding(
+                game_id,
+                team_id,
+                None if park_anchor is None else park_anchor.park_id,
+                (
+                    None
+                    if opposing_starter is None
+                    else _starter_entry_band(opposing_starter.labels.outs)
+                ),
+                () if park_anchor is None else park_anchor.source_sha256,
+                () if opposing_starter is None else opposing_starter.source_hashes,
+            )
+            first_five_evidence_bindings.append(binding)
             first_five_rows.append(FirstFiveTrainingRow(
                 "first-five-training-row.v1",
                 game_id,
                 game.game_date,
                 game.scheduled_first_pitch,
-                tuple(sorted(set(first.source_hashes) | set(full.source_hashes))),
+                tuple(sorted(
+                    set(first.source_hashes)
+                    | set(full.source_hashes)
+                    | set(binding.source_sha256)
+                )),
                 min(first.feature_as_of, full.feature_as_of),
                 game.label_available_at,
                 (),
                 team_id,
                 first.labels.runs,
                 full.labels.runs,
-                None,
-                None,
+                binding.park_id,
+                binding.starter_entry_band,
             ))
 
     handoff_rows: list[HandoffTrainingRow] = []
@@ -1682,22 +1842,31 @@ def build_calibration_generation(
                 *values,
             ))
     return CalibrationGeneration(
-        source_pointer.generation_id,
-        source_pointer.manifest_hash,
-        str(source_pointer.manifest["logical_schema_hash"]),
-        source_dataset,
-        tuple(sorted(first_five_rows, key=_row_sort_key)),
-        tuple(sorted(handoff_rows, key=_row_sort_key)),
-        tuple(sorted(conversion_rows, key=_row_sort_key)),
-        verified,
-        source_pointer.pointer_path.parent.resolve(strict=True),
-        tuple(sorted(
+        source_generation_id=source_pointer.generation_id,
+        source_manifest_hash=source_pointer.manifest_hash,
+        source_logical_schema_hash=str(
+            source_pointer.manifest["logical_schema_hash"]
+        ),
+        base_dataset=source_dataset,
+        first_five_rows=tuple(sorted(first_five_rows, key=_row_sort_key)),
+        handoff_rows=tuple(sorted(handoff_rows, key=_row_sort_key)),
+        conversion_rows=tuple(sorted(conversion_rows, key=_row_sort_key)),
+        verified_source_sha256=verified,
+        source_training_root=source_pointer.pointer_path.parent.resolve(strict=True),
+        handoff_evidence_bindings=tuple(sorted(
             handoff_evidence_bindings,
             key=lambda value: (value.game_id, value.pitching_team_id),
         )),
-        tuple(sorted(
+        verified_handoff_evidence_anchors=tuple(sorted(
             verified_handoff_evidence_anchors,
             key=lambda value: (value.game_id, value.pitching_team_id),
+        )),
+        first_five_evidence_bindings=tuple(sorted(
+            first_five_evidence_bindings,
+            key=lambda value: (value.game_id, value.batting_team_id),
+        )),
+        verified_first_five_park_anchors=tuple(sorted(
+            first_five_park_anchors.values(), key=lambda value: value.game_id,
         )),
     )
 
@@ -3260,6 +3429,9 @@ def _publish_preflight_transaction_locked(
     report_target: _AnchoredReportTarget,
     report: Mapping[str, Any],
     publication: CalibrationPublication | None,
+    first_five_park_anchors: Mapping[
+        str, _VerifiedParkEvidenceAnchor
+    ] | None = None,
     handoff_evidence_anchors: Mapping[
         tuple[str, str], _VerifiedHandoffEvidenceAnchor
     ] | None = None,
@@ -3310,6 +3482,7 @@ def _publish_preflight_transaction_locked(
             ) as opened:
                 final = _validate_calibration_generation_opened(
                     opened,
+                    first_five_park_anchors=first_five_park_anchors,
                     handoff_evidence_anchors=handoff_evidence_anchors,
                 )
             if (
@@ -3361,6 +3534,7 @@ def _publish_preflight_pair_locked(
     report_target: _AnchoredReportTarget,
     report: Mapping[str, Any],
     publication: CalibrationPublication,
+    first_five_park_anchors: Mapping[str, _VerifiedParkEvidenceAnchor],
     handoff_evidence_anchors: Mapping[
         tuple[str, str], _VerifiedHandoffEvidenceAnchor
     ],
@@ -3372,6 +3546,7 @@ def _publish_preflight_pair_locked(
         report_target=report_target,
         report=report,
         publication=publication,
+        first_five_park_anchors=first_five_park_anchors,
         handoff_evidence_anchors=handoff_evidence_anchors,
     )
     if result is None:
@@ -3485,8 +3660,16 @@ def _publish_calibration_generation_locked(
         for binding in generation.handoff_evidence_bindings
         for source in binding.source_sha256
     }
+    first_five_evidence_sources = {
+        source
+        for binding in generation.first_five_evidence_bindings
+        for source in binding.source_sha256
+    }
     if not (
-        base_sources | row_sources | handoff_evidence_sources
+        base_sources
+        | row_sources
+        | handoff_evidence_sources
+        | first_five_evidence_sources
     ).issubset(set(generation.verified_source_sha256)):
         raise ValueError("calibration generation includes unverified source records")
 
@@ -3600,6 +3783,23 @@ def _publish_calibration_generation_locked(
                         "file_hashes": dict(sorted(file_hashes.items())),
                         "file_row_groups": dict(sorted(row_groups.items())),
                         "source_sha256": source_sha256,
+                        "first_five_evidence_bindings": [
+                            {
+                                "game_id": binding.game_id,
+                                "batting_team_id": binding.batting_team_id,
+                                "park_id": binding.park_id,
+                                "starter_entry_band": (
+                                    binding.starter_entry_band
+                                ),
+                                "park_source_sha256": list(
+                                    binding.park_source_sha256
+                                ),
+                                "starter_source_sha256": list(
+                                    binding.starter_source_sha256
+                                ),
+                            }
+                            for binding in generation.first_five_evidence_bindings
+                        ],
                         "handoff_evidence_bindings": [
                             {
                                 "game_id": binding.game_id,
@@ -3653,6 +3853,10 @@ def _publish_calibration_generation_locked(
                     ) as opened:
                         validated = _validate_calibration_generation_opened(
                             opened,
+                            first_five_park_anchors={
+                                anchor.game_id: anchor
+                                for anchor in generation.verified_first_five_park_anchors
+                            },
                             handoff_evidence_anchors={
                                 (
                                     anchor.game_id,
@@ -3779,9 +3983,53 @@ def _parse_handoff_evidence_bindings(
     return bindings
 
 
+def _parse_first_five_evidence_bindings(
+    value: Any,
+) -> dict[tuple[str, str], _FirstFiveEvidenceBinding]:
+    if type(value) is not list or len(value) > 4_000:
+        raise ValueError("calibration first-five evidence bindings are invalid")
+    bindings: dict[tuple[str, str], _FirstFiveEvidenceBinding] = {}
+    canonical: list[dict[str, Any]] = []
+    fields = {
+        "game_id", "batting_team_id", "park_id", "starter_entry_band",
+        "park_source_sha256", "starter_source_sha256",
+    }
+    for item in value:
+        if (
+            type(item) is not dict
+            or set(item) != fields
+            or type(item["park_source_sha256"]) is not list
+            or type(item["starter_source_sha256"]) is not list
+        ):
+            raise ValueError("calibration first-five evidence bindings are invalid")
+        binding = _FirstFiveEvidenceBinding(
+            item["game_id"],
+            item["batting_team_id"],
+            item["park_id"],
+            item["starter_entry_band"],
+            tuple(item["park_source_sha256"]),
+            tuple(item["starter_source_sha256"]),
+        )
+        key = (binding.game_id, binding.batting_team_id)
+        if key in bindings:
+            raise ValueError("duplicate calibration first-five evidence binding")
+        bindings[key] = binding
+        canonical.append(item)
+    if canonical != sorted(
+        canonical,
+        key=lambda item: (item["game_id"], item["batting_team_id"]),
+    ):
+        raise ValueError("calibration first-five evidence bindings are not sorted")
+    return bindings
+
+
 def _reconcile_calibration_rows(
     rows: Sequence[CalibrationTrainingRow],
     base_dataset: TrainingDataset,
+    first_five_evidence_bindings: Mapping[
+        tuple[str, str], _FirstFiveEvidenceBinding
+    ],
+    first_five_park_anchors: Mapping[str, _VerifiedParkEvidenceAnchor],
     handoff_evidence_bindings: Mapping[
         tuple[str, str], _HandoffEvidenceBinding
     ],
@@ -3803,6 +4051,10 @@ def _reconcile_calibration_rows(
         (row.game_id, row.team_id, row.segment_id): row
         for row in base_dataset.team_game_segments
     }
+    starters = {
+        (row.game_id, row.team_id): row
+        for row in base_dataset.starter_appearances
+    }
     expected_first_five: dict[
         tuple[str, str], tuple[TeamGameSegmentRow, TeamGameSegmentRow]
     ] = {}
@@ -3816,16 +4068,59 @@ def _reconcile_calibration_rows(
             )
     if set(first_five) != set(expected_first_five):
         raise ValueError("first-five calibration cohort does not match base row pairs")
+    if set(first_five_evidence_bindings) != set(first_five):
+        raise ValueError(
+            "first-five evidence bindings do not match calibration rows"
+        )
+    teams_by_game: dict[str, set[str]] = {}
+    for game_id, team_id, segment_id in team_segments:
+        if segment_id == "full_game":
+            teams_by_game.setdefault(game_id, set()).add(team_id)
     for key, row in first_five.items():
         first, full = expected_first_five[key]
+        binding = first_five_evidence_bindings[key]
+        opponents = teams_by_game.get(row.game_id, set()) - {row.team_id}
+        if len(opponents) != 1:
+            raise ValueError("first-five base game does not have one opponent")
+        opponent_id = next(iter(opponents))
+        opposing_starter = starters.get((row.game_id, opponent_id))
+        expected_starter_band = (
+            None
+            if opposing_starter is None
+            else _starter_entry_band(opposing_starter.labels.outs)
+        )
+        expected_starter_sources = (
+            () if opposing_starter is None else opposing_starter.source_hashes
+        )
+        if (
+            binding.starter_entry_band != expected_starter_band
+            or binding.starter_source_sha256 != expected_starter_sources
+        ):
+            raise ValueError(
+                "first-five starter evidence disagrees with verified base starter"
+            )
+        anchor = first_five_park_anchors.get(row.game_id)
+        if anchor is not None and (
+            binding.park_id != anchor.park_id
+            or binding.park_source_sha256 != anchor.source_sha256
+        ):
+            raise ValueError(
+                "first-five park evidence disagrees with verified source anchor"
+            )
         expected = (
             first.game_date,
             first.scheduled_first_pitch,
-            tuple(sorted(set(first.source_hashes) | set(full.source_hashes))),
+            tuple(sorted(
+                set(first.source_hashes)
+                | set(full.source_hashes)
+                | set(binding.source_sha256)
+            )),
             min(first.feature_as_of, full.feature_as_of),
             max(first.label_available_at, full.label_available_at),
             first.labels.runs,
             full.labels.runs,
+            binding.park_id,
+            binding.starter_entry_band,
         )
         actual = (
             row.game_date,
@@ -3835,14 +4130,16 @@ def _reconcile_calibration_rows(
             row.label_as_of,
             row.first_five_runs,
             row.full_game_runs,
+            row.park_id,
+            row.starter_entry_band,
         )
         if actual != expected:
-            raise ValueError("first-five calibration row disagrees with base rows")
+            raise ValueError(
+                "first-five calibration row disagrees with base or evidence rows"
+            )
+    if not set(first_five_park_anchors).issubset(teams_by_game):
+        raise ValueError("verified first-five park anchor has no calibration game")
 
-    starters = {
-        (row.game_id, row.team_id): row
-        for row in base_dataset.starter_appearances
-    }
     bullpens = {
         (row.game_id, row.team_id): row
         for row in base_dataset.bullpen_segments
@@ -3949,6 +4246,9 @@ def _reconcile_calibration_rows(
 def validate_calibration_generation(
     path: str | os.PathLike[str],
     *,
+    first_five_park_anchors: Mapping[
+        str, _VerifiedParkEvidenceAnchor
+    ] | None = None,
     handoff_evidence_anchors: Mapping[
         tuple[str, str], _VerifiedHandoffEvidenceAnchor
     ] | None = None,
@@ -3979,6 +4279,7 @@ def validate_calibration_generation(
                 ) as opened:
                     return _validate_calibration_generation_opened(
                         opened,
+                        first_five_park_anchors=first_five_park_anchors,
                         handoff_evidence_anchors=handoff_evidence_anchors,
                     )
     except TrainingStoreError as error:
@@ -3988,6 +4289,9 @@ def validate_calibration_generation(
 def _validate_calibration_generation_opened(
     opened: _OpenedCalibrationGeneration,
     *,
+    first_five_park_anchors: Mapping[
+        str, _VerifiedParkEvidenceAnchor
+    ] | None = None,
     handoff_evidence_anchors: Mapping[
         tuple[str, str], _VerifiedHandoffEvidenceAnchor
     ] | None = None,
@@ -4139,6 +4443,22 @@ def _validate_calibration_generation_opened(
         raise ValueError("rebuilt base declared date range does not match its rows")
     if any(not declared_min <= row.game_date <= declared_max for row in rows):
         raise ValueError("calibration row falls outside rebuilt base declared date range")
+    first_five_evidence_bindings = _parse_first_five_evidence_bindings(
+        manifest["first_five_evidence_bindings"]
+    )
+    if first_five_park_anchors is None:
+        park_anchors: Mapping[str, _VerifiedParkEvidenceAnchor] = {}
+    elif not isinstance(first_five_park_anchors, Mapping):
+        raise ValueError("verified first-five park evidence anchors are invalid")
+    else:
+        park_anchors = dict(first_five_park_anchors)
+    if any(
+        type(key) is not str
+        or type(value) is not _VerifiedParkEvidenceAnchor
+        or key != value.game_id
+        for key, value in park_anchors.items()
+    ):
+        raise ValueError("verified first-five park evidence anchors are invalid")
     handoff_evidence_bindings = _parse_handoff_evidence_bindings(
         manifest["handoff_evidence_bindings"]
     )
@@ -4159,7 +4479,12 @@ def _validate_calibration_generation_opened(
     ):
         raise ValueError("verified handoff evidence anchors are invalid")
     _reconcile_calibration_rows(
-        rows, base_dataset, handoff_evidence_bindings, anchors,
+        rows,
+        base_dataset,
+        first_five_evidence_bindings,
+        park_anchors,
+        handoff_evidence_bindings,
+        anchors,
     )
     sources = sorted({
         *base_manifest.get("source_hashes", []),
@@ -4481,6 +4806,7 @@ class _FrozenPublicationEvidence:
     conversion_evidence: Mapping[tuple[str, str], HistoricalConversionEvidence]
     exclusion_reasons: Mapping[tuple[str, str], tuple[str, ...]]
     handoff_exclusion_reasons: Mapping[tuple[str, str], tuple[str, ...]]
+    park_anchors: Mapping[str, _VerifiedParkEvidenceAnchor]
     source_sha256: tuple[str, ...]
 
 
@@ -5019,6 +5345,7 @@ def _load_frozen_publication_evidence(
     conversions: dict[tuple[str, str], HistoricalConversionEvidence] = {}
     exclusions: dict[tuple[str, str], tuple[str, ...]] = {}
     handoff_exclusions: dict[tuple[str, str], tuple[str, ...]] = {}
+    park_anchors: dict[str, _VerifiedParkEvidenceAnchor] = {}
     sources: set[str] = set()
     for game_date, date_games in sorted(games_by_date.items()):
         final = frozen_root / game_date.isoformat() / "final"
@@ -5189,6 +5516,14 @@ def _load_frozen_publication_evidence(
                     source.content_hash
                     for source in game_sources
                 )
+                park_anchors[game.game_id] = _VerifiedParkEvidenceAnchor(
+                    game.game_id,
+                    snapshot_game["venue_id"],
+                    tuple(sorted({
+                        *publication_sources,
+                        *(source.content_hash for source in lineup_sources),
+                    })),
+                )
             except (KeyError, OSError, TypeError, UnicodeError, ValueError):
                 for key in game_keys:
                     exclusions[key] = ("invalid_bound_frozen_publication",)
@@ -5225,6 +5560,7 @@ def _load_frozen_publication_evidence(
         MappingProxyType(dict(sorted(conversions.items()))),
         MappingProxyType(dict(sorted(exclusions.items()))),
         MappingProxyType(dict(sorted(handoff_exclusions.items()))),
+        MappingProxyType(dict(sorted(park_anchors.items()))),
         tuple(sorted(sources)),
     )
 
@@ -5393,6 +5729,7 @@ def _run_calibration_preflight_anchored(
         base_bridge_expectations=frozen.bridge_expectations,
         historical_lineups=frozen.lineups,
         historical_conversion_evidence=frozen.conversion_evidence,
+        first_five_park_anchors=frozen.park_anchors,
         handoff_exclusion_reasons={
             **frozen.handoff_exclusion_reasons,
             **handoff.exclusion_reasons,
@@ -5431,6 +5768,10 @@ def _run_calibration_preflight_anchored(
         report_target=report_target,
         report=report,
         publication=publication,
+        first_five_park_anchors={
+            anchor.game_id: anchor
+            for anchor in generation.verified_first_five_park_anchors
+        },
         handoff_evidence_anchors={
             (anchor.game_id, anchor.pitching_team_id): anchor
             for anchor in generation.verified_handoff_evidence_anchors

@@ -6,10 +6,12 @@ from copy import deepcopy
 from datetime import date
 from json import loads
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 from pydantic import ValidationError
 
+import analysis_tools.model_v2.config as config_module
 from analysis_tools.model_v2.config import (
     ModelConfig,
     load_config,
@@ -614,6 +616,48 @@ class ModelConfigTest(unittest.TestCase):
         config_data["live"]["handoff_residual_mean_max"] = 0.1
         with self.assertRaisesRegex(ValidationError, "minimum"):
             ModelConfig.model_validate(config_data)
+
+    def test_calibration_artifact_paths_are_normalized_versioned_repository_paths(self):
+        filenames = {
+            "first_five_calibration_artifact": "first-five-calibration-v1.json",
+            "bullpen_handoff_residual_artifact": "bullpen-handoff-residual-v1.json",
+            "run_conversion_support_artifact": "run-conversion-support-v1.json",
+        }
+        for field, filename in filenames.items():
+            invalid = (
+                f"/tmp/{filename}",
+                f"data/fitted/../{filename}",
+                f"./data/fitted/{filename}",
+                f"data//fitted/{filename}",
+                f"reports/{filename}",
+                f"data/fitted/wrong-{filename}",
+                f"data/fitted/{filename}\n",
+                f"data\\fitted\\{filename}",
+            )
+            for value in invalid:
+                with self.subTest(field=field, value=repr(value)):
+                    config_data = self.repository_config_data()
+                    config_data["live"][field] = value
+                    with self.assertRaisesRegex(ValidationError, "artifact path"):
+                        ModelConfig.model_validate(config_data)
+
+    def test_calibration_artifact_path_rejects_resolvable_symlink_escape(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fitted = root / "data" / "fitted"
+            fitted.mkdir(parents=True)
+            outside = root / "outside"
+            outside.mkdir()
+            (fitted / "escape").symlink_to(outside, target_is_directory=True)
+            config_data = self.repository_config_data()
+            config_data["live"]["first_five_calibration_artifact"] = (
+                "data/fitted/escape/first-five-calibration-v1.json"
+            )
+
+            with patch.object(config_module, "_REPOSITORY_ROOT", root), self.assertRaisesRegex(
+                ValidationError, "artifact path"
+            ):
+                ModelConfig.model_validate(config_data)
 
     def test_pending_side_calibration_rejects_unapproved_thresholds(self):
         config_data = self.repository_config_data()

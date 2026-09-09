@@ -329,6 +329,50 @@ class FirstFiveCalibrationTest(unittest.TestCase):
         self.assertLess(artifact["park_adjustments"]["LOW"], 0)
         self.assertEqual(artifact["starter_entry_band_adjustments"], {})
 
+    def test_correlated_splits_cannot_double_count_the_same_forward_signal(self):
+        start = date(2024, 3, 1)
+        rows = tuple(
+            _row(
+                index,
+                game_date=start + timedelta(days=index * 3),
+                first_five=8 if index % 2 == 0 else 6,
+                park="HIGH" if index % 2 == 0 else "LOW",
+                band="6" if index % 2 == 0 else "7",
+            )
+            for index in range(120)
+        )
+
+        artifact = fit_first_five_calibration(rows, revision=REVISION, seed=11)
+        high_share = (
+            artifact["global_first_five_share"]
+            + artifact["park_adjustments"].get("HIGH", 0.0)
+            + artifact["starter_entry_band_adjustments"].get("6", 0.0)
+        )
+
+        self.assertEqual(set(artifact["park_adjustments"]), {"HIGH", "LOW"})
+        self.assertLess(high_share, 0.8623)
+
+    def test_training_rows_reject_noncanonical_split_keys_before_fit(self):
+        cases = (
+            ({"park": " HIGH "}, "park_id"),
+            ({"park": "HIGH\n"}, "park_id"),
+            ({"park": "HIGH\x00"}, "park_id"),
+            ({"park": ""}, "park_id"),
+            ({"park": "H" * 129}, "park_id"),
+            ({"band": "6 "}, "starter_entry_band"),
+            ({"band": "6\n"}, "starter_entry_band"),
+        )
+        for changes, message in cases:
+            with self.subTest(changes=changes), self.assertRaisesRegex(
+                ValueError, message
+            ):
+                _row(
+                    0,
+                    game_date=date(2024, 3, 1),
+                    first_five=5,
+                    **changes,
+                )
+
     def test_split_is_not_retained_below_predeclared_sample_floor(self):
         start = date(2024, 3, 1)
         rows = tuple(

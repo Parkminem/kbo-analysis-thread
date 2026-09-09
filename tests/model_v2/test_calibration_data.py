@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import base64
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError, replace
 from datetime import date, datetime, timedelta, timezone
 import hashlib
@@ -8,10 +9,12 @@ import os
 from pathlib import Path
 import resource
 import shutil
+import subprocess
 import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
+from io import StringIO
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -19,6 +22,7 @@ import pyarrow.parquet as pq
 
 import analysis_tools.model_v2.calibration_data as calibration_data_module
 import analysis_tools.model_v2.training_data as training_data_module
+from analysis_tools.model_v2.cli import main as model_v2_main
 from analysis_tools.model_v2.calibration_data import (
     CALIBRATION_LOGICAL_SCHEMA_VERSION,
     INITIAL_TRAINING_WINDOW,
@@ -59,6 +63,7 @@ from tests.pregame_pipeline.support import make_minimal_bundle_inputs
 
 KST = timezone(timedelta(hours=9))
 SOURCE_HASH = "sha256:" + "1" * 64
+PARK_HASH = "sha256:" + "9" * 64
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "model_v2" / "historical_games.jsonl"
 
 
@@ -1541,6 +1546,113 @@ class CalibrationPublicationTest(unittest.TestCase):
                 publication.generation_id,
             )
 
+    def test_task2_generated_context_rows_fit_through_operational_cli(self):
+        template = next(
+            game for game in self.games if game.game_id == "20240401-LG-HH"
+        )
+        games = []
+        park_anchors = {}
+        for index in range(100):
+            game_date = date(2024, 3, 1) + timedelta(days=index * 6)
+            first_pitch = datetime.combine(
+                game_date, datetime.min.time(), KST,
+            ) + timedelta(hours=18)
+            game_id = (
+                f"{game_date:%Y%m%d}-{template.away_team_id}-"
+                f"{template.home_team_id}"
+            )
+            source_hash = "sha256:" + f"{index + 1:064x}"
+            game = replace(
+                template,
+                game_id=game_id,
+                source_game_id=f"task2-context-{index}",
+                game_date=game_date,
+                scheduled_first_pitch=first_pitch,
+                label_available_at=first_pitch + timedelta(hours=5),
+                source_hashes=(source_hash,),
+                team_segments=tuple(
+                    replace(segment, re_observations=())
+                    for segment in template.team_segments
+                ),
+                pitch_events=(),
+            )
+            games.append(game)
+            park_anchors[game_id] = (
+                calibration_data_module._VerifiedParkEvidenceAnchor(
+                    game_id, "JAMSIL", (PARK_HASH,),
+                )
+            )
+        games = tuple(games)
+        dataset = build_training_rows(games, regular_season_only=True)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            canonical_root = root / "canonical"
+            write_training_dataset(
+                dataset, canonical_root, builder_commit="a" * 40,
+            )
+            (canonical_root / "CURRENT").rename(canonical_root / "current")
+            pointer = resolve_training_pointer(canonical_root / "current")
+            generation = build_calibration_generation(
+                source_dataset=dataset,
+                games=games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(sorted({
+                    *pointer.manifest["source_hashes"], PARK_HASH,
+                })),
+                first_five_park_anchors=park_anchors,
+            )
+            self.assertEqual(len(generation.first_five_rows), 200)
+            self.assertTrue(all(
+                row.park_id == "JAMSIL"
+                and row.starter_entry_band is not None
+                for row in generation.first_five_rows
+            ))
+            self.assertEqual(
+                inspect_calibration_coverage(generation).family_statuses[
+                    "first_five"
+                ],
+                "ready",
+            )
+            publication = publish_calibration_generation(
+                generation,
+                root / "calibration",
+                builder_revision="b" * 40,
+            )
+            self.assertEqual(
+                validate_calibration_generation(publication.manifest_path)
+                .manifest["family_statuses"]["first_five"],
+                "ready",
+            )
+            revision = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=Path(__file__).resolve().parents[2],
+                check=True,
+                text=True,
+                capture_output=True,
+            ).stdout.strip()
+            output = root / "first-five-calibration.json"
+            stdout = StringIO()
+            stderr = StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = model_v2_main([
+                    "fit-first-five-calibration",
+                    "--config", "config/model_v2.yaml",
+                    "--training-pointer", str(publication.manifest_path),
+                    "--implementation-revision", revision,
+                    "--seed", "20260909",
+                    "--output", str(output),
+                ])
+
+            self.assertEqual(
+                (code, stderr.getvalue()), (0, ""), msg=stdout.getvalue(),
+            )
+            summary = json.loads(stdout.getvalue())
+            artifact = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(summary["status"], "ready")
+            self.assertEqual(summary["artifact_hash"], artifact["sha256"])
+            self.assertEqual(artifact["eligible_games"], 100)
+
     def test_publication_rejects_source_root_overlap_without_changing_current(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1839,6 +1951,60 @@ class CalibrationPublicationTest(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "first-five.*base"):
                 validate_calibration_generation(current)
+
+    def test_deep_validation_rejects_reidentified_first_five_context_tamper(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
+            )
+            game = next(
+                game for game in self.games if game.game_id == "20240401-LG-HH"
+            )
+            park_anchor = calibration_data_module._VerifiedParkEvidenceAnchor(
+                game.game_id, "JAMSIL", (PARK_HASH,),
+            )
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(sorted({
+                    *pointer.manifest["source_hashes"], PARK_HASH,
+                })),
+                first_five_park_anchors={game.game_id: park_anchor},
+            )
+            output_root = root / "calibration"
+            publication = publish_calibration_generation(
+                generation, output_root, builder_revision="b" * 40,
+            )
+            generation_path = publication.manifest_path.parent
+            filename = "first-five-training-v1.parquet"
+            path = generation_path / filename
+            table = pq.read_table(path)
+            game_ids = table.column("game_id").to_pylist()
+            values = table.column("park_id").to_pylist()
+            index = game_ids.index(game.game_id)
+            self.assertEqual(values[index], "JAMSIL")
+            values[index] = "BUSAN"
+            table = table.set_column(
+                table.schema.get_field_index("park_id"),
+                table.schema.field("park_id"),
+                pa.array(values, type=pa.string()),
+            )
+            pq.write_table(
+                table, path, version="2.6", compression="zstd",
+                use_dictionary=False, write_statistics=False,
+                data_page_version="1.0",
+            )
+            current = _reidentify_calibration_after_table_tamper(
+                output_root, generation_path, filename,
+            )
+
+            with self.assertRaisesRegex(ValueError, "first-five.*evidence"):
+                validate_calibration_generation(
+                    current,
+                    first_five_park_anchors={game.game_id: park_anchor},
+                )
 
     def test_deep_validation_rejects_reidentified_duplicate_calibration_identity(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -4198,6 +4364,10 @@ class CalibrationPublicationTest(unittest.TestCase):
                 root / "pregame", (game,),
             )
 
+            park_anchor = frozen.park_anchors[game.game_id]
+            self.assertEqual(park_anchor.park_id, "JAMSIL")
+            self.assertTrue(park_anchor.source_sha256)
+
             key = (game.game_id, "LG")
             self.assertIn(key, frozen.bridge_expectations)
             self.assertNotIn(key, frozen.handoff_exclusion_reasons)
@@ -4243,9 +4413,21 @@ class CalibrationPublicationTest(unittest.TestCase):
                 })),
                 handoff_labels={game.game_id: (label,)},
                 handoff_evidence_anchors={(game.game_id, "LG"): anchor},
+                first_five_park_anchors=frozen.park_anchors,
                 base_bridge_expectations=frozen.bridge_expectations,
                 handoff_exclusion_reasons=frozen.handoff_exclusion_reasons,
             )
+            batting_team_id = (
+                game.home_team_id
+                if game.away_team_id == "LG"
+                else game.away_team_id
+            )
+            first_five = next(
+                row for row in generation.first_five_rows
+                if row.game_id == game.game_id and row.team_id == batting_team_id
+            )
+            self.assertEqual(first_five.park_id, "JAMSIL")
+            self.assertEqual(first_five.starter_entry_band, "early")
             row = next(
                 row for row in generation.handoff_rows
                 if row.game_id == game.game_id and row.pitching_team_id == "LG"
@@ -4338,6 +4520,7 @@ class CalibrationPublicationTest(unittest.TestCase):
                         bridge_hashes
                     )
                 },
+                first_five_park_anchors=frozen.park_anchors,
             )
             self.assertTrue(any(
                 published_row.eligible

@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Iterable, Mapping
 
 from analysis_tools.model_v2.reference_stats import (
     ReferenceStatsError,
@@ -45,6 +45,7 @@ from analysis_tools.model_v2.first_five_calibration import (
     FirstFiveCalibrationFitError,
     FirstFiveCalibrationRevisionError,
     fit_first_five_calibration,
+    load_first_five_calibration,
     resolve_first_five_calibration_revision,
     write_first_five_calibration,
 )
@@ -491,12 +492,28 @@ def _calibration_preflight(args: argparse.Namespace) -> int:
 
 
 def _fit_first_five_calibration(args: argparse.Namespace) -> int:
-    load_config(args.config)
-    revision, _ = resolve_first_five_calibration_revision(
+    config = load_config(args.config)
+    revision, revision_created_at = resolve_first_five_calibration_revision(
         args.implementation_revision
+    )
+    _reject_first_five_output_aliases(
+        args.output,
+        (("config", args.config), ("training pointer", args.training_pointer)),
     )
     generation = validate_calibration_generation(args.training_pointer)
     manifest = dict(generation.manifest)
+    manifest_path = getattr(generation, "manifest_path", None)
+    resolved_inputs: list[tuple[str, Path]] = []
+    if isinstance(manifest_path, Path):
+        resolved_inputs.append(("training manifest", manifest_path))
+        file_hashes = manifest.get("file_hashes", {})
+        if isinstance(file_hashes, Mapping):
+            resolved_inputs.extend(
+                ("training table", manifest_path.parent / filename)
+                for filename in file_hashes
+                if type(filename) is str
+            )
+    _reject_first_five_output_aliases(args.output, resolved_inputs)
     row_counts = manifest.get("row_counts", {})
     exclusions = manifest.get("exclusions", {})
     base_summary = {
@@ -512,7 +529,6 @@ def _fit_first_five_calibration(args: argparse.Namespace) -> int:
             "schema_version": "first-five-calibration-fit-report.v1",
             "status": "deferred",
         }
-        write_first_five_calibration(args.output, report)
         print(json.dumps(
             report,
             ensure_ascii=False,
@@ -538,7 +554,6 @@ def _fit_first_five_calibration(args: argparse.Namespace) -> int:
             "schema_version": "first-five-calibration-fit-report.v1",
             "status": "deferred",
         }
-        write_first_five_calibration(args.output, report)
         print(json.dumps(
             report,
             ensure_ascii=False,
@@ -546,6 +561,11 @@ def _fit_first_five_calibration(args: argparse.Namespace) -> int:
             separators=(",", ":"),
         ))
         return EXIT_NOT_READY
+    load_first_five_calibration(
+        artifact,
+        scheduled_first_pitch=revision_created_at,
+        max_age_days=config.live.calibration_artifact_max_age_days,
+    )
     write_first_five_calibration(args.output, artifact)
     print(
         json.dumps(
@@ -560,6 +580,35 @@ def _fit_first_five_calibration(args: argparse.Namespace) -> int:
         )
     )
     return EXIT_OK
+
+
+def _reject_first_five_output_aliases(
+    output: Path,
+    inputs: Iterable[tuple[str, Path]],
+) -> None:
+    output = Path(output)
+    try:
+        canonical_output = output.resolve(strict=False)
+    except (OSError, RuntimeError) as error:
+        raise ValueError("first-five calibration output path is invalid") from error
+    for label, input_path in inputs:
+        input_path = Path(input_path)
+        try:
+            canonical_input = input_path.resolve(strict=False)
+        except (OSError, RuntimeError) as error:
+            raise ValueError(f"first-five calibration {label} path is invalid") from error
+        same_identity = canonical_output == canonical_input
+        if not same_identity and output.exists() and input_path.exists():
+            try:
+                same_identity = os.path.samefile(output, input_path)
+            except OSError as error:
+                raise ValueError(
+                    "first-five calibration output identity cannot be verified"
+                ) from error
+        if same_identity:
+            raise ValueError(
+                f"first-five calibration output aliases {label} input"
+            )
 
 
 def _build_manifest(args: argparse.Namespace) -> int:
