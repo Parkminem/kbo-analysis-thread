@@ -18,6 +18,8 @@ import math
 from types import MappingProxyType
 from typing import Any
 
+from .handoff_residual import HANDOFF_RUNTIME_PARAMETER_LIMITS
+
 
 PERCENTILES = (10, 25, 50, 75, 90)
 MINIMUM_DRAWS = 10_000
@@ -49,16 +51,16 @@ _FIRST_FIVE_CALIBRATED_RUNTIME_FIELDS = frozenset(
 _OFFENSE_LINEAGE_SCHEMA = "compiled-offense-lineage.v1"
 _SHA256_PREFIX_LENGTH = 71
 _MAX_DRAWS = 1_000_000
-_MAX_EXPECTED_RUNS = 30.0
+_MAX_EXPECTED_RUNS = HANDOFF_RUNTIME_PARAMETER_LIMITS[
+    "residual_mean_delta_runs"
+][1]
 _MAX_MULTIPLIER = 4.0
 _MAX_UNCERTAINTY = 5.0
 _MAX_LATE_TAIL_SIGMA = 2.0
 _MAX_INTERMEDIATE_RATE = 1_000_000.0
-_MAX_HANDOFF_SIGMA_DELTA = 2.0
-_MAX_HANDOFF_CLUSTER_RUNS = 30.0
 _MAX_LOGNORMAL_SIGMA = 1.0 + max(
     _MAX_LATE_TAIL_SIGMA,
-    1.5 * _MAX_HANDOFF_SIGMA_DELTA,
+    1.5 * HANDOFF_RUNTIME_PARAMETER_LIMITS["residual_sigma_delta"][1],
 )
 
 
@@ -545,38 +547,39 @@ def _handoff_contract(bullpen: Mapping[str, Any]) -> dict[str, float]:
         )}
     if not isinstance(raw, Mapping):
         raise ValueError("bullpen handoff_cluster must be a mapping")
+    limits = HANDOFF_RUNTIME_PARAMETER_LIMITS
     return {
         "residual_mean_delta_runs": _contract_number(
             raw,
             ("residual_mean_delta_runs",),
             "handoff.residual_mean_delta_runs",
             default=0.0,
-            minimum=-_MAX_EXPECTED_RUNS,
-            maximum=_MAX_EXPECTED_RUNS,
+            minimum=limits["residual_mean_delta_runs"][0],
+            maximum=limits["residual_mean_delta_runs"][1],
         ),
         "residual_sigma_delta": _contract_number(
             raw,
             ("residual_sigma_delta",),
             "handoff.residual_sigma_delta",
             default=0.0,
-            minimum=0.0,
-            maximum=_MAX_HANDOFF_SIGMA_DELTA,
+            minimum=limits["residual_sigma_delta"][0],
+            maximum=limits["residual_sigma_delta"][1],
         ),
         "residual_upper_tail_probability": _contract_number(
             raw,
             ("residual_upper_tail_probability",),
             "handoff.residual_upper_tail_probability",
             default=0.0,
-            minimum=0.0,
-            maximum=1.0,
+            minimum=limits["residual_upper_tail_probability"][0],
+            maximum=limits["residual_upper_tail_probability"][1],
         ),
         "residual_cluster_increment_runs": _contract_number(
             raw,
             ("residual_cluster_increment_runs",),
             "handoff.residual_cluster_increment_runs",
             default=0.0,
-            minimum=0.0,
-            maximum=_MAX_HANDOFF_CLUSTER_RUNS,
+            minimum=limits["residual_cluster_increment_runs"][0],
+            maximum=limits["residual_cluster_increment_runs"][1],
         ),
     }
 

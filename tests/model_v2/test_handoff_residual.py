@@ -8,6 +8,7 @@ import subprocess
 import unittest
 
 import analysis_tools.model_v2.handoff_residual as handoff_module
+import analysis_tools.model_v2.simulation as simulation_module
 from analysis_tools.model_v2.calibration_data import HandoffTrainingRow
 from analysis_tools.model_v2.handoff_residual import (
     HandoffResidualArtifact,
@@ -299,19 +300,19 @@ class HandoffResidualFitTest(unittest.TestCase):
                         max_age_days=365,
                     )
 
-    def test_artifact_loader_accepts_exact_realizable_numeric_edges(self):
+    def test_artifact_loader_accepts_exact_runtime_numeric_edges(self):
         artifact = fit_handoff_residual(training_rows(), revision=REVISION, seed=7)
         created_at = datetime.fromisoformat(artifact["created_at"])
         artifact["training_residual_mean_runs"] = 100.0
-        artifact["residual_mean_delta_runs"] = 600.0
-        artifact["residual_sigma_delta"] = 1200.0
+        artifact["residual_mean_delta_runs"] = 30.0
+        artifact["residual_sigma_delta"] = 2.0
         artifact["residual_upper_tail_probability"] = 1.0
-        artifact["residual_cluster_increment_runs"] = 1200.0
+        artifact["residual_cluster_increment_runs"] = 30.0
         artifact["fitted_bounds"] = {
-            "residual_mean_delta_runs": {"lower": -600.0, "upper": 600.0},
-            "residual_sigma_delta": {"lower": 0.0, "upper": 1200.0},
+            "residual_mean_delta_runs": {"lower": -30.0, "upper": 30.0},
+            "residual_sigma_delta": {"lower": 0.0, "upper": 2.0},
             "residual_upper_tail_probability": {"lower": 0.0, "upper": 1.0},
-            "residual_cluster_increment_runs": {"lower": 0.0, "upper": 1200.0},
+            "residual_cluster_increment_runs": {"lower": 0.0, "upper": 30.0},
         }
         rehash_artifact(artifact)
 
@@ -322,13 +323,13 @@ class HandoffResidualFitTest(unittest.TestCase):
         )
 
         self.assertEqual(loaded.training_residual_mean_runs, 100.0)
-        self.assertEqual(loaded.residual_mean_delta_runs, 600.0)
-        self.assertEqual(loaded.residual_sigma_delta, 1200.0)
+        self.assertEqual(loaded.residual_mean_delta_runs, 30.0)
+        self.assertEqual(loaded.residual_sigma_delta, 2.0)
         self.assertEqual(loaded.residual_upper_tail_probability, 1.0)
-        self.assertEqual(loaded.residual_cluster_increment_runs, 1200.0)
+        self.assertEqual(loaded.residual_cluster_increment_runs, 30.0)
 
         artifact["training_residual_mean_runs"] = -100.0
-        artifact["residual_mean_delta_runs"] = -600.0
+        artifact["residual_mean_delta_runs"] = -30.0
         rehash_artifact(artifact)
         loaded = load_handoff_residual(
             artifact,
@@ -336,29 +337,29 @@ class HandoffResidualFitTest(unittest.TestCase):
             max_age_days=365,
         )
         self.assertEqual(loaded.training_residual_mean_runs, -100.0)
-        self.assertEqual(loaded.residual_mean_delta_runs, -600.0)
+        self.assertEqual(loaded.residual_mean_delta_runs, -30.0)
 
-    def test_artifact_loader_rejects_values_outside_realizable_numeric_domains(self):
+    def test_artifact_loader_rejects_values_outside_runtime_numeric_domains(self):
         artifact = fit_handoff_residual(training_rows(), revision=REVISION, seed=7)
         created_at = datetime.fromisoformat(artifact["created_at"])
         artifact["fitted_bounds"] = {
-            "residual_mean_delta_runs": {"lower": -600.0, "upper": 600.0},
-            "residual_sigma_delta": {"lower": 0.0, "upper": 1200.0},
+            "residual_mean_delta_runs": {"lower": -30.0, "upper": 30.0},
+            "residual_sigma_delta": {"lower": 0.0, "upper": 2.0},
             "residual_upper_tail_probability": {"lower": 0.0, "upper": 1.0},
-            "residual_cluster_increment_runs": {"lower": 0.0, "upper": 1200.0},
+            "residual_cluster_increment_runs": {"lower": 0.0, "upper": 30.0},
         }
         cases = (
             ("training_residual_mean_runs", 100.000001),
             ("training_residual_mean_runs", -100.000001),
             ("training_residual_mean_runs", 1e308),
-            ("residual_mean_delta_runs", 600.000001),
-            ("residual_mean_delta_runs", -600.000001),
+            ("residual_mean_delta_runs", 30.000001),
+            ("residual_mean_delta_runs", -30.000001),
             ("residual_mean_delta_runs", 1e308),
-            ("residual_sigma_delta", 1200.000001),
+            ("residual_sigma_delta", 2.000001),
             ("residual_sigma_delta", 1e308),
             ("residual_upper_tail_probability", 1.000001),
             ("residual_upper_tail_probability", 1e308),
-            ("residual_cluster_increment_runs", 1200.000001),
+            ("residual_cluster_increment_runs", 30.000001),
             ("residual_cluster_increment_runs", 1e308),
         )
         for field, value in cases:
@@ -373,24 +374,24 @@ class HandoffResidualFitTest(unittest.TestCase):
                         max_age_days=365,
                     )
 
-    def test_artifact_loader_rejects_fitted_bounds_outside_realizable_domains(self):
+    def test_artifact_loader_rejects_fitted_bounds_outside_runtime_domains(self):
         artifact = fit_handoff_residual(training_rows(), revision=REVISION, seed=7)
         created_at = datetime.fromisoformat(artifact["created_at"])
         valid_bounds = {
-            "residual_mean_delta_runs": {"lower": -600.0, "upper": 600.0},
-            "residual_sigma_delta": {"lower": 0.0, "upper": 1200.0},
+            "residual_mean_delta_runs": {"lower": -30.0, "upper": 30.0},
+            "residual_sigma_delta": {"lower": 0.0, "upper": 2.0},
             "residual_upper_tail_probability": {"lower": 0.0, "upper": 1.0},
-            "residual_cluster_increment_runs": {"lower": 0.0, "upper": 1200.0},
+            "residual_cluster_increment_runs": {"lower": 0.0, "upper": 30.0},
         }
         cases = (
-            ("residual_mean_delta_runs", "lower", -600.000001),
-            ("residual_mean_delta_runs", "upper", 600.000001),
-            ("residual_sigma_delta", "lower", 1200.000001),
-            ("residual_sigma_delta", "upper", 1200.000001),
+            ("residual_mean_delta_runs", "lower", -30.000001),
+            ("residual_mean_delta_runs", "upper", 30.000001),
+            ("residual_sigma_delta", "lower", 2.000001),
+            ("residual_sigma_delta", "upper", 2.000001),
             ("residual_upper_tail_probability", "lower", 1.000001),
             ("residual_upper_tail_probability", "upper", 1.000001),
-            ("residual_cluster_increment_runs", "lower", 1200.000001),
-            ("residual_cluster_increment_runs", "upper", 1200.000001),
+            ("residual_cluster_increment_runs", "lower", 30.000001),
+            ("residual_cluster_increment_runs", "upper", 30.000001),
             ("residual_mean_delta_runs", "upper", 1e308),
             ("residual_sigma_delta", "upper", 1e308),
             ("residual_upper_tail_probability", "upper", 1e308),
@@ -412,6 +413,62 @@ class HandoffResidualFitTest(unittest.TestCase):
                         scheduled_first_pitch=created_at + timedelta(days=1),
                         max_age_days=365,
                     )
+
+    def test_extreme_fit_is_bounded_loadable_and_accepted_by_simulator(self):
+        rows = tuple(
+            training_row(
+                index,
+                official_runs=100 if index % 10 == 0 else 0,
+                base_runs=0.0,
+                starter_outs=14,
+            )
+            for index in range(100)
+        )
+
+        artifact = fit_handoff_residual(rows, revision=REVISION, seed=7)
+
+        self.assertEqual(artifact["residual_mean_delta_runs"], 30.0)
+        self.assertEqual(artifact["residual_sigma_delta"], 2.0)
+        self.assertEqual(artifact["residual_cluster_increment_runs"], 30.0)
+        expected_limits = {
+            "residual_mean_delta_runs": (-30.0, 30.0),
+            "residual_sigma_delta": (0.0, 2.0),
+            "residual_upper_tail_probability": (0.0, 1.0),
+            "residual_cluster_increment_runs": (0.0, 30.0),
+        }
+        self.assertEqual(
+            dict(getattr(handoff_module, "HANDOFF_RUNTIME_PARAMETER_LIMITS", {})),
+            expected_limits,
+        )
+        for name, bounds in artifact["fitted_bounds"].items():
+            self.assertGreaterEqual(bounds["lower"], expected_limits[name][0])
+            self.assertLessEqual(bounds["upper"], expected_limits[name][1])
+
+        created_at = datetime.fromisoformat(artifact["created_at"])
+        loaded = load_handoff_residual(
+            artifact,
+            scheduled_first_pitch=created_at + timedelta(days=1),
+            max_age_days=365,
+        )
+        runtime = loaded.runtime_values(
+            {
+                "handoff_residual_mean_min": -600.0,
+                "handoff_residual_mean_max": 600.0,
+                "handoff_residual_sigma_max": 1200.0,
+                "handoff_upper_tail_probability_max": 1.0,
+                "handoff_cluster_increment_runs_max": 1200.0,
+            }
+        )
+        self.assertEqual(runtime["residual_mean_delta_runs"], 30.0)
+        self.assertEqual(runtime["residual_sigma_delta"], 2.0)
+        self.assertEqual(runtime["residual_cluster_increment_runs"], 30.0)
+
+        terms = simulation_module._handoff_runtime_terms(
+            {"bridge_runs": 0.0, "handoff_cluster": runtime},
+            1.5,
+            0.0,
+        )
+        self.assertGreaterEqual(terms["noncluster_mean"], 0.0)
 
     def test_fit_and_loader_close_integer_overflow_as_value_error(self):
         huge = 10**10_000

@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 from collections.abc import Mapping
 
+import analysis_tools.model_v2.handoff_residual as handoff_module
 import analysis_tools.model_v2.simulation as simulation_module
 from analysis_tools.model_v2.simulation import (
     baseball_input_hash,
@@ -418,6 +419,37 @@ class SimulationReproducibilityTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "handoff.residual_sigma_delta"):
             simulation_module._handoff_contract(bullpen)
+
+    def test_handoff_simulator_uses_shared_runtime_parameter_limits(self):
+        expected_limits = {
+            "residual_mean_delta_runs": (-30.0, 30.0),
+            "residual_sigma_delta": (0.0, 2.0),
+            "residual_upper_tail_probability": (0.0, 1.0),
+            "residual_cluster_increment_runs": (0.0, 30.0),
+        }
+        limits = getattr(handoff_module, "HANDOFF_RUNTIME_PARAMETER_LIMITS", {})
+        self.assertEqual(dict(limits), expected_limits)
+
+        maximum = {name: bounds[1] for name, bounds in expected_limits.items()}
+        accepted = simulation_module._handoff_contract(
+            {"handoff_cluster": maximum}
+        )
+        self.assertEqual(accepted, maximum)
+        terms = simulation_module._handoff_runtime_terms(
+            {"bridge_runs": 0.0, "handoff_cluster": maximum},
+            1.5,
+            0.0,
+        )
+        self.assertEqual(terms["noncluster_mean"], 0.0)
+
+        for name, bounds in expected_limits.items():
+            with self.subTest(name=name):
+                invalid = dict(maximum)
+                invalid[name] = bounds[1] + 0.000001
+                with self.assertRaises(ValueError):
+                    simulation_module._handoff_contract(
+                        {"handoff_cluster": invalid}
+                    )
 
     def test_handoff_numeric_overflow_is_closed_as_value_error(self):
         bullpen = {

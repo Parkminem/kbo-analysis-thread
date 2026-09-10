@@ -34,7 +34,6 @@ _MIN_HANDOFF_EXPOSURE = (15.0 - 14.0) / 6.0
 _MAX_UNIT_HANDOFF_RESIDUAL_ABS = (
     _MAX_RAW_HANDOFF_RESIDUAL_ABS / _MIN_HANDOFF_EXPOSURE
 )
-_MAX_UNIT_HANDOFF_RESIDUAL_DISTANCE = 2.0 * _MAX_UNIT_HANDOFF_RESIDUAL_ABS
 # Artifact seeds use the complete unsigned 64-bit range.
 _MAX_SEED = (1 << 64) - 1
 _COMMIT_LENGTH = 40
@@ -63,21 +62,12 @@ _RESIDUAL_PARAMETER_FIELDS = (
     "residual_upper_tail_probability",
     "residual_cluster_increment_runs",
 )
-_RESIDUAL_PARAMETER_DOMAINS = MappingProxyType(
+HANDOFF_RUNTIME_PARAMETER_LIMITS = MappingProxyType(
     {
-        "residual_mean_delta_runs": (
-            -_MAX_UNIT_HANDOFF_RESIDUAL_ABS,
-            _MAX_UNIT_HANDOFF_RESIDUAL_ABS,
-        ),
-        "residual_sigma_delta": (
-            0.0,
-            _MAX_UNIT_HANDOFF_RESIDUAL_DISTANCE,
-        ),
+        "residual_mean_delta_runs": (-30.0, 30.0),
+        "residual_sigma_delta": (0.0, 2.0),
         "residual_upper_tail_probability": (0.0, 1.0),
-        "residual_cluster_increment_runs": (
-            0.0,
-            _MAX_UNIT_HANDOFF_RESIDUAL_DISTANCE,
-        ),
+        "residual_cluster_increment_runs": (0.0, 30.0),
     }
 )
 _ARTIFACT_FIELDS = frozenset(
@@ -321,7 +311,21 @@ def _handoff_exposure(row: Any) -> float:
 
 
 def _unit_target(row: Any) -> float:
-    return _target(row) / _handoff_exposure(row)
+    value = _target(row) / _handoff_exposure(row)
+    if not (
+        -_MAX_UNIT_HANDOFF_RESIDUAL_ABS
+        <= value
+        <= _MAX_UNIT_HANDOFF_RESIDUAL_ABS
+    ):
+        raise HandoffResidualFitError(
+            "unit handoff residual exceeds its theoretical training domain"
+        )
+    return value
+
+
+def _bound_runtime_parameter(name: str, value: float) -> float:
+    lower, upper = HANDOFF_RUNTIME_PARAMETER_LIMITS[name]
+    return min(upper, max(lower, float(value)))
 
 
 def _fit_terms(
@@ -339,13 +343,16 @@ def _fit_terms(
     increment = sum(max(0.0, value - mean) for value in upper) / (
         len(upper) + strength
     )
-    return {
+    result = {
         "residual_mean_delta_runs": mean,
         "residual_sigma_delta": sigma,
         "residual_upper_tail_probability": probability,
         "residual_cluster_increment_runs": increment,
         "tail_threshold": threshold,
     }
+    for name in _RESIDUAL_PARAMETER_FIELDS:
+        result[name] = _bound_runtime_parameter(name, result[name])
+    return result
 
 
 def _candidate_loss(
@@ -439,6 +446,8 @@ def _forward_fit_bounds(
         upper = max(float(final[name]), _quantile(values, 0.95))
         if name != "residual_mean_delta_runs":
             lower = max(0.0, lower)
+        lower = _bound_runtime_parameter(name, lower)
+        upper = _bound_runtime_parameter(name, upper)
         result[name] = {"lower": _rounded(lower), "upper": _rounded(upper)}
     return result
 
@@ -640,7 +649,7 @@ def _parse_bounds(value: Any) -> dict[str, Mapping[str, float]]:
             raise ValueError(f"{name} fitted bounds are invalid")
         lower = _artifact_number(raw["lower"], f"{name}.lower")
         upper = _artifact_number(raw["upper"], f"{name}.upper")
-        domain_lower, domain_upper = _RESIDUAL_PARAMETER_DOMAINS[name]
+        domain_lower, domain_upper = HANDOFF_RUNTIME_PARAMETER_LIMITS[name]
         if (
             lower > upper
             or not domain_lower <= lower <= domain_upper
@@ -653,7 +662,7 @@ def _parse_bounds(value: Any) -> dict[str, Mapping[str, float]]:
 
 def _residual_parameter(value: Any, name: str) -> float:
     parsed = _artifact_number(value, name)
-    lower, upper = _RESIDUAL_PARAMETER_DOMAINS[name]
+    lower, upper = HANDOFF_RUNTIME_PARAMETER_LIMITS[name]
     if not lower <= parsed <= upper:
         raise ValueError(f"{name} is outside its realizable domain")
     return parsed
@@ -1410,6 +1419,7 @@ def _kst_datetime(value: Any, label: str) -> datetime:
 
 
 __all__ = [
+    "HANDOFF_RUNTIME_PARAMETER_LIMITS",
     "HANDOFF_RESIDUAL_SCHEMA",
     "HANDOFF_SOURCE_SCHEMA",
     "HandoffEvidenceError",
