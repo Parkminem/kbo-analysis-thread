@@ -15,6 +15,12 @@ from analysis_tools.model_v2.market import (
     translate_thresholds,
 )
 from analysis_tools.model_v2.simulation import simulate_game
+from tests.model_v2.test_calibration_acceptance import (
+    _module as _acceptance_module,
+    acceptance_manifest,
+    approval_manifest,
+    expected_lineage,
+)
 
 
 ROOT = Path(__file__).parents[1]
@@ -308,6 +314,60 @@ class MarketTranslationTest(unittest.TestCase):
             )
         except MarketThresholdError as error:
             self.fail(f"approved legacy context was rejected: {error}")
+
+    def test_verified_shadow_lifecycle_clears_only_first_five_quarantine(self):
+        acceptance = acceptance_manifest()
+        lifecycle = _acceptance_module(self).resolve_calibration_lifecycle(
+            acceptance=acceptance,
+            approval=approval_manifest(acceptance["sha256"]),
+            expected=expected_lineage(),
+        )
+
+        result = translate_thresholds(
+            self.simulation,
+            {"first_five_total": 4.5},
+            priority_context={"calibration_lifecycle": lifecycle},
+            calibration_expected_lineage=expected_lineage(),
+            calibration_scheduled_first_pitch=(
+                "2026-07-21T18:30:00+09:00"
+            ),
+            calibration_max_age_days=30,
+        )
+
+        self.assertNotIn(
+            "first_five_total_calibration_pending",
+            {row["reason"] for row in result["priority_blocks"]},
+        )
+
+    def test_available_conversion_gate_requires_its_own_passing_decision(self):
+        lifecycle = _acceptance_module(self).resolve_calibration_lifecycle(
+            acceptance=acceptance_manifest(),
+            approval=None,
+            expected=expected_lineage(),
+        )
+        context = {
+            "calibration_lifecycle": lifecycle,
+            "run_conversion_gate": run_conversion_v2(
+                home_active=True,
+                home_supported=True,
+                away_active=False,
+                away_supported=False,
+            ),
+        }
+
+        with self.assertRaisesRegex(
+            MarketThresholdError, "run-conversion.*lifecycle"
+        ):
+            translate_thresholds(
+                self.simulation,
+                {"full_game_total": 8.5},
+                priority_context=context,
+                calibration_expected_lineage=expected_lineage(),
+                calibration_scheduled_first_pitch=(
+                    "2026-07-21T18:30:00+09:00"
+                ),
+                calibration_max_age_days=30,
+            )
 
     def complete_legacy_evaluation(self, thresholds, priority_context):
         evaluation = self.translate_legacy(thresholds, priority_context)

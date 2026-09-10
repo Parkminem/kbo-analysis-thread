@@ -2,6 +2,7 @@ from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -19,8 +20,10 @@ from analysis_tools.model_v2.live_pipeline import (
     project_live_slate,
 )
 from analysis_tools.model_v2.identities import IdentityError
+from analysis_tools.model_v2.live_input import LiveInputError
 from analysis_tools.model_v2.live_priors import LivePriorError
 from analysis_tools.model_v2.market import canonical_json_hash as threshold_hash
+from analysis_tools.model_v2.live_report import write_live_reports
 from analysis_tools.model_v2.v1_shadow import ShadowValidationError
 from tests.model_v2.live_test_support import (
     bundle as baseball_evidence,
@@ -45,6 +48,86 @@ def _json_bytes(value):
 
 def _sha256(value):
     return "sha256:" + hashlib.sha256(value).hexdigest()
+
+
+def _seal_payload(value):
+    payload = deepcopy(value)
+    payload.pop("sha256", None)
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    value["sha256"] = _sha256(encoded)
+    return value
+
+
+def _first_five_artifact():
+    return _seal_payload(
+        {
+            "schema_version": "first-five-calibration.v1",
+            "created_at": "2026-07-20T12:00:00+09:00",
+            "training_start": "2024-03-01",
+            "training_end": "2025-12-31",
+            "source_sha256": ["sha256:" + "1" * 64],
+            "eligible_games": 100,
+            "global_first_five_share": 0.52,
+            "bootstrap_standard_error": 0.01,
+            "calibration_confidence": 0.90,
+            "minimum_calibration_confidence": 0.60,
+            "park_adjustments": {},
+            "starter_entry_band_adjustments": {},
+            "shrinkage_strength": 8.0,
+            "share_min": 0.40,
+            "share_max": 0.65,
+            "implementation_revision": "a" * 40,
+        }
+    )
+
+
+def _handoff_artifact():
+    parameters = {
+        "residual_mean_delta_runs": 0.10,
+        "residual_sigma_delta": 0.05,
+        "residual_upper_tail_probability": 0.10,
+        "residual_cluster_increment_runs": 0.20,
+    }
+    return _seal_payload(
+        {
+            "schema_version": "bullpen-handoff-residual.v1",
+            "created_at": "2026-07-20T12:00:00+09:00",
+            "training_start": "2024-03-01",
+            "training_end": "2025-12-31",
+            "source_sha256": ["sha256:" + "2" * 64],
+            "eligible_rows": 24,
+            "forward_fold_count": 3,
+            "target_definition": (
+                "official_bridge_runs_minus_existing_bridge_mean_same_exposure"
+            ),
+            "training_residual_mean_runs": 0.10,
+            "parameter_scale": "per_unit_handoff_exposure",
+            "feature_names": [],
+            "shrinkage_strength": 8.0,
+            "tail_quantile": 0.80,
+            **parameters,
+            "fitted_bounds": {
+                "residual_mean_delta_runs": {"lower": -0.5, "upper": 0.5},
+                "residual_sigma_delta": {"lower": 0.0, "upper": 0.10},
+                "residual_upper_tail_probability": {
+                    "lower": 0.0,
+                    "upper": 0.2,
+                },
+                "residual_cluster_increment_runs": {
+                    "lower": 0.0,
+                    "upper": 0.5,
+                },
+            },
+            "implementation_revision": "b" * 40,
+            "seed": 20260714,
+        }
+    )
 
 
 class _SlateFixture:
@@ -367,6 +450,420 @@ class _SlateFixture:
 
 
 class LivePipelineTest(unittest.TestCase):
+    def test_live_writer_has_no_unverified_promotion_input(self):
+        self.assertNotIn(
+            "promotion_eligible", inspect.signature(project_live_slate).parameters
+        )
+
+    def test_acceptance_requires_independent_expected_lineage(self):
+        acceptance = _json_bytes({"baseline_sha256": "sha256:" + "3" * 64})
+
+        with self.assertRaisesRegex(
+            LiveInputError, "expected lineage is required"
+        ):
+            live_pipeline._live_acceptance_expected(
+                acceptance_bytes=acceptance,
+                supplied=None,
+                artifact_hashes={
+                    "first_five": None,
+                    "handoff": "sha256:" + "2" * 64,
+                    "run_conversion": None,
+                },
+                config_hash="sha256:" + "1" * 64,
+                model_revision="kbo-v2-fit-v1",
+                source_hashes=("sha256:" + "5" * 64,),
+            )
+
+    def test_v2_missing_first_five_is_local_diagnostic_fallback(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        market_path = fixture.repository_root / "sources" / "market-01.json"
+        market_payload = json.loads(market_path.read_text(encoding="utf-8"))
+        market_payload["thresholds"]["first_five_total"] = 4.5
+        market_bytes = _json_bytes(market_payload)
+        market_path.write_bytes(market_bytes)
+        fixture.thresholds["first_five_total"] = 4.5
+        market_source = next(
+            row
+            for row in fixture.manifest["sources"]
+            if row["source_id"] == "market-01"
+        )
+        market_source["sha256"] = _sha256(market_bytes)
+        fixture.write_manifest()
+
+        fitted_root = fixture.repository_root / "data" / "fitted"
+        fitted_root.mkdir(parents=True)
+        handoff = _handoff_artifact()
+        (fitted_root / "bullpen-handoff-residual-v1.json").write_bytes(
+            _json_bytes(handoff)
+        )
+        expected = {
+            "artifact_sha256": {
+                "first_five": None,
+                "handoff": handoff["sha256"],
+                "run_conversion": None,
+            },
+            "source_sha256": sorted(
+                {row["sha256"] for row in fixture.manifest["sources"]}
+            ),
+            "config_sha256": _sha256(fixture.config_path.read_bytes()),
+            "baseline_sha256": "sha256:" + "3" * 64,
+            "cohort_sha256": "sha256:" + "4" * 64,
+            "compiler_commit": live_pipeline._source_revision(
+                Path(live_pipeline.__file__)
+            ),
+            "simulator_commit": live_pipeline._source_revision(
+                Path(live_pipeline.__file__).with_name("simulation.py")
+            ),
+            "model_revision": "kbo-v2-fit-v1",
+            "evaluator_schema_version": (
+                "repeated-error-calibration-evaluator.v1"
+            ),
+        }
+        acceptance = _seal_payload(
+            {
+                "schema_version": "repeated-error-calibration-acceptance.v1",
+                "created_at": "2026-07-21T17:00:00+09:00",
+                **{
+                    name: expected[name]
+                    for name in (
+                        "config_sha256",
+                        "baseline_sha256",
+                        "cohort_sha256",
+                        "compiler_commit",
+                        "simulator_commit",
+                        "model_revision",
+                        "evaluator_schema_version",
+                    )
+                },
+                "decisions": {
+                    "first_five": {
+                        "status": "deferred",
+                        "artifact_sha256": None,
+                        "metrics_sha256": None,
+                    },
+                    "handoff": {
+                        "status": "passed",
+                        "artifact_sha256": handoff["sha256"],
+                        "metrics_sha256": "sha256:" + "6" * 64,
+                    },
+                    "run_conversion": {
+                        "status": "deferred",
+                        "artifact_sha256": None,
+                        "metrics_sha256": None,
+                    },
+                    "combined": {
+                        "status": "deferred",
+                        "artifact_sha256": None,
+                        "metrics_sha256": None,
+                    },
+                },
+            }
+        )
+        acceptance_path = fixture.repository_root / "acceptance.json"
+        acceptance_path.write_bytes(_json_bytes(acceptance))
+
+        slate = project_live_slate(
+            **fixture.arguments(
+                live_artifact_version="v2",
+                acceptance_manifest_path=acceptance_path,
+                acceptance_expected_lineage=expected,
+            )
+        )
+
+        self.assertEqual(slate["counts"]["projected"], 1)
+        artifact = json.loads(
+            Path(
+                slate["games"]["20260721-AWAY-HOME-01"]["artifact_path"]
+            ).read_text()
+        )
+        self.assertEqual(artifact["market_status"], "partial")
+        first_five = artifact["market_evaluation"]["products"][
+            "first_five_total"
+        ]
+        self.assertEqual(first_five["status"], "diagnostic_only")
+        self.assertEqual(
+            first_five["probabilities"],
+            {"under": None, "over": None, "push": None},
+        )
+        self.assertIn(
+            "legacy_first_five_total", artifact["diagnostics"]
+        )
+        self.assertIsNone(
+            artifact["comparison"]["products"]["first_five_total"][
+                "selection_probability"
+            ]
+        )
+        self.assertEqual(
+            artifact["calibration_evidence"]["run_conversion"]["status"],
+            "artifact_unavailable",
+        )
+
+    def test_v2_writer_applies_only_independently_passing_components(self):
+        from tests.model_v2.test_run_conversion_support import (
+            artifact as run_conversion_artifact,
+        )
+
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        fitted_root = fixture.repository_root / "data" / "fitted"
+        fitted_root.mkdir(parents=True)
+        first_five = _first_five_artifact()
+        handoff = _handoff_artifact()
+        conversion = run_conversion_artifact(
+            created_at="2026-07-20T12:00:00+09:00"
+        )
+        (fitted_root / "first-five-calibration-v1.json").write_bytes(
+            _json_bytes(first_five)
+        )
+        (fitted_root / "bullpen-handoff-residual-v1.json").write_bytes(
+            _json_bytes(handoff)
+        )
+        (fitted_root / "run-conversion-support-v1.json").write_bytes(
+            _json_bytes(conversion)
+        )
+        expected = {
+            "artifact_sha256": {
+                "first_five": first_five["sha256"],
+                "handoff": handoff["sha256"],
+                "run_conversion": conversion["sha256"],
+            },
+            "source_sha256": sorted(
+                {row["sha256"] for row in fixture.manifest["sources"]}
+            ),
+            "config_sha256": _sha256(fixture.config_path.read_bytes()),
+            "baseline_sha256": "sha256:" + "3" * 64,
+            "cohort_sha256": "sha256:" + "4" * 64,
+            "compiler_commit": live_pipeline._source_revision(
+                Path(live_pipeline.__file__)
+            ),
+            "simulator_commit": live_pipeline._source_revision(
+                Path(live_pipeline.__file__).with_name("simulation.py")
+            ),
+            "model_revision": "kbo-v2-fit-v1",
+            "evaluator_schema_version": (
+                "repeated-error-calibration-evaluator.v1"
+            ),
+        }
+        acceptance = _seal_payload(
+            {
+                "schema_version": "repeated-error-calibration-acceptance.v1",
+                "created_at": "2026-07-21T17:00:00+09:00",
+                "config_sha256": expected["config_sha256"],
+                "baseline_sha256": expected["baseline_sha256"],
+                "cohort_sha256": expected["cohort_sha256"],
+                "compiler_commit": expected["compiler_commit"],
+                "simulator_commit": expected["simulator_commit"],
+                "model_revision": expected["model_revision"],
+                "evaluator_schema_version": expected[
+                    "evaluator_schema_version"
+                ],
+                "decisions": {
+                    "first_five": {
+                        "status": "passed",
+                        "artifact_sha256": first_five["sha256"],
+                        "metrics_sha256": "sha256:" + "5" * 64,
+                    },
+                    "handoff": {
+                        "status": "passed",
+                        "artifact_sha256": handoff["sha256"],
+                        "metrics_sha256": "sha256:" + "6" * 64,
+                    },
+                    "run_conversion": {
+                        "status": "deferred",
+                        "artifact_sha256": conversion["sha256"],
+                        "metrics_sha256": None,
+                    },
+                    "combined": {
+                        "status": "deferred",
+                        "artifact_sha256": None,
+                        "metrics_sha256": None,
+                    },
+                },
+            }
+        )
+        acceptance_path = fixture.repository_root / "acceptance.json"
+        acceptance_path.write_bytes(_json_bytes(acceptance))
+
+        slate = project_live_slate(
+            **fixture.arguments(
+                live_artifact_version="v2",
+                acceptance_manifest_path=acceptance_path,
+                acceptance_expected_lineage=expected,
+            )
+        )
+
+        self.assertEqual(slate["counts"], {
+            "projected": 1,
+            "blocked": 0,
+            "market_partial": 0,
+        })
+        row = slate["games"]["20260721-AWAY-HOME-01"]
+        artifact = json.loads(Path(row["artifact_path"]).read_text())
+        self.assertEqual(artifact["schema_version"], "v2-live-game.v2")
+        self.assertEqual(
+            sorted(artifact["provenance"]["source_timestamps"]["sources"]),
+            expected["source_sha256"],
+        )
+        self.assertEqual(artifact["calibration_lifecycle"]["states"], {
+            "first_five": "replay_accepted",
+            "handoff": "replay_accepted",
+            "run_conversion": "legacy_uncalibrated",
+        })
+        self.assertEqual(
+            artifact["calibration_evidence"]["run_conversion"]["status"],
+            "artifact_unavailable",
+        )
+        self.assertIsNone(
+            artifact["calibration_lineage"]["artifact_sha256"][
+                "run_conversion"
+            ]
+        )
+        self.assertEqual(
+            artifact["calibration_evidence"]["handoff"]["home"][
+                "residual_mean_delta_runs"
+            ],
+            0.10,
+        )
+        self.assertIsNone(
+            artifact["calibration_lineage"]["approval_sha256"]
+        )
+        self.assertEqual(
+            artifact["calibration_lineage"]["source_sha256"],
+            artifact["provenance"]["source_hashes"],
+        )
+        reports = write_live_reports(
+            slate,
+            fixture.report_root,
+            expected_calibration_lineage=expected,
+            calibration_max_age_days=30,
+        )
+        self.assertTrue(Path(reports["report_path"]).is_file())
+
+    def test_checked_in_v1_replay_bytes_remain_exact_and_are_not_upgraded(self):
+        fixture_root = (
+            Path(__file__).resolve().parents[1]
+            / "fixtures"
+            / "model_v2"
+            / "live_slate"
+        )
+        expected_game_hashes = {
+            "20260719-KIA-SSG": "9a8a7468f49ce04bbbf95f5cababe19fb87df10b2dc652bcb8d26c2a1e51d705",
+            "20260719-KT-LG": "b5a83e76588b56dd60e4492fce270d22c71e3acf3ca19522645b797710c878ef",
+            "20260719-LT-SS": "a2f1ed7fdc7808d952320d064ec9c2f06ffc5af26694870209bcfce6a4778722",
+            "20260719-OB-NC": "4b98519d520aac1b0c9d5b7817d7afd19c3b2aab7f6f7e2f2456627d5aa6e9ac",
+            "20260719-WO-HH": "89a7101eb69b4fb86932fb16e0b8b488ade017ac2b7c283050abbd67c6271698",
+        }
+        expected_report_hashes = {
+            "20260719-KIA-SSG": "ee9d8f330d8c189742fbf0017f607d3b15c2509c6fcc6ebccb539853c8dfae1d",
+            "20260719-KT-LG": "eb0fbbc2918c18136f0458695b02cc458c12883969e96272ac6da79536a43e82",
+            "20260719-LT-SS": "13f795efbb2a69d13049cc8301d86c6cdead4ddf0f24f777ed7d8ab6aff0416d",
+            "20260719-OB-NC": "1bcee7eb84ab8845ba8ce2ddd0af6ce7f43b131e4a1fe8cf504c135614026dcf",
+            "20260719-WO-HH": "6058bdfc9867198f779ecc3209600a87e0f2e3650975605391b64dd055f456b5",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            slate = project_live_slate(
+                manifest_path=fixture_root / "manifest.json",
+                fitted_path=fixture_root / "fitted.json",
+                config_path=Path(__file__).resolve().parents[2]
+                / "config"
+                / "model_v2.yaml",
+                repository_root=fixture_root,
+                mode="replay",
+                output_root=root / "predictions",
+                report_root=root / "reports",
+                v1_root=fixture_root / "v1",
+            )
+            reports = write_live_reports(slate, root / "reports")
+
+            self.assertEqual(slate["schema_version"], "v2-live-slate.v1")
+            actual_game_hashes = {}
+            actual_report_hashes = {}
+            for game_id, row in slate["games"].items():
+                artifact = Path(row["artifact_path"])
+                actual_game_hashes[game_id] = hashlib.sha256(
+                    artifact.read_bytes()
+                ).hexdigest()
+                self.assertEqual(
+                    json.loads(artifact.read_text(encoding="utf-8"))[
+                        "schema_version"
+                    ],
+                    "v2-live-game.v1",
+                )
+                actual_report_hashes[game_id] = hashlib.sha256(
+                    Path(reports["game_report_paths"][game_id]).read_bytes()
+                ).hexdigest()
+
+            self.assertEqual(actual_game_hashes, expected_game_hashes)
+            self.assertEqual(actual_report_hashes, expected_report_hashes)
+            self.assertEqual(
+                hashlib.sha256(Path(reports["report_path"]).read_bytes()).hexdigest(),
+                "ec2de5b6ba1c8d05ca2c1edad4a6bb462e86d38f1b56b342e4727f4ee3727bbf",
+            )
+
+    def test_v2_writer_treats_missing_handoff_artifact_as_game_fatal(self):
+        import inspect
+
+        if "live_artifact_version" not in inspect.signature(
+            project_live_slate
+        ).parameters:
+            self.fail("v2 live writer selection is not implemented")
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+
+        slate = project_live_slate(
+            **fixture.arguments(live_artifact_version="v2")
+        )
+
+        self.assertEqual(slate["schema_version"], "v2-live-slate.v2")
+        self.assertEqual(slate["counts"]["blocked"], 1)
+        row = slate["games"]["20260721-AWAY-HOME-01"]
+        self.assertEqual(row["artifact_schema_version"], "v2-live-game.v2")
+        self.assertIn("handoff", row["error"]["message"])
+
+    def test_v2_malformed_first_pitch_is_game_local_and_bound(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        final_path = fixture.repository_root / "sources" / "final.json"
+        final = json.loads(final_path.read_text(encoding="utf-8"))
+        final["games"][0]["scheduled_first_pitch"] = "not-a-timestamp"
+        encoded = _json_bytes(final)
+        final_path.write_bytes(encoded)
+        final_source = next(
+            row
+            for row in fixture.manifest["sources"]
+            if row["source_id"] == "final"
+        )
+        final_source["sha256"] = _sha256(encoded)
+        fixture.write_manifest()
+
+        slate = project_live_slate(
+            **fixture.arguments(live_artifact_version="v2")
+        )
+
+        row = slate["games"]["20260721-AWAY-HOME-01"]
+        self.assertEqual(row["status"], "blocked")
+        self.assertEqual(row["artifact_schema_version"], "v2-live-game.v2")
+        self.assertTrue(row["artifact_path"])
+        artifact = json.loads(Path(row["artifact_path"]).read_text())
+        self.assertIsNone(artifact["scheduled_first_pitch"])
+
+    def test_v2_malformed_identity_uses_canonical_bound_blocked_artifact(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        fixture.replace_final_game_ids([[]])
+
+        slate = project_live_slate(
+            **fixture.arguments(live_artifact_version="v2")
+        )
+
+        row = slate["games"]["BLOCKED-GAME-0001"]
+        self.assertEqual(row["game_id"], "BLOCKED-GAME-0001")
+        self.assertEqual(row["artifact_schema_version"], "v2-live-game.v2")
+        self.assertTrue(row["artifact_path"])
+        self.assertTrue(row["artifact_hash"].startswith("sha256:"))
+
     def test_malformed_game_ids_use_unique_json_safe_ordinal_keys(self):
         fixture = _SlateFixture()
         self.addCleanup(fixture.cleanup)

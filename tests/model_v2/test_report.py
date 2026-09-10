@@ -10,14 +10,23 @@ from analysis_tools.model_v2.audit import grade_game
 from analysis_tools.model_v2.backfill import backfill_audit
 from analysis_tools.model_v2.cli import main
 from analysis_tools.model_v2.config import load_config
+from analysis_tools.model_v2.live_input import LiveInputError
 from analysis_tools.model_v2.reference_stats import validate_reference_statistics
 from analysis_tools.model_v2.report import (
     audit_consistency_errors,
     write_audit_reports,
 )
-from analysis_tools.model_v2.live_report import render_live_game_report
+from analysis_tools.model_v2.live_report import (
+    render_live_game_report,
+    write_live_reports,
+)
 
 from tests.model_v2.test_audit import _postgame, _pregame
+from tests.model_v2.test_calibration_acceptance import (
+    _live_hash,
+    expected_lineage,
+    v2_game_artifact,
+)
 
 
 ROOT = Path(__file__).parents[2]
@@ -63,6 +72,88 @@ def _first_five_build():
 
 
 class ReportTest(unittest.TestCase):
+    def test_invalid_v2_slate_leaves_no_report_artifacts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifact_root = root / "artifacts"
+            artifact_root.mkdir()
+            report_root = root / "reports"
+            artifact = v2_game_artifact()
+            game_id = artifact["game_id"]
+            game_date = artifact["game_date"]
+            artifact_date_root = artifact_root / game_date
+            artifact_date_root.mkdir()
+            artifact_path = artifact_date_root / f"{game_id}.json"
+            artifact_path.write_text(
+                json.dumps(
+                    artifact,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            slate = {
+                "schema_version": "v2-live-slate.v2",
+                "game_date": game_date,
+                "mode": "replay",
+                "artifact_root": str(artifact_root),
+                "projected": 1,
+                "blocked": 0,
+                "market_partial": 1,
+                "counts": {
+                    "projected": 1,
+                    "blocked": 0,
+                    "market_partial": 1,
+                },
+                "games": {
+                    game_id: {
+                        "game_id": game_id,
+                        "status": "projected",
+                        "market_status": "partial",
+                        "prospective_eligible": False,
+                        "artifact_path": str(artifact_path),
+                        "artifact_hash": _live_hash(artifact),
+                        "artifact_schema_version": "v2-live-game.v2",
+                        "baseball_hash": artifact["baseball_hash"],
+                        "draw_hash": artifact["draw_hash"],
+                        "data_quality": {},
+                        "shadow": {},
+                    }
+                },
+                "shadow": {},
+                "unknown": True,
+            }
+            slate["slate_hash"] = _live_hash(slate)
+
+            with self.assertRaisesRegex(LiveInputError, "unknown"):
+                write_live_reports(
+                    slate,
+                    report_root,
+                    expected_calibration_lineage=expected_lineage(),
+                    calibration_max_age_days=30,
+                )
+
+            self.assertFalse(report_root.exists())
+
+    def test_v2_report_reader_requires_authoritative_lineage(self):
+        with self.assertRaisesRegex(LiveInputError, "authoritative current"):
+            render_live_game_report(v2_game_artifact())
+
+    def test_v2_report_reader_rejects_corrupt_top_level_lineage(self):
+        artifact = v2_game_artifact()
+        artifact["calibration_lineage"]["config_sha256"] = (
+            "sha256:" + "0" * 64
+        )
+
+        with self.assertRaisesRegex(LiveInputError, "config"):
+            render_live_game_report(
+                artifact,
+                expected_calibration_lineage=expected_lineage(),
+                calibration_max_age_days=30,
+            )
+
     def test_report_audit_command_accepts_full_first_five_build_envelope(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

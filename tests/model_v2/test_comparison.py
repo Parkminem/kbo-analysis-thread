@@ -10,6 +10,15 @@ from analysis_tools.model_v2.comparison import ComparisonError, compare_v1_v2
 from analysis_tools.model_v2.market import run_projection, translate_thresholds
 from analysis_tools.model_v2.simulation import simulate_game
 from tests.model_v2.live_test_support import v1_pick, v2_projection
+from tests.model_v2.test_calibration_acceptance import (
+    _live_hash,
+    _module as _acceptance_module,
+    _seal,
+    acceptance_manifest,
+    approval_manifest,
+    expected_lineage,
+    v2_game_artifact,
+)
 
 
 ROOT = Path(__file__).parents[1]
@@ -80,6 +89,84 @@ def full_projection():
 
 
 class ComparisonTest(unittest.TestCase):
+    def test_full_v2_game_requires_authoritative_reader_lineage(self):
+        with self.assertRaisesRegex(ComparisonError, "authoritative current"):
+            compare_v1_v2(None, v2_game_artifact())
+
+    def test_full_v2_game_uses_embedded_verified_lifecycle_proof(self):
+        artifact = v2_game_artifact()
+        projection = full_projection()
+        artifact["baseball_projection"] = projection
+        artifact["baseball_hash"] = _live_hash(projection)
+        artifact["simulation_hash"] = artifact["baseball_hash"]
+        artifact["market_evaluation"] = {"status": "partial"}
+
+        compared = compare_v1_v2(
+            None,
+            artifact,
+            expected_calibration_lineage=expected_lineage(),
+            calibration_max_age_days=30,
+        )
+
+        self.assertEqual(
+            compared["products"]["full_game_side"]["selection"], "HOME 승"
+        )
+
+    def test_verified_shadow_lifecycle_alone_clears_first_five_quarantine(self):
+        acceptance = acceptance_manifest()
+        lifecycle = _acceptance_module(self).resolve_calibration_lifecycle(
+            acceptance=acceptance,
+            approval=approval_manifest(acceptance["sha256"]),
+            expected=expected_lineage(),
+        )
+        projection = full_projection()
+        projection["calibration_lifecycle"] = lifecycle
+
+        compared = compare_v1_v2(
+            None,
+            projection,
+            expected_calibration_lineage=expected_lineage(),
+            calibration_scheduled_first_pitch=(
+                "2026-07-21T18:30:00+09:00"
+            ),
+            calibration_max_age_days=30,
+        )
+
+        self.assertNotIn(
+            "first_five_total_calibration_pending",
+            compared["products"]["first_five_total"]["limitations"],
+        )
+        self.assertNotIn(
+            "first_five_total",
+            {
+                row["product"]
+                for row in compared["integrated_priority_blocks"]
+                if row["reason"] == "first_five_total_calibration_pending"
+            },
+        )
+
+    def test_raw_v2_lifecycle_requires_authoritative_temporal_policy(self):
+        acceptance = acceptance_manifest()
+        acceptance["created_at"] = "2020-01-01T17:00:00+09:00"
+        _seal(acceptance)
+        approval = approval_manifest(acceptance["sha256"])
+        approval["created_at"] = "2020-01-01T17:10:00+09:00"
+        _seal(approval)
+        lifecycle = _acceptance_module(self).resolve_calibration_lifecycle(
+            acceptance=acceptance,
+            approval=approval,
+            expected=expected_lineage(),
+        )
+        projection = full_projection()
+        projection["calibration_lifecycle"] = lifecycle
+
+        with self.assertRaisesRegex(ComparisonError, "temporal|authoritative"):
+            compare_v1_v2(
+                None,
+                projection,
+                expected_calibration_lineage=expected_lineage(),
+            )
+
     def test_side_probability_is_for_the_displayed_selection(self):
         compared = compare_v1_v2(
             None,

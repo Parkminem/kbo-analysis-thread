@@ -12,6 +12,9 @@ from pathlib import Path
 import re
 from typing import Any
 
+from analysis_tools.model_v2.calibration_acceptance import (
+    validate_lifecycle_proof,
+)
 from analysis_tools.model_v2.guardrail_labels import (
     FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON,
 )
@@ -263,6 +266,9 @@ def run_projection(
     *,
     priority_policy: Mapping[str, Any] | None = None,
     priority_context: Mapping[str, Any] | None = None,
+    calibration_expected_lineage: Mapping[str, Any] | None = None,
+    calibration_scheduled_first_pitch: Any = None,
+    calibration_max_age_days: int | None = None,
 ) -> ProjectionResult:
     """Run exactly one baseball simulation, then optionally translate thresholds."""
 
@@ -273,7 +279,12 @@ def run_projection(
     simulation = simulate_game(payload)
     snapshot = normalize_thresholds(thresholds) if thresholds is not None else None
     if snapshot is None or not _has_threshold_values(snapshot):
-        _validated_guardrail_context(priority_context)
+        _validated_guardrail_context(
+            priority_context,
+            expected_lineage=calibration_expected_lineage,
+            scheduled_first_pitch=calibration_scheduled_first_pitch,
+            max_age_days=calibration_max_age_days,
+        )
         evaluation = unavailable_market(
             "thresholds_unavailable",
             _unavailable_products(snapshot or ThresholdSnapshot()),
@@ -285,6 +296,9 @@ def run_projection(
             snapshot,
             priority_policy=priority_policy,
             priority_context=priority_context,
+            calibration_expected_lineage=calibration_expected_lineage,
+            calibration_scheduled_first_pitch=calibration_scheduled_first_pitch,
+            calibration_max_age_days=calibration_max_age_days,
         )
         provenance = dict(snapshot.provenance)
     return ProjectionResult(simulation.to_dict(), evaluation, provenance)
@@ -299,6 +313,9 @@ def translate_thresholds(
     *,
     priority_policy: Mapping[str, Any] | None = None,
     priority_context: Mapping[str, Any] | None = None,
+    calibration_expected_lineage: Mapping[str, Any] | None = None,
+    calibration_scheduled_first_pitch: Any = None,
+    calibration_max_age_days: int | None = None,
 ) -> dict[str, Any]:
     """Translate only supplied exact thresholds using summaries from one simulation."""
 
@@ -308,7 +325,12 @@ def translate_thresholds(
         simulation = simulation.to_dict()
     snapshot = normalize_thresholds(thresholds)
     _validate_snapshot(snapshot, simulation)
-    guardrail_context = _validated_guardrail_context(priority_context)
+    guardrail_context = _validated_guardrail_context(
+        priority_context,
+        expected_lineage=calibration_expected_lineage,
+        scheduled_first_pitch=calibration_scheduled_first_pitch,
+        max_age_days=calibration_max_age_days,
+    )
     products = _construct_market_products(simulation, snapshot)
 
     if not products:
@@ -866,9 +888,47 @@ def _consistent_priorities(
     return priorities, blocks
 
 
-def _validated_guardrail_context(context):
+def _validated_guardrail_context(
+    context,
+    *,
+    expected_lineage=None,
+    scheduled_first_pitch=None,
+    max_age_days=None,
+):
     if not isinstance(context, Mapping):
         return None
+    lifecycle = None
+    if "calibration_lifecycle" in context:
+        if (
+            expected_lineage is None
+            or scheduled_first_pitch is None
+            or type(max_age_days) is not int
+            or max_age_days < 0
+        ):
+            raise MarketThresholdError(
+                "calibration lifecycle requires authoritative current inputs"
+            )
+        try:
+            lifecycle = validate_lifecycle_proof(
+                context["calibration_lifecycle"],
+                expected=expected_lineage,
+                scheduled_first_pitch=scheduled_first_pitch,
+                max_age_days=max_age_days,
+            )
+        except ValueError as error:
+            raise MarketThresholdError(str(error)) from error
+    conversion = _conversion_gate_context(context)
+    if (
+        lifecycle is not None
+        and conversion is not None
+        and conversion["schema_version"] == "run-conversion-gate.v2"
+        and conversion["status"] == "available"
+        and lifecycle["states"]["run_conversion"]
+        == "legacy_uncalibrated"
+    ):
+        raise MarketThresholdError(
+            "available run-conversion gate requires its own passing lifecycle decision"
+        )
     if (
         "priority_guardrails" not in context
         and _POLICY_GUARDRAIL_EVIDENCE_FIELDS.intersection(context)
@@ -876,7 +936,6 @@ def _validated_guardrail_context(context):
         raise MarketThresholdError(
             "guardrail evidence requires priority_guardrails policy"
         )
-    conversion = _conversion_gate_context(context)
     collapse = _starter_collapse_context(context)
     starter_survival = _starter_survival_context(context)
     bullpen_tail_risk = _bullpen_tail_risk_context(context)
@@ -902,6 +961,7 @@ def _validated_guardrail_context(context):
         bullpen_confidence = _bullpen_confidence_context(context)
         starter_sample = _starter_sample_context(context)
     return {
+        "lifecycle": lifecycle,
         "conversion": conversion,
         "collapse": collapse,
         "starter_survival": starter_survival,
@@ -914,7 +974,13 @@ def _validated_guardrail_context(context):
 
 def _approved_guardrail_blocks(products, simulation, context):
     blocks = []
-    if "first_five_total" in products:
+    first_five_shadow = (
+        context is not None
+        and context["lifecycle"] is not None
+        and context["lifecycle"]["states"]["first_five"]
+        in {"shadow_monitoring", "promotion_eligible"}
+    )
+    if "first_five_total" in products and not first_five_shadow:
         blocks.append(
             {
                 "kind": "total",

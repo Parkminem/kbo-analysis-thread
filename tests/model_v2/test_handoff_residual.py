@@ -21,13 +21,7 @@ from analysis_tools.model_v2.handoff_residual import (
 
 FIRST_PITCH = "2026-07-21T18:30:00+09:00"
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-REVISION = subprocess.run(
-    ["git", "rev-parse", "HEAD"],
-    cwd=REPOSITORY_ROOT,
-    text=True,
-    capture_output=True,
-    check=True,
-).stdout.strip()
+REVISION = handoff_module.calibration_builder_revision(require_clean=False)
 
 
 def starter(expected_outs=14.5):
@@ -220,16 +214,21 @@ class HandoffResidualFitTest(unittest.TestCase):
         self.assertIn(delayed, folds[1][0])
 
     def test_fit_rejects_noncurrent_real_implementation_revision(self):
-        old_revision = subprocess.run(
-            ["git", "rev-parse", "HEAD^"],
+        real_revisions = subprocess.run(
+            ["git", "rev-list", "--all"],
             cwd=REPOSITORY_ROOT,
             text=True,
             capture_output=True,
             check=True,
-        ).stdout.strip()
+        ).stdout.splitlines()
+        noncurrent_revision = next(
+            revision for revision in real_revisions if revision != REVISION
+        )
 
         with self.assertRaisesRegex(ValueError, "current calibration builder"):
-            fit_handoff_residual(training_rows(), revision=old_revision, seed=7)
+            fit_handoff_residual(
+                training_rows(), revision=noncurrent_revision, seed=7
+            )
 
     def test_artifact_loader_is_exact_and_rejects_unknown_fields(self):
         artifact = fit_handoff_residual(training_rows(), revision=REVISION, seed=7)

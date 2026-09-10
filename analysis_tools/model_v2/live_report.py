@@ -15,6 +15,10 @@ import secrets
 import stat
 from typing import Any
 
+from .calibration_acceptance import (
+    normalize_live_game_artifact,
+    normalize_live_slate_artifact,
+)
 from .guardrail_labels import (
     FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON,
     shadow_guardrail_reason_label,
@@ -99,10 +103,31 @@ class PinnedReportRoot:
         self.close()
 
 
-def render_live_game_report(game_artifact) -> str:
+def render_live_game_report(
+    game_artifact,
+    *,
+    expected_calibration_lineage=None,
+    calibration_max_age_days=None,
+) -> str:
     """Render one projected or blocked game as Korean Markdown."""
 
     game = _mapping(game_artifact, "game artifact")
+    if game.get("schema_version") in {"v2-live-game.v1", "v2-live-game.v2"}:
+        overlay = {
+            key: game.pop(key)
+            for key in _BOUND_ROW_OVERLAY_FIELDS
+            if key in game
+        }
+        try:
+            game = normalize_live_game_artifact(
+                game,
+                expected_lineage=expected_calibration_lineage,
+                max_age_days=calibration_max_age_days,
+            )
+        except ValueError as error:
+            raise LiveInputError(str(error)) from error
+        game.pop("source_schema_version", None)
+        game.update(overlay)
     game_id = _text(game.get("game_id"), "확인되지 않은 경기")
     matchup = _matchup(game)
     comparison = _optional_mapping(game.get("comparison"))
@@ -123,11 +148,26 @@ def render_live_game_report(game_artifact) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def render_live_slate_report(slate_artifact) -> str:
+def render_live_slate_report(
+    slate_artifact,
+    *,
+    expected_calibration_lineage=None,
+    calibration_max_age_days=None,
+) -> str:
     """Render a Task 7 game-id keyed slate result as Korean Markdown."""
 
     slate = _mapping(slate_artifact, "slate artifact")
-    games = _slate_games(slate)
+    if slate.get("schema_version") in {"v2-live-slate.v1", "v2-live-slate.v2"}:
+        try:
+            slate = normalize_live_slate_artifact(slate)
+        except ValueError as error:
+            raise LiveInputError(str(error)) from error
+        slate.pop("source_schema_version", None)
+    games = _slate_games(
+        slate,
+        expected_calibration_lineage=expected_calibration_lineage,
+        calibration_max_age_days=calibration_max_age_days,
+    )
     mode = _text(slate.get("mode"), "unknown")
     counts = _optional_mapping(slate.get("counts"))
     projected_count = _validated_count(
@@ -157,14 +197,42 @@ def render_live_slate_report(slate_artifact) -> str:
 
 
 def write_live_reports(
-    slate_artifact, report_root, *, pinned_root=None
+    slate_artifact,
+    report_root,
+    *,
+    pinned_root=None,
+    expected_calibration_lineage=None,
+    calibration_max_age_days=None,
 ) -> dict[str, Any]:
     """Write deterministic immutable game and slate reports below one date."""
 
     slate = _mapping(slate_artifact, "slate artifact")
-    games = _slate_game_items(slate)
+    if slate.get("schema_version") == "v2-live-slate.v2":
+        try:
+            slate = normalize_live_slate_artifact(slate)
+        except ValueError as error:
+            raise LiveInputError(str(error)) from error
+        slate.pop("source_schema_version", None)
+    games = _slate_game_items(
+        slate,
+        expected_calibration_lineage=expected_calibration_lineage,
+        calibration_max_age_days=calibration_max_age_days,
+    )
     game_date = _validated_slate_date(slate, games)
     _safe_component(game_date, "game date")
+    game_reports = {
+        game_key: render_live_game_report(
+            game,
+            expected_calibration_lineage=expected_calibration_lineage,
+            calibration_max_age_days=calibration_max_age_days,
+        )
+        for game_key, game in games
+    }
+    slate_report = render_live_slate_report(
+        slate,
+        expected_calibration_lineage=expected_calibration_lineage,
+        calibration_max_age_days=calibration_max_age_days,
+    )
     root = Path(os.path.abspath(os.fspath(report_root)))
     date_root = root / game_date
     owns_root = pinned_root is None
@@ -186,13 +254,17 @@ def write_live_reports(
             _safe_component(game_key, "game result key")
             target = date_root / f"{game_key}.md"
             _write_immutable_text_at(
-                date_fd, f"{game_key}.md", render_live_game_report(game)
+                date_fd,
+                f"{game_key}.md",
+                game_reports[game_key],
             )
             game_paths[game_key] = str(target)
 
         slate_path = date_root / "slate.md"
         _write_immutable_text_at(
-            date_fd, "slate.md", render_live_slate_report(slate)
+            date_fd,
+            "slate.md",
+            slate_report,
         )
         os.fsync(date_fd)
         os.fsync(root_fd)
@@ -486,8 +558,20 @@ def _v2_priority_section(games, *, game_report):
     return lines
 
 
-def _slate_games(slate):
-    return tuple(game for _key, game in _slate_game_items(slate))
+def _slate_games(
+    slate,
+    *,
+    expected_calibration_lineage=None,
+    calibration_max_age_days=None,
+):
+    return tuple(
+        game
+        for _key, game in _slate_game_items(
+            slate,
+            expected_calibration_lineage=expected_calibration_lineage,
+            calibration_max_age_days=calibration_max_age_days,
+        )
+    )
 
 
 def _validated_slate_date(slate, games):
@@ -509,7 +593,12 @@ def _validated_slate_date(slate, games):
     return value
 
 
-def _slate_game_items(slate):
+def _slate_game_items(
+    slate,
+    *,
+    expected_calibration_lineage=None,
+    calibration_max_age_days=None,
+):
     raw_games = _mapping(slate.get("games"), "slate games")
     _verify_slate_binding(slate, raw_games)
     games = []
@@ -537,6 +626,8 @@ def _slate_game_items(slate):
                 game_date=slate.get("game_date"),
                 artifact_root=root_path,
                 root_fd=root_fd,
+                expected_calibration_lineage=expected_calibration_lineage,
+                calibration_max_age_days=calibration_max_age_days,
             )
             if not game.get("game_id"):
                 game = {**game, "game_id": game_key}
@@ -630,13 +721,43 @@ def _verify_slate_binding(slate, raw_games):
 
 
 def _resolve_game_artifact(
-    row, *, game_key=None, game_date=None, artifact_root=None, root_fd=-1
+    row,
+    *,
+    game_key=None,
+    game_date=None,
+    artifact_root=None,
+    root_fd=-1,
+    expected_calibration_lineage=None,
+    calibration_max_age_days=None,
 ):
-    if row.get("schema_version") == "v2-live-game.v1":
-        return dict(row)
+    if row.get("schema_version") in {"v2-live-game.v1", "v2-live-game.v2"}:
+        try:
+            normalized = normalize_live_game_artifact(
+                row,
+                expected_lineage=expected_calibration_lineage,
+                max_age_days=calibration_max_age_days,
+            )
+        except ValueError as error:
+            raise LiveInputError(str(error)) from error
+        normalized.pop("source_schema_version", None)
+        return normalized
     embedded = row.get("artifact")
     if isinstance(embedded, Mapping):
-        return dict(embedded)
+        payload = dict(embedded)
+        if payload.get("schema_version") in {
+            "v2-live-game.v1",
+            "v2-live-game.v2",
+        }:
+            try:
+                payload = normalize_live_game_artifact(
+                    payload,
+                    expected_lineage=expected_calibration_lineage,
+                    max_age_days=calibration_max_age_days,
+                )
+            except ValueError as error:
+                raise LiveInputError(str(error)) from error
+            payload.pop("source_schema_version", None)
+        return payload
     path = row.get("artifact_path")
     if path:
         if artifact_root is None or root_fd < 0:
@@ -647,6 +768,8 @@ def _resolve_game_artifact(
             game_date=game_date,
             artifact_root=artifact_root,
             root_fd=root_fd,
+            expected_calibration_lineage=expected_calibration_lineage,
+            calibration_max_age_days=calibration_max_age_days,
         )
         overlay = {
             key: row[key]
@@ -658,7 +781,14 @@ def _resolve_game_artifact(
 
 
 def _load_bound_game_artifact(
-    row, *, game_key, game_date, artifact_root, root_fd
+    row,
+    *,
+    game_key,
+    game_date,
+    artifact_root,
+    root_fd,
+    expected_calibration_lineage=None,
+    calibration_max_age_days=None,
 ):
     try:
         _safe_component(game_key, "game result key")
@@ -671,7 +801,7 @@ def _load_bound_game_artifact(
         raise LiveInputError("game artifact row key and game_id do not match")
     schema = row.get("artifact_schema_version")
     artifact_hash = row.get("artifact_hash")
-    if schema != "v2-live-game.v1":
+    if schema not in {"v2-live-game.v1", "v2-live-game.v2"}:
         raise LiveInputError("game artifact schema binding is invalid")
     if not isinstance(artifact_hash, str) or re.fullmatch(
         r"sha256:[0-9a-f]{64}", artifact_hash
@@ -741,7 +871,16 @@ def _load_bound_game_artifact(
         raise LiveInputError("game artifact date does not match slate binding")
     if artifact.get("status") != row.get("status"):
         raise LiveInputError("game artifact status does not match slate binding")
-    return dict(artifact)
+    try:
+        normalized = normalize_live_game_artifact(
+            artifact,
+            expected_lineage=expected_calibration_lineage,
+            max_age_days=calibration_max_age_days,
+        )
+    except ValueError as error:
+        raise LiveInputError(str(error)) from error
+    normalized.pop("source_schema_version", None)
+    return normalized
 
 
 def _strict_json_object(pairs):

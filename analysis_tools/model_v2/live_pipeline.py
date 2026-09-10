@@ -3,27 +3,44 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from datetime import datetime
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import secrets
 import stat
+import subprocess
 from typing import Any
 
+from .calibration_acceptance import (
+    EVALUATOR_SCHEMA,
+    compact_lifecycle,
+    normalize_live_game_artifact,
+    normalize_live_slate_artifact,
+    resolve_calibration_lifecycle,
+)
 from .comparison import compare_v1_v2
 from .config import load_config_bytes
 from .identities import IdentityError
-from .live_input import LiveInputError, compile_live_game
+from .live_input import (
+    LiveInputError,
+    _read_first_five_calibration_bytes,
+    compile_live_game,
+)
 from .live_priors import LivePriorError, load_live_prior_snapshot
 from .live_sources import LiveSourceError, load_live_source_manifest_bytes
 from .market import (
     MarketThresholdError,
     canonical_json_hash as threshold_snapshot_hash,
     run_projection,
+)
+from .run_conversion_support import (
+    build_run_conversion_gate,
+    load_run_conversion_support,
 )
 from .v1_shadow import (
     ShadowValidationError,
@@ -99,11 +116,17 @@ def project_live_slate(
     report_root,
     v1_root=None,
     shadow_start_path=None,
+    live_artifact_version="v1",
+    acceptance_manifest_path=None,
+    approval_manifest_path=None,
+    acceptance_expected_lineage=None,
 ) -> dict[str, Any]:
     """Project every game in a final snapshot while isolating known game errors."""
 
     if mode not in {"prospective", "replay"}:
         raise ValueError("mode must be prospective or replay")
+    if live_artifact_version not in {"v1", "v2"}:
+        raise ValueError("live_artifact_version must be v1 or v2")
 
     try:
         config_bytes = Path(config_path).read_bytes()
@@ -122,6 +145,12 @@ def project_live_slate(
     bundle = load_live_source_manifest_bytes(manifest_bytes, repository_root)
     _verify_fitted_contract(priors, bundle.manifest.fitted_contract)
     games = _discover_games(bundle)
+    acceptance_bytes = _read_optional_snapshot(
+        acceptance_manifest_path, "calibration acceptance manifest"
+    )
+    approval_bytes = _read_optional_snapshot(
+        approval_manifest_path, "calibration approval manifest"
+    )
 
     _reject_lexical_root_symlink(output_root, "output root")
     _reject_lexical_root_symlink(report_root, "report root")
@@ -192,6 +221,10 @@ def project_live_slate(
             resolved_v1_root=resolved_v1_root,
             shadow_start_path=shadow_start_path,
             shadow_store=shadow_store,
+            live_artifact_version=live_artifact_version,
+            acceptance_bytes=acceptance_bytes,
+            approval_bytes=approval_bytes,
+            acceptance_expected_lineage=acceptance_expected_lineage,
         )
         for pinned_root in pinned_roots:
             pinned_root.verify()
@@ -217,6 +250,10 @@ def _project_pinned_slate(
     resolved_v1_root,
     shadow_start_path,
     shadow_store,
+    live_artifact_version,
+    acceptance_bytes,
+    approval_bytes,
+    acceptance_expected_lineage,
 ):
     global_provenance = {
         "manifest_hash": _hash_bytes(manifest_bytes),
@@ -247,6 +284,16 @@ def _project_pinned_slate(
     blocked = 0
     market_partial = 0
     game_date = bundle.manifest.game_date.isoformat()
+    game_schema = (
+        "v2-live-game.v2"
+        if live_artifact_version == "v2"
+        else "v2-live-game.v1"
+    )
+    slate_schema = (
+        "v2-live-slate.v2"
+        if live_artifact_version == "v2"
+        else "v2-live-slate.v1"
+    )
     for game_ordinal, game in games:
         raw_game_id = game.get("game_id")
         result_game_key = result_keys[game_ordinal]
@@ -254,6 +301,25 @@ def _project_pinned_slate(
             game_id = _game_id(raw_game_id)
             artifact_path = _artifact_path(output, game_date, f"{game_id}.json")
             compiled = compile_live_game(game, bundle, priors, config, mode)
+            v2_calibration = None
+            baseball_input = _jsonable(compiled.baseball_input)
+            priority_context = _jsonable(compiled.priority_context)
+            quality = _jsonable(compiled.quality)
+            if live_artifact_version == "v2":
+                v2_calibration = _prepare_v2_calibration(
+                    game=game,
+                    compiled=compiled,
+                    config=config,
+                    config_hash=global_provenance["config_hash"],
+                    repository_root=bundle.repository_root,
+                    priors=priors,
+                    acceptance_bytes=acceptance_bytes,
+                    approval_bytes=approval_bytes,
+                    acceptance_expected_lineage=acceptance_expected_lineage,
+                )
+                baseball_input = v2_calibration["baseball_input"]
+                priority_context = v2_calibration["priority_context"]
+                quality = v2_calibration["quality"]
             v1_payload, v1_path = _find_v1_payload(
                 resolved_v1_root, game_date, game_id
             )
@@ -271,7 +337,7 @@ def _project_pinned_slate(
                 "model_version": priors.model_version,
                 "feature_schema_hash": priors.feature_schema_hash,
                 "config": config.simulation.model_dump(mode="python"),
-                "baseball_input": _jsonable(compiled.baseball_input),
+                "baseball_input": baseball_input,
             }
             projection = run_projection(
                 pregame,
@@ -280,18 +346,64 @@ def _project_pinned_slate(
                 priority_policy=config.market.side_priority.model_dump(
                     mode="python"
                 ),
-                priority_context=getattr(compiled, "priority_context", None),
+                priority_context=priority_context,
+                calibration_expected_lineage=(
+                    None
+                    if v2_calibration is None
+                    else v2_calibration["expected_lineage"]
+                ),
+                calibration_scheduled_first_pitch=(
+                    None
+                    if v2_calibration is None
+                    else game["scheduled_first_pitch"]
+                ),
+                calibration_max_age_days=(
+                    None
+                    if v2_calibration is None
+                    else config.live.calibration_artifact_max_age_days
+                ),
             )
             projection_payload = projection.to_dict()
-            comparison = compare_v1_v2(v1_payload, projection_payload)
+            if v2_calibration is not None:
+                projection_payload["calibration_lifecycle"] = v2_calibration[
+                    "lifecycle_proof"
+                ]
+            comparison = compare_v1_v2(
+                v1_payload,
+                projection_payload,
+                expected_calibration_lineage=(
+                    None
+                    if v2_calibration is None
+                    else v2_calibration["expected_lineage"]
+                ),
+                calibration_scheduled_first_pitch=(
+                    None
+                    if v2_calibration is None
+                    else game["scheduled_first_pitch"]
+                ),
+                calibration_max_age_days=(
+                    None
+                    if v2_calibration is None
+                    else config.live.calibration_artifact_max_age_days
+                ),
+            )
             market = dict(projection_payload["market_evaluation"])
             market["provenance"] = _jsonable(projection.provenance)
             market["threshold_snapshot"] = _jsonable(compiled.thresholds)
+            diagnostics = {}
+            if (
+                v2_calibration is not None
+                and v2_calibration["lifecycle"]["states"]["first_five"]
+                == "legacy_uncalibrated"
+            ):
+                diagnostics = _hide_legacy_first_five_probability(
+                    market, comparison
+                )
             market_status = str(market["status"])
             baseball_hash = _hash_json(projection_payload["baseball_projection"])
             draw_hash = _qualified_hash(projection.draw_hash)
             artifact = {
-                "schema_version": "v2-live-game.v1",
+                "schema_version": game_schema,
                 "game_id": game_id,
                 "game_date": game_date,
                 "mode": mode,
@@ -300,7 +412,11 @@ def _project_pinned_slate(
                 "provenance": {
                     **global_provenance,
                     "source_hashes": list(compiled.source_hashes),
-                    "source_timestamps": _jsonable(compiled.source_timestamps),
+                    "source_timestamps": (
+                        _v2_source_timestamps(compiled, bundle)
+                        if v2_calibration is not None
+                        else _jsonable(compiled.source_timestamps)
+                    ),
                     "fitted": _jsonable(compiled.fitted_provenance),
                 },
                 "baseball_hash": baseball_hash,
@@ -312,11 +428,28 @@ def _project_pinned_slate(
                 "baseball_projection": projection_payload["baseball_projection"],
                 "market_evaluation": market,
                 "comparison": comparison,
-                "priority_context": _jsonable(compiled.priority_context),
-                "quality": _jsonable(compiled.quality),
+                "priority_context": priority_context,
+                "quality": quality,
                 "data_quality": _jsonable(compiled.data_quality),
                 "response_detail": _jsonable(compiled.response_detail),
             }
+            if v2_calibration is not None:
+                artifact.update(
+                    {
+                        "scheduled_first_pitch": game[
+                            "scheduled_first_pitch"
+                        ],
+                        "calibration_lineage": v2_calibration["lineage"],
+                        "calibration_lifecycle": v2_calibration["lifecycle"],
+                        "calibration_evidence": v2_calibration["evidence"],
+                        "diagnostics": diagnostics,
+                    }
+                )
+                _validate_v2_game_for_write(
+                    artifact,
+                    expected_lineage=v2_calibration["expected_lineage"],
+                    max_age_days=config.live.calibration_artifact_max_age_days,
+                )
             artifact_hash = _hash_json(artifact)
             _write_immutable(
                 output_store, game_date, f"{game_id}.json", artifact
@@ -357,8 +490,13 @@ def _project_pinned_slate(
             }
         except _GAME_ERRORS as error:
             blocked += 1
+            blocked_game_id = (
+                result_game_key
+                if live_artifact_version == "v2"
+                else raw_game_id
+            )
             blocked_row = {
-                "game_id": raw_game_id,
+                "game_id": blocked_game_id,
                 "status": "blocked",
                 "market_status": "not_evaluated",
                 "prospective_eligible": False,
@@ -374,10 +512,12 @@ def _project_pinned_slate(
                 },
             }
             shadow_rows.append(blocked_row["shadow"])
-            if type(raw_game_id) is str and _GAME_ID.fullmatch(raw_game_id):
+            if live_artifact_version == "v2" or (
+                type(raw_game_id) is str and _GAME_ID.fullmatch(raw_game_id)
+            ):
                 blocked_artifact = {
-                    "schema_version": "v2-live-game.v1",
-                    "game_id": raw_game_id,
+                    "schema_version": game_schema,
+                    "game_id": blocked_game_id,
                     "game_date": game_date,
                     "mode": mode,
                     "status": "blocked",
@@ -385,13 +525,21 @@ def _project_pinned_slate(
                     "provenance": global_provenance,
                     "error": blocked_row["error"],
                 }
+                if live_artifact_version == "v2":
+                    blocked_artifact.update(
+                        _blocked_v2_lineage(
+                            config_hash=global_provenance["config_hash"],
+                            provenance=global_provenance,
+                        )
+                    )
+                    _validate_v2_game_for_write(blocked_artifact)
                 blocked_path = _artifact_path(
-                    output, game_date, f"{raw_game_id}.json"
+                    output, game_date, f"{blocked_game_id}.json"
                 )
                 _write_immutable(
                     output_store,
                     game_date,
-                    f"{raw_game_id}.json",
+                    f"{blocked_game_id}.json",
                     blocked_artifact,
                 )
                 blocked_row["artifact_path"] = str(blocked_path)
@@ -402,7 +550,7 @@ def _project_pinned_slate(
             rows[result_game_key] = blocked_row
 
     slate = {
-        "schema_version": "v2-live-slate.v1",
+        "schema_version": slate_schema,
         "game_date": game_date,
         "mode": mode,
         "artifact_root": str(output),
@@ -418,9 +566,455 @@ def _project_pinned_slate(
         "shadow": _slate_shadow_status(mode, shadow_epoch, shadow_rows),
     }
     slate["slate_hash"] = _hash_json(slate)
+    if live_artifact_version == "v2":
+        try:
+            normalize_live_slate_artifact(slate)
+        except ValueError as error:
+            raise LiveInputError(f"v2 live slate is invalid: {error}") from error
     slate_path = _artifact_path(output, game_date, "slate.json")
     _write_immutable(output_store, game_date, "slate.json", slate)
     return {**slate, "slate_path": str(slate_path)}
+
+
+def _prepare_v2_calibration(
+    *,
+    game,
+    compiled,
+    config,
+    config_hash,
+    repository_root,
+    priors,
+    acceptance_bytes,
+    approval_bytes,
+    acceptance_expected_lineage,
+):
+    # The fitted modules reuse the live compiler while constructing training
+    # rows, so importing them at module load time would create an orchestrator
+    # cycle through live_pipeline.
+    from .first_five_calibration import load_first_five_calibration
+    from .handoff_residual import load_handoff_residual
+
+    pitch = _aware_datetime(
+        game.get("scheduled_first_pitch"), "scheduled first pitch"
+    )
+    max_age_days = config.live.calibration_artifact_max_age_days
+    baseball = _jsonable(compiled.baseball_input)
+    priority_context = _jsonable(compiled.priority_context)
+    quality = _jsonable(compiled.quality)
+
+    first_runtime = deepcopy(baseball["first_five_calibration"])
+    first_artifact_hash = first_runtime.get("artifact_sha256")
+    if first_runtime.get("status") == "calibrated":
+        try:
+            first_snapshot = _calibration_snapshot(
+                repository_root,
+                config.live.first_five_calibration_artifact,
+                "first-five-calibration-v1.json",
+            )
+            first_artifact = load_first_five_calibration(
+                first_snapshot,
+                scheduled_first_pitch=pitch,
+                max_age_days=max_age_days,
+            )
+        except (OSError, ValueError) as error:
+            raise LiveInputError(
+                f"first-five calibration artifact is invalid: {error}"
+            ) from error
+        if first_artifact.sha256 != first_artifact_hash:
+            raise LiveInputError("first-five calibration artifact hash changed")
+        if (
+            first_artifact.calibration_confidence
+            < first_artifact.minimum_calibration_confidence
+        ):
+            first_artifact_hash = None
+            first_runtime = _legacy_first_five_runtime()
+    else:
+        first_artifact_hash = None
+
+    try:
+        handoff_snapshot = _calibration_snapshot(
+            repository_root,
+            config.live.bullpen_handoff_residual_artifact,
+            "bullpen-handoff-residual-v1.json",
+        )
+        handoff_artifact = load_handoff_residual(
+            handoff_snapshot,
+            scheduled_first_pitch=pitch,
+            max_age_days=max_age_days,
+        )
+    except (OSError, ValueError) as error:
+        raise LiveInputError(
+            f"handoff residual artifact is unavailable or invalid: {error}"
+        ) from error
+
+    conversion_gate = deepcopy(priority_context["run_conversion_gate"])
+    conversion_artifact_hash = None
+    if conversion_gate.get("status") == "available":
+        try:
+            conversion_snapshot = _calibration_snapshot(
+                repository_root,
+                config.live.run_conversion_support_artifact,
+                "run-conversion-support-v1.json",
+            )
+            conversion_artifact = load_run_conversion_support(
+                conversion_snapshot,
+                scheduled_first_pitch=pitch,
+                max_age_days=max_age_days,
+            )
+        except (OSError, ValueError) as error:
+            raise LiveInputError(
+                f"run-conversion support artifact is invalid: {error}"
+            ) from error
+        conversion_artifact_hash = conversion_artifact.sha256
+
+    available_hashes = {
+        "first_five": first_artifact_hash,
+        "handoff": handoff_artifact.sha256,
+        "run_conversion": conversion_artifact_hash,
+    }
+    expected = _live_acceptance_expected(
+        acceptance_bytes=acceptance_bytes,
+        supplied=acceptance_expected_lineage,
+        artifact_hashes=available_hashes,
+        config_hash=config_hash,
+        model_revision=str(priors.model_version),
+        source_hashes=compiled.source_hashes,
+    )
+    try:
+        lifecycle_proof = resolve_calibration_lifecycle(
+            acceptance=acceptance_bytes,
+            approval=approval_bytes,
+            expected=expected,
+            scheduled_first_pitch=pitch,
+            max_age_days=max_age_days,
+        )
+    except ValueError as error:
+        raise LiveInputError(f"calibration lifecycle is invalid: {error}") from error
+    states = lifecycle_proof["states"]
+    if states["handoff"] == "legacy_uncalibrated":
+        raise LiveInputError(
+            "handoff residual requires its own passing lifecycle decision"
+        )
+
+    if states["first_five"] == "legacy_uncalibrated":
+        first_runtime = _legacy_first_five_runtime()
+        baseball["first_five_calibration"] = first_runtime
+        _append_quality_flag(quality, "first_five_calibration_artifact_unavailable")
+    elif first_artifact_hash is None:
+        raise LiveInputError(
+            "first-five lifecycle passed without a valid fitted artifact"
+        )
+
+    if states["run_conversion"] == "legacy_uncalibrated":
+        conversion_gate = _unavailable_conversion_gate(conversion_gate)
+        priority_context["run_conversion_gate"] = conversion_gate
+        _append_quality_flag(quality, "run_conversion_support_artifact_unavailable")
+    elif conversion_artifact_hash is None:
+        raise LiveInputError(
+            "run-conversion lifecycle passed without a valid fitted artifact"
+        )
+
+    handoff_values = handoff_artifact.runtime_values(config.live)
+    for side in ("home", "away"):
+        cluster = baseball["bullpen"][side]["handoff_cluster"]
+        cluster.update(handoff_values)
+        cluster["status"] = "calibrated"
+        cluster["artifact_sha256"] = handoff_artifact.sha256
+
+    priority_context["calibration_lifecycle"] = lifecycle_proof
+    effective_hashes = {
+        "first_five": (
+            first_artifact_hash
+            if states["first_five"] != "legacy_uncalibrated"
+            else None
+        ),
+        "handoff": handoff_artifact.sha256,
+        "run_conversion": (
+            conversion_artifact_hash
+            if states["run_conversion"] != "legacy_uncalibrated"
+            else None
+        ),
+    }
+    evidence = {
+        "first_five": deepcopy(first_runtime),
+        "handoff": {
+            side: deepcopy(baseball["bullpen"][side]["handoff_cluster"])
+            for side in ("home", "away")
+        },
+        "run_conversion": deepcopy(conversion_gate),
+    }
+    return {
+        "baseball_input": baseball,
+        "priority_context": priority_context,
+        "quality": quality,
+        "lifecycle_proof": lifecycle_proof,
+        "lifecycle": compact_lifecycle(
+            lifecycle_proof,
+            expected=expected,
+            scheduled_first_pitch=pitch,
+            max_age_days=max_age_days,
+        ),
+        "expected_lineage": expected,
+        "lineage": {
+            "schema_version": "v2-calibration-lineage.v1",
+            "config_sha256": config_hash,
+            "source_sha256": list(compiled.source_hashes),
+            "artifact_sha256": effective_hashes,
+            "acceptance_sha256": lifecycle_proof["acceptance_sha256"],
+            "approval_sha256": lifecycle_proof["approval_sha256"],
+        },
+        "evidence": evidence,
+    }
+
+
+def _validate_v2_game_for_write(
+    artifact, *, expected_lineage=None, max_age_days=None
+):
+    try:
+        normalize_live_game_artifact(
+            artifact,
+            expected_lineage=expected_lineage,
+            max_age_days=max_age_days,
+        )
+    except ValueError as error:
+        raise LiveInputError(f"v2 live game is invalid: {error}") from error
+
+
+def _legacy_first_five_runtime():
+    return {
+        "schema_version": "first-five-calibration-runtime.v1",
+        "status": "legacy_uncalibrated",
+        "artifact_sha256": None,
+        "effective_share": 5.0 / 9.0,
+        "source_quality_reason": "first_five_calibration_artifact_unavailable",
+    }
+
+
+def _unavailable_conversion_gate(gate):
+    try:
+        return build_run_conversion_gate(
+            {
+                "components": gate["home"]["components"],
+                "coverage": gate["home"]["coverage"],
+            },
+            {
+                "components": gate["away"]["components"],
+                "coverage": gate["away"]["coverage"],
+            },
+            None,
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise LiveInputError(
+            f"run-conversion unavailable gate cannot be completed: {error}"
+        ) from error
+
+
+def _append_quality_flag(quality, flag):
+    flags = list(quality.get("flags", ()))
+    if flag not in flags:
+        flags.append(flag)
+    quality["flags"] = flags
+
+
+def _calibration_snapshot(repository_root, configured, expected_name):
+    if type(configured) is not str:
+        raise ValueError("calibration artifact path must be text")
+    relative = PurePosixPath(configured)
+    if (
+        relative.is_absolute()
+        or relative.as_posix() != configured
+        or relative.parts[:2] != ("data", "fitted")
+        or relative.name != expected_name
+        or any(part in {"", ".", ".."} for part in relative.parts)
+    ):
+        raise ValueError("calibration artifact path is invalid")
+    return _read_first_five_calibration_bytes(
+        Path(repository_root), relative
+    )
+
+
+def _live_acceptance_expected(
+    *,
+    acceptance_bytes,
+    supplied,
+    artifact_hashes,
+    config_hash,
+    model_revision,
+    source_hashes,
+):
+    compiler_commit = _source_revision(Path(__file__))
+    simulator_commit = _source_revision(
+        Path(__file__).with_name("simulation.py")
+    )
+    if supplied is None:
+        if acceptance_bytes is not None:
+            raise LiveInputError(
+                "acceptance expected lineage is required for an acceptance manifest"
+            )
+        baseline_hash = cohort_hash = _hash_bytes(b"")
+        return {
+            "artifact_sha256": dict(artifact_hashes),
+            "source_sha256": list(source_hashes),
+            "config_sha256": config_hash,
+            "baseline_sha256": baseline_hash,
+            "cohort_sha256": cohort_hash,
+            "compiler_commit": compiler_commit,
+            "simulator_commit": simulator_commit,
+            "model_revision": model_revision,
+            "evaluator_schema_version": EVALUATOR_SCHEMA,
+        }
+    expected = _jsonable(supplied)
+    required = {
+        "artifact_sha256",
+        "source_sha256",
+        "config_sha256",
+        "baseline_sha256",
+        "cohort_sha256",
+        "compiler_commit",
+        "simulator_commit",
+        "model_revision",
+        "evaluator_schema_version",
+    }
+    if set(expected) != required:
+        raise LiveInputError("acceptance expected lineage fields are invalid")
+    actual = {
+        "artifact_sha256": dict(artifact_hashes),
+        "source_sha256": list(source_hashes),
+        "config_sha256": config_hash,
+        "compiler_commit": compiler_commit,
+        "simulator_commit": simulator_commit,
+        "model_revision": model_revision,
+        "evaluator_schema_version": EVALUATOR_SCHEMA,
+    }
+    mismatches = sorted(
+        name for name, value in actual.items() if expected.get(name) != value
+    )
+    if mismatches:
+        raise LiveInputError(
+            "acceptance expected lineage mismatch: " + ", ".join(mismatches)
+        )
+    return expected
+
+
+def _v2_source_timestamps(compiled, bundle):
+    timestamps = _jsonable(compiled.source_timestamps)
+    raw_sources = timestamps.get("sources")
+    if not isinstance(raw_sources, dict) or not raw_sources:
+        raise LiveInputError("v2 source timestamps are incomplete")
+    bound = {}
+    for source_id, details in raw_sources.items():
+        reference = bundle.references.get(source_id)
+        if reference is None or not isinstance(details, dict):
+            raise LiveInputError("v2 source timestamp binding is invalid")
+        captured_at = details.get("captured_at")
+        existing = bound.get(reference.sha256)
+        if existing is not None and existing["captured_at"] != captured_at:
+            raise LiveInputError("v2 source timestamp binding is ambiguous")
+        bound[reference.sha256] = {"captured_at": captured_at}
+    if sorted(bound) != list(compiled.source_hashes):
+        raise LiveInputError("v2 source timestamp hashes are incomplete")
+    timestamps["sources"] = {key: bound[key] for key in sorted(bound)}
+    return timestamps
+
+
+def _source_revision(path):
+    root = Path(__file__).resolve().parents[2]
+    try:
+        revision = subprocess.run(
+            ["git", "log", "-1", "--format=%H", "--", str(path)],
+            cwd=root,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise LiveInputError("cannot determine calibration implementation revision") from error
+    if re.fullmatch(r"[0-9a-f]{40}", revision) is None:
+        raise LiveInputError("calibration implementation revision is invalid")
+    return revision
+
+
+def _read_optional_snapshot(path, label):
+    if path is None:
+        return None
+    try:
+        return Path(path).read_bytes()
+    except (OSError, TypeError) as error:
+        raise ValueError(f"cannot read {label} snapshot") from error
+
+
+def _aware_datetime(value, label):
+    if type(value) is not str:
+        raise LiveInputError(f"{label} must be an ISO datetime")
+    try:
+        result = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise LiveInputError(f"{label} must be an ISO datetime") from error
+    if result.tzinfo is None or result.utcoffset() is None:
+        raise LiveInputError(f"{label} must be timezone-aware")
+    return result
+
+
+def _hide_legacy_first_five_probability(market, comparison):
+    diagnostics = {}
+    product = market.get("products", {}).get("first_five_total")
+    if isinstance(product, Mapping):
+        diagnostics["legacy_first_five_total"] = deepcopy(product)
+        public = dict(product)
+        public["status"] = "diagnostic_only"
+        public["probabilities"] = {
+            "under": None,
+            "over": None,
+            "push": None,
+        }
+        public.pop("_decision_probabilities", None)
+        market["products"]["first_five_total"] = public
+        market["priorities"] = [
+            row
+            for row in market.get("priorities", [])
+            if not (
+                row.get("kind") == "total"
+                and row.get("segment") == "first_five"
+            )
+        ]
+        market["status"] = "partial"
+    compared = comparison.get("products", {}).get("first_five_total")
+    if isinstance(compared, Mapping):
+        compared["available"] = False
+        compared["selection_probability"] = None
+        compared["raw_probabilities"] = {
+            "under": None,
+            "over": None,
+            "push": None,
+        }
+        compared["status"] = "diagnostic_only"
+    comparison["v2_diagnostic_priority"] = [
+        row
+        for row in comparison.get("v2_diagnostic_priority", [])
+        if row.get("product") != "first_five_total"
+    ]
+    return diagnostics
+
+
+def _blocked_v2_lineage(*, config_hash, provenance):
+    blocked_provenance = deepcopy(provenance)
+    blocked_provenance["source_timestamps"] = {}
+    return {
+        "scheduled_first_pitch": None,
+        "provenance": blocked_provenance,
+        "calibration_lineage": {
+            "schema_version": "v2-calibration-lineage.v1",
+            "config_sha256": config_hash,
+            "source_sha256": list(provenance["source_hashes"]),
+            "artifact_sha256": {
+                "first_five": None,
+                "handoff": None,
+                "run_conversion": None,
+            },
+            "acceptance_sha256": None,
+            "approval_sha256": None,
+        },
+    }
 
 
 def _verify_fitted_contract(priors, contract) -> None:

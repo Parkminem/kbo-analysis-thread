@@ -6,6 +6,10 @@ from collections.abc import Mapping
 import math
 from typing import Any
 
+from analysis_tools.model_v2.calibration_acceptance import (
+    lifecycle_allows_first_five_shadow,
+    normalize_live_game_artifact,
+)
 from analysis_tools.model_v2.guardrail_labels import (
     FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON,
 )
@@ -42,7 +46,14 @@ _DISPLAYED_HANDICAP_FIELDS = frozenset(
 )
 
 
-def compare_v1_v2(v1: Mapping | None, v2: Mapping) -> dict:
+def compare_v1_v2(
+    v1: Mapping | None,
+    v2: Mapping,
+    *,
+    expected_calibration_lineage: Mapping | None = None,
+    calibration_scheduled_first_pitch=None,
+    calibration_max_age_days: int | None = None,
+) -> dict:
     """Compare immutable V1 categories with V2 diagnostic product selections."""
 
     if v1 is not None and not isinstance(v1, Mapping):
@@ -52,6 +63,32 @@ def compare_v1_v2(v1: Mapping | None, v2: Mapping) -> dict:
     if v1 is not None:
         v1 = _mapping(v1, "v1")
     v2 = _mapping(v2, "v2")
+    if v2.get("schema_version") in {"v2-live-game.v1", "v2-live-game.v2"}:
+        try:
+            v2 = normalize_live_game_artifact(
+                v2,
+                expected_lineage=expected_calibration_lineage,
+                max_age_days=calibration_max_age_days,
+            )
+        except ValueError as error:
+            raise ComparisonError(str(error)) from error
+    lifecycle_value = v2.get("calibration_lifecycle")
+    first_five_shadow = False
+    if v2.get("source_schema_version") == "v2-live-game.v2":
+        first_five_shadow = (
+            v2["calibration_lifecycle"]["states"]["first_five"]
+            in {"shadow_monitoring", "promotion_eligible"}
+        )
+    elif lifecycle_value is not None:
+        try:
+            first_five_shadow = lifecycle_allows_first_five_shadow(
+                lifecycle_value,
+                expected=expected_calibration_lineage,
+                scheduled_first_pitch=calibration_scheduled_first_pitch,
+                max_age_days=calibration_max_age_days,
+            )
+        except ValueError as error:
+            raise ComparisonError(str(error)) from error
 
     baseball, market = _v2_sections(v2)
     home_team, away_team = _teams(baseball, market)
@@ -59,7 +96,9 @@ def compare_v1_v2(v1: Mapping | None, v2: Mapping) -> dict:
         v2, baseball, market, home_team, away_team
     )
     _apply_market_limitations(products, market)
-    _apply_first_five_total_quarantine(products)
+    _apply_first_five_total_quarantine(
+        products, cleared=first_five_shadow
+    )
     v1_priorities, v1_directions = _v1_priorities(v1, home_team, away_team)
     agreements = {
         name: _agreement(v1_directions.get(name), v2_directions.get(name))
@@ -83,14 +122,23 @@ def compare_v1_v2(v1: Mapping | None, v2: Mapping) -> dict:
         "v1_final_priority": v1_priorities,
         "v2_diagnostic_priority": diagnostic,
         "integrated_priority_blocks": _integrated_priority_blocks(
-            agreements, v1_directions, v2_directions, products
+            agreements,
+            v1_directions,
+            v2_directions,
+            products,
+            first_five_shadow=first_five_shadow,
         ),
         "monitoring": _monitoring_rows(v1_directions),
     }
 
 
 def _integrated_priority_blocks(
-    agreements, v1_directions, v2_directions, products
+    agreements,
+    v1_directions,
+    v2_directions,
+    products,
+    *,
+    first_five_shadow=False,
 ):
     blocks = []
     v1_handicap = v1_directions.get("full_game_handicap")
@@ -109,6 +157,8 @@ def _integrated_priority_blocks(
         )
     first_five = products.get("first_five_total", {})
     if (
+        not first_five_shadow
+        and
         "first_five_total" in v1_directions
         and first_five.get("available") is True
     ):
@@ -717,7 +767,9 @@ def _apply_market_limitations(products: dict[str, dict[str, Any]], market: Mappi
             products[name]["limitations"].append(reason)
 
 
-def _apply_first_five_total_quarantine(products):
+def _apply_first_five_total_quarantine(products, *, cleared=False):
+    if cleared:
+        return
     product = products.get("first_five_total")
     if not isinstance(product, Mapping) or product.get("available") is not True:
         return
