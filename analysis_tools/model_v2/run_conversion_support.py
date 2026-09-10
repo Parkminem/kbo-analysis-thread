@@ -15,6 +15,8 @@ import subprocess
 from types import MappingProxyType
 from typing import Any, Sequence
 
+from .training_data import RUN_CONVERSION_MINIMUM_TRAINING_ROWS
+
 
 RUN_CONVERSION_SUPPORT_SCHEMA = "run-conversion-support.v1"
 RUN_CONVERSION_GATE_SCHEMA = "run-conversion-gate.v2"
@@ -40,6 +42,13 @@ RUN_CONVERSION_CONFIDENCE_FEATURES = (
     "visual_coverage",
     "effective_plate_appearances",
 )
+RUN_CONVERSION_MODEL_NEUTRAL_PRIORS = MappingProxyType({
+    "traffic_lift": 0.0,
+    "damage_lift": 0.0,
+    "conversion_lift": 0.0,
+    "top_six_adjacency": 0.0,
+    "runner_advancement": 0.0,
+})
 AGGREGATION_POLICY = MappingProxyType(
     {
         "full_game_side": "selected_team",
@@ -97,7 +106,6 @@ _SHA256_PREFIX_LENGTH = 71
 _TARGET_DEFINITION = "realized_run_conversion_above_pregame_baseline"
 _INITIAL_TRAINING_WINDOW = (date(2024, 3, 1), date(2025, 12, 31))
 _EXPECTED_FORWARD_FOLDS = 3
-_MINIMUM_TRAINING_PAIRS = 24
 _MAX_TRAINING_PAIRS = 10_000
 _KST_OFFSET = timedelta(hours=9)
 CALIBRATION_BUILDER_FILES = (
@@ -261,7 +269,7 @@ def _validate_artifact_mapping(value: Any) -> dict[str, Any]:
             "run-conversion support source_sha256 is invalid"
         )
     _count(artifact["eligible_rows"], "eligible_rows")
-    if not _MINIMUM_TRAINING_PAIRS <= artifact["eligible_rows"] <= _MAX_TRAINING_PAIRS:
+    if not RUN_CONVERSION_MINIMUM_TRAINING_ROWS <= artifact["eligible_rows"] <= _MAX_TRAINING_PAIRS:
         raise RunConversionSupportError("eligible_rows is outside its fitted range")
     if artifact["forward_fold_count"] != 3:
         raise RunConversionSupportError("forward_fold_count must be three")
@@ -523,9 +531,11 @@ def _training_record(conversion: Any, base: Any) -> dict[str, Any]:
             "run-conversion training label counts are incoherent"
         )
     priors = {
-        "traffic_lift": 0.0,
-        "damage_lift": 0.0,
-        "conversion_lift": 0.0,
+        "traffic_lift": RUN_CONVERSION_MODEL_NEUTRAL_PRIORS["traffic_lift"],
+        "damage_lift": RUN_CONVERSION_MODEL_NEUTRAL_PRIORS["damage_lift"],
+        "conversion_lift": RUN_CONVERSION_MODEL_NEUTRAL_PRIORS[
+            "conversion_lift"
+        ],
         "top_six_extra_base_hit_density": (
             conversion.top_six_extra_base_hit_prior
         ),
@@ -658,9 +668,11 @@ def _training_records(rows: Sequence[Any]) -> tuple[dict[str, Any], ...]:
             ),
         )
     )
-    if not _MINIMUM_TRAINING_PAIRS <= len(records) <= _MAX_TRAINING_PAIRS:
+    if not RUN_CONVERSION_MINIMUM_TRAINING_ROWS <= len(records) <= _MAX_TRAINING_PAIRS:
         raise RunConversionSupportFitError(
-            f"run-conversion fit requires {_MINIMUM_TRAINING_PAIRS} to {_MAX_TRAINING_PAIRS} paired rows"
+            "run-conversion fit requires "
+            f"{RUN_CONVERSION_MINIMUM_TRAINING_ROWS} to "
+            f"{_MAX_TRAINING_PAIRS} paired rows"
         )
     return records
 
@@ -1547,6 +1559,7 @@ __all__ = [
     "AGGREGATION_POLICY",
     "RUN_CONVERSION_COMPONENTS",
     "RUN_CONVERSION_GATE_SCHEMA",
+    "RUN_CONVERSION_MODEL_NEUTRAL_PRIORS",
     "RUN_CONVERSION_SUPPORT_SCHEMA",
     "RUN_CONVERSION_UNAVAILABLE_REASON",
     "RunConversionSupportArtifact",

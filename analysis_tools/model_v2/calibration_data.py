@@ -50,6 +50,7 @@ from analysis_tools.model_v2.sources import (
 from analysis_tools.model_v2.training_data import (
     BullpenSegmentRow,
     MAX_PARQUET_FILE_BYTES,
+    RUN_CONVERSION_MINIMUM_TRAINING_ROWS,
     TRAINING_GENERATION_FILES,
     NormalizedHandoffLabel,
     NormalizedHistoricalGame,
@@ -87,7 +88,8 @@ from analysis_tools.pregame_pipeline.publisher import (
 
 INITIAL_TRAINING_WINDOW = (date(2024, 3, 1), date(2025, 12, 31))
 INITIAL_VALIDATION_WINDOW = (date(2026, 3, 1), date(2026, 6, 18))
-CALIBRATION_LOGICAL_SCHEMA_VERSION = "4.0"
+LEGACY_CALIBRATION_LOGICAL_SCHEMA_VERSION = "4.0"
+CALIBRATION_LOGICAL_SCHEMA_VERSION = "4.1"
 CALIBRATION_GENERATION_SCHEMA = "calibration-training-generation.v1"
 CALIBRATION_PREFLIGHT_SCHEMA = "calibration-preflight.v1"
 CALIBRATION_MANIFEST = "calibration-training-manifest-v1.json"
@@ -135,10 +137,15 @@ _GAME_ID = re.compile(r"^\d{8}-[A-Z0-9]+-[A-Z0-9]+(?:-G[12])?$")
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _REASON = re.compile(r"^[a-z][a-z0-9_]{0,127}$")
 
-_CALIBRATION_FILES = MappingProxyType({
+_LEGACY_CALIBRATION_FILES = MappingProxyType({
     "first-five-training": "first-five-training-v1.parquet",
     "handoff-training": "handoff-training-v1.parquet",
     "conversion-support-training": "conversion-support-training-v1.parquet",
+})
+_CALIBRATION_FILES = MappingProxyType({
+    "first-five-training": "first-five-training-v1.parquet",
+    "handoff-training": "handoff-training-v1.parquet",
+    "conversion-support-training": "conversion-support-training-v2.parquet",
 })
 _BASE_MANIFEST_COPY = "base-training-manifest-v3.json"
 _EXPECTED_CALIBRATION_FILES = frozenset({
@@ -157,6 +164,25 @@ _CALIBRATION_MANIFEST_FIELDS = frozenset({
     "handoff_evidence_bindings", "exclusions",
     "family_statuses", "coverage_hash",
 })
+
+
+def _calibration_files_for_version(
+    logical_schema_version: str,
+) -> Mapping[str, str]:
+    if logical_schema_version == LEGACY_CALIBRATION_LOGICAL_SCHEMA_VERSION:
+        return _LEGACY_CALIBRATION_FILES
+    if logical_schema_version == CALIBRATION_LOGICAL_SCHEMA_VERSION:
+        return _CALIBRATION_FILES
+    raise ValueError("calibration logical schema version is invalid")
+
+
+def _expected_calibration_files(logical_schema_version: str) -> frozenset[str]:
+    calibration_files = _calibration_files_for_version(logical_schema_version)
+    return frozenset({
+        *TRAINING_GENERATION_FILES,
+        *calibration_files.values(),
+        _BASE_MANIFEST_COPY,
+    })
 
 
 def _in_calibration_partition(game_date: date) -> bool:
@@ -399,6 +425,102 @@ class HandoffTrainingRow(_CalibrationRow):
 
 
 @dataclass(frozen=True)
+class ConversionSupportTrainingRowV1(_CalibrationRow):
+    """Immutable reader contract for calibration logical schema 4.0."""
+
+    schema_version: str
+    game_id: str
+    game_date: date
+    scheduled_first_pitch: datetime
+    source_sha256: tuple[str, ...]
+    feature_as_of: datetime
+    label_as_of: datetime
+    exclusion_reasons: tuple[str, ...]
+    batting_team_id: str
+    lineup_player_ids: tuple[str, ...]
+    top_six_extra_base_hit_density: float | None
+    top_six_extra_base_hit_opportunities: int | None
+    top_six_connected_pairs: int | None
+    top_six_lineup_break_count: int | None
+    top_six_adjacency_opportunities: int | None
+    ground_ball_double_play_rate: float | None
+    ground_ball_double_play_opportunities: int | None
+    runner_advancement_rate: float | None
+    runner_advancement_opportunities: int | None
+    visual_players: int | None
+    lineup_size: int | None
+    effective_plate_appearances: int | None
+
+    def __post_init__(self) -> None:
+        _validate_common(self, "conversion-support-training-row.v1")
+        _team(self.batting_team_id, "batting_team_id")
+        if (
+            type(self.lineup_player_ids) is not tuple
+            or any(
+                type(value) is not str or not _SAFE_ID.fullmatch(value)
+                for value in self.lineup_player_ids
+            )
+            or len(set(self.lineup_player_ids)) != len(self.lineup_player_ids)
+        ):
+            raise ValueError("lineup_player_ids must be a tuple of unique stable IDs")
+        if self.lineup_player_ids and len(self.lineup_player_ids) != 9:
+            raise ValueError("historical lineup must contain exactly nine batters")
+        for value, label in (
+            (
+                self.top_six_extra_base_hit_density,
+                "top_six_extra_base_hit_density",
+            ),
+            (self.ground_ball_double_play_rate, "ground_ball_double_play_rate"),
+            (self.runner_advancement_rate, "runner_advancement_rate"),
+        ):
+            parsed = _finite(value, label, optional=True)
+            if parsed is not None and not 0 <= parsed <= 1:
+                raise ValueError(f"{label} must be between zero and one")
+        count_fields = (
+            "top_six_extra_base_hit_opportunities",
+            "top_six_connected_pairs",
+            "top_six_lineup_break_count",
+            "top_six_adjacency_opportunities",
+            "ground_ball_double_play_opportunities",
+            "runner_advancement_opportunities",
+            "visual_players",
+            "lineup_size",
+            "effective_plate_appearances",
+        )
+        for name in count_fields:
+            _nonnegative_int(getattr(self, name), name, optional=True)
+        if self.lineup_size is not None and self.lineup_size != 9:
+            raise ValueError("lineup_size must be nine when observed")
+        if (
+            self.visual_players is not None
+            and self.lineup_size is not None
+            and self.visual_players > self.lineup_size
+        ):
+            raise ValueError("visual_players cannot exceed lineup_size")
+        required = (
+            self.top_six_extra_base_hit_density,
+            self.top_six_extra_base_hit_opportunities,
+            self.top_six_connected_pairs,
+            self.top_six_lineup_break_count,
+            self.top_six_adjacency_opportunities,
+            self.ground_ball_double_play_rate,
+            self.ground_ball_double_play_opportunities,
+            self.runner_advancement_rate,
+            self.runner_advancement_opportunities,
+            self.visual_players,
+            self.lineup_size,
+            self.effective_plate_appearances,
+        )
+        if self.eligible and (
+            len(self.lineup_player_ids) != 9
+            or any(value is None for value in required)
+        ):
+            raise ValueError(
+                "eligible conversion row requires complete source-backed evidence"
+            )
+
+
+@dataclass(frozen=True)
 class ConversionSupportTrainingRow(_CalibrationRow):
     schema_version: str
     game_id: str
@@ -434,7 +556,7 @@ class ConversionSupportTrainingRow(_CalibrationRow):
     runner_advancement_prior: float | None = None
 
     def __post_init__(self) -> None:
-        _validate_common(self, "conversion-support-training-row.v1")
+        _validate_common(self, "conversion-support-training-row.v2")
         _team(self.batting_team_id, "batting_team_id")
         if (
             type(self.lineup_player_ids) is not tuple
@@ -652,7 +774,10 @@ class HistoricalConversionEvidence:
 
 
 CalibrationTrainingRow = (
-    FirstFiveTrainingRow | HandoffTrainingRow | ConversionSupportTrainingRow
+    FirstFiveTrainingRow
+    | HandoffTrainingRow
+    | ConversionSupportTrainingRowV1
+    | ConversionSupportTrainingRow
 )
 
 
@@ -703,59 +828,16 @@ def calibration_row_from_dict(value: Any) -> CalibrationTrainingRow:
     row_types: dict[str, type[CalibrationTrainingRow]] = {
         "first-five-training-row.v1": FirstFiveTrainingRow,
         "handoff-training-row.v1": HandoffTrainingRow,
-        "conversion-support-training-row.v1": ConversionSupportTrainingRow,
+        "conversion-support-training-row.v1": ConversionSupportTrainingRowV1,
+        "conversion-support-training-row.v2": ConversionSupportTrainingRow,
     }
     row_type = row_types.get(schema_version)
     if row_type is None:
         raise ValueError("calibration row schema_version is invalid")
     expected = {field.name for field in fields(row_type)}
-    legacy_optional: set[str] = set()
-    if row_type is ConversionSupportTrainingRow:
-        legacy_optional = {
-            "traffic_lift",
-            "traffic_lift_opportunities",
-            "damage_lift",
-            "damage_lift_opportunities",
-            "conversion_lift",
-            "conversion_lift_opportunities",
-            "top_six_extra_base_hit_prior",
-            "top_six_adjacency_prior",
-            "ground_ball_double_play_prior",
-            "runner_advancement_prior",
-        }
-    supplied = set(value)
-    if not (expected - legacy_optional) <= supplied or not supplied <= expected:
+    if set(value) != expected:
         raise ValueError("calibration row fields are invalid")
     parsed = dict(value)
-    omitted_legacy = legacy_optional - supplied
-    if omitted_legacy:
-        reasons = parsed.get("exclusion_reasons")
-        if (
-            type(reasons) is not list
-            or any(
-                type(reason) is not str or not _REASON.fullmatch(reason)
-                for reason in reasons
-            )
-        ):
-            raise ValueError("exclusion_reasons must be a list")
-        reasons = set(reasons)
-        for name in ("traffic_lift", "damage_lift", "conversion_lift"):
-            if name in omitted_legacy or f"{name}_opportunities" in omitted_legacy:
-                reasons.add(f"missing_{name}")
-        prior_reasons = {
-            "top_six_extra_base_hit_prior": "missing_top_six_xbh_prior",
-            "top_six_adjacency_prior": "missing_top_six_adjacency_prior",
-            "ground_ball_double_play_prior": (
-                "missing_ground_ball_double_play_prior"
-            ),
-            "runner_advancement_prior": "missing_runner_advancement_prior",
-        }
-        for name, reason in prior_reasons.items():
-            if name in omitted_legacy:
-                reasons.add(reason)
-        parsed["exclusion_reasons"] = sorted(reasons)
-    for name in legacy_optional:
-        parsed.setdefault(name, None)
     parsed["game_date"] = _parse_date(parsed["game_date"], "game_date")
     parsed["scheduled_first_pitch"] = _parse_timestamp(
         parsed["scheduled_first_pitch"], "scheduled_first_pitch",
@@ -766,7 +848,10 @@ def calibration_row_from_dict(value: Any) -> CalibrationTrainingRow:
         if type(parsed[name]) is not list:
             raise ValueError(f"{name} must be a list")
         parsed[name] = tuple(parsed[name])
-    if row_type is ConversionSupportTrainingRow:
+    if row_type in (
+        ConversionSupportTrainingRowV1,
+        ConversionSupportTrainingRow,
+    ):
         if type(parsed["lineup_player_ids"]) is not list:
             raise ValueError("lineup_player_ids must be a list")
         parsed["lineup_player_ids"] = tuple(parsed["lineup_player_ids"])
@@ -1038,7 +1123,9 @@ class CalibrationGeneration:
     base_dataset: TrainingDataset | None
     first_five_rows: tuple[FirstFiveTrainingRow, ...]
     handoff_rows: tuple[HandoffTrainingRow, ...]
-    conversion_rows: tuple[ConversionSupportTrainingRow, ...]
+    conversion_rows: tuple[
+        ConversionSupportTrainingRowV1 | ConversionSupportTrainingRow, ...
+    ]
     verified_source_sha256: tuple[str, ...] = ()
     source_training_root: Path | None = None
     handoff_evidence_bindings: tuple[_HandoffEvidenceBinding, ...] = ()
@@ -1049,6 +1136,7 @@ class CalibrationGeneration:
     verified_first_five_park_anchors: tuple[
         _VerifiedParkEvidenceAnchor, ...
     ] = ()
+    logical_schema_version: str = CALIBRATION_LOGICAL_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
         if (
@@ -1139,10 +1227,14 @@ class CalibrationGeneration:
             }) != len(self.verified_first_five_park_anchors)
         ):
             raise ValueError("verified first-five park evidence anchors are invalid")
+        if self.logical_schema_version not in (
+            LEGACY_CALIBRATION_LOGICAL_SCHEMA_VERSION,
+            CALIBRATION_LOGICAL_SCHEMA_VERSION,
+        ):
+            raise ValueError("calibration logical_schema_version is invalid")
         for rows, row_type, label in (
             (self.first_five_rows, FirstFiveTrainingRow, "first_five_rows"),
             (self.handoff_rows, HandoffTrainingRow, "handoff_rows"),
-            (self.conversion_rows, ConversionSupportTrainingRow, "conversion_rows"),
         ):
             if (
                 type(rows) is not tuple
@@ -1150,6 +1242,19 @@ class CalibrationGeneration:
                 or rows != tuple(sorted(rows, key=_row_sort_key))
             ):
                 raise ValueError(f"{label} must be a sorted tuple of strict rows")
+        conversion_type = (
+            ConversionSupportTrainingRowV1
+            if self.logical_schema_version
+            == LEGACY_CALIBRATION_LOGICAL_SCHEMA_VERSION
+            else ConversionSupportTrainingRow
+        )
+        if (
+            type(self.conversion_rows) is not tuple
+            or any(type(row) is not conversion_type for row in self.conversion_rows)
+            or self.conversion_rows
+            != tuple(sorted(self.conversion_rows, key=_row_sort_key))
+        ):
+            raise ValueError("conversion_rows must match the logical schema version")
 
     @property
     def all_rows(self) -> tuple[CalibrationTrainingRow, ...]:
@@ -1192,6 +1297,7 @@ class CalibrationCohort:
     initial_validation_rows: tuple[CalibrationTrainingRow, ...]
     excluded_rows: tuple[CalibrationTrainingRow, ...]
     partition_exclusion_items: tuple[tuple[str, int], ...]
+    logical_schema_version: str = CALIBRATION_LOGICAL_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
         if self.schema_version != "calibration-cohort.v1":
@@ -1202,10 +1308,21 @@ class CalibrationCohort:
             != INITIAL_VALIDATION_WINDOW
         ):
             raise ValueError("CalibrationCohort requires the hard date boundaries")
+        if self.logical_schema_version not in (
+            LEGACY_CALIBRATION_LOGICAL_SCHEMA_VERSION,
+            CALIBRATION_LOGICAL_SCHEMA_VERSION,
+        ):
+            raise ValueError("CalibrationCohort logical schema is invalid")
+        conversion_type = (
+            ConversionSupportTrainingRowV1
+            if self.logical_schema_version
+            == LEGACY_CALIBRATION_LOGICAL_SCHEMA_VERSION
+            else ConversionSupportTrainingRow
+        )
         row_types = (
             FirstFiveTrainingRow,
             HandoffTrainingRow,
-            ConversionSupportTrainingRow,
+            conversion_type,
         )
         for rows, label in (
             (self.training_rows, "training_rows"),
@@ -1299,6 +1416,7 @@ def build_calibration_cohort(
         tuple(validation),
         tuple(excluded),
         tuple(sorted(partition_exclusions.items())),
+        generation.logical_schema_version,
     )
 
 
@@ -1388,10 +1506,13 @@ class CalibrationCoverage:
             != len(self.family_status_items)
         ):
             raise ValueError("CalibrationCoverage family_status_items are invalid")
+        logical_version = _logical_version_for_hash(self.logical_schema_hash)
         statuses = dict(self.family_status_items)
         if set(statuses) != set(expected_counts) or any(
-            status != (
-                "ready" if training_eligible.get(family, 0) else "deferred"
+            status != _family_status(
+                family,
+                training_eligible.get(family, 0),
+                logical_version=logical_version,
             )
             for family, status in statuses.items()
         ):
@@ -1405,8 +1526,7 @@ class CalibrationCoverage:
             )
         ):
             raise ValueError("CalibrationCoverage source_sha256 is invalid")
-        if self.logical_schema_hash != CALIBRATION_LOGICAL_SCHEMA_HASH:
-            raise ValueError("CalibrationCoverage logical_schema_hash is invalid")
+        _logical_version_for_hash(self.logical_schema_hash)
 
     @property
     def eligible(self) -> dict[str, int]:
@@ -1499,24 +1619,65 @@ def _row_team(row: CalibrationTrainingRow) -> str:
     return row.batting_team_id
 
 
-_LOGICAL_CONTRACT = {
-    row_type.__name__: [(field.name, str(field.type)) for field in fields(row_type)]
-    for row_type in (
-        FirstFiveTrainingRow,
-        HandoffTrainingRow,
-        ConversionSupportTrainingRow,
-    )
-}
+def _logical_contract(conversion_type: type[CalibrationTrainingRow]) -> dict[str, Any]:
+    return {
+        "FirstFiveTrainingRow": [
+            (field.name, str(field.type)) for field in fields(FirstFiveTrainingRow)
+        ],
+        "HandoffTrainingRow": [
+            (field.name, str(field.type)) for field in fields(HandoffTrainingRow)
+        ],
+        "ConversionSupportTrainingRow": [
+            (field.name, str(field.type)) for field in fields(conversion_type)
+        ],
+    }
+
+
+_LEGACY_LOGICAL_CONTRACT = _logical_contract(ConversionSupportTrainingRowV1)
+LEGACY_CALIBRATION_LOGICAL_SCHEMA_HASH = canonical_json_hash({
+    "logical_schema_version": LEGACY_CALIBRATION_LOGICAL_SCHEMA_VERSION,
+    "rows": _LEGACY_LOGICAL_CONTRACT,
+})
+_LOGICAL_CONTRACT = _logical_contract(ConversionSupportTrainingRow)
 CALIBRATION_LOGICAL_SCHEMA_HASH = canonical_json_hash({
     "logical_schema_version": CALIBRATION_LOGICAL_SCHEMA_VERSION,
     "rows": _LOGICAL_CONTRACT,
 })
 
 
+def _logical_version_for_hash(logical_schema_hash: str) -> str:
+    versions = {
+        LEGACY_CALIBRATION_LOGICAL_SCHEMA_HASH: (
+            LEGACY_CALIBRATION_LOGICAL_SCHEMA_VERSION
+        ),
+        CALIBRATION_LOGICAL_SCHEMA_HASH: CALIBRATION_LOGICAL_SCHEMA_VERSION,
+    }
+    try:
+        return versions[logical_schema_hash]
+    except (KeyError, TypeError) as error:
+        raise ValueError("CalibrationCoverage logical_schema_hash is invalid") from error
+
+
+def _family_status(
+    family: str,
+    training_rows: int,
+    *,
+    logical_version: str,
+) -> str:
+    minimum = 1
+    if (
+        family == "run_conversion"
+        and logical_version == CALIBRATION_LOGICAL_SCHEMA_VERSION
+    ):
+        minimum = RUN_CONVERSION_MINIMUM_TRAINING_ROWS
+    return "ready" if training_rows >= minimum else "deferred"
+
+
 def inspect_calibration_coverage(
     value: CalibrationGeneration | CalibrationCohort,
 ) -> CalibrationCoverage:
     cohort = value if type(value) is CalibrationCohort else build_calibration_cohort(value)
+    logical_version = cohort.logical_schema_version
     eligible_rows = (*cohort.training_rows, *cohort.initial_validation_rows)
     eligible = Counter(_component(row) for row in eligible_rows)
     training_eligible = Counter(_component(row) for row in cohort.training_rows)
@@ -1555,9 +1716,18 @@ def inspect_calibration_coverage(
         excluded_by_date_block[f"{block}:{component}"] += 1
     sources = tuple(sorted({value for row in (*eligible_rows, *cohort.excluded_rows) for value in row.source_sha256}))
     statuses = {
-        component: "ready" if training_eligible.get(component, 0) else "deferred"
+        component: _family_status(
+            component,
+            training_eligible.get(component, 0),
+            logical_version=logical_version,
+        )
         for component in ("first_five", "handoff", "run_conversion")
     }
+    logical_schema_hash = (
+        LEGACY_CALIBRATION_LOGICAL_SCHEMA_HASH
+        if logical_version == LEGACY_CALIBRATION_LOGICAL_SCHEMA_VERSION
+        else CALIBRATION_LOGICAL_SCHEMA_HASH
+    )
     return CalibrationCoverage(
         "calibration-coverage.v1",
         eligible.get("first_five", 0),
@@ -1576,7 +1746,7 @@ def inspect_calibration_coverage(
         tuple(sorted(excluded_by_team.items())),
         tuple(sorted(statuses.items())),
         sources,
-        CALIBRATION_LOGICAL_SCHEMA_HASH,
+        logical_schema_hash,
     )
 
 
@@ -1960,7 +2130,7 @@ def build_calibration_generation(
                     None, None, None, None,
                 )
             conversion_rows.append(ConversionSupportTrainingRow(
-                "conversion-support-training-row.v1",
+                "conversion-support-training-row.v2",
                 game_id,
                 game.game_date,
                 game.scheduled_first_pitch,
@@ -2069,9 +2239,47 @@ def _common_arrow_fields() -> list[pa.Field]:
     ]
 
 
-def _calibration_arrow_schemas() -> dict[str, pa.Schema]:
+def _calibration_arrow_schemas(
+    logical_schema_version: str = CALIBRATION_LOGICAL_SCHEMA_VERSION,
+) -> dict[str, pa.Schema]:
     common = _common_arrow_fields()
     strings = pa.list_(pa.field("element", pa.string(), nullable=True))
+    conversion_fields = [
+        pa.field("batting_team_id", pa.string(), nullable=False),
+        pa.field("lineup_player_ids", strings, nullable=False),
+    ]
+    if logical_schema_version == CALIBRATION_LOGICAL_SCHEMA_VERSION:
+        conversion_fields.extend([
+            pa.field("traffic_lift", pa.float64(), nullable=True),
+            pa.field("traffic_lift_opportunities", pa.int64(), nullable=True),
+            pa.field("damage_lift", pa.float64(), nullable=True),
+            pa.field("damage_lift_opportunities", pa.int64(), nullable=True),
+            pa.field("conversion_lift", pa.float64(), nullable=True),
+            pa.field("conversion_lift_opportunities", pa.int64(), nullable=True),
+        ])
+    elif logical_schema_version != LEGACY_CALIBRATION_LOGICAL_SCHEMA_VERSION:
+        raise ValueError("calibration logical schema version is invalid")
+    conversion_fields.extend([
+        pa.field("top_six_extra_base_hit_density", pa.float64(), nullable=True),
+        pa.field("top_six_extra_base_hit_opportunities", pa.int64(), nullable=True),
+        pa.field("top_six_connected_pairs", pa.int64(), nullable=True),
+        pa.field("top_six_lineup_break_count", pa.int64(), nullable=True),
+        pa.field("top_six_adjacency_opportunities", pa.int64(), nullable=True),
+        pa.field("ground_ball_double_play_rate", pa.float64(), nullable=True),
+        pa.field("ground_ball_double_play_opportunities", pa.int64(), nullable=True),
+        pa.field("runner_advancement_rate", pa.float64(), nullable=True),
+        pa.field("runner_advancement_opportunities", pa.int64(), nullable=True),
+        pa.field("visual_players", pa.int64(), nullable=True),
+        pa.field("lineup_size", pa.int64(), nullable=True),
+        pa.field("effective_plate_appearances", pa.int64(), nullable=True),
+    ])
+    if logical_schema_version == CALIBRATION_LOGICAL_SCHEMA_VERSION:
+        conversion_fields.extend([
+            pa.field("top_six_extra_base_hit_prior", pa.float64(), nullable=True),
+            pa.field("top_six_adjacency_prior", pa.float64(), nullable=True),
+            pa.field("ground_ball_double_play_prior", pa.float64(), nullable=True),
+            pa.field("runner_advancement_prior", pa.float64(), nullable=True),
+        ])
     return {
         "first-five-training": pa.schema([*common,
             pa.field("team_id", pa.string(), nullable=False),
@@ -2087,32 +2295,7 @@ def _calibration_arrow_schemas() -> dict[str, pa.Schema]:
             pa.field("official_bridge_runs", pa.int64(), nullable=True),
             pa.field("base_bridge_expected_runs", pa.float64(), nullable=True),
         ]),
-        "conversion-support-training": pa.schema([*common,
-            pa.field("batting_team_id", pa.string(), nullable=False),
-            pa.field("lineup_player_ids", strings, nullable=False),
-            pa.field("traffic_lift", pa.float64(), nullable=True),
-            pa.field("traffic_lift_opportunities", pa.int64(), nullable=True),
-            pa.field("damage_lift", pa.float64(), nullable=True),
-            pa.field("damage_lift_opportunities", pa.int64(), nullable=True),
-            pa.field("conversion_lift", pa.float64(), nullable=True),
-            pa.field("conversion_lift_opportunities", pa.int64(), nullable=True),
-            pa.field("top_six_extra_base_hit_density", pa.float64(), nullable=True),
-            pa.field("top_six_extra_base_hit_opportunities", pa.int64(), nullable=True),
-            pa.field("top_six_connected_pairs", pa.int64(), nullable=True),
-            pa.field("top_six_lineup_break_count", pa.int64(), nullable=True),
-            pa.field("top_six_adjacency_opportunities", pa.int64(), nullable=True),
-            pa.field("ground_ball_double_play_rate", pa.float64(), nullable=True),
-            pa.field("ground_ball_double_play_opportunities", pa.int64(), nullable=True),
-            pa.field("runner_advancement_rate", pa.float64(), nullable=True),
-            pa.field("runner_advancement_opportunities", pa.int64(), nullable=True),
-            pa.field("visual_players", pa.int64(), nullable=True),
-            pa.field("lineup_size", pa.int64(), nullable=True),
-            pa.field("effective_plate_appearances", pa.int64(), nullable=True),
-            pa.field("top_six_extra_base_hit_prior", pa.float64(), nullable=True),
-            pa.field("top_six_adjacency_prior", pa.float64(), nullable=True),
-            pa.field("ground_ball_double_play_prior", pa.float64(), nullable=True),
-            pa.field("runner_advancement_prior", pa.float64(), nullable=True),
-        ]),
+        "conversion-support-training": pa.schema([*common, *conversion_fields]),
     }
 
 
@@ -2271,10 +2454,19 @@ class _OpenedCalibrationGeneration:
             )
             if set(self.manifest) != _CALIBRATION_MANIFEST_FIELDS:
                 raise ValueError("calibration manifest fields are invalid")
+            self.logical_schema_version = self.manifest.get(
+                "logical_schema_version"
+            )
+            self.calibration_files = _calibration_files_for_version(
+                self.logical_schema_version
+            )
+            expected_calibration_files = _expected_calibration_files(
+                self.logical_schema_version
+            )
             file_hashes = self.manifest.get("file_hashes")
             if (
                 type(file_hashes) is not dict
-                or len(file_hashes) != len(_EXPECTED_CALIBRATION_FILES)
+                or len(file_hashes) != len(expected_calibration_files)
                 or _BASE_MANIFEST_COPY not in file_hashes
             ):
                 raise ValueError("calibration file_hashes are invalid")
@@ -2302,14 +2494,16 @@ class _OpenedCalibrationGeneration:
                 or base_bytes != _canonical_bytes(base_manifest) + b"\n"
                 or type(base_hashes) is not dict
                 or set(base_hashes) != set(TRAINING_GENERATION_FILES)
-                or set(file_hashes) != _EXPECTED_CALIBRATION_FILES
+                or set(file_hashes) != expected_calibration_files
                 or any(
                     file_hashes.get(filename) != digest
                     for filename, digest in base_hashes.items()
                 )
             ):
                 raise ValueError("calibration file_hashes do not match fixed generation files")
-            for filename in sorted(_EXPECTED_CALIBRATION_FILES - {_BASE_MANIFEST_COPY}):
+            for filename in sorted(
+                expected_calibration_files - {_BASE_MANIFEST_COPY}
+            ):
                 digest = file_hashes[filename]
                 if (
                     type(digest) is not str
@@ -3865,6 +4059,8 @@ def _publish_calibration_generation_locked(
 ) -> CalibrationPublication:
     coordinator = _require_coordinator_context(coordinator_context)
     coordinator.verify()
+    if generation.logical_schema_version != CALIBRATION_LOGICAL_SCHEMA_VERSION:
+        raise ValueError("calibration writers only emit the current logical schema")
     if generation.base_dataset is None:
         raise ValueError("calibration publication requires freshly rebuilt base rows")
     if type(builder_revision) is not str or not _COMMIT.fullmatch(builder_revision):
@@ -4256,6 +4452,9 @@ def _reconcile_calibration_rows(
     handoff_evidence_anchors: Mapping[
         tuple[str, str], _VerifiedHandoffEvidenceAnchor
     ],
+    conversion_row_type: type[
+        ConversionSupportTrainingRowV1 | ConversionSupportTrainingRow
+    ] = ConversionSupportTrainingRow,
 ) -> None:
     first_five = _unique_calibration_rows(
         rows, FirstFiveTrainingRow, "team_id", "first-five",
@@ -4264,7 +4463,7 @@ def _reconcile_calibration_rows(
         rows, HandoffTrainingRow, "pitching_team_id", "handoff",
     )
     conversion = _unique_calibration_rows(
-        rows, ConversionSupportTrainingRow, "batting_team_id", "conversion",
+        rows, conversion_row_type, "batting_team_id", "conversion",
     )
 
     team_segments = {
@@ -4540,6 +4739,18 @@ def _validate_calibration_generation_opened(
     manifest = opened.manifest
     manifest_bytes = opened.manifest_bytes
     manifest_hash = opened.manifest_hash
+    logical_schema_version = opened.logical_schema_version
+    calibration_files = opened.calibration_files
+    logical_schema_hash = (
+        LEGACY_CALIBRATION_LOGICAL_SCHEMA_HASH
+        if logical_schema_version == LEGACY_CALIBRATION_LOGICAL_SCHEMA_VERSION
+        else CALIBRATION_LOGICAL_SCHEMA_HASH
+    )
+    conversion_row_type = (
+        ConversionSupportTrainingRowV1
+        if logical_schema_version == LEGACY_CALIBRATION_LOGICAL_SCHEMA_VERSION
+        else ConversionSupportTrainingRow
+    )
     if set(manifest) != _CALIBRATION_MANIFEST_FIELDS:
         raise ValueError("calibration manifest fields are invalid")
     if source_training_pointer is not None and (
@@ -4558,8 +4769,8 @@ def _validate_calibration_generation_opened(
         raise ValueError("calibration manifest must use canonical JSON")
     if (
         manifest["schema_version"] != CALIBRATION_GENERATION_SCHEMA
-        or manifest["logical_schema_version"] != CALIBRATION_LOGICAL_SCHEMA_VERSION
-        or manifest["logical_schema_hash"] != CALIBRATION_LOGICAL_SCHEMA_HASH
+        or manifest["logical_schema_version"] != logical_schema_version
+        or manifest["logical_schema_hash"] != logical_schema_hash
     ):
         raise ValueError("calibration manifest schema is invalid")
     if manifest["generation_id"] != generation_id:
@@ -4588,7 +4799,7 @@ def _validate_calibration_generation_opened(
     file_hashes = manifest["file_hashes"]
     if (
         type(file_hashes) is not dict
-        or not {*_CALIBRATION_FILES.values(), _BASE_MANIFEST_COPY}.issubset(file_hashes)
+        or not {*calibration_files.values(), _BASE_MANIFEST_COPY}.issubset(file_hashes)
     ):
         raise ValueError("calibration file_hashes are invalid")
     for filename, digest in file_hashes.items():
@@ -4613,7 +4824,7 @@ def _validate_calibration_generation_opened(
         raise ValueError("rebuilt base manifest fields are invalid")
     expected_files = {
         *base_manifest["file_hashes"],
-        *_CALIBRATION_FILES.values(),
+        *calibration_files.values(),
         _BASE_MANIFEST_COPY,
     }
     if set(file_hashes) != expected_files:
@@ -4625,7 +4836,7 @@ def _validate_calibration_generation_opened(
         **base_manifest.get("file_row_groups", {}),
         **{
             filename: manifest.get("file_row_groups", {}).get(filename)
-            for filename in _CALIBRATION_FILES.values()
+            for filename in calibration_files.values()
         },
     }
     if (
@@ -4637,12 +4848,12 @@ def _validate_calibration_generation_opened(
         )
     ):
         raise ValueError("calibration file_row_groups are invalid")
-    schemas = _calibration_arrow_schemas()
+    schemas = _calibration_arrow_schemas(logical_schema_version)
     expected_schema_hashes = {
         **base_manifest["file_schema_hashes"],
         **{
-            _CALIBRATION_FILES[name]: _schema_hash(schemas[name])
-            for name in _CALIBRATION_FILES
+            calibration_files[name]: _schema_hash(schemas[name])
+            for name in calibration_files
         },
     }
     if manifest["table_schema_hashes"] != dict(sorted(expected_schema_hashes.items())):
@@ -4652,7 +4863,7 @@ def _validate_calibration_generation_opened(
         **base_manifest["ledger_counts"],
         **{
             family: manifest["row_counts"].get(family)
-            for family in _CALIBRATION_FILES
+            for family in calibration_files
         },
     }
     if (
@@ -4662,7 +4873,7 @@ def _validate_calibration_generation_opened(
     ):
         raise ValueError("calibration row_counts are invalid")
     rows: list[CalibrationTrainingRow] = []
-    for family, filename in _CALIBRATION_FILES.items():
+    for family, filename in calibration_files.items():
         if manifest["table_schema_hashes"].get(filename) != _schema_hash(schemas[family]):
             raise ValueError("calibration table schema hash mismatch")
         try:
@@ -4736,6 +4947,7 @@ def _validate_calibration_generation_opened(
         park_anchors,
         handoff_evidence_bindings,
         anchors,
+        conversion_row_type,
     )
     sources = sorted({
         *base_manifest.get("source_hashes", []),
@@ -4750,7 +4962,8 @@ def _validate_calibration_generation_opened(
         None,
         tuple(row for row in rows if type(row) is FirstFiveTrainingRow),
         tuple(row for row in rows if type(row) is HandoffTrainingRow),
-        tuple(row for row in rows if type(row) is ConversionSupportTrainingRow),
+        tuple(row for row in rows if type(row) is conversion_row_type),
+        logical_schema_version=logical_schema_version,
     )
     coverage = inspect_calibration_coverage(coverage_generation)
     if (
@@ -5384,17 +5597,19 @@ def _conversion_from_publication(
         conversion_opportunities = conversion["opportunities"]
         top_six_xbh = top_six["value"]
         top_six_xbh_opportunities = top_six["opportunities"]
-        top_six_xbh_prior = top_six["prior"]
+        top_six_xbh_prior = (
+            top_six["prior"] if top_six["observed"] else None
+        )
         connected_pairs = adjacency["connected_pairs"]
         lineup_breaks = adjacency["lineup_break_count"]
         adjacency_opportunities = adjacency["opportunities"]
-        adjacency_prior = adjacency["prior"]
+        adjacency_prior = adjacency["prior"] if adjacency["observed"] else None
         gdp_rate = gdp["value"]
         gdp_opportunities = gdp["opportunities"]
-        gdp_prior = gdp["prior"]
+        gdp_prior = gdp["prior"] if gdp["observed"] else None
         runner_rate = runner["value"]
         runner_opportunities = runner["opportunities"]
-        runner_prior = runner["prior"]
+        runner_prior = runner["prior"] if runner["observed"] else None
         visual_players = coverage["visual_players"]
         lineup_size = coverage["lineup_size"]
         effective_pa = coverage["effective_plate_appearances"]
@@ -6490,12 +6705,16 @@ def _run_calibration_preflight_anchored(
 __all__ = [
     "CALIBRATION_LOGICAL_SCHEMA_HASH",
     "CALIBRATION_LOGICAL_SCHEMA_VERSION",
+    "LEGACY_CALIBRATION_LOGICAL_SCHEMA_HASH",
+    "LEGACY_CALIBRATION_LOGICAL_SCHEMA_VERSION",
+    "RUN_CONVERSION_MINIMUM_TRAINING_ROWS",
     "INITIAL_TRAINING_WINDOW",
     "INITIAL_VALIDATION_WINDOW",
     "CalibrationCohort",
     "CalibrationCoverage",
     "CalibrationGeneration",
     "ConversionSupportTrainingRow",
+    "ConversionSupportTrainingRowV1",
     "FirstFiveTrainingRow",
     "HandoffTrainingRow",
     "HistoricalConversionEvidence",

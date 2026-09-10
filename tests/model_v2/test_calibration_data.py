@@ -26,12 +26,16 @@ import analysis_tools.model_v2.training_data as training_data_module
 from analysis_tools.model_v2.cli import main as model_v2_main
 from analysis_tools.model_v2.calibration_data import (
     CALIBRATION_LOGICAL_SCHEMA_VERSION,
+    LEGACY_CALIBRATION_LOGICAL_SCHEMA_HASH,
+    LEGACY_CALIBRATION_LOGICAL_SCHEMA_VERSION,
+    RUN_CONVERSION_MINIMUM_TRAINING_ROWS,
     INITIAL_TRAINING_WINDOW,
     INITIAL_VALIDATION_WINDOW,
     CalibrationCohort,
     CalibrationCoverage,
     CalibrationGeneration,
     ConversionSupportTrainingRow,
+    ConversionSupportTrainingRowV1,
     FirstFiveTrainingRow,
     HandoffTrainingRow,
     HistoricalConversionEvidence,
@@ -264,6 +268,97 @@ def _reidentify_calibration_after_table_tamper(
         "manifest_hash": "sha256:" + hashlib.sha256(manifest_bytes).hexdigest(),
     }))
     return output_root / "current"
+
+
+def _downgrade_calibration_publication_to_v1(publication):
+    generation_path = publication.manifest_path.parent
+    current_name = calibration_data_module._CALIBRATION_FILES[
+        "conversion-support-training"
+    ]
+    legacy_name = calibration_data_module._LEGACY_CALIBRATION_FILES[
+        "conversion-support-training"
+    ]
+    current_path = generation_path / current_name
+    exact_fields = {
+        "traffic_lift",
+        "traffic_lift_opportunities",
+        "damage_lift",
+        "damage_lift_opportunities",
+        "conversion_lift",
+        "conversion_lift_opportunities",
+        "top_six_extra_base_hit_prior",
+        "top_six_adjacency_prior",
+        "ground_ball_double_play_prior",
+        "runner_advancement_prior",
+    }
+    legacy_values = []
+    for value in pq.read_table(current_path).to_pylist():
+        legacy = {key: item for key, item in value.items() if key not in exact_fields}
+        legacy["schema_version"] = "conversion-support-training-row.v1"
+        legacy_values.append(legacy)
+    legacy_schema = calibration_data_module._calibration_arrow_schemas(
+        LEGACY_CALIBRATION_LOGICAL_SCHEMA_VERSION
+    )["conversion-support-training"]
+    pq.write_table(
+        pa.Table.from_pylist(legacy_values, schema=legacy_schema),
+        generation_path / legacy_name,
+        version="2.6",
+        compression="zstd",
+        use_dictionary=False,
+        write_statistics=False,
+        data_page_version="1.0",
+    )
+    current_path.unlink()
+
+    manifest_path = publication.manifest_path
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["logical_schema_version"] = LEGACY_CALIBRATION_LOGICAL_SCHEMA_VERSION
+    manifest["logical_schema_hash"] = LEGACY_CALIBRATION_LOGICAL_SCHEMA_HASH
+    manifest["file_hashes"].pop(current_name)
+    manifest["file_hashes"][legacy_name] = (
+        "sha256:"
+        + hashlib.sha256((generation_path / legacy_name).read_bytes()).hexdigest()
+    )
+    manifest["file_row_groups"].pop(current_name)
+    manifest["file_row_groups"][legacy_name] = pq.ParquetFile(
+        generation_path / legacy_name
+    ).num_row_groups
+    manifest["table_schema_hashes"].pop(current_name)
+    manifest["table_schema_hashes"][legacy_name] = (
+        calibration_data_module._schema_hash(legacy_schema)
+    )
+
+    rows = []
+    for table_path in calibration_data_module._LEGACY_CALIBRATION_FILES.values():
+        rows.extend(
+            calibration_row_from_dict(value)
+            for value in pq.read_table(generation_path / table_path).to_pylist()
+        )
+    coverage_generation = CalibrationGeneration(
+        manifest["source_generation_id"],
+        manifest["source_manifest_hash"],
+        manifest["source_logical_schema_hash"],
+        None,
+        tuple(row for row in rows if type(row) is FirstFiveTrainingRow),
+        tuple(row for row in rows if type(row) is HandoffTrainingRow),
+        tuple(row for row in rows if type(row) is ConversionSupportTrainingRowV1),
+        logical_schema_version=LEGACY_CALIBRATION_LOGICAL_SCHEMA_VERSION,
+    )
+    coverage = inspect_calibration_coverage(coverage_generation)
+    manifest["exclusions"] = coverage.exclusions
+    manifest["family_statuses"] = coverage.family_statuses
+    manifest["coverage_hash"] = calibration_data_module.canonical_json_hash(
+        coverage.to_dict()
+    )
+    identity = {key: value for key, value in manifest.items() if key != "generation_id"}
+    manifest["generation_id"] = "g-" + hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    manifest_bytes = _json_bytes(manifest)
+    manifest_path.write_bytes(manifest_bytes)
+    replacement = generation_path.with_name(manifest["generation_id"])
+    generation_path.rename(replacement)
+    return replacement / manifest_path.name, replacement / legacy_name
 
 
 def _reidentify_calibration_manifest(
@@ -694,7 +789,7 @@ def handoff_row(game_date=date(2025, 12, 31), **changes):
 def conversion_row(game_date=date(2025, 12, 31), **changes):
     first_pitch = datetime.combine(game_date, datetime.min.time(), KST) + timedelta(hours=18)
     values = {
-        "schema_version": "conversion-support-training-row.v1",
+        "schema_version": "conversion-support-training-row.v2",
         "game_id": f"{game_date:%Y%m%d}-LG-HH",
         "game_date": game_date,
         "scheduled_first_pitch": first_pitch,
@@ -711,9 +806,9 @@ def conversion_row(game_date=date(2025, 12, 31), **changes):
         "conversion_lift": 0.015,
         "conversion_lift_opportunities": 200,
         "top_six_extra_base_hit_prior": 0.08,
-        "top_six_adjacency_prior": 0.50,
+        "top_six_adjacency_prior": 0.0,
         "ground_ball_double_play_prior": 0.06,
-        "runner_advancement_prior": 0.50,
+        "runner_advancement_prior": 0.0,
         "top_six_extra_base_hit_density": 0.12,
         "top_six_extra_base_hit_opportunities": 100,
         "top_six_connected_pairs": 3,
@@ -764,9 +859,9 @@ class CalibrationContractTest(unittest.TestCase):
         self.assertAlmostEqual(row.damage_lift, 0.020)
         self.assertAlmostEqual(row.conversion_lift, 0.015)
         self.assertAlmostEqual(row.top_six_extra_base_hit_prior, 0.08)
-        self.assertAlmostEqual(row.top_six_adjacency_prior, 0.50)
+        self.assertAlmostEqual(row.top_six_adjacency_prior, 0.0)
         self.assertAlmostEqual(row.ground_ball_double_play_prior, 0.06)
-        self.assertAlmostEqual(row.runner_advancement_prior, 0.50)
+        self.assertAlmostEqual(row.runner_advancement_prior, 0.0)
         for field in ("traffic_lift", "damage_lift", "conversion_lift"):
             with self.subTest(field=field), self.assertRaisesRegex(
                 ValueError, "observed together"
@@ -783,7 +878,7 @@ class CalibrationContractTest(unittest.TestCase):
             ):
                 replace(row, **{field: None})
 
-    def test_legacy_conversion_row_without_exact_runtime_fields_is_ineligible(self):
+    def test_legacy_conversion_row_is_read_without_rewriting_immutable_fields(self):
         payload = conversion_row().to_dict()
         for name in (
             "traffic_lift",
@@ -798,31 +893,70 @@ class CalibrationContractTest(unittest.TestCase):
             "runner_advancement_prior",
         ):
             payload.pop(name)
+        payload["schema_version"] = "conversion-support-training-row.v1"
         parsed = calibration_row_from_dict(payload)
 
-        self.assertFalse(parsed.eligible)
+        self.assertIs(type(parsed), ConversionSupportTrainingRowV1)
+        self.assertEqual(parsed.to_dict(), payload)
+        self.assertFalse(hasattr(parsed, "traffic_lift"))
+
+        payload["traffic_lift"] = 0.0
+        with self.assertRaisesRegex(ValueError, "fields"):
+            calibration_row_from_dict(payload)
+
+    def test_calibration_schema_versions_conversion_rows_explicitly(self):
+        self.assertEqual(LEGACY_CALIBRATION_LOGICAL_SCHEMA_VERSION, "4.0")
+        self.assertEqual(CALIBRATION_LOGICAL_SCHEMA_VERSION, "4.1")
         self.assertEqual(
-            parsed.exclusion_reasons,
-            (
-                "missing_conversion_lift",
-                "missing_damage_lift",
-                "missing_ground_ball_double_play_prior",
-                "missing_runner_advancement_prior",
-                "missing_top_six_adjacency_prior",
-                "missing_top_six_xbh_prior",
-                "missing_traffic_lift",
-            ),
+            LEGACY_CALIBRATION_LOGICAL_SCHEMA_HASH,
+            "sha256:9c61da43083f0d3321b4fc87ccd046d6003ccac8c2c6784b1954f2c66eeaa1de",
         )
-        self.assertIsNone(parsed.traffic_lift)
-        self.assertIsNone(parsed.damage_lift)
-        self.assertIsNone(parsed.conversion_lift)
-        self.assertIsNone(parsed.top_six_extra_base_hit_prior)
-        self.assertIsNone(parsed.top_six_adjacency_prior)
-        self.assertIsNone(parsed.ground_ball_double_play_prior)
-        self.assertIsNone(parsed.runner_advancement_prior)
+        self.assertNotEqual(
+            LEGACY_CALIBRATION_LOGICAL_SCHEMA_HASH,
+            calibration_data_module.CALIBRATION_LOGICAL_SCHEMA_HASH,
+        )
+        self.assertEqual(
+            calibration_data_module._LEGACY_CALIBRATION_FILES[
+                "conversion-support-training"
+            ],
+            "conversion-support-training-v1.parquet",
+        )
+        self.assertEqual(
+            calibration_data_module._CALIBRATION_FILES[
+                "conversion-support-training"
+            ],
+            "conversion-support-training-v2.parquet",
+        )
 
 
 class CalibrationCohortTest(unittest.TestCase):
+    def test_run_conversion_readiness_uses_fitter_minimum(self):
+        rows = tuple(
+            conversion_row(date(2024, 3, 1) + timedelta(days=index))
+            for index in range(RUN_CONVERSION_MINIMUM_TRAINING_ROWS)
+        )
+        generation = CalibrationGeneration(
+            source_generation_id="g-" + "1" * 64,
+            source_manifest_hash=SOURCE_HASH,
+            source_logical_schema_hash=SOURCE_HASH,
+            base_dataset=None,
+            first_five_rows=(),
+            handoff_rows=(),
+            conversion_rows=rows[:-1],
+        )
+
+        self.assertEqual(
+            inspect_calibration_coverage(generation).family_statuses[
+                "run_conversion"
+            ],
+            "deferred",
+        )
+        self.assertEqual(
+            inspect_calibration_coverage(
+                replace(generation, conversion_rows=rows)
+            ).family_statuses["run_conversion"],
+            "ready",
+        )
     def test_training_rows_never_cross_initial_training_end(self):
         generation = CalibrationGeneration(
             source_generation_id="g-" + "1" * 64,
@@ -1236,7 +1370,7 @@ class CalibrationPublicationTest(unittest.TestCase):
                 self.assertIsNotNone(evidence.top_six_extra_base_hit_prior)
                 self.assertIsNotNone(evidence.top_six_adjacency_prior)
                 self.assertIsNotNone(evidence.ground_ball_double_play_prior)
-                self.assertIsNotNone(evidence.runner_advancement_prior)
+                self.assertIsNone(evidence.runner_advancement_prior)
                 self.assertGreater(evidence.top_six_extra_base_hit_opportunities, 0)
                 self.assertEqual(evidence.visual_players, 9)
                 self.assertEqual(evidence.lineup_size, 9)
@@ -1272,7 +1406,10 @@ class CalibrationPublicationTest(unittest.TestCase):
                 self.assertGreater(row.top_six_extra_base_hit_opportunities, 0)
                 self.assertEqual(
                     row.exclusion_reasons,
-                    ("missing_runner_advancement",),
+                    (
+                        "missing_runner_advancement",
+                        "missing_runner_advancement_prior",
+                    ),
                 )
 
     def test_real_bundle_matches_runtime_shrinkage_for_zero_sample_hitter(self):
@@ -1539,7 +1676,7 @@ class CalibrationPublicationTest(unittest.TestCase):
             self.assertIsNotNone(evidence.top_six_extra_base_hit_prior)
             self.assertIsNotNone(evidence.top_six_adjacency_prior)
             self.assertIsNotNone(evidence.ground_ball_double_play_prior)
-            self.assertIsNotNone(evidence.runner_advancement_prior)
+            self.assertIsNone(evidence.runner_advancement_prior)
             self.assertIsNone(evidence.runner_advancement_rate)
             self.assertIsNotNone(evidence.top_six_connected_pairs)
             pointer = resolve_training_pointer(
@@ -1563,6 +1700,9 @@ class CalibrationPublicationTest(unittest.TestCase):
             )
             self.assertFalse(row.eligible)
             self.assertIn("missing_runner_advancement", row.exclusion_reasons)
+            self.assertIn(
+                "missing_runner_advancement_prior", row.exclusion_reasons
+            )
 
     def test_tampered_frozen_publication_is_excluded(self):
         game = next(game for game in self.games if game.game_id == "20240401-LG-HH")
@@ -1604,9 +1744,9 @@ class CalibrationPublicationTest(unittest.TestCase):
                 conversion_lift=0.021,
                 conversion_lift_opportunities=840,
                 top_six_extra_base_hit_prior=0.08,
-                top_six_adjacency_prior=0.50,
+                top_six_adjacency_prior=0.0,
                 ground_ball_double_play_prior=0.06,
-                runner_advancement_prior=0.50,
+                runner_advancement_prior=0.0,
                 top_six_extra_base_hit_density=0.14,
                 top_six_extra_base_hit_opportunities=720,
                 top_six_connected_pairs=4,
@@ -1643,9 +1783,9 @@ class CalibrationPublicationTest(unittest.TestCase):
             self.assertAlmostEqual(row.damage_lift, 0.027)
             self.assertAlmostEqual(row.conversion_lift, 0.021)
             self.assertAlmostEqual(row.top_six_extra_base_hit_prior, 0.08)
-            self.assertAlmostEqual(row.top_six_adjacency_prior, 0.50)
+            self.assertAlmostEqual(row.top_six_adjacency_prior, 0.0)
             self.assertAlmostEqual(row.ground_ball_double_play_prior, 0.06)
-            self.assertAlmostEqual(row.runner_advancement_prior, 0.50)
+            self.assertAlmostEqual(row.runner_advancement_prior, 0.0)
             self.assertEqual(row.top_six_extra_base_hit_opportunities, 720)
             self.assertEqual(row.top_six_connected_pairs, 4)
             self.assertEqual(row.top_six_lineup_break_count, 1)
@@ -1690,6 +1830,20 @@ class CalibrationPublicationTest(unittest.TestCase):
                 validated.manifest["logical_schema_version"],
                 CALIBRATION_LOGICAL_SCHEMA_VERSION,
             )
+            generation_path = publication.manifest_path.parent
+            self.assertTrue(
+                (generation_path / "conversion-support-training-v2.parquet").is_file()
+            )
+            self.assertFalse(
+                (generation_path / "conversion-support-training-v1.parquet").exists()
+            )
+            self.assertTrue(
+                all(
+                    row.schema_version == "conversion-support-training-row.v2"
+                    for row in validated.rows
+                    if type(row) is ConversionSupportTrainingRow
+                )
+            )
             self.assertFalse((root / "calibration" / "current").exists())
             self.assertNotIn(
                 "CURRENT", {path.name for path in (root / "calibration").iterdir()}
@@ -1706,6 +1860,45 @@ class CalibrationPublicationTest(unittest.TestCase):
                     builder_revision="b" * 40,
                 ).generation_id,
                 publication.generation_id,
+            )
+
+    def test_legacy_4_0_generation_replays_without_row_reinterpretation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = resolve_training_pointer(
+                self._canonical_pointer(root / "canonical")
+            )
+            generation = build_calibration_generation(
+                source_dataset=self.dataset,
+                games=self.games,
+                source_pointer=pointer,
+                verified_source_sha256=tuple(pointer.manifest["source_hashes"]),
+            )
+            publication = publish_calibration_generation(
+                generation,
+                root / "calibration",
+                builder_revision="b" * 40,
+            )
+            legacy_manifest, legacy_table = (
+                _downgrade_calibration_publication_to_v1(publication)
+            )
+            immutable_bytes = legacy_table.read_bytes()
+
+            validated = validate_calibration_generation(legacy_manifest)
+
+            self.assertEqual(legacy_table.read_bytes(), immutable_bytes)
+            self.assertEqual(
+                validated.manifest["logical_schema_version"],
+                LEGACY_CALIBRATION_LOGICAL_SCHEMA_VERSION,
+            )
+            conversion_rows = tuple(
+                row
+                for row in validated.rows
+                if type(row) is ConversionSupportTrainingRowV1
+            )
+            self.assertTrue(conversion_rows)
+            self.assertTrue(
+                all(not hasattr(row, "traffic_lift") for row in conversion_rows)
             )
 
     def test_task2_generated_context_rows_fit_through_operational_cli(self):
@@ -2864,7 +3057,7 @@ class CalibrationPublicationTest(unittest.TestCase):
                 generation, output_root, builder_revision="b" * 40,
             )
             generation_path = publication.manifest_path.parent
-            filename = "conversion-support-training-v1.parquet"
+            filename = "conversion-support-training-v2.parquet"
             path = generation_path / filename
             table = pq.read_table(path)
             self.assertGreater(table.num_rows, 0)

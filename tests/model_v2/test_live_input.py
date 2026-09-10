@@ -2205,6 +2205,21 @@ class CompiledLiveGameTest(unittest.TestCase):
                 },
             )
             self.assertEqual(
+                gate["components"]["top_six_adjacency"]["prior"], 0.0
+            )
+            self.assertTrue(
+                gate["components"]["top_six_adjacency"]["observed"]
+            )
+            self.assertEqual(
+                gate["components"]["runner_advancement"]["prior"], 0.0
+            )
+            self.assertFalse(
+                gate["components"]["runner_advancement"]["observed"]
+            )
+            self.assertFalse(
+                gate["components"]["runner_advancement"]["eligible"]
+            )
+            self.assertEqual(
                 set(gate["coverage"]),
                 {"visual_players", "lineup_size", "effective_plate_appearances"},
             )

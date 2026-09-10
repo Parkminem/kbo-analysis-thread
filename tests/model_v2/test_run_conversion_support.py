@@ -10,6 +10,7 @@ from analysis_tools.model_v2 import run_conversion_support as support_module
 from analysis_tools.model_v2.calibration_data import ConversionSupportTrainingRow
 from analysis_tools.model_v2.run_conversion_support import (
     RUN_CONVERSION_COMPONENTS,
+    RUN_CONVERSION_MODEL_NEUTRAL_PRIORS,
     build_run_conversion_gate,
     calibration_builder_revision,
     fit_run_conversion_support,
@@ -108,12 +109,15 @@ def side_evidence(**component_updates):
             "connected_pairs": 4,
             "lineup_break_count": 1,
             "opportunities": 5,
-            "prior": 0.5,
+            "prior": RUN_CONVERSION_MODEL_NEUTRAL_PRIORS["top_six_adjacency"],
             "observed": True,
             "eligible": True,
         },
         "ground_ball_double_play_exposure": component(0.06, prior=0.08),
-        "runner_advancement": component(0.55, prior=0.45),
+        "runner_advancement": component(
+            0.55,
+            prior=RUN_CONVERSION_MODEL_NEUTRAL_PRIORS["runner_advancement"],
+        ),
     }
     components.update(component_updates)
     return {
@@ -251,6 +255,42 @@ class RunConversionGateContractTest(unittest.TestCase):
         self.assertLess(missing["confidence"], complete["confidence"])
         self.assertIsNone(missing["components"]["runner_advancement"]["value"])
 
+    def test_missing_runner_neutral_prior_cannot_change_gate_decisions(self):
+        missing = component(
+            None,
+            opportunities=0,
+            prior=RUN_CONVERSION_MODEL_NEUTRAL_PRIORS["runner_advancement"],
+            observed=False,
+            eligible=False,
+        )
+        neutral = build_run_conversion_gate(
+            side_evidence(runner_advancement=missing),
+            side_evidence(runner_advancement=missing),
+            artifact(),
+        )["home"]
+        alternate = deepcopy(missing)
+        alternate["prior"] = 1.0
+        changed = build_run_conversion_gate(
+            side_evidence(runner_advancement=alternate),
+            side_evidence(runner_advancement=alternate),
+            artifact(),
+        )["home"]
+
+        self.assertEqual(
+            (
+                neutral["response_active"],
+                neutral["supported"],
+                neutral["conversion_support_score"],
+                neutral["confidence"],
+            ),
+            (
+                changed["response_active"],
+                changed["supported"],
+                changed["conversion_support_score"],
+                changed["confidence"],
+            ),
+        )
+
     def test_evidence_rejects_unknown_missing_nonfinite_bool_and_incoherent_counts(self):
         cases = []
         unknown = side_evidence()
@@ -318,7 +358,7 @@ def training_pair(index, *, game_date=None, validation=False, run_delta=0):
     damage_lift = -0.035 + (index % 7) * 0.014
     conversion_lift = -0.020 + (index % 5) * 0.018
     conversion = ConversionSupportTrainingRow(
-        schema_version="conversion-support-training-row.v1",
+        schema_version="conversion-support-training-row.v2",
         game_id=game_id,
         game_date=game_date,
         scheduled_first_pitch=first_pitch,
@@ -335,9 +375,13 @@ def training_pair(index, *, game_date=None, validation=False, run_delta=0):
         conversion_lift=conversion_lift,
         conversion_lift_opportunities=190 + index * 2,
         top_six_extra_base_hit_prior=0.055 + (index % 4) * 0.005,
-        top_six_adjacency_prior=0.44 + (index % 3) * 0.02,
+        top_six_adjacency_prior=RUN_CONVERSION_MODEL_NEUTRAL_PRIORS[
+            "top_six_adjacency"
+        ],
         ground_ball_double_play_prior=0.035 + (index % 4) * 0.004,
-        runner_advancement_prior=0.40 + (index % 5) * 0.025,
+        runner_advancement_prior=RUN_CONVERSION_MODEL_NEUTRAL_PRIORS[
+            "runner_advancement"
+        ],
         top_six_extra_base_hit_density=0.07 + (index % 6) * 0.015,
         top_six_extra_base_hit_opportunities=120 + index,
         top_six_connected_pairs=index % 6,
@@ -600,7 +644,7 @@ class RunConversionFitTest(unittest.TestCase):
             tuple(second[field] for field in fitted_fields),
         )
 
-    def test_fit_skips_rows_explicitly_excluded_for_missing_exact_lifts(self):
+    def test_fit_skips_rows_with_missing_exact_or_runner_evidence(self):
         revision = calibration_builder_revision(require_clean=False)
         rows = list(self.training_rows())
         rows[0] = replace(
@@ -609,12 +653,22 @@ class RunConversionFitTest(unittest.TestCase):
             traffic_lift_opportunities=None,
             exclusion_reasons=("missing_traffic_lift",),
         )
+        rows[2] = replace(
+            rows[2],
+            runner_advancement_rate=None,
+            runner_advancement_opportunities=None,
+            runner_advancement_prior=None,
+            exclusion_reasons=(
+                "missing_runner_advancement",
+                "missing_runner_advancement_prior",
+            ),
+        )
 
         fitted = fit_run_conversion_support(
             tuple(rows), revision=revision, seed=20260714
         )
 
-        self.assertEqual(fitted["eligible_rows"], 47)
+        self.assertEqual(fitted["eligible_rows"], 46)
 
     def test_fit_defers_when_exact_lift_exclusions_leave_insufficient_rows(self):
         revision = calibration_builder_revision(require_clean=False)

@@ -30,6 +30,7 @@ from .live_sources import (
 )
 from .offense import _DEFAULT_LEAGUE, _RATE_FIELDS, project_lineup
 from .run_conversion_support import (
+    RUN_CONVERSION_MODEL_NEUTRAL_PRIORS,
     build_run_conversion_gate,
     load_run_conversion_support,
 )
@@ -2378,21 +2379,21 @@ def _run_conversion_evidence(
             "traffic_lift": component(
                 traffic_lift,
                 visual_opportunities,
-                0.0,
+                RUN_CONVERSION_MODEL_NEUTRAL_PRIORS["traffic_lift"],
                 visual_observed,
                 visual_observed,
             ),
             "damage_lift": component(
                 damage_lift,
                 visual_opportunities,
-                0.0,
+                RUN_CONVERSION_MODEL_NEUTRAL_PRIORS["damage_lift"],
                 visual_observed,
                 visual_observed,
             ),
             "conversion_lift": component(
                 conversion_lift,
                 visual_opportunities,
-                0.0,
+                RUN_CONVERSION_MODEL_NEUTRAL_PRIORS["conversion_lift"],
                 visual_observed,
                 visual_observed,
             ),
@@ -2407,7 +2408,9 @@ def _run_conversion_evidence(
                 "connected_pairs": connected_pairs,
                 "lineup_break_count": adjacency_opportunities - connected_pairs,
                 "opportunities": adjacency_opportunities,
-                "prior": 0.5,
+                "prior": RUN_CONVERSION_MODEL_NEUTRAL_PRIORS[
+                    "top_six_adjacency"
+                ],
                 "observed": adjacency_observed,
                 "eligible": adjacency_observed,
             },
@@ -2419,7 +2422,11 @@ def _run_conversion_evidence(
                 effective_pa > 0,
             ),
             "runner_advancement": component(
-                None, 0, 0.5, False, False
+                None,
+                0,
+                RUN_CONVERSION_MODEL_NEUTRAL_PRIORS["runner_advancement"],
+                False,
+                False,
             ),
         },
         "coverage": {
