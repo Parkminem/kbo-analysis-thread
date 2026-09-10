@@ -2335,6 +2335,10 @@ def _run_conversion_evidence(
         for row in ordered_lineup
         if _slot(row, "lineup") <= 6
     ]
+    lineup_player_by_slot = {
+        _slot(row, "lineup"): _player_id(row, "lineup")
+        for row in ordered_lineup
+    }
     secured_top_six_ids = set(top_six_player_ids).intersection(
         secured_profile_ids
     )
@@ -2390,13 +2394,25 @@ def _run_conversion_evidence(
         else 0
     )
     adjacency_opportunities = 5 if adjacency_observed else 0
-    effective_pa = int(round(
+    secured_batters = [
+        batter
+        for batter in projection["batters"]
+        if lineup_player_by_slot[batter["slot"]] in secured_profile_ids
+    ]
+    secured_expected_pa = sum(
+        batter["expected_pa"] for batter in secured_batters
+    )
+    effective_pa = int(round(secured_expected_pa))
+    gdp_observed = secured_expected_pa > 0.0
+    gdp_exposure = (
         sum(
-            batter["expected_pa"]
-            for batter, lineup_row in zip(projection["batters"], ordered_lineup)
-            if _player_id(lineup_row, "lineup") in secured_profile_ids
+            batter["gdp_runner_drag"] * batter["expected_pa"]
+            for batter in secured_batters
         )
-    ))
+        / secured_expected_pa
+        if gdp_observed
+        else None
+    )
 
     def component(value, opportunities, prior, observed, eligible):
         return {
@@ -2448,11 +2464,13 @@ def _run_conversion_evidence(
                 "eligible": adjacency_observed,
             },
             "ground_ball_double_play_exposure": component(
-                full["gdp_runner_drag"],
+                gdp_exposure,
                 effective_pa,
-                neutral_full["gdp_runner_drag"],
-                effective_pa > 0,
-                effective_pa > 0,
+                RUN_CONVERSION_MODEL_NEUTRAL_PRIORS[
+                    "ground_ball_double_play_exposure"
+                ],
+                gdp_observed,
+                gdp_observed,
             ),
             "runner_advancement": component(
                 None,

@@ -40,6 +40,7 @@ from tests.model_v2.live_test_support import (
 KST = timezone(timedelta(hours=9))
 SOURCE_A = "sha256:" + "1" * 64
 SOURCE_B = "sha256:" + "2" * 64
+GDP_NEUTRAL_PRIOR = 0.0445
 
 
 def _seal(payload):
@@ -68,18 +69,19 @@ def artifact(**updates):
         "target_definition": "realized_run_conversion_above_pregame_baseline",
         "feature_names": list(RUN_CONVERSION_COMPONENTS),
         "component_weights": {
-            "traffic_lift": 0.16,
+            "traffic_lift": 0.28,
             "damage_lift": 0.18,
             "conversion_lift": 0.20,
             "top_six_extra_base_hit_density": 0.14,
             "top_six_adjacency": 0.10,
             "ground_ball_double_play_exposure": -0.10,
-            "runner_advancement": 0.12,
+            "runner_advancement": 0.0,
         },
         "confidence_weights": {
             **{name: 0.10 for name in RUN_CONVERSION_COMPONENTS},
-            "visual_coverage": 0.15,
-            "effective_plate_appearances": 0.15,
+            "runner_advancement": 0.0,
+            "visual_coverage": 0.20,
+            "effective_plate_appearances": 0.20,
         },
         "opportunity_scales": {
             **{name: 100.0 for name in RUN_CONVERSION_COMPONENTS},
@@ -123,10 +125,16 @@ def side_evidence(**component_updates):
             "observed": True,
             "eligible": True,
         },
-        "ground_ball_double_play_exposure": component(0.06, prior=0.08),
+        "ground_ball_double_play_exposure": component(
+            0.06,
+            prior=GDP_NEUTRAL_PRIOR,
+        ),
         "runner_advancement": component(
-            0.55,
+            None,
+            opportunities=0,
             prior=RUN_CONVERSION_MODEL_NEUTRAL_PRIORS["runner_advancement"],
+            observed=False,
+            eligible=False,
         ),
     }
     components.update(component_updates)
@@ -192,15 +200,7 @@ class RunConversionGateContractTest(unittest.TestCase):
             )
 
     def test_missing_artifact_preserves_raw_evidence_and_fails_closed(self):
-        evidence = side_evidence(
-            runner_advancement=component(
-                None,
-                opportunities=0,
-                prior=0.45,
-                observed=False,
-                eligible=False,
-            )
-        )
+        evidence = side_evidence()
 
         result = build_run_conversion_gate(evidence, evidence, None)
 
@@ -270,7 +270,6 @@ class RunConversionGateContractTest(unittest.TestCase):
             conversion_lift=component(0.50, eligible=False),
             top_six_extra_base_hit_density=component(0.90, prior=0.01),
             ground_ball_double_play_exposure=component(0.0, prior=0.90),
-            runner_advancement=component(0.99, prior=0.01),
         )
         inactive["components"]["top_six_adjacency"].update(
             connected_pairs=5, lineup_break_count=0
@@ -291,15 +290,15 @@ class RunConversionGateContractTest(unittest.TestCase):
         result = build_run_conversion_gate(active, active, artifact())
         self.assertTrue(result["home"]["response_active"])
 
-    def test_missing_component_lowers_confidence_and_is_not_favorable_zero(self):
+    def test_missing_observable_component_lowers_confidence_and_is_not_favorable_zero(self):
         complete = build_run_conversion_gate(
             side_evidence(), side_evidence(), artifact()
         )["home"]
         missing_evidence = side_evidence(
-            runner_advancement=component(
+            top_six_extra_base_hit_density=component(
                 None,
                 opportunities=0,
-                prior=0.45,
+                prior=0.08,
                 observed=False,
                 eligible=False,
             )
@@ -308,43 +307,84 @@ class RunConversionGateContractTest(unittest.TestCase):
             missing_evidence, missing_evidence, artifact()
         )["home"]
         self.assertLess(missing["confidence"], complete["confidence"])
-        self.assertIsNone(missing["components"]["runner_advancement"]["value"])
-
-    def test_missing_runner_neutral_prior_cannot_change_gate_decisions(self):
-        missing = component(
-            None,
-            opportunities=0,
-            prior=RUN_CONVERSION_MODEL_NEUTRAL_PRIORS["runner_advancement"],
-            observed=False,
-            eligible=False,
+        self.assertIsNone(
+            missing["components"]["top_six_extra_base_hit_density"]["value"]
         )
-        neutral = build_run_conversion_gate(
-            side_evidence(runner_advancement=missing),
-            side_evidence(runner_advancement=missing),
-            artifact(),
-        )["home"]
-        alternate = deepcopy(missing)
-        alternate["prior"] = 1.0
-        changed = build_run_conversion_gate(
-            side_evidence(runner_advancement=alternate),
-            side_evidence(runner_advancement=alternate),
-            artifact(),
-        )["home"]
 
+    def test_current_v2_rejects_forged_runner_evidence(self):
+        gate = build_run_conversion_gate(
+            side_evidence(), side_evidence(), artifact()
+        )
+        forged_components = (
+            component(0.55, prior=0.0, observed=True, eligible=False),
+            component(0.55, prior=0.0, observed=True, eligible=True),
+        )
+
+        for forged_component in forged_components:
+            hostile = deepcopy(gate)
+            hostile["home"]["components"]["runner_advancement"] = (
+                forged_component
+            )
+            with self.subTest(
+                eligible=forged_component["eligible"]
+            ), self.assertRaisesRegex(ValueError, "runner_advancement"):
+                normalize_run_conversion_gate(hostile)
+
+    def test_live_ground_ball_exposure_uses_frozen_prior_and_negative_direction(self):
+        profiles = {}
+        for label, rate in (("low", 0.0), ("high", 0.20)):
+            profile = hitter_profiles(count=7)
+            for player in profile["players"]:
+                player["gdp_rate"] = rate
+            profiles[label] = profile
+
+        evidence = {
+            label: compile_offense(
+                final_lineup(),
+                profile,
+                visual_players(high_response=True),
+                batting_cycle(),
+                fitted_priors(),
+                live_config(),
+            ).detail["run_conversion_evidence"]
+            for label, profile in profiles.items()
+        }
         self.assertEqual(
-            (
-                neutral["response_active"],
-                neutral["supported"],
-                neutral["conversion_support_score"],
-                neutral["confidence"],
+            RUN_CONVERSION_MODEL_NEUTRAL_PRIORS.get(
+                "ground_ball_double_play_exposure"
             ),
-            (
-                changed["response_active"],
-                changed["supported"],
-                changed["conversion_support_score"],
-                changed["confidence"],
-            ),
+            GDP_NEUTRAL_PRIOR,
         )
+        prior = GDP_NEUTRAL_PRIOR
+        for side in evidence.values():
+            self.assertEqual(
+                side["components"]["ground_ball_double_play_exposure"]["prior"],
+                prior,
+            )
+        low_value = evidence["low"]["components"][
+            "ground_ball_double_play_exposure"
+        ]["value"]
+        high_value = evidence["high"]["components"][
+            "ground_ball_double_play_exposure"
+        ]["value"]
+        self.assertAlmostEqual(low_value, 0.013)
+        self.assertAlmostEqual(high_value, 0.153)
+        self.assertLess(low_value, prior)
+        self.assertGreater(high_value, prior)
+
+        weights = {name: 0.0 for name in RUN_CONVERSION_COMPONENTS}
+        weights["ground_ball_double_play_exposure"] = -1.0
+        gdp_artifact = artifact(component_weights=weights)
+        low_score = build_run_conversion_gate(
+            evidence["low"], evidence["low"], gdp_artifact
+        )["home"]["conversion_support_score"]
+        high_score = build_run_conversion_gate(
+            evidence["high"], evidence["high"], gdp_artifact
+        )["home"]["conversion_support_score"]
+
+        self.assertGreater(low_score, 0.0)
+        self.assertLess(high_score, 0.0)
+        self.assertGreater(low_score, high_score)
 
     def test_evidence_rejects_unknown_missing_nonfinite_bool_and_incoherent_counts(self):
         cases = []
@@ -398,7 +438,7 @@ class RunConversionGateContractTest(unittest.TestCase):
         cases["all-zero"] = _seal(all_zero)
 
         under_normalized = artifact()
-        under_normalized["component_weights"]["runner_advancement"] = 0.0
+        under_normalized["component_weights"]["traffic_lift"] -= 0.01
         cases["under-normalized"] = _seal(under_normalized)
 
         expected_directions = {
@@ -406,6 +446,8 @@ class RunConversionGateContractTest(unittest.TestCase):
         }
         expected_directions["ground_ball_double_play_exposure"] = -1.0
         for name, direction in expected_directions.items():
+            if name == "runner_advancement":
+                continue
             wrong = artifact()
             wrong["component_weights"][name] = (
                 -abs(wrong["component_weights"][name])
@@ -420,12 +462,81 @@ class RunConversionGateContractTest(unittest.TestCase):
                     side_evidence(), side_evidence(), hostile
                 )
 
+    def test_checksum_valid_artifacts_require_zero_runner_weights(self):
+        component_weight = artifact()
+        component_weight["component_weights"]["runner_advancement"] = 0.01
+        component_weight["component_weights"]["traffic_lift"] -= 0.01
+        confidence_weight = artifact()
+        confidence_weight["confidence_weights"]["runner_advancement"] = 0.01
+        confidence_weight["confidence_weights"]["visual_coverage"] -= 0.01
+
+        for field, hostile in (
+            ("component_weights", component_weight),
+            ("confidence_weights", confidence_weight),
+        ):
+            with self.subTest(field=field), self.assertRaisesRegex(
+                ValueError, "runner_advancement"
+            ):
+                build_run_conversion_gate(
+                    side_evidence(), side_evidence(), _seal(hostile)
+                )
+
     def test_checksum_valid_artifacts_require_positive_activation_threshold(self):
         for threshold in (0.0, -0.01):
             hostile = artifact(activation_threshold=threshold)
             with self.subTest(threshold=threshold), self.assertRaises(ValueError):
                 build_run_conversion_gate(
                     side_evidence(), side_evidence(), hostile
+                )
+
+    def test_available_gate_reader_requires_positive_activation_threshold(self):
+        gate = build_run_conversion_gate(
+            side_evidence(), side_evidence(), artifact()
+        )
+
+        for threshold in (0.0, -0.01):
+            hostile = deepcopy(gate)
+            hostile["home"]["activation_threshold"] = threshold
+            with self.subTest(threshold=threshold), self.assertRaisesRegex(
+                ValueError, "activation_threshold"
+            ):
+                normalize_run_conversion_gate(hostile)
+
+    def test_gate_adjacency_is_all_or_none_for_the_top_six(self):
+        gate = build_run_conversion_gate(
+            side_evidence(), side_evidence(), artifact()
+        )
+        partial = deepcopy(gate)
+        partial["home"]["components"]["top_six_adjacency"].update(
+            connected_pairs=1,
+            lineup_break_count=0,
+            opportunities=1,
+            observed=True,
+            eligible=True,
+        )
+        observed_but_ineligible = deepcopy(gate)
+        observed_but_ineligible["home"]["components"][
+            "top_six_adjacency"
+        ]["eligible"] = False
+
+        for label, hostile in (
+            ("partial", partial),
+            ("observed-but-ineligible", observed_but_ineligible),
+        ):
+            with self.subTest(label=label), self.assertRaisesRegex(
+                ValueError, "top_six_adjacency"
+            ):
+                normalize_run_conversion_gate(hostile)
+
+    def test_artifact_forward_fold_count_requires_exact_integer_three(self):
+        for count in (3.0, True, False):
+            with self.subTest(count=count), self.assertRaisesRegex(
+                ValueError, "forward_fold_count"
+            ):
+                build_run_conversion_gate(
+                    side_evidence(),
+                    side_evidence(),
+                    artifact(forward_fold_count=count),
                 )
 
     def test_gate_normalization_materializes_hostile_mapping_once(self):
@@ -512,7 +623,7 @@ def training_pair(index, *, game_date=None, validation=False, run_delta=0):
         top_six_adjacency_prior=RUN_CONVERSION_MODEL_NEUTRAL_PRIORS[
             "top_six_adjacency"
         ],
-        ground_ball_double_play_prior=0.035 + (index % 4) * 0.004,
+        ground_ball_double_play_prior=GDP_NEUTRAL_PRIOR,
         runner_advancement_prior=None,
         top_six_extra_base_hit_density=0.07 + (index % 6) * 0.015,
         top_six_extra_base_hit_opportunities=24 + index % 6,
@@ -655,38 +766,48 @@ class RunConversionFitTest(unittest.TestCase):
                     conversion.top_six_extra_base_hit_prior
                 ),
                 "top_six_adjacency": conversion.top_six_adjacency_prior,
-                "ground_ball_double_play_exposure": (
-                    conversion.ground_ball_double_play_prior
-                ),
+                "ground_ball_double_play_exposure": GDP_NEUTRAL_PRIOR,
                 "runner_advancement": RUN_CONVERSION_MODEL_NEUTRAL_PRIORS[
                     "runner_advancement"
                 ],
             },
         )
 
+    def test_training_rejects_gdp_prior_outside_frozen_live_contract(self):
+        conversion, base = training_pair(7)
+        hostile = replace(
+            conversion,
+            ground_ball_double_play_prior=(
+                conversion.ground_ball_double_play_prior + 0.01
+            ),
+        )
+
+        with self.assertRaisesRegex(ValueError, "ground-ball.*prior"):
+            support_module._training_record(hostile, base)
+
     def test_fitted_semantics_change_when_exact_runtime_priors_change(self):
         revision = calibration_builder_revision(require_clean=False)
         rows = self.training_rows()
-        changed = tuple(
-            replace(
-                row,
-                top_six_extra_base_hit_prior=min(
-                    1.0, row.top_six_extra_base_hit_prior + 0.08
-                ),
-                ground_ball_double_play_prior=min(
-                    1.0, row.ground_ball_double_play_prior + 0.06
-                ),
-            )
-            if isinstance(row, ConversionSupportTrainingRow)
-            else row
-            for row in rows
-        )
+        changed = []
+        conversion_index = 0
+        for row in rows:
+            if isinstance(row, ConversionSupportTrainingRow):
+                row = replace(
+                    row,
+                    top_six_extra_base_hit_prior=min(
+                        1.0,
+                        row.top_six_extra_base_hit_prior
+                        + 0.02 * (conversion_index % 5),
+                    ),
+                )
+                conversion_index += 1
+            changed.append(row)
 
         baseline = fit_run_conversion_support(
             rows, revision=revision, seed=20260714
         )
         altered = fit_run_conversion_support(
-            changed, revision=revision, seed=20260714
+            tuple(changed), revision=revision, seed=20260714
         )
 
         fitted_fields = (

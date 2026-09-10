@@ -124,7 +124,13 @@ def run_conversion_v2(
                     "eligible": True,
                 },
                 "ground_ball_double_play_exposure": component(0.06, prior=0.045),
-                "runner_advancement": component(0.55, prior=0.5),
+                "runner_advancement": {
+                    "value": None,
+                    "opportunities": 0,
+                    "prior": 0.0,
+                    "observed": False,
+                    "eligible": False,
+                },
             },
             "coverage": {
                 "visual_players": 7,

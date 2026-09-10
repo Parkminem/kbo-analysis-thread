@@ -2879,8 +2879,15 @@ class ConfirmedReportTest(unittest.TestCase):
                 "conversion_lift",
                 "top_six_extra_base_hit_density",
                 "ground_ball_double_play_exposure",
-                "runner_advancement",
             )
+        }
+        components["ground_ball_double_play_exposure"]["prior"] = 0.0445
+        components["runner_advancement"] = {
+            "value": None,
+            "opportunities": 0,
+            "prior": 0.0,
+            "observed": False,
+            "eligible": False,
         }
         components["top_six_adjacency"] = {
             "connected_pairs": 5,

@@ -58,6 +58,8 @@ RUN_CONVERSION_MODEL_NEUTRAL_PRIORS = MappingProxyType({
     "damage_lift": 0.0,
     "conversion_lift": 0.0,
     "top_six_adjacency": 0.0,
+    # 0.70 * league GDP + 0.20 * CS + 0.10 * runner-out defaults.
+    "ground_ball_double_play_exposure": 0.0445,
     "runner_advancement": 0.0,
 })
 AGGREGATION_POLICY = MappingProxyType(
@@ -282,7 +284,10 @@ def _validate_artifact_mapping(value: Any) -> dict[str, Any]:
     _count(artifact["eligible_rows"], "eligible_rows")
     if not RUN_CONVERSION_MINIMUM_TRAINING_ROWS <= artifact["eligible_rows"] <= _MAX_TRAINING_PAIRS:
         raise RunConversionSupportError("eligible_rows is outside its fitted range")
-    if artifact["forward_fold_count"] != 3:
+    if (
+        type(artifact["forward_fold_count"]) is not int
+        or artifact["forward_fold_count"] != 3
+    ):
         raise RunConversionSupportError("forward_fold_count must be three")
     revision = artifact["implementation_revision"]
     if (
@@ -321,6 +326,10 @@ def _validate_artifact_mapping(value: Any) -> dict[str, Any]:
         for name, weight in parsed_component_weights.items()
     ):
         raise RunConversionSupportError("component_weights violate direction contract")
+    if parsed_component_weights["runner_advancement"] != 0.0:
+        raise RunConversionSupportError(
+            "component_weights.runner_advancement must be zero"
+        )
 
     confidence_weights = artifact["confidence_weights"]
     if type(confidence_weights) is not dict or set(confidence_weights) != set(
@@ -343,6 +352,10 @@ def _validate_artifact_mapping(value: Any) -> dict[str, Any]:
         abs_tol=1e-9,
     ):
         raise RunConversionSupportError("confidence_weights must sum to one")
+    if parsed_confidence_weights["runner_advancement"] != 0.0:
+        raise RunConversionSupportError(
+            "confidence_weights.runner_advancement must be zero"
+        )
 
     opportunity_scales = artifact["opportunity_scales"]
     if type(opportunity_scales) is not dict or set(opportunity_scales) != set(
@@ -571,6 +584,18 @@ def _training_record(conversion: Any, base: Any) -> dict[str, Any]:
         raise RunConversionSupportFitError(
             "run-conversion training label counts are incoherent"
         )
+    gdp_prior = _number(
+        conversion.ground_ball_double_play_prior,
+        "ground_ball_double_play_prior",
+        minimum=0.0,
+        maximum=1.0,
+    )
+    if gdp_prior != RUN_CONVERSION_MODEL_NEUTRAL_PRIORS[
+        "ground_ball_double_play_exposure"
+    ]:
+        raise RunConversionSupportFitError(
+            "ground-ball double-play prior does not match the frozen live contract"
+        )
     priors = {
         "traffic_lift": RUN_CONVERSION_MODEL_NEUTRAL_PRIORS["traffic_lift"],
         "damage_lift": RUN_CONVERSION_MODEL_NEUTRAL_PRIORS["damage_lift"],
@@ -581,9 +606,7 @@ def _training_record(conversion: Any, base: Any) -> dict[str, Any]:
             conversion.top_six_extra_base_hit_prior
         ),
         "top_six_adjacency": conversion.top_six_adjacency_prior,
-        "ground_ball_double_play_exposure": (
-            conversion.ground_ball_double_play_prior
-        ),
+        "ground_ball_double_play_exposure": gdp_prior,
         "runner_advancement": RUN_CONVERSION_MODEL_NEUTRAL_PRIORS[
             "runner_advancement"
         ],
@@ -1242,6 +1265,16 @@ def _numeric_component(value: Any, name: str) -> dict[str, Any]:
         raise RunConversionSupportError(
             f"{name} cannot be eligible without observed evidence"
         )
+    if name == "runner_advancement" and (
+        parsed is not None
+        or opportunities != 0
+        or value["observed"]
+        or value["eligible"]
+        or prior != RUN_CONVERSION_MODEL_NEUTRAL_PRIORS["runner_advancement"]
+    ):
+        raise RunConversionSupportError(
+            "runner_advancement is unavailable in run-conversion-gate.v2"
+        )
     return {
         "value": parsed,
         "opportunities": opportunities,
@@ -1269,6 +1302,15 @@ def _adjacency_component(value: Any) -> dict[str, Any]:
     if value["eligible"] and not value["observed"]:
         raise RunConversionSupportError(
             "top_six_adjacency cannot be eligible without observed evidence"
+        )
+    if value["observed"] != value["eligible"]:
+        raise RunConversionSupportError(
+            "top_six_adjacency must be observed and eligible together"
+        )
+    expected_opportunities = 5 if value["observed"] else 0
+    if opportunities != expected_opportunities:
+        raise RunConversionSupportError(
+            "top_six_adjacency opportunities must be zero or five"
         )
     return {
         "connected_pairs": connected,
@@ -1481,9 +1523,13 @@ def _gate_side(value: Any, *, status: str) -> dict[str, Any]:
         activation = _number(
             value["activation_threshold"],
             "activation_threshold",
-            minimum=-1.0,
+            minimum=0.0,
             maximum=1.0,
         )
+        if activation <= 0.0:
+            raise RunConversionSupportError(
+                "activation_threshold must be strictly positive"
+            )
         support = _number(
             value["support_threshold"],
             "support_threshold",
