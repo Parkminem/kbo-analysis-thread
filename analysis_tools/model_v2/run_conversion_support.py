@@ -15,7 +15,11 @@ import subprocess
 from types import MappingProxyType
 from typing import Any, Sequence
 
-from .training_data import RUN_CONVERSION_MINIMUM_TRAINING_ROWS
+from .training_data import (
+    RUN_CONVERSION_MAX_COUNT,
+    RUN_CONVERSION_MINIMUM_TRAINING_ROWS,
+    RUN_CONVERSION_MINIMUM_VISUAL_PLAYERS,
+)
 
 
 RUN_CONVERSION_SUPPORT_SCHEMA = "run-conversion-support.v1"
@@ -112,8 +116,6 @@ _ADJACENCY_FIELDS = frozenset(
 _COVERAGE_FIELDS = frozenset(
     {"visual_players", "lineup_size", "effective_plate_appearances"}
 )
-_MAX_COUNT = 10_000_000
-_MINIMUM_VISUAL_PLAYERS = 7
 _EFFECTIVE_PA_FULL_CONFIDENCE = 100
 _SHA256_PREFIX_LENGTH = 71
 _TARGET_DEFINITION = "realized_run_conversion_above_pregame_baseline"
@@ -238,7 +240,12 @@ def _number(value: Any, label: str, *, minimum: float, maximum: float) -> float:
     return parsed
 
 
-def _count(value: Any, label: str, *, maximum: int = _MAX_COUNT) -> int:
+def _count(
+    value: Any,
+    label: str,
+    *,
+    maximum: int = RUN_CONVERSION_MAX_COUNT,
+) -> int:
     if type(value) is not int or not 0 <= value <= maximum:
         raise RunConversionSupportError(
             f"{label} must be a bounded nonnegative integer"
@@ -368,7 +375,7 @@ def _validate_artifact_mapping(value: Any) -> dict[str, Any]:
             opportunity_scales[name],
             f"opportunity_scales.{name}",
             minimum=1.0,
-            maximum=float(_MAX_COUNT),
+            maximum=float(RUN_CONVERSION_MAX_COUNT),
         )
         for name in RUN_CONVERSION_CONFIDENCE_FEATURES
     }
@@ -671,6 +678,10 @@ def _training_record(conversion: Any, base: Any) -> dict[str, Any]:
     if lineup_size != 9 or visual_players > lineup_size or effective_pa <= 0:
         raise RunConversionSupportFitError(
             "run-conversion coverage counts are incoherent"
+        )
+    if visual_players < RUN_CONVERSION_MINIMUM_VISUAL_PLAYERS:
+        raise RunConversionSupportFitError(
+            "run-conversion training row has insufficient Visual coverage"
         )
     source_hashes = tuple(
         sorted(set(conversion.source_sha256) | set(base.source_hashes))
@@ -1381,7 +1392,10 @@ def _component_delta(name: str, value: Mapping[str, Any]) -> float | None:
 
 
 def _response_active(evidence: Mapping[str, Any], threshold: float) -> bool:
-    if evidence["coverage"]["visual_players"] < _MINIMUM_VISUAL_PLAYERS:
+    if (
+        evidence["coverage"]["visual_players"]
+        < RUN_CONVERSION_MINIMUM_VISUAL_PLAYERS
+    ):
         return False
     return any(
         component["eligible"]
@@ -1393,7 +1407,10 @@ def _response_active(evidence: Mapping[str, Any], threshold: float) -> bool:
 
 
 def _legacy_response_active(evidence: Mapping[str, Any]) -> bool:
-    if evidence["coverage"]["visual_players"] < _MINIMUM_VISUAL_PLAYERS:
+    if (
+        evidence["coverage"]["visual_players"]
+        < RUN_CONVERSION_MINIMUM_VISUAL_PLAYERS
+    ):
         return False
     return any(
         component["observed"]
@@ -1455,6 +1472,7 @@ def _available_side(
         "confidence": confidence,
         "activation_threshold": artifact["activation_threshold"],
         "support_threshold": artifact["support_threshold"],
+        "minimum_confidence": artifact["minimum_confidence"],
         "components": deepcopy(evidence["components"]),
         "coverage": deepcopy(evidence["coverage"]),
     }
@@ -1468,6 +1486,7 @@ def _unavailable_side(evidence: Mapping[str, Any]) -> dict[str, Any]:
         "confidence": 0.0,
         "activation_threshold": None,
         "support_threshold": None,
+        "minimum_confidence": None,
         "components": deepcopy(evidence["components"]),
         "coverage": deepcopy(evidence["coverage"]),
     }
@@ -1481,6 +1500,7 @@ def _gate_side(value: Any, *, status: str) -> dict[str, Any]:
         "confidence",
         "activation_threshold",
         "support_threshold",
+        "minimum_confidence",
         "components",
         "coverage",
     }
@@ -1503,6 +1523,7 @@ def _gate_side(value: Any, *, status: str) -> dict[str, Any]:
             value["conversion_support_score"] is not None
             or value["activation_threshold"] is not None
             or value["support_threshold"] is not None
+            or value["minimum_confidence"] is not None
             or confidence != 0.0
             or value["supported"] is not False
         ):
@@ -1510,7 +1531,7 @@ def _gate_side(value: Any, *, status: str) -> dict[str, Any]:
                 "unavailable run-conversion gate side is inconsistent"
             )
         expected_active = _legacy_response_active(evidence)
-        score = activation = support = None
+        score = activation = support = minimum_confidence = None
     else:
         score = _number(
             value["conversion_support_score"],
@@ -1537,8 +1558,18 @@ def _gate_side(value: Any, *, status: str) -> dict[str, Any]:
             minimum=-2.0,
             maximum=2.0,
         )
+        minimum_confidence = _number(
+            value["minimum_confidence"],
+            "minimum_confidence",
+            minimum=0.0,
+            maximum=1.0,
+        )
         expected_active = _response_active(evidence, activation)
-        if value["supported"] and (not expected_active or score < support):
+        if value["supported"] and (
+            not expected_active
+            or score < support
+            or confidence < minimum_confidence
+        ):
             raise RunConversionSupportError(
                 "available run-conversion support claim is inconsistent"
             )
@@ -1553,6 +1584,7 @@ def _gate_side(value: Any, *, status: str) -> dict[str, Any]:
         "confidence": confidence,
         "activation_threshold": activation,
         "support_threshold": support,
+        "minimum_confidence": minimum_confidence,
         "components": evidence["components"],
         "coverage": evidence["coverage"],
     }
@@ -1582,26 +1614,30 @@ def _materialize_gate_value(
         active.remove(identity)
 
 
-def _materialize_gate_mapping(value: Any) -> dict[str, Any]:
+def _materialize_mapping(value: Any, *, label: str) -> dict[str, Any]:
     if not isinstance(value, Mapping):
-        raise RunConversionSupportError("run-conversion gate must be a dict")
+        raise RunConversionSupportError(
+            f"run-conversion {label} must be a mapping"
+        )
     try:
         materialized = _materialize_gate_value(value)
     except RunConversionSupportError:
         raise
     except Exception as error:
         raise RunConversionSupportError(
-            "could not materialize run-conversion gate mapping"
+            f"could not materialize run-conversion {label} mapping"
         ) from error
     if type(materialized) is not dict:
-        raise RunConversionSupportError("run-conversion gate must be a dict")
+        raise RunConversionSupportError(
+            f"run-conversion {label} must materialize as a dict"
+        )
     return materialized
 
 
 def normalize_run_conversion_gate(value: Any) -> dict[str, Any]:
     """Read exact v2 and historical boolean-side gate contracts."""
 
-    value = _materialize_gate_mapping(value)
+    value = _materialize_mapping(value, label="gate")
     if "schema_version" not in value:
         if set(value) != {"home", "away"}:
             raise RunConversionSupportError(
@@ -1689,19 +1725,20 @@ def build_run_conversion_gate(
 ) -> dict[str, Any]:
     """Build the exact v2 gate without changing any score projection."""
 
-    parsed_home = _side_evidence(home)
-    parsed_away = _side_evidence(away)
+    parsed_home = _side_evidence(_materialize_mapping(home, label="home"))
+    parsed_away = _side_evidence(_materialize_mapping(away, label="away"))
     if artifact is None:
         status = "artifact_unavailable"
         reason = RUN_CONVERSION_UNAVAILABLE_REASON
         home_side = _unavailable_side(parsed_home)
         away_side = _unavailable_side(parsed_away)
     else:
-        parsed_artifact = _validate_artifact_mapping(
+        artifact_mapping = (
             artifact.as_mapping()
             if isinstance(artifact, RunConversionSupportArtifact)
-            else artifact
+            else _materialize_mapping(artifact, label="artifact")
         )
+        parsed_artifact = _validate_artifact_mapping(artifact_mapping)
         if (
             parsed_artifact["implementation_revision"]
             != calibration_builder_revision(require_clean=False)
@@ -1728,6 +1765,7 @@ __all__ = [
     "RUN_CONVERSION_COMPONENTS",
     "RUN_CONVERSION_GATE_SCHEMA",
     "RUN_CONVERSION_MODEL_NEUTRAL_PRIORS",
+    "RUN_CONVERSION_MINIMUM_VISUAL_PLAYERS",
     "RUN_CONVERSION_SUPPORT_SCHEMA",
     "RUN_CONVERSION_UNAVAILABLE_REASON",
     "RunConversionSupportArtifact",

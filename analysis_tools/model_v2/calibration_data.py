@@ -50,7 +50,9 @@ from analysis_tools.model_v2.sources import (
 from analysis_tools.model_v2.training_data import (
     BullpenSegmentRow,
     MAX_PARQUET_FILE_BYTES,
+    RUN_CONVERSION_MAX_COUNT,
     RUN_CONVERSION_MINIMUM_TRAINING_ROWS,
+    RUN_CONVERSION_MINIMUM_VISUAL_PLAYERS,
     TRAINING_GENERATION_FILES,
     NormalizedHandoffLabel,
     NormalizedHistoricalGame,
@@ -268,6 +270,19 @@ def _nonnegative_int(value: Any, label: str, *, optional: bool = False) -> int |
     if type(value) is not int or value < 0:
         raise ValueError(f"{label} must be a nonnegative integer")
     return value
+
+
+def _conversion_count(
+    value: Any,
+    label: str,
+    *,
+    optional: bool = False,
+    maximum: int = RUN_CONVERSION_MAX_COUNT,
+) -> int | None:
+    parsed = _nonnegative_int(value, label, optional=optional)
+    if parsed is not None and parsed > maximum:
+        raise ValueError(f"{label} must be a bounded nonnegative integer")
+    return parsed
 
 
 def _finite(value: Any, label: str, *, optional: bool = False) -> float | None:
@@ -601,7 +616,7 @@ class ConversionSupportTrainingRow(_CalibrationRow):
             "effective_plate_appearances",
         )
         for name in count_fields:
-            _nonnegative_int(getattr(self, name), name, optional=True)
+            _conversion_count(getattr(self, name), name, optional=True)
         _validate_conversion_adjacency_counts(
             self.top_six_connected_pairs,
             self.top_six_lineup_break_count,
@@ -623,6 +638,14 @@ class ConversionSupportTrainingRow(_CalibrationRow):
             and self.visual_players > self.lineup_size
         ):
             raise ValueError("visual_players cannot exceed lineup_size")
+        if (
+            self.eligible
+            and self.visual_players is not None
+            and self.visual_players < RUN_CONVERSION_MINIMUM_VISUAL_PLAYERS
+        ):
+            raise ValueError(
+                "eligible conversion row requires minimum Visual coverage"
+            )
         required = (
             self.traffic_lift,
             self.traffic_lift_opportunities,
@@ -675,9 +698,15 @@ def _validate_conversion_adjacency_counts(
         return None, None, None
     if any(value is None for value in values):
         raise ValueError(f"{label} counts must be observed together")
-    connected = _nonnegative_int(connected_pairs, f"{label} connected_pairs")
-    breaks = _nonnegative_int(lineup_break_count, f"{label} lineup_break_count")
-    total = _nonnegative_int(opportunities, f"{label} opportunities")
+    connected = _conversion_count(
+        connected_pairs, f"{label} connected_pairs", maximum=5
+    )
+    breaks = _conversion_count(
+        lineup_break_count, f"{label} lineup_break_count", maximum=5
+    )
+    total = _conversion_count(
+        opportunities, f"{label} opportunities", maximum=5
+    )
     if any(value > 5 for value in (connected, breaks, total)):
         raise ValueError(f"{label} counts must be bounded by five")
     if total != 5 or connected + breaks != total:
@@ -2244,6 +2273,8 @@ def _conversion_missing_reasons(
         reasons.append("missing_ground_ball_double_play_prior")
     if evidence.visual_players is None or evidence.visual_players <= 0:
         reasons.append("missing_visual_coverage")
+    elif evidence.visual_players < RUN_CONVERSION_MINIMUM_VISUAL_PLAYERS:
+        reasons.append("insufficient_visual_coverage")
     if (
         evidence.lineup_size != 9
         or evidence.effective_plate_appearances is None

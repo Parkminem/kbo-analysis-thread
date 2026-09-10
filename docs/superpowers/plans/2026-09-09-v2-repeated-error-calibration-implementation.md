@@ -552,12 +552,16 @@ git commit -m "feat: model bullpen handoff residual risk"
 - [ ] **Step 1: Write failing exact-contract tests**
 
 Require outer `run-conversion-gate.v2`, exact status/reason/home/away/aggregation keys, exact side components, and explicit coverage. Test `available` and `artifact_unavailable`. Reject missing and unknown fields.
+The exact available side also carries the fitted `minimum_confidence`; the
+artifact-unavailable side carries it as null.
 
 - [ ] **Step 2: Write failing missingness and activation tests**
 
 Each component exposes value or null, opportunities, prior, observed, and eligible. Missing evidence lowers confidence. For a missing artifact, use only the legacy observable activation rule, set support false and confidence zero, and block active claims with `run_conversion_support_artifact_unavailable`.
 
 For an available artifact, `response_active` is true only when existing minimum Visual hitter coverage passes and at least one eligible Visual traffic, damage, or conversion lift meets the fitted activation threshold. Prove that top-six XBH, adjacency, ground-ball/double-play, runner advancement, confidence, and the aggregate support score cannot activate a response by themselves.
+Require `supported` to satisfy response activation, support score threshold,
+and the side's copied fitted minimum-confidence threshold.
 
 - [ ] **Step 3: Write failing product mapping tests**
 
@@ -576,6 +580,8 @@ Expected: FAIL because the current gate is an unversioned boolean side shape.
 - [ ] **Step 6: Fit support score and thresholds using training folds only**
 
 Fit traffic, damage, conversion, top-six XBH density, adjacency/breaks, ground-ball/double-play, runner advancement, coverage, and confidence. The artifact is sole authority for activation, support, and minimum confidence thresholds. If Task 2 coverage is insufficient, emit a `deferred` fit report and keep runtime artifact unavailable.
+Use the same declared minimum Visual hitter coverage for training eligibility
+and runtime activation.
 
 - [ ] **Step 7: Add compatibility reader and v2-only writer**
 

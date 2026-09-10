@@ -12,9 +12,11 @@ from collections.abc import Mapping
 from unittest.mock import patch
 
 from analysis_tools.model_v2 import run_conversion_support as support_module
+from analysis_tools.model_v2 import training_data as training_data_module
 from analysis_tools.model_v2.calibration_data import ConversionSupportTrainingRow
 from analysis_tools.model_v2.run_conversion_support import (
     RUN_CONVERSION_COMPONENTS,
+    RUN_CONVERSION_MINIMUM_VISUAL_PLAYERS,
     RUN_CONVERSION_MODEL_NEUTRAL_PRIORS,
     build_run_conversion_gate,
     calibration_builder_revision,
@@ -193,6 +195,7 @@ class RunConversionGateContractTest(unittest.TestCase):
                     "confidence",
                     "activation_threshold",
                     "support_threshold",
+                    "minimum_confidence",
                     "components",
                     "coverage",
                 },
@@ -219,6 +222,7 @@ class RunConversionGateContractTest(unittest.TestCase):
             self.assertIsNone(result[side]["conversion_support_score"])
             self.assertIsNone(result[side]["activation_threshold"])
             self.assertIsNone(result[side]["support_threshold"])
+            self.assertIsNone(result[side]["minimum_confidence"])
             self.assertEqual(result[side]["components"], evidence["components"])
             self.assertEqual(result[side]["coverage"], evidence["coverage"])
 
@@ -256,6 +260,7 @@ class RunConversionGateContractTest(unittest.TestCase):
                 "conversion_support_score",
                 "activation_threshold",
                 "support_threshold",
+                "minimum_confidence",
             ):
                 for boolean in (False, True):
                     hostile = deepcopy(gate)
@@ -266,6 +271,36 @@ class RunConversionGateContractTest(unittest.TestCase):
                         boolean=boolean,
                     ), self.assertRaises(ValueError):
                         normalize_run_conversion_gate(hostile)
+
+    def test_available_gate_reader_enforces_fitted_minimum_confidence(self):
+        gate = build_run_conversion_gate(
+            side_evidence(), side_evidence(), artifact()
+        )
+        self.assertEqual(gate["home"]["minimum_confidence"], 0.45)
+
+        hostile = deepcopy(gate)
+        hostile["home"]["supported"] = True
+        hostile["home"]["confidence"] = 0.44
+        with self.assertRaisesRegex(ValueError, "support claim"):
+            normalize_run_conversion_gate(hostile)
+
+        for invalid in (False, True, -0.01, 1.01, None):
+            malformed = deepcopy(gate)
+            malformed["home"]["minimum_confidence"] = invalid
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                normalize_run_conversion_gate(malformed)
+
+    def test_unavailable_gate_reader_requires_null_minimum_confidence(self):
+        gate = build_run_conversion_gate(
+            side_evidence(), side_evidence(), None
+        )
+        self.assertIsNone(gate["home"]["minimum_confidence"])
+
+        for invalid in (False, True, 0.0, 0.5):
+            malformed = deepcopy(gate)
+            malformed["home"]["minimum_confidence"] = invalid
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                normalize_run_conversion_gate(malformed)
 
     def test_only_eligible_visual_lifts_can_activate_available_gate(self):
         inactive = side_evidence(
@@ -582,6 +617,65 @@ class RunConversionGateContractTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "materialize"):
             normalize_run_conversion_gate(ExplodingMapping())
+
+    def test_gate_builder_materializes_each_mapping_input_once(self):
+        class SingleReadMapping(Mapping):
+            def __init__(self, values):
+                self._values = values
+                self._reads = set()
+
+            def __getitem__(self, key):
+                if key in self._reads:
+                    raise RuntimeError(f"second read: {key}")
+                self._reads.add(key)
+                return self._values[key]
+
+            def __iter__(self):
+                return iter(self._values)
+
+            def __len__(self):
+                return len(self._values)
+
+        for path in ("home", "away", "artifact"):
+            inputs = {
+                "home": side_evidence(),
+                "away": side_evidence(),
+                "artifact": artifact(),
+            }
+            inputs[path] = SingleReadMapping(inputs[path])
+
+            with self.subTest(path=path):
+                gate = build_run_conversion_gate(
+                    inputs["home"], inputs["away"], inputs["artifact"]
+                )
+                self.assertEqual(gate["status"], "available")
+
+    def test_gate_builder_wraps_hostile_mapping_errors_for_each_input(self):
+        class ExplodingMapping(Mapping):
+            def __getitem__(self, _key):
+                raise RuntimeError("hostile lookup")
+
+            def __iter__(self):
+                raise RuntimeError("hostile iteration")
+
+            def __len__(self):
+                return 1
+
+        for path in ("home", "away", "artifact"):
+            inputs = {
+                "home": side_evidence(),
+                "away": side_evidence(),
+                "artifact": artifact(),
+            }
+            inputs[path] = ExplodingMapping()
+
+            with self.subTest(path=path), self.assertRaisesRegex(
+                support_module.RunConversionSupportError,
+                f"materialize.*{path}",
+            ):
+                build_run_conversion_gate(
+                    inputs["home"], inputs["away"], inputs["artifact"]
+                )
 
     def test_historical_boolean_gate_is_read_only_v1_compatibility(self):
         normalized = normalize_run_conversion_gate(
@@ -1002,6 +1096,52 @@ class RunConversionFitTest(unittest.TestCase):
         self.assertEqual(baseline["component_weights"]["runner_advancement"], 0.0)
         self.assertEqual(baseline["confidence_weights"]["runner_advancement"], 0.0)
 
+    def test_fitting_requires_the_runtime_visual_player_minimum(self):
+        conversion, base = training_pair(7)
+
+        self.assertEqual(
+            support_module.RUN_CONVERSION_MINIMUM_VISUAL_PLAYERS,
+            training_data_module.RUN_CONVERSION_MINIMUM_VISUAL_PLAYERS,
+        )
+        with self.assertRaisesRegex(ValueError, "Visual coverage"):
+            support_module._training_record(
+                replace(
+                    conversion,
+                    visual_players=6,
+                    exclusion_reasons=("insufficient_visual_coverage",),
+                ),
+                base,
+            )
+
+        record = support_module._training_record(
+            replace(
+                conversion,
+                visual_players=(
+                    support_module.RUN_CONVERSION_MINIMUM_VISUAL_PLAYERS
+                ),
+            ),
+            base,
+        )
+        self.assertEqual(
+            record["visual_players"],
+            support_module.RUN_CONVERSION_MINIMUM_VISUAL_PLAYERS,
+        )
+
+    def test_fitter_count_bound_is_the_shared_training_row_bound(self):
+        conversion, base = training_pair(7)
+
+        bounded = replace(
+            conversion,
+            traffic_lift_opportunities=(
+                training_data_module.RUN_CONVERSION_MAX_COUNT
+            ),
+        )
+        record = support_module._training_record(bounded, base)
+        self.assertEqual(
+            record["opportunities"]["traffic_lift"],
+            training_data_module.RUN_CONVERSION_MAX_COUNT,
+        )
+
     def test_fit_then_live_active_team_can_meet_fitted_confidence_gate(self):
         revision = calibration_builder_revision(require_clean=False)
         fitted = fit_run_conversion_support(
@@ -1010,7 +1150,10 @@ class RunConversionFitTest(unittest.TestCase):
         compiled = compile_offense(
             final_lineup(),
             hitter_profiles(),
-            visual_players(high_response=True),
+            visual_players(
+                count=RUN_CONVERSION_MINIMUM_VISUAL_PLAYERS,
+                high_response=True,
+            ),
             batting_cycle(),
             fitted_priors(),
             live_config(),
@@ -1023,6 +1166,13 @@ class RunConversionFitTest(unittest.TestCase):
         )["home"]
 
         self.assertTrue(side["response_active"])
+        self.assertEqual(
+            side["coverage"]["visual_players"],
+            RUN_CONVERSION_MINIMUM_VISUAL_PLAYERS,
+        )
+        self.assertEqual(
+            side["minimum_confidence"], fitted["minimum_confidence"]
+        )
         self.assertGreaterEqual(side["confidence"], fitted["minimum_confidence"])
 
     def test_fit_defers_when_exact_lift_exclusions_leave_insufficient_rows(self):

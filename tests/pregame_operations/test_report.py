@@ -378,6 +378,11 @@ class ConfirmedReportTest(unittest.TestCase):
         game["priority_context"]["run_conversion_gate"] = (
             build_run_conversion_gate(active, active, None)
         )
+        self.assertIsNone(
+            game["priority_context"]["run_conversion_gate"]["home"][
+                "minimum_confidence"
+            ]
+        )
         market = self._install_producer_market(game)
         game["comparison"] = compare_v1_v2(
             self.v1[self.early_game], game

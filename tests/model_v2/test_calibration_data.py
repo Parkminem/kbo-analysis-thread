@@ -818,7 +818,7 @@ def conversion_row(game_date=date(2025, 12, 31), **changes):
         "ground_ball_double_play_opportunities": 50,
         "runner_advancement_rate": 0.31,
         "runner_advancement_opportunities": 40,
-        "visual_players": 6,
+        "visual_players": 7,
         "lineup_size": 9,
         "effective_plate_appearances": 190,
     }
@@ -827,6 +827,47 @@ def conversion_row(game_date=date(2025, 12, 31), **changes):
 
 
 class CalibrationContractTest(unittest.TestCase):
+    def test_v2_conversion_row_rejects_eligible_six_player_coverage(self):
+        with self.assertRaisesRegex(ValueError, "Visual coverage"):
+            conversion_row(visual_players=6)
+
+        row = conversion_row(visual_players=7)
+        self.assertTrue(row.eligible)
+
+    def test_v2_conversion_counts_reject_values_above_shared_fitter_bound(self):
+        count_fields = (
+            "traffic_lift_opportunities",
+            "damage_lift_opportunities",
+            "conversion_lift_opportunities",
+            "top_six_extra_base_hit_opportunities",
+            "top_six_connected_pairs",
+            "top_six_lineup_break_count",
+            "top_six_adjacency_opportunities",
+            "ground_ball_double_play_opportunities",
+            "runner_advancement_opportunities",
+            "visual_players",
+            "lineup_size",
+            "effective_plate_appearances",
+        )
+        huge = 10**100
+
+        self.assertEqual(training_data_module.RUN_CONVERSION_MAX_COUNT, 10_000_000)
+        for field in count_fields:
+            with self.subTest(field=field), self.assertRaisesRegex(
+                ValueError, "bounded"
+            ):
+                conversion_row(**{field: huge})
+
+        bounded = conversion_row(
+            traffic_lift_opportunities=(
+                training_data_module.RUN_CONVERSION_MAX_COUNT
+            )
+        )
+        self.assertEqual(
+            bounded.traffic_lift_opportunities,
+            training_data_module.RUN_CONVERSION_MAX_COUNT,
+        )
+
     def test_v2_conversion_adjacency_requires_exact_bounded_coherent_counts(self):
         invalid = (
             {"top_six_connected_pairs": None},
@@ -954,6 +995,36 @@ class CalibrationContractTest(unittest.TestCase):
 
 
 class CalibrationCohortTest(unittest.TestCase):
+    def test_six_visual_player_rows_are_explicitly_deferred(self):
+        rows = tuple(
+            conversion_row(
+                date(2024, 3, 1) + timedelta(days=index),
+                visual_players=6,
+                exclusion_reasons=("insufficient_visual_coverage",),
+            )
+            for index in range(RUN_CONVERSION_MINIMUM_TRAINING_ROWS)
+        )
+        self.assertIn(
+            "insufficient_visual_coverage",
+            calibration_data_module._conversion_missing_reasons(rows[0]),
+        )
+        generation = CalibrationGeneration(
+            source_generation_id="g-" + "1" * 64,
+            source_manifest_hash=SOURCE_HASH,
+            source_logical_schema_hash=SOURCE_HASH,
+            base_dataset=None,
+            first_five_rows=(),
+            handoff_rows=(),
+            conversion_rows=rows,
+        )
+
+        coverage = inspect_calibration_coverage(generation)
+        self.assertEqual(coverage.family_statuses["run_conversion"], "deferred")
+        self.assertEqual(
+            coverage.training_exclusions["insufficient_visual_coverage"],
+            RUN_CONVERSION_MINIMUM_TRAINING_ROWS,
+        )
+
     def test_run_conversion_readiness_uses_fitter_minimum(self):
         rows = tuple(
             conversion_row(date(2024, 3, 1) + timedelta(days=index))

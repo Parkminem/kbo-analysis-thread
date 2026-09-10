@@ -49,6 +49,8 @@ from analysis_tools.model_v2.training_store import (
 KST = timezone(timedelta(hours=9))
 SCHEMA_VERSION = "2.0"
 RUN_CONVERSION_MINIMUM_TRAINING_ROWS = 24
+RUN_CONVERSION_MINIMUM_VISUAL_PLAYERS = 7
+RUN_CONVERSION_MAX_COUNT = 10_000_000
 TRAINING_LOGICAL_SCHEMA_VERSION = "3.0"
 ID_MAPPING_CONTRACT = "naver-source-player-v1"
 MAX_HISTORY_BYTES = 32 * 1024 * 1024
@@ -4279,6 +4281,7 @@ __all__ = [
     "StarterAppearanceRow", "TeamGameSegmentRow", "TrainingDataError", "TrainingDataset",
     "TRAINING_GENERATION_FILES", "TrainingGenerationSnapshot",
     "RUN_CONVERSION_MINIMUM_TRAINING_ROWS",
+    "RUN_CONVERSION_MINIMUM_VISUAL_PLAYERS", "RUN_CONVERSION_MAX_COUNT",
     "build_training_rows", "load_normalized_history", "parse_normalized_game", "read_training_dataset",
     "read_parquet_descriptor", "read_training_dataset_from_descriptors",
     "read_training_dataset_from_pointer",

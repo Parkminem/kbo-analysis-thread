@@ -110,6 +110,7 @@ def run_conversion_v2(
             "confidence": 0.0 if status == "artifact_unavailable" else 0.80,
             "activation_threshold": None if status == "artifact_unavailable" else 0.01,
             "support_threshold": None if status == "artifact_unavailable" else 0.05,
+            "minimum_confidence": None if status == "artifact_unavailable" else 0.70,
             "components": {
                 "traffic_lift": component(visual_lift),
                 "damage_lift": component(visual_lift),
@@ -930,6 +931,11 @@ class MarketTranslationTest(unittest.TestCase):
         incoherent = run_conversion_v2()
         incoherent["home"]["components"]["top_six_adjacency"]["lineup_break_count"] = 0
         cases.append(incoherent)
+        unsupported_confidence = run_conversion_v2()
+        unsupported_confidence["home"]["confidence"] = 0.69
+        unsupported_confidence["home"]["minimum_confidence"] = 0.70
+        unsupported_confidence["home"]["supported"] = True
+        cases.append(unsupported_confidence)
         for gate in cases:
             with self.subTest(gate=gate), self.assertRaises(MarketThresholdError):
                 translate_thresholds(

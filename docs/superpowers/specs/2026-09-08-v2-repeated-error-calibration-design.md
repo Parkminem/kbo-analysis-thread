@@ -570,6 +570,7 @@ use the exact `run-conversion-gate-side.v2` shape below.
   "confidence": 0.0,
   "activation_threshold": 0.0,
   "support_threshold": 0.0,
+  "minimum_confidence": 0.0,
   "components": {
     "traffic_lift": {
       "value": 0.0,
@@ -633,14 +634,17 @@ use the exact `run-conversion-gate-side.v2` shape below.
 `response_active` is true when at least one eligible Visual Baseball traffic,
 damage, or conversion lift is greater than or equal to the fitted activation
 threshold and Visual coverage meets the existing minimum-hitter requirement.
-`supported` is true only when the fitted support score meets the frozen support
-threshold and confidence meets the fitted artifact's frozen minimum. An
+`minimum_confidence` copies the fitted artifact's frozen minimum into each
+available side so strict readers can verify the support claim. `supported` is
+true only when the response is active, the fitted support score meets the
+frozen support threshold, and confidence meets `minimum_confidence`. An
 inactive response is not a failed response.
 
 In outer status `artifact_unavailable`, each side retains raw component and
 coverage evidence, but `conversion_support_score`, `activation_threshold`, and
-`support_threshold` are `null`, `supported` is false, and confidence is zero.
-The numeric example above represents only status `available`.
+`support_threshold` are `null`, `minimum_confidence` is `null`, `supported` is
+false, and confidence is zero. The numeric example above represents only status
+`available`.
 
 Product aggregation is keyed to the existing market product names:
 

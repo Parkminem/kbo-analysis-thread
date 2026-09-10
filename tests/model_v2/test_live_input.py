@@ -2268,12 +2268,14 @@ class CompiledLiveGameTest(unittest.TestCase):
                 {
                     "response_active", "supported", "conversion_support_score",
                     "confidence", "activation_threshold", "support_threshold",
+                    "minimum_confidence",
                     "components", "coverage",
                 },
             )
             self.assertFalse(gate["supported"])
             self.assertEqual(gate["confidence"], 0.0)
             self.assertIsNone(gate["conversion_support_score"])
+            self.assertIsNone(gate["minimum_confidence"])
             self.assertEqual(
                 set(gate["components"]),
                 {
