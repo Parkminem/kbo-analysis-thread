@@ -829,32 +829,81 @@ class MarketTranslationTest(unittest.TestCase):
         ))
 
     def test_conversion_gate_changes_only_priority_blocks_not_product_probabilities(self):
+        baseline_evaluation, projection, base_context = (
+            self.complete_all_product_draw_evaluation()
+        )
         supported = {
-            "priority_guardrails": legacy_priority_guardrail_policy(),
+            **base_context,
             "run_conversion_gate": run_conversion_v2(),
         }
         unsupported = {
-            "priority_guardrails": legacy_priority_guardrail_policy(),
+            **base_context,
             "run_conversion_gate": run_conversion_v2(
                 home_supported=False, away_supported=False
             ),
         }
-        thresholds = {
-            "side": {"team_id": "LG"},
-            "full_game_handicap": {"team_id": "LG", "line": -1.5},
-            "first_five_handicap": {"team_id": "LG", "line": -1.5},
-            "full_game_total": 4.5,
-            "first_five_total": 2.5,
-        }
+        thresholds = baseline_evaluation["threshold_snapshot"]
+        supported_projection = copy.deepcopy(projection)
+        unsupported_projection = copy.deepcopy(projection)
         allowed = translate_thresholds(
-            self.simulation, thresholds, priority_context=supported
+            supported_projection, thresholds, priority_context=supported
         )
         blocked = translate_thresholds(
-            self.simulation, thresholds, priority_context=unsupported
+            unsupported_projection, thresholds, priority_context=unsupported
+        )
+
+        def score_arrays(value):
+            return tuple(tuple(row[index] for row in value["draws"]) for index in range(4))
+
+        def public_probabilities(value):
+            return {
+                name: product["probabilities"]
+                for name, product in value["products"].items()
+            }
+
+        def product_brier_inputs(value):
+            fields = {
+                "full_game_side": ("home", "away", "tie"),
+                "full_game_handicap": ("cover", "no_cover"),
+                "first_five_handicap": ("cover", "no_cover"),
+                "full_game_total": ("over", "under", "push"),
+                "first_five_total": ("over", "under", "push"),
+            }
+            return {
+                name: tuple(product["probabilities"][field] for field in fields[name])
+                for name, product in value["products"].items()
+            }
+
+        def canonical_bytes(value):
+            return json.dumps(
+                value,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+
+        self.assertEqual(
+            canonical_bytes(supported_projection["draws"]),
+            canonical_bytes(unsupported_projection["draws"]),
+        )
+        self.assertEqual(
+            canonical_bytes(score_arrays(supported_projection)),
+            canonical_bytes(score_arrays(unsupported_projection)),
+        )
+        self.assertEqual(
+            canonical_draw_hash(supported_projection["draws"]),
+            canonical_draw_hash(unsupported_projection["draws"]),
         )
         self.assertEqual(
             json.dumps(allowed["products"], sort_keys=True, separators=(",", ":")),
             json.dumps(blocked["products"], sort_keys=True, separators=(",", ":")),
+        )
+        self.assertEqual(
+            canonical_bytes(public_probabilities(allowed)),
+            canonical_bytes(public_probabilities(blocked)),
+        )
+        self.assertEqual(
+            canonical_bytes(product_brier_inputs(allowed)),
+            canonical_bytes(product_brier_inputs(blocked)),
         )
         self.assertNotEqual(allowed["priority_blocks"], blocked["priority_blocks"])
 

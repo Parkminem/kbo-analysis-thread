@@ -6,6 +6,7 @@ import json
 import math
 import unittest
 
+from analysis_tools.model_v2 import run_conversion_support as support_module
 from analysis_tools.model_v2.calibration_data import ConversionSupportTrainingRow
 from analysis_tools.model_v2.run_conversion_support import (
     RUN_CONVERSION_COMPONENTS,
@@ -313,6 +314,9 @@ def training_pair(index, *, game_date=None, validation=False, run_delta=0):
     prior_runs = 88 + index // 3
     actual_traffic = 8 + index % 5
     actual_runs = max(0, 1 + (index % 4) + run_delta)
+    traffic_lift = -0.025 + (index % 9) * 0.009
+    damage_lift = -0.035 + (index % 7) * 0.014
+    conversion_lift = -0.020 + (index % 5) * 0.018
     conversion = ConversionSupportTrainingRow(
         schema_version="conversion-support-training-row.v1",
         game_id=game_id,
@@ -324,6 +328,16 @@ def training_pair(index, *, game_date=None, validation=False, run_delta=0):
         exclusion_reasons=(),
         batting_team_id="LG",
         lineup_player_ids=tuple(f"LG-H{slot}" for slot in range(1, 10)),
+        traffic_lift=traffic_lift,
+        traffic_lift_opportunities=190 + index * 2,
+        damage_lift=damage_lift,
+        damage_lift_opportunities=190 + index * 2,
+        conversion_lift=conversion_lift,
+        conversion_lift_opportunities=190 + index * 2,
+        top_six_extra_base_hit_prior=0.055 + (index % 4) * 0.005,
+        top_six_adjacency_prior=0.44 + (index % 3) * 0.02,
+        ground_ball_double_play_prior=0.035 + (index % 4) * 0.004,
+        runner_advancement_prior=0.40 + (index % 5) * 0.025,
         top_six_extra_base_hit_density=0.07 + (index % 6) * 0.015,
         top_six_extra_base_hit_opportunities=120 + index,
         top_six_connected_pairs=index % 6,
@@ -424,6 +438,201 @@ class RunConversionFitTest(unittest.TestCase):
             (*rows, *validation_rows), revision=revision, seed=20260714
         )
         self.assertEqual(artifact_one, with_validation)
+
+    def test_fit_uses_explicit_lifts_not_visual_average_proxies(self):
+        revision = calibration_builder_revision(require_clean=False)
+        rows = self.training_rows()
+        changed = []
+        for row in rows:
+            if isinstance(row, TeamGameSegmentRow):
+                features = replace(
+                    row.features,
+                    pitch_responses=(ResponseFeature("fastball", 999, 0.990),),
+                    velocity_responses=(ResponseFeature("140-149", 999, 0.010),),
+                    pitch_response_evidence=ResponseEvidenceReference(None, 1998),
+                    pitch_response_event_count=1998,
+                )
+                row = replace(row, features=features)
+            changed.append(row)
+
+        baseline = fit_run_conversion_support(
+            rows, revision=revision, seed=20260714
+        )
+        altered = fit_run_conversion_support(
+            tuple(changed), revision=revision, seed=20260714
+        )
+
+        self.assertEqual(baseline, altered)
+
+    def test_training_uses_exact_runtime_component_priors(self):
+        conversion, base = training_pair(7)
+
+        record = support_module._training_record(conversion, base)
+
+        self.assertEqual(
+            record["priors"],
+            {
+                "traffic_lift": 0.0,
+                "damage_lift": 0.0,
+                "conversion_lift": 0.0,
+                "top_six_extra_base_hit_density": (
+                    conversion.top_six_extra_base_hit_prior
+                ),
+                "top_six_adjacency": conversion.top_six_adjacency_prior,
+                "ground_ball_double_play_exposure": (
+                    conversion.ground_ball_double_play_prior
+                ),
+                "runner_advancement": conversion.runner_advancement_prior,
+            },
+        )
+
+    def test_fitted_semantics_change_when_exact_runtime_priors_change(self):
+        revision = calibration_builder_revision(require_clean=False)
+        rows = self.training_rows()
+        changed = tuple(
+            replace(
+                row,
+                top_six_extra_base_hit_prior=min(
+                    1.0, row.top_six_extra_base_hit_prior + 0.08
+                ),
+                ground_ball_double_play_prior=min(
+                    1.0, row.ground_ball_double_play_prior + 0.06
+                ),
+            )
+            if isinstance(row, ConversionSupportTrainingRow)
+            else row
+            for row in rows
+        )
+
+        baseline = fit_run_conversion_support(
+            rows, revision=revision, seed=20260714
+        )
+        altered = fit_run_conversion_support(
+            changed, revision=revision, seed=20260714
+        )
+
+        fitted_fields = (
+            "component_weights",
+            "activation_threshold",
+            "support_threshold",
+            "minimum_confidence",
+        )
+        self.assertNotEqual(
+            tuple(baseline[field] for field in fitted_fields),
+            tuple(altered[field] for field in fitted_fields),
+        )
+
+    def test_forward_validation_labels_participate_without_external_validation_leakage(self):
+        revision = calibration_builder_revision(require_clean=False)
+        rows = list(self.training_rows())
+        changed = list(rows)
+        for pair_index in range(36, 48):
+            row_index = pair_index * 2 + 1
+            base = changed[row_index]
+            changed[row_index] = replace(
+                base,
+                labels=replace(
+                    base.labels,
+                    runs=min(base.labels.traffic, base.labels.runs + 3),
+                ),
+            )
+
+        baseline = fit_run_conversion_support(
+            tuple(rows), revision=revision, seed=20260714
+        )
+        altered = fit_run_conversion_support(
+            tuple(changed), revision=revision, seed=20260714
+        )
+
+        self.assertNotEqual(
+            (
+                baseline["component_weights"],
+                baseline["activation_threshold"],
+                baseline["support_threshold"],
+                baseline["minimum_confidence"],
+            ),
+            (
+                altered["component_weights"],
+                altered["activation_threshold"],
+                altered["support_threshold"],
+                altered["minimum_confidence"],
+            ),
+        )
+
+    def test_forward_fold_training_excludes_labels_unavailable_at_its_cutoff(self):
+        rows = list(self.training_rows())
+        records = support_module._training_records(rows)
+        first_validation_pitch = records[12]["scheduled_first_pitch"]
+        rows[0] = replace(rows[0], label_as_of=first_validation_pitch)
+
+        delayed_records = support_module._training_records(rows)
+        folds = support_module._temporal_folds(delayed_records)
+
+        delayed_identity = delayed_records[0]["identity"]
+        self.assertNotIn(
+            delayed_identity,
+            {row["identity"] for row in folds[0][0]},
+        )
+        self.assertIn(
+            delayed_identity,
+            {row["identity"] for row in folds[1][0]},
+        )
+
+    def test_seed_deterministically_participates_in_forward_resampling(self):
+        revision = calibration_builder_revision(require_clean=False)
+        rows = self.training_rows()
+
+        first = fit_run_conversion_support(rows, revision=revision, seed=11)
+        repeated = fit_run_conversion_support(rows, revision=revision, seed=11)
+        second = fit_run_conversion_support(rows, revision=revision, seed=29)
+
+        self.assertEqual(first, repeated)
+        fitted_fields = (
+            "component_weights",
+            "confidence_weights",
+            "opportunity_scales",
+            "activation_threshold",
+            "support_threshold",
+            "minimum_confidence",
+        )
+        self.assertNotEqual(
+            tuple(first[field] for field in fitted_fields),
+            tuple(second[field] for field in fitted_fields),
+        )
+
+    def test_fit_skips_rows_explicitly_excluded_for_missing_exact_lifts(self):
+        revision = calibration_builder_revision(require_clean=False)
+        rows = list(self.training_rows())
+        rows[0] = replace(
+            rows[0],
+            traffic_lift=None,
+            traffic_lift_opportunities=None,
+            exclusion_reasons=("missing_traffic_lift",),
+        )
+
+        fitted = fit_run_conversion_support(
+            tuple(rows), revision=revision, seed=20260714
+        )
+
+        self.assertEqual(fitted["eligible_rows"], 47)
+
+    def test_fit_defers_when_exact_lift_exclusions_leave_insufficient_rows(self):
+        revision = calibration_builder_revision(require_clean=False)
+        rows = []
+        for index, row in enumerate(self.training_rows()):
+            if isinstance(row, ConversionSupportTrainingRow) and index >= 46:
+                row = replace(
+                    row,
+                    traffic_lift=None,
+                    traffic_lift_opportunities=None,
+                    exclusion_reasons=("missing_traffic_lift",),
+                )
+            rows.append(row)
+
+        with self.assertRaisesRegex(ValueError, "requires 24"):
+            fit_run_conversion_support(
+                tuple(rows), revision=revision, seed=20260714
+            )
 
     def test_fit_rejects_insufficient_or_unpaired_training_rows(self):
         revision = calibration_builder_revision(require_clean=False)

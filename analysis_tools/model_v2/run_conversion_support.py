@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import random
 import subprocess
 from types import MappingProxyType
 from typing import Any, Sequence
@@ -477,28 +478,6 @@ def _strict_datetime(value: Any, label: str) -> datetime:
     return value
 
 
-def _response_average(values: Any, label: str) -> tuple[float, int]:
-    if type(values) is not tuple:
-        raise RunConversionSupportFitError(f"{label} must be a tuple")
-    total = 0
-    weighted = 0.0
-    for item in values:
-        opportunities = _count(
-            getattr(item, "opportunities", None), f"{label}.opportunities"
-        )
-        average = _number(
-            getattr(item, "avg", None),
-            f"{label}.avg",
-            minimum=0.0,
-            maximum=1.0,
-        )
-        total += opportunities
-        if total > _MAX_COUNT:
-            raise RunConversionSupportFitError(f"{label} opportunities are too large")
-        weighted += opportunities * average
-    return (0.260 if total == 0 else weighted / total), total
-
-
 def _training_record(conversion: Any, base: Any) -> dict[str, Any]:
     if conversion.game_id != base.game_id or conversion.batting_team_id != base.team_id:
         raise RunConversionSupportFitError(
@@ -531,31 +510,10 @@ def _training_record(conversion: Any, base: Any) -> dict[str, Any]:
         )
     features = base.features
     labels = base.labels
-    pitch_average, pitch_opportunities = _response_average(
-        features.pitch_responses, "pitch_responses"
-    )
-    velocity_average, velocity_opportunities = _response_average(
-        features.velocity_responses, "velocity_responses"
-    )
-    response_opportunities = pitch_opportunities + velocity_opportunities
-    if response_opportunities <= 0:
-        raise RunConversionSupportFitError(
-            "eligible run-conversion row requires Visual response evidence"
-        )
-    response_average = (
-        pitch_average * pitch_opportunities
-        + velocity_average * velocity_opportunities
-    ) / response_opportunities
-    response_lift = response_average - 0.260
     adjacency_rate = (
         conversion.top_six_connected_pairs
         / conversion.top_six_adjacency_opportunities
     )
-    traffic_lift = 0.12 * response_lift
-    damage_lift = 0.55 * response_lift
-    conversion_lift = damage_lift * (
-        1.0 + 0.16 * adjacency_rate
-    ) * (1.0 - conversion.ground_ball_double_play_rate)
     prior_traffic = _count(features.prior_traffic, "prior_traffic")
     prior_runs = _count(features.prior_runs, "prior_runs")
     actual_traffic = _count(labels.traffic, "labels.traffic")
@@ -568,30 +526,37 @@ def _training_record(conversion: Any, base: Any) -> dict[str, Any]:
         "traffic_lift": 0.0,
         "damage_lift": 0.0,
         "conversion_lift": 0.0,
-        "top_six_extra_base_hit_density": 0.075,
-        "top_six_adjacency": 0.5,
-        "ground_ball_double_play_exposure": 0.045,
-        "runner_advancement": 0.5,
+        "top_six_extra_base_hit_density": (
+            conversion.top_six_extra_base_hit_prior
+        ),
+        "top_six_adjacency": conversion.top_six_adjacency_prior,
+        "ground_ball_double_play_exposure": (
+            conversion.ground_ball_double_play_prior
+        ),
+        "runner_advancement": conversion.runner_advancement_prior,
     }
     values = {
-        "traffic_lift": traffic_lift,
-        "damage_lift": damage_lift,
-        "conversion_lift": conversion_lift,
+        "traffic_lift": conversion.traffic_lift,
+        "damage_lift": conversion.damage_lift,
+        "conversion_lift": conversion.conversion_lift,
         "top_six_extra_base_hit_density": conversion.top_six_extra_base_hit_density,
         "top_six_adjacency": adjacency_rate,
         "ground_ball_double_play_exposure": conversion.ground_ball_double_play_rate,
         "runner_advancement": conversion.runner_advancement_rate,
     }
     opportunities = {
-        "traffic_lift": response_opportunities,
-        "damage_lift": response_opportunities,
-        "conversion_lift": response_opportunities,
+        "traffic_lift": conversion.traffic_lift_opportunities,
+        "damage_lift": conversion.damage_lift_opportunities,
+        "conversion_lift": conversion.conversion_lift_opportunities,
         "top_six_extra_base_hit_density": conversion.top_six_extra_base_hit_opportunities,
         "top_six_adjacency": conversion.top_six_adjacency_opportunities,
         "ground_ball_double_play_exposure": conversion.ground_ball_double_play_opportunities,
         "runner_advancement": conversion.runner_advancement_opportunities,
     }
-    if any(value is None for value in (*values.values(), *opportunities.values())):
+    if any(
+        value is None
+        for value in (*values.values(), *priors.values(), *opportunities.values())
+    ):
         raise RunConversionSupportFitError(
             "eligible run-conversion row requires complete component evidence"
         )
@@ -601,6 +566,10 @@ def _training_record(conversion: Any, base: Any) -> dict[str, Any]:
     }
     parsed_opportunities = {
         name: _count(opportunities[name], f"{name}.opportunities")
+        for name in RUN_CONVERSION_COMPONENTS
+    }
+    parsed_priors = {
+        name: _number(priors[name], f"{name}.prior", minimum=-1.0, maximum=1.0)
         for name in RUN_CONVERSION_COMPONENTS
     }
     if any(value <= 0 for value in parsed_opportunities.values()):
@@ -631,7 +600,7 @@ def _training_record(conversion: Any, base: Any) -> dict[str, Any]:
         "label_as_of": label_as_of,
         "source_sha256": source_hashes,
         "values": parsed_values,
-        "priors": priors,
+        "priors": parsed_priors,
         "opportunities": parsed_opportunities,
         "visual_players": visual_players,
         "effective_plate_appearances": effective_pa,
@@ -675,7 +644,7 @@ def _training_records(rows: Sequence[Any]) -> tuple[dict[str, Any], ...]:
             raise RunConversionSupportFitError(
                 "rows contain an unsupported training row type"
             )
-    if set(conversions) != set(bases):
+    if not set(conversions) <= set(bases):
         raise RunConversionSupportFitError(
             "run-conversion training rows must have exact full-game labels"
         )
@@ -815,36 +784,76 @@ def _fit_fold(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     weights = _component_weights(rows)
     confidence_weights = _confidence_weights(rows)
     scales = _opportunity_scales(rows)
-    activation_values = [
-        max(row["values"][name] for name in VISUAL_ACTIVATION_COMPONENTS)
-        for row in rows
-        if max(row["values"][name] for name in VISUAL_ACTIVATION_COMPONENTS) > 0.0
-    ]
-    if not activation_values:
-        raise RunConversionSupportFitError(
-            "run-conversion training rows have no positive Visual activation signal"
-        )
-    scores = [
-        math.fsum(
-            weights[name] * (row["values"][name] - row["priors"][name])
-            for name in RUN_CONVERSION_COMPONENTS
-        )
-        for row in rows
-    ]
-    supported_scores = [
-        score for score, row in zip(scores, rows) if row["target"] > 0.0
-    ]
-    confidences = [
-        _record_confidence(row, confidence_weights, scales) for row in rows
-    ]
     return {
         "component_weights": weights,
         "confidence_weights": confidence_weights,
         "opportunity_scales": scales,
-        "activation_threshold": _quantile(activation_values, 0.25),
-        "support_threshold": _quantile(supported_scores or scores, 0.5),
-        "minimum_confidence": _quantile(confidences, 0.25),
     }
+
+
+def _validation_prediction(
+    row: Mapping[str, Any], fit: Mapping[str, Any]
+) -> dict[str, float]:
+    score = math.fsum(
+        fit["component_weights"][name]
+        * (row["values"][name] - row["priors"][name])
+        for name in RUN_CONVERSION_COMPONENTS
+    )
+    confidence = _record_confidence(
+        row,
+        fit["confidence_weights"],
+        fit["opportunity_scales"],
+    )
+    visual_peak = max(
+        row["values"][name] for name in VISUAL_ACTIVATION_COMPONENTS
+    )
+    return {
+        "score": score,
+        "confidence": confidence,
+        "visual_peak": visual_peak,
+        "target": row["target"],
+    }
+
+
+def _validation_selection(
+    folds: Sequence[tuple[Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]]]],
+    *,
+    seed: int,
+) -> tuple[tuple[dict[str, Any], ...], tuple[float, ...], tuple[dict[str, float], ...]]:
+    rng = random.Random(seed)
+    fits: list[dict[str, Any]] = []
+    fit_weights: list[float] = []
+    selection_rows: list[dict[str, float]] = []
+    for training, validation in folds:
+        fit = _fit_fold(training)
+        predictions = tuple(
+            _validation_prediction(row, fit) for row in validation
+        )
+        if not predictions:
+            raise RunConversionSupportFitError(
+                "run-conversion forward fold has no validation rows"
+            )
+        bootstrap = tuple(
+            predictions[rng.randrange(len(predictions))]
+            for _ in range(len(predictions))
+        )
+        selected = (*predictions, *bootstrap)
+        validation_loss = math.fsum(
+            (row["score"] - row["target"]) ** 2 for row in selected
+        ) / len(selected)
+        fits.append(fit)
+        fit_weights.append(1.0 / (1e-9 + validation_loss))
+        selection_rows.extend(selected)
+    total = math.fsum(fit_weights)
+    if not math.isfinite(total) or total <= 0.0:
+        raise RunConversionSupportFitError(
+            "run-conversion validation weights are invalid"
+        )
+    return (
+        tuple(fits),
+        tuple(weight / total for weight in fit_weights),
+        tuple(selection_rows),
+    )
 
 
 def _rounded(value: float) -> float:
@@ -852,10 +861,16 @@ def _rounded(value: float) -> float:
 
 
 def _average_mapping(
-    fits: Sequence[Mapping[str, Any]], field: str, names: Sequence[str]
+    fits: Sequence[Mapping[str, Any]],
+    fit_weights: Sequence[float],
+    field: str,
+    names: Sequence[str],
 ) -> dict[str, float]:
     return {
-        name: math.fsum(fit[field][name] for fit in fits) / len(fits)
+        name: math.fsum(
+            weight * fit[field][name]
+            for fit, weight in zip(fits, fit_weights)
+        )
         for name in names
     }
 
@@ -876,9 +891,11 @@ def fit_run_conversion_support(
         )
     records = _training_records(rows)
     folds = _temporal_folds(records)
-    fits = tuple(_fit_fold(training) for training, _validation in folds)
+    fits, fit_weights, selection_rows = _validation_selection(
+        folds, seed=seed
+    )
     component_weights = _average_mapping(
-        fits, "component_weights", RUN_CONVERSION_COMPONENTS
+        fits, fit_weights, "component_weights", RUN_CONVERSION_COMPONENTS
     )
     component_total = math.fsum(abs(value) for value in component_weights.values())
     if component_total <= 1e-12:
@@ -889,15 +906,38 @@ def fit_run_conversion_support(
         name: value / component_total for name, value in component_weights.items()
     }
     confidence_weights = _average_mapping(
-        fits, "confidence_weights", RUN_CONVERSION_CONFIDENCE_FEATURES
+        fits,
+        fit_weights,
+        "confidence_weights",
+        RUN_CONVERSION_CONFIDENCE_FEATURES,
     )
     confidence_total = math.fsum(confidence_weights.values())
     confidence_weights = {
         name: value / confidence_total for name, value in confidence_weights.items()
     }
     opportunity_scales = _average_mapping(
-        fits, "opportunity_scales", RUN_CONVERSION_CONFIDENCE_FEATURES
+        fits,
+        fit_weights,
+        "opportunity_scales",
+        RUN_CONVERSION_CONFIDENCE_FEATURES,
     )
+    activation_values = [
+        row["visual_peak"]
+        for row in selection_rows
+        if row["visual_peak"] > 0.0
+    ]
+    if not activation_values:
+        raise RunConversionSupportFitError(
+            "run-conversion validation folds have no positive Visual activation signal"
+        )
+    supported_scores = [
+        row["score"] for row in selection_rows if row["target"] > 0.0
+    ]
+    all_scores = [row["score"] for row in selection_rows]
+    supported_confidences = [
+        row["confidence"] for row in selection_rows if row["target"] > 0.0
+    ]
+    all_confidences = [row["confidence"] for row in selection_rows]
     artifact = {
         "schema_version": RUN_CONVERSION_SUPPORT_SCHEMA,
         "created_at": created_at.isoformat(),
@@ -923,13 +963,13 @@ def fit_run_conversion_support(
             for name in RUN_CONVERSION_CONFIDENCE_FEATURES
         },
         "activation_threshold": _rounded(
-            math.fsum(fit["activation_threshold"] for fit in fits) / len(fits)
+            _quantile(activation_values, 0.25)
         ),
         "support_threshold": _rounded(
-            math.fsum(fit["support_threshold"] for fit in fits) / len(fits)
+            _quantile(supported_scores or all_scores, 0.5)
         ),
         "minimum_confidence": _rounded(
-            math.fsum(fit["minimum_confidence"] for fit in fits) / len(fits)
+            _quantile(supported_confidences or all_confidences, 0.25)
         ),
         "implementation_revision": full_revision,
         "seed": seed,

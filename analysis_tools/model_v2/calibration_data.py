@@ -422,6 +422,16 @@ class ConversionSupportTrainingRow(_CalibrationRow):
     visual_players: int | None
     lineup_size: int | None
     effective_plate_appearances: int | None
+    traffic_lift: float | None = None
+    traffic_lift_opportunities: int | None = None
+    damage_lift: float | None = None
+    damage_lift_opportunities: int | None = None
+    conversion_lift: float | None = None
+    conversion_lift_opportunities: int | None = None
+    top_six_extra_base_hit_prior: float | None = None
+    top_six_adjacency_prior: float | None = None
+    ground_ball_double_play_prior: float | None = None
+    runner_advancement_prior: float | None = None
 
     def __post_init__(self) -> None:
         _validate_common(self, "conversion-support-training-row.v1")
@@ -438,15 +448,26 @@ class ConversionSupportTrainingRow(_CalibrationRow):
         if self.lineup_player_ids and len(self.lineup_player_ids) != 9:
             raise ValueError("historical lineup must contain exactly nine batters")
         rates = (
+            (self.traffic_lift, "traffic_lift"),
+            (self.damage_lift, "damage_lift"),
+            (self.conversion_lift, "conversion_lift"),
             (self.top_six_extra_base_hit_density, "top_six_extra_base_hit_density"),
             (self.ground_ball_double_play_rate, "ground_ball_double_play_rate"),
             (self.runner_advancement_rate, "runner_advancement_rate"),
+            (self.top_six_extra_base_hit_prior, "top_six_extra_base_hit_prior"),
+            (self.top_six_adjacency_prior, "top_six_adjacency_prior"),
+            (self.ground_ball_double_play_prior, "ground_ball_double_play_prior"),
+            (self.runner_advancement_prior, "runner_advancement_prior"),
         )
         for value, label in rates:
             parsed = _finite(value, label, optional=True)
-            if parsed is not None and not 0 <= parsed <= 1:
-                raise ValueError(f"{label} must be between zero and one")
+            minimum = -1 if label.endswith("_lift") else 0
+            if parsed is not None and not minimum <= parsed <= 1:
+                raise ValueError(f"{label} is outside its valid range")
         count_fields = (
+            "traffic_lift_opportunities",
+            "damage_lift_opportunities",
+            "conversion_lift_opportunities",
             "top_six_extra_base_hit_opportunities",
             "top_six_connected_pairs",
             "top_six_lineup_break_count",
@@ -459,6 +480,13 @@ class ConversionSupportTrainingRow(_CalibrationRow):
         )
         for name in count_fields:
             _nonnegative_int(getattr(self, name), name, optional=True)
+        for name in ("traffic_lift", "damage_lift", "conversion_lift"):
+            value = getattr(self, name)
+            opportunities = getattr(self, f"{name}_opportunities")
+            if (value is None) != (opportunities is None):
+                raise ValueError(f"{name} value and opportunities must be observed together")
+            if value is not None and opportunities <= 0:
+                raise ValueError(f"{name} requires positive opportunities")
         if self.lineup_size is not None and self.lineup_size != 9:
             raise ValueError("lineup_size must be nine when observed")
         if (
@@ -468,6 +496,12 @@ class ConversionSupportTrainingRow(_CalibrationRow):
         ):
             raise ValueError("visual_players cannot exceed lineup_size")
         required = (
+            self.traffic_lift,
+            self.traffic_lift_opportunities,
+            self.damage_lift,
+            self.damage_lift_opportunities,
+            self.conversion_lift,
+            self.conversion_lift_opportunities,
             self.top_six_extra_base_hit_density,
             self.top_six_extra_base_hit_opportunities,
             self.top_six_connected_pairs,
@@ -477,6 +511,10 @@ class ConversionSupportTrainingRow(_CalibrationRow):
             self.ground_ball_double_play_opportunities,
             self.runner_advancement_rate,
             self.runner_advancement_opportunities,
+            self.top_six_extra_base_hit_prior,
+            self.top_six_adjacency_prior,
+            self.ground_ball_double_play_prior,
+            self.runner_advancement_prior,
             self.visual_players,
             self.lineup_size,
             self.effective_plate_appearances,
@@ -509,6 +547,16 @@ class HistoricalConversionEvidence:
     visual_players: int | None
     lineup_size: int | None
     effective_plate_appearances: int | None
+    traffic_lift: float | None = None
+    traffic_lift_opportunities: int | None = None
+    damage_lift: float | None = None
+    damage_lift_opportunities: int | None = None
+    conversion_lift: float | None = None
+    conversion_lift_opportunities: int | None = None
+    top_six_extra_base_hit_prior: float | None = None
+    top_six_adjacency_prior: float | None = None
+    ground_ball_double_play_prior: float | None = None
+    runner_advancement_prior: float | None = None
 
     def __post_init__(self) -> None:
         if self.schema_version != "historical-conversion-evidence.v1":
@@ -547,14 +595,25 @@ class HistoricalConversionEvidence:
         ):
             raise ValueError("historical conversion source_sha256 is invalid")
         for value, label in (
+            (self.traffic_lift, "traffic_lift"),
+            (self.damage_lift, "damage_lift"),
+            (self.conversion_lift, "conversion_lift"),
             (self.top_six_extra_base_hit_density, "top_six_extra_base_hit_density"),
             (self.ground_ball_double_play_rate, "ground_ball_double_play_rate"),
             (self.runner_advancement_rate, "runner_advancement_rate"),
+            (self.top_six_extra_base_hit_prior, "top_six_extra_base_hit_prior"),
+            (self.top_six_adjacency_prior, "top_six_adjacency_prior"),
+            (self.ground_ball_double_play_prior, "ground_ball_double_play_prior"),
+            (self.runner_advancement_prior, "runner_advancement_prior"),
         ):
             parsed = _finite(value, label, optional=True)
-            if parsed is not None and not 0 <= parsed <= 1:
-                raise ValueError(f"{label} must be between zero and one")
+            minimum = -1 if label.endswith("_lift") else 0
+            if parsed is not None and not minimum <= parsed <= 1:
+                raise ValueError(f"{label} is outside its valid range")
         for name in (
+            "traffic_lift_opportunities",
+            "damage_lift_opportunities",
+            "conversion_lift_opportunities",
             "top_six_extra_base_hit_opportunities",
             "top_six_connected_pairs",
             "top_six_lineup_break_count",
@@ -566,6 +625,13 @@ class HistoricalConversionEvidence:
             "effective_plate_appearances",
         ):
             _nonnegative_int(getattr(self, name), name, optional=True)
+        for name in ("traffic_lift", "damage_lift", "conversion_lift"):
+            value = getattr(self, name)
+            opportunities = getattr(self, f"{name}_opportunities")
+            if (value is None) != (opportunities is None):
+                raise ValueError(f"{name} value and opportunities must be observed together")
+            if value is not None and opportunities <= 0:
+                raise ValueError(f"{name} requires positive opportunities")
         adjacency = (
             self.top_six_connected_pairs,
             self.top_six_lineup_break_count,
@@ -643,9 +709,53 @@ def calibration_row_from_dict(value: Any) -> CalibrationTrainingRow:
     if row_type is None:
         raise ValueError("calibration row schema_version is invalid")
     expected = {field.name for field in fields(row_type)}
-    if set(value) != expected:
+    legacy_optional: set[str] = set()
+    if row_type is ConversionSupportTrainingRow:
+        legacy_optional = {
+            "traffic_lift",
+            "traffic_lift_opportunities",
+            "damage_lift",
+            "damage_lift_opportunities",
+            "conversion_lift",
+            "conversion_lift_opportunities",
+            "top_six_extra_base_hit_prior",
+            "top_six_adjacency_prior",
+            "ground_ball_double_play_prior",
+            "runner_advancement_prior",
+        }
+    supplied = set(value)
+    if not (expected - legacy_optional) <= supplied or not supplied <= expected:
         raise ValueError("calibration row fields are invalid")
     parsed = dict(value)
+    omitted_legacy = legacy_optional - supplied
+    if omitted_legacy:
+        reasons = parsed.get("exclusion_reasons")
+        if (
+            type(reasons) is not list
+            or any(
+                type(reason) is not str or not _REASON.fullmatch(reason)
+                for reason in reasons
+            )
+        ):
+            raise ValueError("exclusion_reasons must be a list")
+        reasons = set(reasons)
+        for name in ("traffic_lift", "damage_lift", "conversion_lift"):
+            if name in omitted_legacy or f"{name}_opportunities" in omitted_legacy:
+                reasons.add(f"missing_{name}")
+        prior_reasons = {
+            "top_six_extra_base_hit_prior": "missing_top_six_xbh_prior",
+            "top_six_adjacency_prior": "missing_top_six_adjacency_prior",
+            "ground_ball_double_play_prior": (
+                "missing_ground_ball_double_play_prior"
+            ),
+            "runner_advancement_prior": "missing_runner_advancement_prior",
+        }
+        for name, reason in prior_reasons.items():
+            if name in omitted_legacy:
+                reasons.add(reason)
+        parsed["exclusion_reasons"] = sorted(reasons)
+    for name in legacy_optional:
+        parsed.setdefault(name, None)
     parsed["game_date"] = _parse_date(parsed["game_date"], "game_date")
     parsed["scheduled_first_pitch"] = _parse_timestamp(
         parsed["scheduled_first_pitch"], "scheduled_first_pitch",
@@ -1805,6 +1915,16 @@ def build_calibration_generation(
                     evidence.visual_players,
                     evidence.lineup_size,
                     evidence.effective_plate_appearances,
+                    evidence.traffic_lift,
+                    evidence.traffic_lift_opportunities,
+                    evidence.damage_lift,
+                    evidence.damage_lift_opportunities,
+                    evidence.conversion_lift,
+                    evidence.conversion_lift_opportunities,
+                    evidence.top_six_extra_base_hit_prior,
+                    evidence.top_six_adjacency_prior,
+                    evidence.ground_ball_double_play_prior,
+                    evidence.runner_advancement_prior,
                 )
             elif lineup is None:
                 lineup_ids: tuple[str, ...] = ()
@@ -1814,20 +1934,31 @@ def build_calibration_generation(
                     (game_id, team_id),
                     ("missing_historical_lineup",),
                 )
-                values = (None,) * 12
+                values = (None,) * 22
             else:
                 lineup_ids, feature_as_of, lineup_sources = lineup
                 feature_as_of = max(full.feature_as_of, feature_as_of)
                 source_hashes = tuple(sorted(set(full.source_hashes) | set(lineup_sources)))
                 reasons = (
+                    "missing_conversion_lift",
+                    "missing_damage_lift",
                     "missing_effective_plate_appearances",
                     "missing_ground_ball_double_play",
+                    "missing_ground_ball_double_play_prior",
                     "missing_runner_advancement",
+                    "missing_runner_advancement_prior",
                     "missing_top_six_adjacency",
+                    "missing_top_six_adjacency_prior",
                     "missing_top_six_xbh",
+                    "missing_top_six_xbh_prior",
+                    "missing_traffic_lift",
                     "missing_visual_coverage",
                 )
-                values = (None, None, None, None, None, None, None, None, None, None, 9, None)
+                values = (
+                    None, None, None, None, None, None, None, None, None,
+                    None, 9, None, None, None, None, None, None, None,
+                    None, None, None, None,
+                )
             conversion_rows.append(ConversionSupportTrainingRow(
                 "conversion-support-training-row.v1",
                 game_id,
@@ -1875,11 +2006,19 @@ def _conversion_missing_reasons(
     evidence: HistoricalConversionEvidence,
 ) -> tuple[str, ...]:
     reasons: list[str] = []
+    for name in ("traffic_lift", "damage_lift", "conversion_lift"):
+        if (
+            getattr(evidence, name) is None
+            or not getattr(evidence, f"{name}_opportunities")
+        ):
+            reasons.append(f"missing_{name}")
     if (
         evidence.top_six_extra_base_hit_density is None
         or not evidence.top_six_extra_base_hit_opportunities
     ):
         reasons.append("missing_top_six_xbh")
+    if evidence.top_six_extra_base_hit_prior is None:
+        reasons.append("missing_top_six_xbh_prior")
     if any(
         value is None
         for value in (
@@ -1889,16 +2028,22 @@ def _conversion_missing_reasons(
         )
     ):
         reasons.append("missing_top_six_adjacency")
+    if evidence.top_six_adjacency_prior is None:
+        reasons.append("missing_top_six_adjacency_prior")
     if (
         evidence.ground_ball_double_play_rate is None
         or not evidence.ground_ball_double_play_opportunities
     ):
         reasons.append("missing_ground_ball_double_play")
+    if evidence.ground_ball_double_play_prior is None:
+        reasons.append("missing_ground_ball_double_play_prior")
     if (
         evidence.runner_advancement_rate is None
         or not evidence.runner_advancement_opportunities
     ):
         reasons.append("missing_runner_advancement")
+    if evidence.runner_advancement_prior is None:
+        reasons.append("missing_runner_advancement_prior")
     if evidence.visual_players is None or evidence.visual_players <= 0:
         reasons.append("missing_visual_coverage")
     if (
@@ -1945,6 +2090,12 @@ def _calibration_arrow_schemas() -> dict[str, pa.Schema]:
         "conversion-support-training": pa.schema([*common,
             pa.field("batting_team_id", pa.string(), nullable=False),
             pa.field("lineup_player_ids", strings, nullable=False),
+            pa.field("traffic_lift", pa.float64(), nullable=True),
+            pa.field("traffic_lift_opportunities", pa.int64(), nullable=True),
+            pa.field("damage_lift", pa.float64(), nullable=True),
+            pa.field("damage_lift_opportunities", pa.int64(), nullable=True),
+            pa.field("conversion_lift", pa.float64(), nullable=True),
+            pa.field("conversion_lift_opportunities", pa.int64(), nullable=True),
             pa.field("top_six_extra_base_hit_density", pa.float64(), nullable=True),
             pa.field("top_six_extra_base_hit_opportunities", pa.int64(), nullable=True),
             pa.field("top_six_connected_pairs", pa.int64(), nullable=True),
@@ -1957,6 +2108,10 @@ def _calibration_arrow_schemas() -> dict[str, pa.Schema]:
             pa.field("visual_players", pa.int64(), nullable=True),
             pa.field("lineup_size", pa.int64(), nullable=True),
             pa.field("effective_plate_appearances", pa.int64(), nullable=True),
+            pa.field("top_six_extra_base_hit_prior", pa.float64(), nullable=True),
+            pa.field("top_six_adjacency_prior", pa.float64(), nullable=True),
+            pa.field("ground_ball_double_play_prior", pa.float64(), nullable=True),
+            pa.field("runner_advancement_prior", pa.float64(), nullable=True),
         ]),
     }
 
@@ -5013,36 +5168,6 @@ def _game_map(value: Any, label: str) -> dict[str, dict[str, Any]]:
     return result
 
 
-def _weighted_profile_rate(
-    profiles: Sequence[Mapping[str, Any]],
-    field: str,
-) -> tuple[float | None, int | None]:
-    weighted = 0.0
-    opportunities = 0
-    complete_coverage = True
-    for profile in profiles:
-        value = profile.get(field)
-        observed_pa = profile.get("observed_pa")
-        if (
-            type(value) not in (int, float)
-            or not math.isfinite(float(value))
-            or not 0 <= float(value) <= 1
-            or type(observed_pa) is not int
-            or observed_pa < 0
-        ):
-            raise ValueError(f"{field} profile evidence is invalid")
-        if observed_pa == 0:
-            complete_coverage = False
-            continue
-        weighted += float(value) * observed_pa
-        opportunities += observed_pa
-    if not complete_coverage:
-        return None, opportunities
-    if opportunities <= 0:
-        return None, None
-    return weighted / opportunities, opportunities
-
-
 @dataclass(frozen=True)
 class _ConversionSource:
     source_kind: str
@@ -5123,6 +5248,9 @@ def _conversion_from_publication(
     baseball_sources: Sequence[_ConversionSource],
     visual_sources: Sequence[_ConversionSource],
     publication_sha256: tuple[str, ...],
+    compiled_conversion: tuple[
+        Mapping[str, Any], datetime, tuple[str, ...]
+    ] | None,
 ) -> tuple[
     tuple[tuple[str, ...], datetime, tuple[str, ...]],
     HistoricalConversionEvidence,
@@ -5220,35 +5348,56 @@ def _conversion_from_publication(
                 raise ValueError(f"{side} visual opportunities are invalid")
         visuals[player_id] = visual
 
-    if complete_profiles:
-        top_six_xbh, top_six_xbh_opportunities = _weighted_profile_rate(
-            profile_rows[:6], "xbh_rate",
-        )
-        observed_pa = [profile.get("observed_pa") for profile in profile_rows]
-        effective_pa = (
-            sum(observed_pa)
-            if all(type(value) is int and value >= 0 for value in observed_pa)
-            and sum(observed_pa) > 0
-            else None
-        )
-    else:
+    compiled_feature_as_of: datetime | None = None
+    compiled_sources: tuple[str, ...] = ()
+    if compiled_conversion is None:
+        traffic_lift = traffic_opportunities = None
+        damage_lift = damage_opportunities = None
+        conversion_lift = conversion_opportunities = None
         top_six_xbh = top_six_xbh_opportunities = None
+        top_six_xbh_prior = None
+        connected_pairs = lineup_breaks = adjacency_opportunities = None
+        adjacency_prior = None
+        gdp_rate = gdp_opportunities = None
+        gdp_prior = None
+        runner_rate = runner_opportunities = None
+        runner_prior = None
+        visual_players = None
+        lineup_size = 9
         effective_pa = None
-    gdp_rate = gdp_opportunities = None
-    runner_rate = runner_opportunities = None
-
-    visual_status: list[bool] = []
-    for player_id in lineup_ids:
-        visual = visuals.get(player_id)
-        if visual is None:
-            visual_status.append(False)
-            continue
-        visual_status.append(
-            visual["pitch_opportunities"] > 0
-            and visual["velocity_opportunities"] > 0
-        )
-    visual_players = sum(visual_status)
-    connected_pairs = lineup_breaks = adjacency_opportunities = None
+    else:
+        compiled_side, compiled_feature_as_of, compiled_sources = compiled_conversion
+        components = compiled_side["components"]
+        coverage = compiled_side["coverage"]
+        traffic = components["traffic_lift"]
+        damage = components["damage_lift"]
+        conversion = components["conversion_lift"]
+        top_six = components["top_six_extra_base_hit_density"]
+        adjacency = components["top_six_adjacency"]
+        gdp = components["ground_ball_double_play_exposure"]
+        runner = components["runner_advancement"]
+        traffic_lift = traffic["value"]
+        traffic_opportunities = traffic["opportunities"]
+        damage_lift = damage["value"]
+        damage_opportunities = damage["opportunities"]
+        conversion_lift = conversion["value"]
+        conversion_opportunities = conversion["opportunities"]
+        top_six_xbh = top_six["value"]
+        top_six_xbh_opportunities = top_six["opportunities"]
+        top_six_xbh_prior = top_six["prior"]
+        connected_pairs = adjacency["connected_pairs"]
+        lineup_breaks = adjacency["lineup_break_count"]
+        adjacency_opportunities = adjacency["opportunities"]
+        adjacency_prior = adjacency["prior"]
+        gdp_rate = gdp["value"]
+        gdp_opportunities = gdp["opportunities"]
+        gdp_prior = gdp["prior"]
+        runner_rate = runner["value"]
+        runner_opportunities = runner["opportunities"]
+        runner_prior = runner["prior"]
+        visual_players = coverage["visual_players"]
+        lineup_size = coverage["lineup_size"]
+        effective_pa = coverage["effective_plate_appearances"]
 
     contributing_sources = tuple({
         source
@@ -5258,33 +5407,47 @@ def _conversion_from_publication(
             *visual_sources,
         )
     })
-    feature_as_of = max(source.observed_at for source in contributing_sources)
+    feature_times = [source.observed_at for source in contributing_sources]
+    if compiled_feature_as_of is not None:
+        feature_times.append(compiled_feature_as_of)
+    feature_as_of = max(feature_times)
     source_sha256 = tuple(sorted({
         *publication_sha256,
+        *compiled_sources,
         *(source.content_hash for source in contributing_sources),
     }))
 
     evidence = HistoricalConversionEvidence(
-        "historical-conversion-evidence.v1",
-        game.game_id,
-        game.game_date,
-        game.scheduled_first_pitch,
-        team_id,
-        lineup_ids,
-        source_sha256,
-        feature_as_of,
-        top_six_xbh,
-        top_six_xbh_opportunities,
-        connected_pairs,
-        lineup_breaks,
-        adjacency_opportunities,
-        gdp_rate,
-        gdp_opportunities,
-        runner_rate,
-        runner_opportunities,
-        visual_players,
-        9,
-        effective_pa,
+        schema_version="historical-conversion-evidence.v1",
+        game_id=game.game_id,
+        game_date=game.game_date,
+        scheduled_first_pitch=game.scheduled_first_pitch,
+        batting_team_id=team_id,
+        lineup_player_ids=lineup_ids,
+        source_sha256=source_sha256,
+        feature_as_of=feature_as_of,
+        top_six_extra_base_hit_density=top_six_xbh,
+        top_six_extra_base_hit_opportunities=top_six_xbh_opportunities,
+        top_six_connected_pairs=connected_pairs,
+        top_six_lineup_break_count=lineup_breaks,
+        top_six_adjacency_opportunities=adjacency_opportunities,
+        ground_ball_double_play_rate=gdp_rate,
+        ground_ball_double_play_opportunities=gdp_opportunities,
+        runner_advancement_rate=runner_rate,
+        runner_advancement_opportunities=runner_opportunities,
+        visual_players=visual_players,
+        lineup_size=lineup_size,
+        effective_plate_appearances=effective_pa,
+        traffic_lift=traffic_lift,
+        traffic_lift_opportunities=traffic_opportunities,
+        damage_lift=damage_lift,
+        damage_lift_opportunities=damage_opportunities,
+        conversion_lift=conversion_lift,
+        conversion_lift_opportunities=conversion_opportunities,
+        top_six_extra_base_hit_prior=top_six_xbh_prior,
+        top_six_adjacency_prior=adjacency_prior,
+        ground_ball_double_play_prior=gdp_prior,
+        runner_advancement_prior=runner_prior,
     )
     return (lineup_ids, feature_as_of, source_sha256), evidence
 
@@ -5297,6 +5460,10 @@ def _bridge_expectations_from_publication(
     dict[tuple[str, str], tuple[float, datetime, tuple[str, ...]]],
     dict[tuple[str, str], tuple[str, ...]],
     tuple[str, ...],
+    dict[
+        tuple[str, str],
+        tuple[Mapping[str, Any], datetime, tuple[str, ...]],
+    ],
 ]:
     bundle_root = final / "v2-input"
     manifest_path = bundle_root / "manifest.json"
@@ -5310,7 +5477,12 @@ def _bridge_expectations_from_publication(
     if any(not path.is_file() or path.is_symlink() for path in (
         manifest_path, config_path, fitted_path,
     )):
-        return {}, {key: ("missing_base_bridge_expectation",) for key in keys}, ()
+        return (
+            {},
+            {key: ("missing_base_bridge_expectation",) for key in keys},
+            (),
+            {},
+        )
     try:
         build, _build_bytes = _read_json(
             final / "PUBLICATION-BUILD.json", "publication build",
@@ -5370,12 +5542,22 @@ def _bridge_expectations_from_publication(
         OSError, UnicodeError, ValueError, LiveInputError, LivePriorError,
         LiveSourceError,
     ):
-        return {}, {
-            key: ("invalid_bound_frozen_handoff_evidence",) for key in keys
-        }, ()
+        return (
+            {},
+            {
+                key: ("invalid_bound_frozen_handoff_evidence",)
+                for key in keys
+            },
+            (),
+            {},
+        )
 
     expectations: dict[
         tuple[str, str], tuple[float, datetime, tuple[str, ...]]
+    ] = {}
+    conversion_evidence: dict[
+        tuple[str, str],
+        tuple[Mapping[str, Any], datetime, tuple[str, ...]],
     ] = {}
     exclusions: dict[tuple[str, str], tuple[str, ...]] = {}
     for game in games:
@@ -5421,12 +5603,29 @@ def _bridge_expectations_from_publication(
             if any(value >= game.scheduled_first_pitch for value in captured_at):
                 raise ValueError("bridge source must precede first pitch")
             feature_as_of = max(captured_at)
+            from analysis_tools.model_v2.run_conversion_support import (
+                normalize_run_conversion_gate,
+            )
+
+            conversion_gate = normalize_run_conversion_gate(
+                compiled.priority_context["run_conversion_gate"]
+            )
+            if conversion_gate["schema_version"] != "run-conversion-gate.v2":
+                raise ValueError("compiled conversion evidence is not v2")
             bullpen = baseball_input.get("bullpen")
             if not isinstance(bullpen, Mapping):
                 raise ValueError("compiled bullpen input is invalid")
             for side, team_id in (
                 ("away", game.away_team_id), ("home", game.home_team_id),
             ):
+                conversion_evidence[(game.game_id, team_id)] = (
+                    {
+                        "components": conversion_gate[side]["components"],
+                        "coverage": conversion_gate[side]["coverage"],
+                    },
+                    feature_as_of,
+                    bound_hashes,
+                )
                 value = bullpen.get(side)
                 bridge = value.get("bridge_runs") if isinstance(value, Mapping) else None
                 if (
@@ -5444,7 +5643,7 @@ def _bridge_expectations_from_publication(
         except (LiveInputError, LiveSourceError, OSError, TypeError, ValueError):
             for key in game_keys:
                 exclusions[key] = ("invalid_bound_frozen_handoff_evidence",)
-    return expectations, exclusions, bound_hashes
+    return expectations, exclusions, bound_hashes, conversion_evidence
 
 
 def _load_frozen_publication_evidence(
@@ -5550,7 +5749,12 @@ def _load_frozen_publication_evidence(
                     final / "SHA256SUMS",
                 )
             }))
-            bridge_values, bridge_reasons, bridge_sources = (
+            (
+                bridge_values,
+                bridge_reasons,
+                bridge_sources,
+                compiled_conversion_values,
+            ) = (
                 _bridge_expectations_from_publication(
                     final, date_games, publication_sources,
                 )
@@ -5669,6 +5873,7 @@ def _load_frozen_publication_evidence(
                         baseball_sources=baseball_sources,
                         visual_sources=visual_sources,
                         publication_sha256=publication_sources,
+                        compiled_conversion=compiled_conversion_values.get(key),
                     )
                     if evidence.batting_team_id != team_id:
                         raise ValueError("frozen conversion side identity mismatch")
