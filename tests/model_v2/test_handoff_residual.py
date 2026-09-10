@@ -299,6 +299,120 @@ class HandoffResidualFitTest(unittest.TestCase):
                         max_age_days=365,
                     )
 
+    def test_artifact_loader_accepts_exact_realizable_numeric_edges(self):
+        artifact = fit_handoff_residual(training_rows(), revision=REVISION, seed=7)
+        created_at = datetime.fromisoformat(artifact["created_at"])
+        artifact["training_residual_mean_runs"] = 100.0
+        artifact["residual_mean_delta_runs"] = 600.0
+        artifact["residual_sigma_delta"] = 1200.0
+        artifact["residual_upper_tail_probability"] = 1.0
+        artifact["residual_cluster_increment_runs"] = 1200.0
+        artifact["fitted_bounds"] = {
+            "residual_mean_delta_runs": {"lower": -600.0, "upper": 600.0},
+            "residual_sigma_delta": {"lower": 0.0, "upper": 1200.0},
+            "residual_upper_tail_probability": {"lower": 0.0, "upper": 1.0},
+            "residual_cluster_increment_runs": {"lower": 0.0, "upper": 1200.0},
+        }
+        rehash_artifact(artifact)
+
+        loaded = load_handoff_residual(
+            artifact,
+            scheduled_first_pitch=created_at + timedelta(days=1),
+            max_age_days=365,
+        )
+
+        self.assertEqual(loaded.training_residual_mean_runs, 100.0)
+        self.assertEqual(loaded.residual_mean_delta_runs, 600.0)
+        self.assertEqual(loaded.residual_sigma_delta, 1200.0)
+        self.assertEqual(loaded.residual_upper_tail_probability, 1.0)
+        self.assertEqual(loaded.residual_cluster_increment_runs, 1200.0)
+
+        artifact["training_residual_mean_runs"] = -100.0
+        artifact["residual_mean_delta_runs"] = -600.0
+        rehash_artifact(artifact)
+        loaded = load_handoff_residual(
+            artifact,
+            scheduled_first_pitch=created_at + timedelta(days=1),
+            max_age_days=365,
+        )
+        self.assertEqual(loaded.training_residual_mean_runs, -100.0)
+        self.assertEqual(loaded.residual_mean_delta_runs, -600.0)
+
+    def test_artifact_loader_rejects_values_outside_realizable_numeric_domains(self):
+        artifact = fit_handoff_residual(training_rows(), revision=REVISION, seed=7)
+        created_at = datetime.fromisoformat(artifact["created_at"])
+        artifact["fitted_bounds"] = {
+            "residual_mean_delta_runs": {"lower": -600.0, "upper": 600.0},
+            "residual_sigma_delta": {"lower": 0.0, "upper": 1200.0},
+            "residual_upper_tail_probability": {"lower": 0.0, "upper": 1.0},
+            "residual_cluster_increment_runs": {"lower": 0.0, "upper": 1200.0},
+        }
+        cases = (
+            ("training_residual_mean_runs", 100.000001),
+            ("training_residual_mean_runs", -100.000001),
+            ("training_residual_mean_runs", 1e308),
+            ("residual_mean_delta_runs", 600.000001),
+            ("residual_mean_delta_runs", -600.000001),
+            ("residual_mean_delta_runs", 1e308),
+            ("residual_sigma_delta", 1200.000001),
+            ("residual_sigma_delta", 1e308),
+            ("residual_upper_tail_probability", 1.000001),
+            ("residual_upper_tail_probability", 1e308),
+            ("residual_cluster_increment_runs", 1200.000001),
+            ("residual_cluster_increment_runs", 1e308),
+        )
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                invalid = deepcopy(artifact)
+                invalid[field] = value
+                rehash_artifact(invalid)
+                with self.assertRaises(ValueError):
+                    load_handoff_residual(
+                        invalid,
+                        scheduled_first_pitch=created_at + timedelta(days=1),
+                        max_age_days=365,
+                    )
+
+    def test_artifact_loader_rejects_fitted_bounds_outside_realizable_domains(self):
+        artifact = fit_handoff_residual(training_rows(), revision=REVISION, seed=7)
+        created_at = datetime.fromisoformat(artifact["created_at"])
+        valid_bounds = {
+            "residual_mean_delta_runs": {"lower": -600.0, "upper": 600.0},
+            "residual_sigma_delta": {"lower": 0.0, "upper": 1200.0},
+            "residual_upper_tail_probability": {"lower": 0.0, "upper": 1.0},
+            "residual_cluster_increment_runs": {"lower": 0.0, "upper": 1200.0},
+        }
+        cases = (
+            ("residual_mean_delta_runs", "lower", -600.000001),
+            ("residual_mean_delta_runs", "upper", 600.000001),
+            ("residual_sigma_delta", "lower", 1200.000001),
+            ("residual_sigma_delta", "upper", 1200.000001),
+            ("residual_upper_tail_probability", "lower", 1.000001),
+            ("residual_upper_tail_probability", "upper", 1.000001),
+            ("residual_cluster_increment_runs", "lower", 1200.000001),
+            ("residual_cluster_increment_runs", "upper", 1200.000001),
+            ("residual_mean_delta_runs", "upper", 1e308),
+            ("residual_sigma_delta", "upper", 1e308),
+            ("residual_upper_tail_probability", "upper", 1e308),
+            ("residual_cluster_increment_runs", "upper", 1e308),
+        )
+        for field, endpoint, value in cases:
+            with self.subTest(field=field, endpoint=endpoint, value=value):
+                invalid = deepcopy(artifact)
+                invalid["fitted_bounds"] = deepcopy(valid_bounds)
+                invalid["fitted_bounds"][field][endpoint] = value
+                if endpoint == "lower" and value > valid_bounds[field]["upper"]:
+                    invalid["fitted_bounds"][field]["upper"] = value
+                with self.assertRaises(ValueError):
+                    handoff_module._parse_bounds(invalid["fitted_bounds"])
+                rehash_artifact(invalid)
+                with self.assertRaises(ValueError):
+                    load_handoff_residual(
+                        invalid,
+                        scheduled_first_pitch=created_at + timedelta(days=1),
+                        max_age_days=365,
+                    )
+
     def test_fit_and_loader_close_integer_overflow_as_value_error(self):
         huge = 10**10_000
         for field in ("official_bridge_runs", "base_bridge_expected_runs"):

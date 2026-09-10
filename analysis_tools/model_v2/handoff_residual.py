@@ -29,6 +29,12 @@ _EXPECTED_FORWARD_FOLD_COUNT = 3
 _MAX_ELIGIBLE_ROWS = 10_000
 _MAX_ARTIFACT_AGE_DAYS = 36_500
 _MAX_TRAINING_BRIDGE_RUNS = 100.0
+_MAX_RAW_HANDOFF_RESIDUAL_ABS = _MAX_TRAINING_BRIDGE_RUNS
+_MIN_HANDOFF_EXPOSURE = (15.0 - 14.0) / 6.0
+_MAX_UNIT_HANDOFF_RESIDUAL_ABS = (
+    _MAX_RAW_HANDOFF_RESIDUAL_ABS / _MIN_HANDOFF_EXPOSURE
+)
+_MAX_UNIT_HANDOFF_RESIDUAL_DISTANCE = 2.0 * _MAX_UNIT_HANDOFF_RESIDUAL_ABS
 # Artifact seeds use the complete unsigned 64-bit range.
 _MAX_SEED = (1 << 64) - 1
 _COMMIT_LENGTH = 40
@@ -56,6 +62,23 @@ _RESIDUAL_PARAMETER_FIELDS = (
     "residual_sigma_delta",
     "residual_upper_tail_probability",
     "residual_cluster_increment_runs",
+)
+_RESIDUAL_PARAMETER_DOMAINS = MappingProxyType(
+    {
+        "residual_mean_delta_runs": (
+            -_MAX_UNIT_HANDOFF_RESIDUAL_ABS,
+            _MAX_UNIT_HANDOFF_RESIDUAL_ABS,
+        ),
+        "residual_sigma_delta": (
+            0.0,
+            _MAX_UNIT_HANDOFF_RESIDUAL_DISTANCE,
+        ),
+        "residual_upper_tail_probability": (0.0, 1.0),
+        "residual_cluster_increment_runs": (
+            0.0,
+            _MAX_UNIT_HANDOFF_RESIDUAL_DISTANCE,
+        ),
+    }
 )
 _ARTIFACT_FIELDS = frozenset(
     {
@@ -617,12 +640,23 @@ def _parse_bounds(value: Any) -> dict[str, Mapping[str, float]]:
             raise ValueError(f"{name} fitted bounds are invalid")
         lower = _artifact_number(raw["lower"], f"{name}.lower")
         upper = _artifact_number(raw["upper"], f"{name}.upper")
-        if lower > upper or (name != "residual_mean_delta_runs" and lower < 0.0):
-            raise ValueError(f"{name} fitted bounds are invalid")
-        if name == "residual_upper_tail_probability" and upper > 1.0:
+        domain_lower, domain_upper = _RESIDUAL_PARAMETER_DOMAINS[name]
+        if (
+            lower > upper
+            or not domain_lower <= lower <= domain_upper
+            or not domain_lower <= upper <= domain_upper
+        ):
             raise ValueError(f"{name} fitted bounds are invalid")
         result[name] = MappingProxyType({"lower": lower, "upper": upper})
     return result
+
+
+def _residual_parameter(value: Any, name: str) -> float:
+    parsed = _artifact_number(value, name)
+    lower, upper = _RESIDUAL_PARAMETER_DOMAINS[name]
+    if not lower <= parsed <= upper:
+        raise ValueError(f"{name} is outside its realizable domain")
+    return parsed
 
 
 def _reject_nonfinite(value: Any) -> None:
@@ -717,19 +751,21 @@ def load_handoff_residual(
     training_mean = _artifact_number(
         artifact["training_residual_mean_runs"], "training_residual_mean_runs"
     )
+    if not (
+        -_MAX_RAW_HANDOFF_RESIDUAL_ABS
+        <= training_mean
+        <= _MAX_RAW_HANDOFF_RESIDUAL_ABS
+    ):
+        raise ValueError(
+            "training_residual_mean_runs is outside its realizable domain"
+        )
     bounds = _parse_bounds(artifact["fitted_bounds"])
     parameters = {}
     for name in _RESIDUAL_PARAMETER_FIELDS:
-        value = _artifact_number(artifact[name], name)
+        value = _residual_parameter(artifact[name], name)
         if not bounds[name]["lower"] <= value <= bounds[name]["upper"]:
             raise ValueError(f"{name} falls outside fitted bounds")
         parameters[name] = value
-    if parameters["residual_sigma_delta"] < 0.0:
-        raise ValueError("residual_sigma_delta must be nonnegative")
-    if not 0.0 <= parameters["residual_upper_tail_probability"] <= 1.0:
-        raise ValueError("residual_upper_tail_probability must be a probability")
-    if parameters["residual_cluster_increment_runs"] < 0.0:
-        raise ValueError("residual_cluster_increment_runs must be nonnegative")
     revision = artifact["implementation_revision"]
     if (
         type(revision) is not str
