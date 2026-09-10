@@ -208,6 +208,51 @@ class RunConversionGateContractTest(unittest.TestCase):
             self.assertEqual(result[side]["components"], evidence["components"])
             self.assertEqual(result[side]["coverage"], evidence["coverage"])
 
+    def test_gate_confidence_rejects_boolean_for_both_statuses(self):
+        gates = (
+            build_run_conversion_gate(
+                side_evidence(), side_evidence(), artifact()
+            ),
+            build_run_conversion_gate(
+                side_evidence(), side_evidence(), None
+            ),
+        )
+
+        for gate in gates:
+            for boolean in (False, True):
+                hostile = deepcopy(gate)
+                hostile["home"]["confidence"] = boolean
+                with self.subTest(
+                    status=gate["status"], boolean=boolean
+                ), self.assertRaises(ValueError):
+                    normalize_run_conversion_gate(hostile)
+
+    def test_adjacent_gate_numeric_fields_reject_boolean_values(self):
+        gates = (
+            build_run_conversion_gate(
+                side_evidence(), side_evidence(), artifact()
+            ),
+            build_run_conversion_gate(
+                side_evidence(), side_evidence(), None
+            ),
+        )
+
+        for gate in gates:
+            for field in (
+                "conversion_support_score",
+                "activation_threshold",
+                "support_threshold",
+            ):
+                for boolean in (False, True):
+                    hostile = deepcopy(gate)
+                    hostile["home"][field] = boolean
+                    with self.subTest(
+                        status=gate["status"],
+                        field=field,
+                        boolean=boolean,
+                    ), self.assertRaises(ValueError):
+                        normalize_run_conversion_gate(hostile)
+
     def test_only_eligible_visual_lifts_can_activate_available_gate(self):
         inactive = side_evidence(
             traffic_lift=component(0.50, eligible=False),

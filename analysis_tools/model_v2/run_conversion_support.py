@@ -1373,11 +1373,14 @@ def _gate_side(value: Any, *, status: str) -> dict[str, Any]:
         {"components": value["components"], "coverage": value["coverage"]}
     )
     if status == "artifact_unavailable":
+        confidence = _number(
+            value["confidence"], "confidence", minimum=0.0, maximum=1.0
+        )
         if (
             value["conversion_support_score"] is not None
             or value["activation_threshold"] is not None
             or value["support_threshold"] is not None
-            or value["confidence"] != 0.0
+            or confidence != 0.0
             or value["supported"] is not False
         ):
             raise RunConversionSupportError(
@@ -1385,7 +1388,6 @@ def _gate_side(value: Any, *, status: str) -> dict[str, Any]:
             )
         expected_active = _legacy_response_active(evidence)
         score = activation = support = None
-        confidence = 0.0
     else:
         score = _number(
             value["conversion_support_score"],

@@ -26,6 +26,9 @@ from analysis_tools.model_v2.first_five_calibration import (
     FirstFiveCalibrationFitError,
     FirstFiveCalibrationRevisionError,
 )
+from analysis_tools.model_v2.handoff_residual import (
+    CALIBRATION_BUILDER_FILES as HANDOFF_CALIBRATION_BUILDER_FILES,
+)
 from analysis_tools.model_v2.live_pipeline import project_live_slate
 from analysis_tools.model_v2.live_report import (
     PinnedReportRoot,
@@ -3017,7 +3020,14 @@ class LivePipelineCliTest(unittest.TestCase):
         self.assertTrue(hasattr(cli_module, "_calibration_builder_revision"))
         root = Path(cli_module.__file__).resolve().parents[2]
         current = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
+            [
+                "git",
+                "log",
+                "-1",
+                "--format=%H",
+                "--",
+                *HANDOFF_CALIBRATION_BUILDER_FILES,
+            ],
             cwd=root,
             text=True,
             capture_output=True,
