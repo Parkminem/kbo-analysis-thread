@@ -71,6 +71,7 @@ CALIBRATION_BUILDER_FILES = (
     "analysis_tools/model_v2/sources.py",
     "analysis_tools/model_v2/config.py",
     "analysis_tools/model_v2/live_input.py",
+    "analysis_tools/model_v2/offense.py",
     "analysis_tools/model_v2/live_priors.py",
     "analysis_tools/model_v2/live_sources.py",
     "analysis_tools/model_v2/schemas.py",

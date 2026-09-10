@@ -4,8 +4,12 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import math
+from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 from collections.abc import Mapping
+from unittest.mock import patch
 
 from analysis_tools.model_v2 import run_conversion_support as support_module
 from analysis_tools.model_v2.calibration_data import ConversionSupportTrainingRow
@@ -772,6 +776,56 @@ class RunConversionFitTest(unittest.TestCase):
                 ],
             },
         )
+
+    def test_offense_only_revision_invalidates_prior_fitted_artifact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            module_path = root / "analysis_tools/model_v2/run_conversion_support.py"
+            offense_path = root / "analysis_tools/model_v2/offense.py"
+            module_path.parent.mkdir(parents=True)
+            module_path.write_text("# calibration builder\n", encoding="utf-8")
+            offense_path.write_text("# offense v1\n", encoding="utf-8")
+
+            def git(*arguments):
+                return subprocess.run(
+                    ("git", *arguments),
+                    cwd=root,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                ).stdout.strip()
+
+            git("init", "-q")
+            git("add", ".")
+            git(
+                "-c", "user.name=Task7 Test",
+                "-c", "user.email=task7@example.invalid",
+                "commit", "-q", "-m", "baseline builder",
+            )
+            prior_revision = git("rev-parse", "HEAD")
+
+            with patch.object(support_module, "__file__", str(module_path)):
+                fitted = fit_run_conversion_support(
+                    self.training_rows(),
+                    revision=prior_revision,
+                    seed=20260714,
+                )
+                offense_path.write_text("# offense v2\n", encoding="utf-8")
+                git("add", "analysis_tools/model_v2/offense.py")
+                git(
+                    "-c", "user.name=Task7 Test",
+                    "-c", "user.email=task7@example.invalid",
+                    "commit", "-q", "-m", "change offense only",
+                )
+
+                current_revision = calibration_builder_revision(
+                    require_clean=False
+                )
+                self.assertNotEqual(current_revision, prior_revision)
+                with self.assertRaisesRegex(ValueError, "current builder"):
+                    build_run_conversion_gate(
+                        side_evidence(), side_evidence(), fitted
+                    )
 
     def test_training_rejects_gdp_prior_outside_frozen_live_contract(self):
         conversion, base = training_pair(7)

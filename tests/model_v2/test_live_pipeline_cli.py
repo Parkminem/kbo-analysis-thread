@@ -3108,6 +3108,7 @@ class LivePipelineCliTest(unittest.TestCase):
             self.assertIn("analysis_tools/model_v2/training_data.py", paths)
             self.assertIn("analysis_tools/model_v2/training_store.py", paths)
             self.assertIn("analysis_tools/model_v2/sources.py", paths)
+            self.assertIn("analysis_tools/model_v2/offense.py", paths)
 
     def test_calibration_preflight_cli_rejects_caller_asserted_revision(self):
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
