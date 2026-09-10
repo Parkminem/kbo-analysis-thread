@@ -258,7 +258,7 @@ class SimulationReproducibilityTest(unittest.TestCase):
                 "uncertainty": 0.1,
                 "handoff_cluster": {
                     "residual_mean_delta_runs": 0.2,
-                    "residual_sigma_delta": 0.2,
+                    "residual_sigma_delta": 0.1,
                     "residual_upper_tail_probability": 0.4,
                     "residual_cluster_increment_runs": 1.5,
                 },
@@ -300,7 +300,7 @@ class SimulationReproducibilityTest(unittest.TestCase):
         noncluster_mean = bridge_mean - probability * increment
         self.assertAlmostEqual(calls[1][0], noncluster_mean)
         self.assertAlmostEqual(
-            calls[1][1], math.tanh(0.1) + 0.2 * exposure
+            calls[1][1], math.tanh(0.1) + 0.1 * exposure
         )
         self.assertAlmostEqual(score, noncluster_mean + increment)
 
@@ -383,7 +383,7 @@ class SimulationReproducibilityTest(unittest.TestCase):
                 "uncertainty": 0.1,
                 "handoff_cluster": {
                     "residual_mean_delta_runs": 0.0,
-                    "residual_sigma_delta": 2.0,
+                    "residual_sigma_delta": 0.11,
                     "residual_upper_tail_probability": 0.0,
                     "residual_cluster_increment_runs": 0.0,
                 },
@@ -411,7 +411,7 @@ class SimulationReproducibilityTest(unittest.TestCase):
         bullpen = {
             "handoff_cluster": {
                 "residual_mean_delta_runs": 0.0,
-                "residual_sigma_delta": 2.000001,
+                "residual_sigma_delta": 0.110001,
                 "residual_upper_tail_probability": 0.0,
                 "residual_cluster_increment_runs": 0.0,
             }
@@ -423,7 +423,7 @@ class SimulationReproducibilityTest(unittest.TestCase):
     def test_handoff_simulator_uses_shared_runtime_parameter_limits(self):
         expected_limits = {
             "residual_mean_delta_runs": (-30.0, 30.0),
-            "residual_sigma_delta": (0.0, 2.0),
+            "residual_sigma_delta": (0.0, 0.11),
             "residual_upper_tail_probability": (0.0, 1.0),
             "residual_cluster_increment_runs": (0.0, 30.0),
         }
@@ -450,6 +450,69 @@ class SimulationReproducibilityTest(unittest.TestCase):
                     simulation_module._handoff_contract(
                         {"handoff_cluster": invalid}
                     )
+
+    def test_handoff_sigma_cap_covers_stable_normal_support_without_clamp(self):
+        sigma_delta = handoff_module.HANDOFF_RUNTIME_PARAMETER_LIMITS[
+            "residual_sigma_delta"
+        ][1]
+        terms = simulation_module._handoff_runtime_terms(
+            {
+                "bridge_runs": 30.0,
+                "handoff_cluster": {
+                    "residual_mean_delta_runs": 30.0,
+                    "residual_sigma_delta": sigma_delta,
+                    "residual_upper_tail_probability": 0.0,
+                    "residual_cluster_increment_runs": 0.0,
+                },
+            },
+            1.5,
+            1.0,
+        )
+        self.assertEqual(terms["noncluster_mean"], 90.0)
+        total_sigma = 1.0 + 1.5 * sigma_delta
+        self.assertEqual(terms["bridge_sigma"], total_sigma)
+
+        uniform_floor = 2.0**-53
+        z_abs_max = math.sqrt(-2.0 * math.log(uniform_floor))
+        safe_total_sigma = z_abs_max - math.sqrt(
+            z_abs_max**2 - 2.0 * math.log(1_000_000.0 / 90.0)
+        )
+        self.assertLessEqual(total_sigma, safe_total_sigma)
+
+        rng = simulation_module._StableRandom("maximum-normal-support")
+        with patch.object(rng, "uniform", side_effect=(uniform_floor, uniform_floor)):
+            supported_z = rng.normal()
+        self.assertLessEqual(abs(supported_z), z_abs_max)
+
+        expected = 90.0 * math.exp(
+            -0.5 * total_sigma * total_sigma + total_sigma * supported_z
+        )
+        draw_rng = simulation_module._StableRandom("maximum-handoff-draw")
+        with patch.object(draw_rng, "normal", return_value=supported_z):
+            actual = simulation_module._mean_preserving_lognormal(
+                90.0, total_sigma, draw_rng
+            )
+        self.assertEqual(actual, expected)
+        self.assertLess(actual, 1_000_000.0)
+
+    def test_handoff_sigma_z_4_5005_regression_preserves_equation(self):
+        sigma_delta = handoff_module.HANDOFF_RUNTIME_PARAMETER_LIMITS[
+            "residual_sigma_delta"
+        ][1]
+        total_sigma = 1.0 + 1.5 * sigma_delta
+        z_value = 4.5005
+        expected = 90.0 * math.exp(
+            -0.5 * total_sigma * total_sigma + total_sigma * z_value
+        )
+        rng = simulation_module._StableRandom("reviewer-regression")
+
+        with patch.object(rng, "normal", return_value=z_value):
+            actual = simulation_module._mean_preserving_lognormal(
+                90.0, total_sigma, rng
+            )
+
+        self.assertEqual(actual, expected)
+        self.assertLess(actual, 1_000_000.0)
 
     def test_handoff_numeric_overflow_is_closed_as_value_error(self):
         bullpen = {
@@ -486,7 +549,7 @@ class SimulationReproducibilityTest(unittest.TestCase):
                 "uncertainty": 0.1,
                 "handoff_cluster": {
                     "residual_mean_delta_runs": 1.0,
-                    "residual_sigma_delta": 2.0,
+                    "residual_sigma_delta": 0.11,
                     "residual_upper_tail_probability": 1.0,
                     "residual_cluster_increment_runs": 3.0,
                 },
@@ -525,7 +588,7 @@ class SimulationReproducibilityTest(unittest.TestCase):
         changed = copy.deepcopy(baseline)
         changed["baseball_input"]["bullpen"]["away"]["handoff_cluster"] = {
             "residual_mean_delta_runs": 0.1,
-            "residual_sigma_delta": 0.15,
+            "residual_sigma_delta": 0.1,
             "residual_upper_tail_probability": 0.2,
             "residual_cluster_increment_runs": 0.5,
         }

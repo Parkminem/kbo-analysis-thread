@@ -34,6 +34,27 @@ _MIN_HANDOFF_EXPOSURE = (15.0 - 14.0) / 6.0
 _MAX_UNIT_HANDOFF_RESIDUAL_ABS = (
     _MAX_RAW_HANDOFF_RESIDUAL_ABS / _MIN_HANDOFF_EXPOSURE
 )
+_MAX_HANDOFF_BRIDGE_INPUT_RUNS = 30.0
+_MAX_HANDOFF_EXPOSURE = 1.5
+_MAX_HANDOFF_EXISTING_SIGMA = 1.0
+_MAX_HANDOFF_LOGNORMAL_RATE = 1_000_000.0
+_STABLE_RANDOM_UNIFORM_FLOOR = 2.0**-53
+_STABLE_NORMAL_ABS_MAX = math.sqrt(
+    -2.0 * math.log(_STABLE_RANDOM_UNIFORM_FLOOR)
+)
+_MAX_HANDOFF_BRIDGE_MEAN = (
+    2.0 * _MAX_HANDOFF_BRIDGE_INPUT_RUNS * _MAX_HANDOFF_EXPOSURE
+)
+_SAFE_HANDOFF_TOTAL_SIGMA = _STABLE_NORMAL_ABS_MAX - math.sqrt(
+    _STABLE_NORMAL_ABS_MAX**2
+    - 2.0 * math.log(_MAX_HANDOFF_LOGNORMAL_RATE / _MAX_HANDOFF_BRIDGE_MEAN)
+)
+# At mean 90 and every StableRandom normal draw, this floor stays below 1e6.
+_MAX_HANDOFF_SIGMA_DELTA = math.floor(
+    ((_SAFE_HANDOFF_TOTAL_SIGMA - _MAX_HANDOFF_EXISTING_SIGMA)
+     / _MAX_HANDOFF_EXPOSURE)
+    * 100.0
+) / 100.0
 # Artifact seeds use the complete unsigned 64-bit range.
 _MAX_SEED = (1 << 64) - 1
 _COMMIT_LENGTH = 40
@@ -64,10 +85,16 @@ _RESIDUAL_PARAMETER_FIELDS = (
 )
 HANDOFF_RUNTIME_PARAMETER_LIMITS = MappingProxyType(
     {
-        "residual_mean_delta_runs": (-30.0, 30.0),
-        "residual_sigma_delta": (0.0, 2.0),
+        "residual_mean_delta_runs": (
+            -_MAX_HANDOFF_BRIDGE_INPUT_RUNS,
+            _MAX_HANDOFF_BRIDGE_INPUT_RUNS,
+        ),
+        "residual_sigma_delta": (0.0, _MAX_HANDOFF_SIGMA_DELTA),
         "residual_upper_tail_probability": (0.0, 1.0),
-        "residual_cluster_increment_runs": (0.0, 30.0),
+        "residual_cluster_increment_runs": (
+            0.0,
+            _MAX_HANDOFF_BRIDGE_INPUT_RUNS,
+        ),
     }
 )
 _ARTIFACT_FIELDS = frozenset(
