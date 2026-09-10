@@ -1241,6 +1241,84 @@ class LiveOffenseInputTest(unittest.TestCase):
                         conversion["components"][component_name]["value"]
                     )
 
+    def test_top_six_conversion_evidence_uses_only_source_backed_hitters(self):
+        all_profiles = hitter_profiles()["players"]
+        profile_sets = {
+            "missing": [row for row in all_profiles if row["slot"] > 6],
+            "partial": [
+                row for row in all_profiles if row["slot"] in {1, 2, 3, 7, 8, 9}
+            ],
+            "full": all_profiles,
+        }
+        expected_opportunities = {
+            label: int(round(sum(
+                row["expected_pa"] for row in rows if row["slot"] <= 6
+            )))
+            for label, rows in profile_sets.items()
+        }
+
+        evidence = {}
+        for label, rows in profile_sets.items():
+            config = live_config()
+            config["minimum_hitter_profiles"] = len(rows)
+            compiled = compile_offense(
+                final_lineup(),
+                {"players": rows},
+                visual_players(),
+                batting_cycle(),
+                fitted_priors(),
+                config,
+            )
+            evidence[label] = compiled.detail["run_conversion_evidence"]
+
+        missing = evidence["missing"]["components"][
+            "top_six_extra_base_hit_density"
+        ]
+        self.assertEqual(missing["opportunities"], 0)
+        self.assertIsNone(missing["value"])
+        self.assertFalse(missing["observed"])
+        self.assertFalse(missing["eligible"])
+
+        partial = evidence["partial"]["components"][
+            "top_six_extra_base_hit_density"
+        ]
+        self.assertEqual(
+            partial["opportunities"], expected_opportunities["partial"]
+        )
+        self.assertTrue(partial["observed"])
+        self.assertFalse(partial["eligible"])
+        self.assertFalse(
+            evidence["partial"]["components"]["top_six_adjacency"]["eligible"]
+        )
+
+        full = evidence["full"]["components"][
+            "top_six_extra_base_hit_density"
+        ]
+        self.assertEqual(full["opportunities"], expected_opportunities["full"])
+        self.assertTrue(full["eligible"])
+
+    def test_top_six_adjacency_requires_visual_evidence_for_all_top_six(self):
+        visual = visual_players()["players"]
+        seven_without_top_two = [row for row in visual if row["player_id"] not in {
+            "AWAY-H1", "AWAY-H2",
+        }]
+
+        compiled = compile_offense(
+            final_lineup(),
+            hitter_profiles(),
+            {"players": seven_without_top_two},
+            batting_cycle(),
+            fitted_priors(),
+            live_config(),
+        )
+
+        adjacency = compiled.detail["run_conversion_evidence"]["components"][
+            "top_six_adjacency"
+        ]
+        self.assertFalse(adjacency["observed"])
+        self.assertFalse(adjacency["eligible"])
+        self.assertEqual(adjacency["opportunities"], 0)
+
     def test_good_hitters_require_secured_pitch_and_velocity_evidence(self):
         visual = {
             "players": [

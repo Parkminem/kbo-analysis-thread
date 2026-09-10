@@ -602,6 +602,12 @@ class ConversionSupportTrainingRow(_CalibrationRow):
         )
         for name in count_fields:
             _nonnegative_int(getattr(self, name), name, optional=True)
+        _validate_conversion_adjacency_counts(
+            self.top_six_connected_pairs,
+            self.top_six_lineup_break_count,
+            self.top_six_adjacency_opportunities,
+            label="top-six adjacency",
+        )
         for name in ("traffic_lift", "damage_lift", "conversion_lift"):
             value = getattr(self, name)
             opportunities = getattr(self, f"{name}_opportunities")
@@ -631,18 +637,52 @@ class ConversionSupportTrainingRow(_CalibrationRow):
             self.top_six_adjacency_opportunities,
             self.ground_ball_double_play_rate,
             self.ground_ball_double_play_opportunities,
-            self.runner_advancement_rate,
-            self.runner_advancement_opportunities,
             self.top_six_extra_base_hit_prior,
             self.top_six_adjacency_prior,
             self.ground_ball_double_play_prior,
-            self.runner_advancement_prior,
             self.visual_players,
             self.lineup_size,
             self.effective_plate_appearances,
         )
         if self.eligible and (len(self.lineup_player_ids) != 9 or any(value is None for value in required)):
             raise ValueError("eligible conversion row requires complete source-backed evidence")
+        runner_missing = (
+            self.runner_advancement_rate is None
+            and self.runner_advancement_prior is None
+            and self.runner_advancement_opportunities in (None, 0)
+        )
+        runner_observed = (
+            self.runner_advancement_rate is not None
+            and self.runner_advancement_prior is not None
+            and self.runner_advancement_opportunities is not None
+            and self.runner_advancement_opportunities > 0
+        )
+        if not runner_missing and not runner_observed:
+            raise ValueError(
+                "runner advancement value, opportunities, and prior must be observed together"
+            )
+
+
+def _validate_conversion_adjacency_counts(
+    connected_pairs: Any,
+    lineup_break_count: Any,
+    opportunities: Any,
+    *,
+    label: str,
+) -> tuple[int | None, int | None, int | None]:
+    values = (connected_pairs, lineup_break_count, opportunities)
+    if all(value is None for value in values):
+        return None, None, None
+    if any(value is None for value in values):
+        raise ValueError(f"{label} counts must be observed together")
+    connected = _nonnegative_int(connected_pairs, f"{label} connected_pairs")
+    breaks = _nonnegative_int(lineup_break_count, f"{label} lineup_break_count")
+    total = _nonnegative_int(opportunities, f"{label} opportunities")
+    if any(value > 5 for value in (connected, breaks, total)):
+        raise ValueError(f"{label} counts must be bounded by five")
+    if total != 5 or connected + breaks != total:
+        raise ValueError(f"{label} counts are inconsistent")
+    return connected, breaks, total
 
 
 @dataclass(frozen=True)
@@ -754,15 +794,12 @@ class HistoricalConversionEvidence:
                 raise ValueError(f"{name} value and opportunities must be observed together")
             if value is not None and opportunities <= 0:
                 raise ValueError(f"{name} requires positive opportunities")
-        adjacency = (
+        _validate_conversion_adjacency_counts(
             self.top_six_connected_pairs,
             self.top_six_lineup_break_count,
             self.top_six_adjacency_opportunities,
+            label="historical top-six adjacency",
         )
-        if all(value is not None for value in adjacency) and (
-            adjacency[2] != 5 or adjacency[0] + adjacency[1] != adjacency[2]
-        ):
-            raise ValueError("historical top-six adjacency counts are inconsistent")
         if self.lineup_size is not None and self.lineup_size != 9:
             raise ValueError("historical lineup_size must be nine when observed")
         if (
@@ -2115,8 +2152,6 @@ def build_calibration_generation(
                     "missing_effective_plate_appearances",
                     "missing_ground_ball_double_play",
                     "missing_ground_ball_double_play_prior",
-                    "missing_runner_advancement",
-                    "missing_runner_advancement_prior",
                     "missing_top_six_adjacency",
                     "missing_top_six_adjacency_prior",
                     "missing_top_six_xbh",
@@ -2207,13 +2242,6 @@ def _conversion_missing_reasons(
         reasons.append("missing_ground_ball_double_play")
     if evidence.ground_ball_double_play_prior is None:
         reasons.append("missing_ground_ball_double_play_prior")
-    if (
-        evidence.runner_advancement_rate is None
-        or not evidence.runner_advancement_opportunities
-    ):
-        reasons.append("missing_runner_advancement")
-    if evidence.runner_advancement_prior is None:
-        reasons.append("missing_runner_advancement_prior")
     if evidence.visual_players is None or evidence.visual_players <= 0:
         reasons.append("missing_visual_coverage")
     if (
@@ -5595,15 +5623,25 @@ def _conversion_from_publication(
         damage_opportunities = damage["opportunities"]
         conversion_lift = conversion["value"]
         conversion_opportunities = conversion["opportunities"]
-        top_six_xbh = top_six["value"]
-        top_six_xbh_opportunities = top_six["opportunities"]
-        top_six_xbh_prior = (
-            top_six["prior"] if top_six["observed"] else None
+        top_six_xbh = top_six["value"] if top_six["eligible"] else None
+        top_six_xbh_opportunities = (
+            top_six["opportunities"] if top_six["eligible"] else None
         )
-        connected_pairs = adjacency["connected_pairs"]
-        lineup_breaks = adjacency["lineup_break_count"]
-        adjacency_opportunities = adjacency["opportunities"]
-        adjacency_prior = adjacency["prior"] if adjacency["observed"] else None
+        top_six_xbh_prior = (
+            top_six["prior"] if top_six["eligible"] else None
+        )
+        connected_pairs = (
+            adjacency["connected_pairs"] if adjacency["eligible"] else None
+        )
+        lineup_breaks = (
+            adjacency["lineup_break_count"] if adjacency["eligible"] else None
+        )
+        adjacency_opportunities = (
+            adjacency["opportunities"] if adjacency["eligible"] else None
+        )
+        adjacency_prior = (
+            adjacency["prior"] if adjacency["eligible"] else None
+        )
         gdp_rate = gdp["value"]
         gdp_opportunities = gdp["opportunities"]
         gdp_prior = gdp["prior"] if gdp["observed"] else None

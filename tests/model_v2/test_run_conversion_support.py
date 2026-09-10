@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import unittest
+from collections.abc import Mapping
 
 from analysis_tools.model_v2 import run_conversion_support as support_module
 from analysis_tools.model_v2.calibration_data import ConversionSupportTrainingRow
@@ -17,6 +18,7 @@ from analysis_tools.model_v2.run_conversion_support import (
     load_run_conversion_support,
     normalize_run_conversion_gate,
 )
+from analysis_tools.model_v2.live_input import compile_offense
 from analysis_tools.model_v2.training_data import (
     EvidenceReference,
     ResponseEvidenceReference,
@@ -24,6 +26,14 @@ from analysis_tools.model_v2.training_data import (
     TeamGameFeatures,
     TeamGameLabels,
     TeamGameSegmentRow,
+)
+from tests.model_v2.live_test_support import (
+    batting_cycle,
+    final_lineup,
+    fitted_priors,
+    hitter_profiles,
+    live_config,
+    visual_players,
 )
 
 
@@ -379,6 +389,85 @@ class RunConversionGateContractTest(unittest.TestCase):
                 side_evidence(), side_evidence(), stale
             )
 
+    def test_checksum_valid_artifacts_require_normalized_directed_weights(self):
+        cases = {}
+        all_zero = artifact()
+        all_zero["component_weights"] = {
+            name: 0.0 for name in RUN_CONVERSION_COMPONENTS
+        }
+        cases["all-zero"] = _seal(all_zero)
+
+        under_normalized = artifact()
+        under_normalized["component_weights"]["runner_advancement"] = 0.0
+        cases["under-normalized"] = _seal(under_normalized)
+
+        expected_directions = {
+            name: 1.0 for name in RUN_CONVERSION_COMPONENTS
+        }
+        expected_directions["ground_ball_double_play_exposure"] = -1.0
+        for name, direction in expected_directions.items():
+            wrong = artifact()
+            wrong["component_weights"][name] = (
+                -abs(wrong["component_weights"][name])
+                if direction > 0
+                else abs(wrong["component_weights"][name])
+            )
+            cases[f"wrong-direction:{name}"] = _seal(wrong)
+
+        for label, hostile in cases.items():
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                build_run_conversion_gate(
+                    side_evidence(), side_evidence(), hostile
+                )
+
+    def test_checksum_valid_artifacts_require_positive_activation_threshold(self):
+        for threshold in (0.0, -0.01):
+            hostile = artifact(activation_threshold=threshold)
+            with self.subTest(threshold=threshold), self.assertRaises(ValueError):
+                build_run_conversion_gate(
+                    side_evidence(), side_evidence(), hostile
+                )
+
+    def test_gate_normalization_materializes_hostile_mapping_once(self):
+        class SingleReadMapping(Mapping):
+            def __init__(self, values):
+                self._values = values
+                self._reads = set()
+
+            def __getitem__(self, key):
+                if key in self._reads:
+                    raise RuntimeError(f"second read: {key}")
+                self._reads.add(key)
+                return self._values[key]
+
+            def __iter__(self):
+                return iter(self._values)
+
+            def __len__(self):
+                return len(self._values)
+
+        gate = build_run_conversion_gate(
+            side_evidence(), side_evidence(), artifact()
+        )
+
+        normalized = normalize_run_conversion_gate(SingleReadMapping(gate))
+
+        self.assertEqual(normalized, gate)
+
+    def test_gate_normalization_wraps_hostile_mapping_errors(self):
+        class ExplodingMapping(Mapping):
+            def __getitem__(self, _key):
+                raise RuntimeError("hostile lookup")
+
+            def __iter__(self):
+                raise RuntimeError("hostile iteration")
+
+            def __len__(self):
+                return 1
+
+        with self.assertRaisesRegex(ValueError, "materialize"):
+            normalize_run_conversion_gate(ExplodingMapping())
+
     def test_historical_boolean_gate_is_read_only_v1_compatibility(self):
         normalized = normalize_run_conversion_gate(
             {"home": True, "away": False}
@@ -424,21 +513,19 @@ def training_pair(index, *, game_date=None, validation=False, run_delta=0):
             "top_six_adjacency"
         ],
         ground_ball_double_play_prior=0.035 + (index % 4) * 0.004,
-        runner_advancement_prior=RUN_CONVERSION_MODEL_NEUTRAL_PRIORS[
-            "runner_advancement"
-        ],
+        runner_advancement_prior=None,
         top_six_extra_base_hit_density=0.07 + (index % 6) * 0.015,
-        top_six_extra_base_hit_opportunities=120 + index,
+        top_six_extra_base_hit_opportunities=24 + index % 6,
         top_six_connected_pairs=index % 6,
         top_six_lineup_break_count=5 - index % 6,
         top_six_adjacency_opportunities=5,
         ground_ball_double_play_rate=0.04 + (index % 5) * 0.012,
-        ground_ball_double_play_opportunities=90 + index,
-        runner_advancement_rate=0.38 + (index % 7) * 0.055,
-        runner_advancement_opportunities=80 + index,
+        ground_ball_double_play_opportunities=32 + index % 7,
+        runner_advancement_rate=None,
+        runner_advancement_opportunities=None,
         visual_players=7 + index % 3,
         lineup_size=9,
-        effective_plate_appearances=180 + index,
+        effective_plate_appearances=32 + index % 7,
     )
     base = TeamGameSegmentRow(
         schema_version="team-game-segment.v3",
@@ -571,7 +658,9 @@ class RunConversionFitTest(unittest.TestCase):
                 "ground_ball_double_play_exposure": (
                     conversion.ground_ball_double_play_prior
                 ),
-                "runner_advancement": conversion.runner_advancement_prior,
+                "runner_advancement": RUN_CONVERSION_MODEL_NEUTRAL_PRIORS[
+                    "runner_advancement"
+                ],
             },
         )
 
@@ -689,7 +778,7 @@ class RunConversionFitTest(unittest.TestCase):
             tuple(second[field] for field in fitted_fields),
         )
 
-    def test_fit_skips_rows_with_missing_exact_or_runner_evidence(self):
+    def test_fit_skips_missing_exact_evidence_but_accepts_runtime_missing_runner(self):
         revision = calibration_builder_revision(require_clean=False)
         rows = list(self.training_rows())
         rows[0] = replace(
@@ -703,17 +792,63 @@ class RunConversionFitTest(unittest.TestCase):
             runner_advancement_rate=None,
             runner_advancement_opportunities=None,
             runner_advancement_prior=None,
-            exclusion_reasons=(
-                "missing_runner_advancement",
-                "missing_runner_advancement_prior",
-            ),
+            exclusion_reasons=(),
         )
 
         fitted = fit_run_conversion_support(
             tuple(rows), revision=revision, seed=20260714
         )
 
-        self.assertEqual(fitted["eligible_rows"], 46)
+        self.assertEqual(fitted["eligible_rows"], 47)
+
+    def test_fit_masks_runner_evidence_that_live_cannot_compile(self):
+        revision = calibration_builder_revision(require_clean=False)
+        rows = self.training_rows()
+        with_runner = tuple(
+            replace(
+                row,
+                runner_advancement_rate=0.99,
+                runner_advancement_opportunities=999,
+                runner_advancement_prior=0.01,
+            )
+            if isinstance(row, ConversionSupportTrainingRow)
+            else row
+            for row in rows
+        )
+
+        baseline = fit_run_conversion_support(
+            rows, revision=revision, seed=20260714
+        )
+        altered = fit_run_conversion_support(
+            with_runner, revision=revision, seed=20260714
+        )
+
+        self.assertEqual(baseline, altered)
+        self.assertEqual(baseline["component_weights"]["runner_advancement"], 0.0)
+        self.assertEqual(baseline["confidence_weights"]["runner_advancement"], 0.0)
+
+    def test_fit_then_live_active_team_can_meet_fitted_confidence_gate(self):
+        revision = calibration_builder_revision(require_clean=False)
+        fitted = fit_run_conversion_support(
+            self.training_rows(), revision=revision, seed=20260714
+        )
+        compiled = compile_offense(
+            final_lineup(),
+            hitter_profiles(),
+            visual_players(high_response=True),
+            batting_cycle(),
+            fitted_priors(),
+            live_config(),
+        )
+
+        side = build_run_conversion_gate(
+            compiled.detail["run_conversion_evidence"],
+            compiled.detail["run_conversion_evidence"],
+            fitted,
+        )["home"]
+
+        self.assertTrue(side["response_active"])
+        self.assertGreaterEqual(side["confidence"], fitted["minimum_confidence"])
 
     def test_fit_defers_when_exact_lift_exclusions_leave_insufficient_rows(self):
         revision = calibration_builder_revision(require_clean=False)

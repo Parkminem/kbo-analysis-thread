@@ -827,6 +827,27 @@ def conversion_row(game_date=date(2025, 12, 31), **changes):
 
 
 class CalibrationContractTest(unittest.TestCase):
+    def test_v2_conversion_adjacency_requires_exact_bounded_coherent_counts(self):
+        invalid = (
+            {"top_six_connected_pairs": None},
+            {"top_six_lineup_break_count": None},
+            {"top_six_adjacency_opportunities": None},
+            {
+                "top_six_connected_pairs": 3,
+                "top_six_lineup_break_count": 1,
+                "top_six_adjacency_opportunities": 5,
+            },
+            {
+                "top_six_connected_pairs": 10_000_000,
+                "top_six_lineup_break_count": 0,
+                "top_six_adjacency_opportunities": 10_000_000,
+            },
+        )
+
+        for changes in invalid:
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                conversion_row(**changes)
+
     def test_rows_are_frozen_strict_kst_contracts_with_explicit_lineage(self):
         row = first_five_row()
         self.assertEqual(row.source_sha256, (SOURCE_HASH,))
@@ -871,12 +892,15 @@ class CalibrationContractTest(unittest.TestCase):
             "top_six_extra_base_hit_prior",
             "top_six_adjacency_prior",
             "ground_ball_double_play_prior",
-            "runner_advancement_prior",
         ):
             with self.subTest(field=field), self.assertRaisesRegex(
                 ValueError, "complete source-backed evidence"
             ):
                 replace(row, **{field: None})
+        with self.assertRaisesRegex(
+            ValueError, "runner advancement.*observed together"
+        ):
+            replace(row, runner_advancement_prior=None)
 
     def test_legacy_conversion_row_is_read_without_rewriting_immutable_fields(self):
         payload = conversion_row().to_dict()
@@ -1020,6 +1044,7 @@ class CalibrationCohortTest(unittest.TestCase):
             ground_ball_double_play_opportunities=None,
             runner_advancement_rate=None,
             runner_advancement_opportunities=None,
+            runner_advancement_prior=None,
             visual_players=None,
             lineup_size=None,
             effective_plate_appearances=None,
@@ -1404,13 +1429,8 @@ class CalibrationPublicationTest(unittest.TestCase):
                 self.assertEqual(row.visual_players, 9)
                 self.assertGreater(row.effective_plate_appearances, 0)
                 self.assertGreater(row.top_six_extra_base_hit_opportunities, 0)
-                self.assertEqual(
-                    row.exclusion_reasons,
-                    (
-                        "missing_runner_advancement",
-                        "missing_runner_advancement_prior",
-                    ),
-                )
+                self.assertEqual(row.exclusion_reasons, ())
+                self.assertTrue(row.eligible)
 
     def test_real_bundle_matches_runtime_shrinkage_for_zero_sample_hitter(self):
         game = next(game for game in self.games if game.game_id == "20240401-LG-HH")
@@ -1528,9 +1548,6 @@ class CalibrationPublicationTest(unittest.TestCase):
                     "missing_ground_ball_double_play_prior",
                     row.exclusion_reasons,
                 )
-                self.assertIn(
-                    "missing_runner_advancement_prior", row.exclusion_reasons
-                )
 
     def test_frozen_conversion_rejects_empty_source_provenance(self):
         game = next(game for game in self.games if game.game_id == "20240401-LG-HH")
@@ -1590,7 +1607,7 @@ class CalibrationPublicationTest(unittest.TestCase):
                 frozen.exclusion_reasons[(game.game_id, game.away_team_id)],
             )
 
-    def test_frozen_conversion_isolates_corrupt_away_profile_from_valid_home(self):
+    def test_frozen_conversion_retains_partial_side_without_promoting_top_six(self):
         game = next(game for game in self.games if game.game_id == "20240401-LG-HH")
         with tempfile.TemporaryDirectory() as directory:
             def corrupt_away(inputs):
@@ -1602,15 +1619,18 @@ class CalibrationPublicationTest(unittest.TestCase):
 
             frozen = _load_frozen_publication_evidence(Path(directory), (game,))
 
-            self.assertNotIn(
-                (game.game_id, game.away_team_id), frozen.conversion_evidence
-            )
+            away = frozen.conversion_evidence[
+                (game.game_id, game.away_team_id)
+            ]
             self.assertIn(
                 (game.game_id, game.home_team_id), frozen.conversion_evidence
             )
-            self.assertIn(
-                "invalid_bound_frozen_publication",
-                frozen.exclusion_reasons[(game.game_id, game.away_team_id)],
+            self.assertIsNone(away.top_six_extra_base_hit_density)
+            self.assertIsNone(away.top_six_extra_base_hit_opportunities)
+            self.assertIsNone(away.top_six_connected_pairs)
+            self.assertIsNone(away.top_six_adjacency_opportunities)
+            self.assertNotIn(
+                (game.game_id, game.away_team_id), frozen.exclusion_reasons
             )
             self.assertNotIn(
                 (game.game_id, game.home_team_id), frozen.exclusion_reasons
@@ -1698,9 +1718,9 @@ class CalibrationPublicationTest(unittest.TestCase):
                 if row.game_id == game.game_id
                 and row.batting_team_id == game.away_team_id
             )
-            self.assertFalse(row.eligible)
-            self.assertIn("missing_runner_advancement", row.exclusion_reasons)
-            self.assertIn(
+            self.assertTrue(row.eligible)
+            self.assertNotIn("missing_runner_advancement", row.exclusion_reasons)
+            self.assertNotIn(
                 "missing_runner_advancement_prior", row.exclusion_reasons
             )
 

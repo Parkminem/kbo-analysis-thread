@@ -32,6 +32,17 @@ RUN_CONVERSION_COMPONENTS = (
     "ground_ball_double_play_exposure",
     "runner_advancement",
 )
+RUN_CONVERSION_COMPONENT_DIRECTIONS = MappingProxyType({
+    "traffic_lift": 1,
+    "damage_lift": 1,
+    "conversion_lift": 1,
+    "top_six_extra_base_hit_density": 1,
+    "top_six_adjacency": 1,
+    "ground_ball_double_play_exposure": -1,
+    "runner_advancement": 1,
+})
+# Live compilation has no trustworthy pregame runner-advancement source yet.
+_RUNTIME_UNAVAILABLE_COMPONENTS = frozenset({"runner_advancement"})
 VISUAL_ACTIVATION_COMPONENTS = (
     "traffic_lift",
     "damage_lift",
@@ -298,8 +309,18 @@ def _validate_artifact_mapping(value: Any) -> dict[str, Any]:
         )
         for name in RUN_CONVERSION_COMPONENTS
     }
-    if math.fsum(abs(value) for value in parsed_component_weights.values()) > 1.000000000001:
-        raise RunConversionSupportError("component_weights are not normalized")
+    if not math.isclose(
+        math.fsum(abs(value) for value in parsed_component_weights.values()),
+        1.0,
+        rel_tol=0.0,
+        abs_tol=1e-9,
+    ):
+        raise RunConversionSupportError("component_weights must have unit L1 norm")
+    if any(
+        weight * RUN_CONVERSION_COMPONENT_DIRECTIONS[name] < 0.0
+        for name, weight in parsed_component_weights.items()
+    ):
+        raise RunConversionSupportError("component_weights violate direction contract")
 
     confidence_weights = artifact["confidence_weights"]
     if type(confidence_weights) is not dict or set(confidence_weights) != set(
@@ -344,9 +365,13 @@ def _validate_artifact_mapping(value: Any) -> dict[str, Any]:
     artifact["activation_threshold"] = _number(
         artifact["activation_threshold"],
         "activation_threshold",
-        minimum=-1.0,
+        minimum=0.0,
         maximum=1.0,
     )
+    if artifact["activation_threshold"] <= 0.0:
+        raise RunConversionSupportError(
+            "activation_threshold must be strictly positive"
+        )
     artifact["support_threshold"] = _number(
         artifact["support_threshold"],
         "support_threshold",
@@ -487,6 +512,8 @@ def _strict_datetime(value: Any, label: str) -> datetime:
 
 
 def _training_record(conversion: Any, base: Any) -> dict[str, Any]:
+    from .calibration_data import _validate_conversion_adjacency_counts
+
     if conversion.game_id != base.game_id or conversion.batting_team_id != base.team_id:
         raise RunConversionSupportFitError(
             "run-conversion training identities are inconsistent"
@@ -518,10 +545,24 @@ def _training_record(conversion: Any, base: Any) -> dict[str, Any]:
         )
     features = base.features
     labels = base.labels
-    adjacency_rate = (
-        conversion.top_six_connected_pairs
-        / conversion.top_six_adjacency_opportunities
-    )
+    try:
+        connected_pairs, _, adjacency_opportunities = (
+            _validate_conversion_adjacency_counts(
+                conversion.top_six_connected_pairs,
+                conversion.top_six_lineup_break_count,
+                conversion.top_six_adjacency_opportunities,
+                label="run-conversion training top-six adjacency",
+            )
+        )
+    except ValueError as error:
+        raise RunConversionSupportFitError(
+            "run-conversion training top-six adjacency is invalid"
+        ) from error
+    if adjacency_opportunities is None:
+        raise RunConversionSupportFitError(
+            "eligible run-conversion row requires top-six adjacency evidence"
+        )
+    adjacency_rate = connected_pairs / adjacency_opportunities
     prior_traffic = _count(features.prior_traffic, "prior_traffic")
     prior_runs = _count(features.prior_runs, "prior_runs")
     actual_traffic = _count(labels.traffic, "labels.traffic")
@@ -543,7 +584,9 @@ def _training_record(conversion: Any, base: Any) -> dict[str, Any]:
         "ground_ball_double_play_exposure": (
             conversion.ground_ball_double_play_prior
         ),
-        "runner_advancement": conversion.runner_advancement_prior,
+        "runner_advancement": RUN_CONVERSION_MODEL_NEUTRAL_PRIORS[
+            "runner_advancement"
+        ],
     }
     values = {
         "traffic_lift": conversion.traffic_lift,
@@ -552,7 +595,7 @@ def _training_record(conversion: Any, base: Any) -> dict[str, Any]:
         "top_six_extra_base_hit_density": conversion.top_six_extra_base_hit_density,
         "top_six_adjacency": adjacency_rate,
         "ground_ball_double_play_exposure": conversion.ground_ball_double_play_rate,
-        "runner_advancement": conversion.runner_advancement_rate,
+        "runner_advancement": None,
     }
     opportunities = {
         "traffic_lift": conversion.traffic_lift_opportunities,
@@ -561,17 +604,23 @@ def _training_record(conversion: Any, base: Any) -> dict[str, Any]:
         "top_six_extra_base_hit_density": conversion.top_six_extra_base_hit_opportunities,
         "top_six_adjacency": conversion.top_six_adjacency_opportunities,
         "ground_ball_double_play_exposure": conversion.ground_ball_double_play_opportunities,
-        "runner_advancement": conversion.runner_advancement_opportunities,
+        "runner_advancement": 0,
     }
     if any(
         value is None
-        for value in (*values.values(), *priors.values(), *opportunities.values())
+        for name in RUN_CONVERSION_COMPONENTS
+        if name not in _RUNTIME_UNAVAILABLE_COMPONENTS
+        for value in (values[name], priors[name], opportunities[name])
     ):
         raise RunConversionSupportFitError(
             "eligible run-conversion row requires complete component evidence"
         )
     parsed_values = {
-        name: _number(values[name], name, minimum=-1.0, maximum=1.0)
+        name: (
+            None
+            if values[name] is None
+            else _number(values[name], name, minimum=-1.0, maximum=1.0)
+        )
         for name in RUN_CONVERSION_COMPONENTS
     }
     parsed_opportunities = {
@@ -582,7 +631,11 @@ def _training_record(conversion: Any, base: Any) -> dict[str, Any]:
         name: _number(priors[name], f"{name}.prior", minimum=-1.0, maximum=1.0)
         for name in RUN_CONVERSION_COMPONENTS
     }
-    if any(value <= 0 for value in parsed_opportunities.values()):
+    if any(
+        parsed_opportunities[name] <= 0
+        for name in RUN_CONVERSION_COMPONENTS
+        if name not in _RUNTIME_UNAVAILABLE_COMPONENTS
+    ):
         raise RunConversionSupportFitError(
             "eligible run-conversion row requires positive opportunities"
         )
@@ -719,21 +772,38 @@ def _quantile(values: Sequence[float], probability: float) -> float:
 
 
 def _component_weights(rows: Sequence[Mapping[str, Any]]) -> dict[str, float]:
-    targets = [row["target"] for row in rows]
-    target_mean = math.fsum(targets) / len(targets)
     raw = {}
     for name in RUN_CONVERSION_COMPONENTS:
-        values = [row["values"][name] - row["priors"][name] for row in rows]
+        observed = [
+            row for row in rows
+            if row["values"][name] is not None
+            and row["opportunities"][name] > 0
+        ]
+        if not observed:
+            raw[name] = 0.0
+            continue
+        targets = [row["target"] for row in observed]
+        target_mean = math.fsum(targets) / len(targets)
+        values = [
+            row["values"][name] - row["priors"][name]
+            for row in observed
+        ]
         mean = math.fsum(values) / len(values)
         variance = math.fsum((value - mean) ** 2 for value in values)
         target_variance = math.fsum((target - target_mean) ** 2 for target in targets)
         if variance <= 0.0 or target_variance <= 0.0:
             raw[name] = 0.0
         else:
-            raw[name] = math.fsum(
+            correlation = math.fsum(
                 (value - mean) * (target - target_mean)
                 for value, target in zip(values, targets)
             ) / math.sqrt(variance * target_variance)
+            direction = RUN_CONVERSION_COMPONENT_DIRECTIONS[name]
+            raw[name] = (
+                max(0.0, correlation)
+                if direction > 0
+                else min(0.0, correlation)
+            )
     total = math.fsum(abs(value) for value in raw.values())
     if total <= 1e-12:
         raise RunConversionSupportFitError(
@@ -743,10 +813,14 @@ def _component_weights(rows: Sequence[Mapping[str, Any]]) -> dict[str, float]:
 
 
 def _opportunity_scales(rows: Sequence[Mapping[str, Any]]) -> dict[str, float]:
-    result = {
-        name: max(1.0, _quantile([row["opportunities"][name] for row in rows], 0.5))
-        for name in RUN_CONVERSION_COMPONENTS
-    }
+    result = {}
+    for name in RUN_CONVERSION_COMPONENTS:
+        observed = [
+            row["opportunities"][name]
+            for row in rows
+            if row["opportunities"][name] > 0
+        ]
+        result[name] = max(1.0, _quantile(observed, 0.5)) if observed else 1.0
     result["visual_coverage"] = max(
         1.0, _quantile([row["visual_players"] for row in rows], 0.5)
     )
@@ -810,6 +884,8 @@ def _validation_prediction(
         fit["component_weights"][name]
         * (row["values"][name] - row["priors"][name])
         for name in RUN_CONVERSION_COMPONENTS
+        if row["values"][name] is not None
+        and row["opportunities"][name] > 0
     )
     confidence = _record_confidence(
         row,
@@ -870,6 +946,22 @@ def _validation_selection(
 
 def _rounded(value: float) -> float:
     return round(float(value), 12)
+
+
+def _unit_l1_rounded(
+    values: Mapping[str, float], names: Sequence[str]
+) -> dict[str, float]:
+    rounded = {name: _rounded(values[name]) for name in names}
+    anchor = max(names, key=lambda name: abs(values[name]))
+    remainder = 1.0 - math.fsum(
+        abs(rounded[name]) for name in names if name != anchor
+    )
+    if remainder <= 0.0:
+        raise RunConversionSupportFitError(
+            "rounded component weights cannot retain unit L1 norm"
+        )
+    rounded[anchor] = _rounded(math.copysign(remainder, values[anchor]))
+    return rounded
 
 
 def _average_mapping(
@@ -962,10 +1054,9 @@ def fit_run_conversion_support(
         "forward_fold_count": len(folds),
         "target_definition": _TARGET_DEFINITION,
         "feature_names": list(RUN_CONVERSION_COMPONENTS),
-        "component_weights": {
-            name: _rounded(component_weights[name])
-            for name in RUN_CONVERSION_COMPONENTS
-        },
+        "component_weights": _unit_l1_rounded(
+            component_weights, RUN_CONVERSION_COMPONENTS
+        ),
         "confidence_weights": {
             name: _rounded(confidence_weights[name])
             for name in RUN_CONVERSION_CONFIDENCE_FEATURES
@@ -986,21 +1077,10 @@ def fit_run_conversion_support(
         "implementation_revision": full_revision,
         "seed": seed,
     }
-    # Preserve exact normalization after decimal serialization.
-    last_component = RUN_CONVERSION_COMPONENTS[-1]
-    artifact["component_weights"][last_component] = _rounded(
-        math.copysign(
-            max(
-                0.0,
-                1.0
-                - math.fsum(
-                    abs(artifact["component_weights"][name])
-                    for name in RUN_CONVERSION_COMPONENTS[:-1]
-                ),
-            ),
-            component_weights[last_component] or 1.0,
+    if artifact["activation_threshold"] <= 0.0:
+        raise RunConversionSupportFitError(
+            "fitted activation threshold is below artifact precision"
         )
-    )
     last_confidence = RUN_CONVERSION_CONFIDENCE_FEATURES[-1]
     artifact["confidence_weights"][last_confidence] = _rounded(
         1.0
@@ -1431,11 +1511,50 @@ def _gate_side(value: Any, *, status: str) -> dict[str, Any]:
     }
 
 
+def _materialize_gate_value(
+    value: Any, *, active: set[int] | None = None, depth: int = 0
+) -> Any:
+    if not isinstance(value, Mapping):
+        return value
+    if depth >= 64:
+        raise RunConversionSupportError(
+            "run-conversion gate nesting depth exceeds 64"
+        )
+    if active is None:
+        active = set()
+    identity = id(value)
+    if identity in active:
+        raise RunConversionSupportError("run-conversion gate is cyclic")
+    active.add(identity)
+    try:
+        return {
+            key: _materialize_gate_value(item, active=active, depth=depth + 1)
+            for key, item in value.items()
+        }
+    finally:
+        active.remove(identity)
+
+
+def _materialize_gate_mapping(value: Any) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise RunConversionSupportError("run-conversion gate must be a dict")
+    try:
+        materialized = _materialize_gate_value(value)
+    except RunConversionSupportError:
+        raise
+    except Exception as error:
+        raise RunConversionSupportError(
+            "could not materialize run-conversion gate mapping"
+        ) from error
+    if type(materialized) is not dict:
+        raise RunConversionSupportError("run-conversion gate must be a dict")
+    return materialized
+
+
 def normalize_run_conversion_gate(value: Any) -> dict[str, Any]:
     """Read exact v2 and historical boolean-side gate contracts."""
 
-    if not isinstance(value, Mapping):
-        raise RunConversionSupportError("run-conversion gate must be a dict")
+    value = _materialize_gate_mapping(value)
     if "schema_version" not in value:
         if set(value) != {"home", "away"}:
             raise RunConversionSupportError(

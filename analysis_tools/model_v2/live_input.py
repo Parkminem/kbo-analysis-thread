@@ -2307,7 +2307,6 @@ def _run_conversion_evidence(
 ) -> dict[str, Any]:
     full = projection["full_lineup"]
     neutral_full = neutral_projection["full_lineup"]
-    top_six = projection["top_six"]
     neutral_top_six = neutral_projection["top_six"]
     visual_opportunities = sum(
         int(evidence["pitch_opportunities"])
@@ -2336,21 +2335,55 @@ def _run_conversion_evidence(
         for row in ordered_lineup
         if _slot(row, "lineup") <= 6
     ]
-    top_six_profile_count = sum(
-        player_id in secured_profile_ids for player_id in top_six_player_ids
+    secured_top_six_ids = set(top_six_player_ids).intersection(
+        secured_profile_ids
     )
-    top_six_opportunities = int(round(
+    top_six_profile_count = len(secured_top_six_ids)
+    modeled_top_six = [
+        batter for batter in projection["batters"]
+        if batter["slot"] <= 6
+        and top_six_player_ids[batter["slot"] - 1] in secured_top_six_ids
+    ]
+    neutral_modeled_top_six = {
+        batter["slot"]: batter
+        for batter in neutral_projection["batters"]
+        if batter["slot"] <= 6
+        and top_six_player_ids[batter["slot"] - 1] in secured_top_six_ids
+    }
+    top_six_expected_pa = sum(
+        batter["expected_pa"] for batter in modeled_top_six
+    )
+    top_six_opportunities = int(round(top_six_expected_pa))
+    top_six_observed = top_six_profile_count > 0 and top_six_opportunities > 0
+    top_six_eligible = top_six_profile_count == 6 and top_six_observed
+    top_six_xbh = (
         sum(
-            batter["expected_pa"]
-            for batter in projection["batters"]
-            if batter["slot"] <= 6
-        )
-    ))
+            batter["xbh_density"] * batter["expected_pa"]
+            for batter in modeled_top_six
+        ) / top_six_expected_pa
+        if top_six_observed
+        else None
+    )
+    top_six_xbh_prior = (
+        sum(
+            neutral_modeled_top_six[batter["slot"]]["xbh_density"]
+            * batter["expected_pa"]
+            for batter in modeled_top_six
+        ) / top_six_expected_pa
+        if top_six_observed
+        else neutral_top_six["xbh_density"]
+    )
     good_slots = {
         int(row["slot"]) for row in response_summary["good_hitters"]
         if int(row["slot"]) <= 6
     }
-    adjacency_observed = top_six_profile_count == 6 and visual_coverage >= 6
+    top_six_visual_count = sum(
+        response_evidence[player_id]["secured"]
+        for player_id in top_six_player_ids
+    )
+    adjacency_observed = (
+        top_six_profile_count == 6 and top_six_visual_count == 6
+    )
     connected_pairs = (
         sum(slot in good_slots and slot + 1 in good_slots for slot in range(1, 6))
         if adjacency_observed
@@ -2398,11 +2431,11 @@ def _run_conversion_evidence(
                 visual_observed,
             ),
             "top_six_extra_base_hit_density": component(
-                top_six["xbh_density"],
+                top_six_xbh,
                 top_six_opportunities,
-                neutral_top_six["xbh_density"],
-                top_six_profile_count > 0 and top_six_opportunities > 0,
-                top_six_profile_count > 0 and top_six_opportunities > 0,
+                top_six_xbh_prior,
+                top_six_observed,
+                top_six_eligible,
             ),
             "top_six_adjacency": {
                 "connected_pairs": connected_pairs,
