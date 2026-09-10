@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from analysis_tools.model_v2 import market as market_module
+from analysis_tools.model_v2 import report as report_module
 from analysis_tools.model_v2.comparison import compare_v1_v2
 from analysis_tools.model_v2.run_conversion_support import (
     build_run_conversion_gate,
@@ -24,6 +25,22 @@ def _canonical_draw_hash(rows):
         default=str,
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _named_contracts(value, fragment, path="$"):
+    found = {}
+    if isinstance(value, dict):
+        for key, item in value.items():
+            child = f"{path}.{key}"
+            if fragment in key:
+                found[child] = deepcopy(item)
+            found.update(_named_contracts(item, fragment, child))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found.update(
+                _named_contracts(item, fragment, f"{path}[{index}]")
+            )
+    return found
 
 
 class ConfirmedReportTest(unittest.TestCase):
@@ -606,6 +623,166 @@ class ConfirmedReportTest(unittest.TestCase):
             "0.350/0.430 | 0.390/0.480 |",
             cycle,
         )
+
+    def test_direct_report_preserves_pre_task9_packet_behavior_and_bytes(self):
+        packet = deepcopy(self.packet)
+        packet_bytes = json.dumps(
+            packet, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+
+        rendered = render_confirmed_report(packet, self.v1, self.v2)
+
+        self.assertIn("## 타격 사이클", rendered)
+        self.assertNotIn("short_window_signal", rendered)
+        self.assertEqual(
+            json.dumps(
+                packet, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8"),
+            packet_bytes,
+        )
+
+    def test_unconfirmed_short_window_cold_is_suppressed_without_reversal(self):
+        packet = deepcopy(self.packet)
+        packet["batting_cycles"]["NC"] = self._short_window_cycle(
+            "NC", confirm_30day=False
+        )
+        v1_before = deepcopy(self.v1)
+        v2_before = deepcopy(self.v2)
+        v2_probabilities = _named_contracts(self.v2, "probab")
+        v2_confidence = _named_contracts(self.v2, "confidence")
+        baseline_rendered = render_confirmed_report(
+            self.packet, self.v1, self.v2
+        )
+        baseline = self._priority_bytes(baseline_rendered)
+        baseline_selections = self._selection_bytes(baseline_rendered)
+
+        rendered = render_confirmed_report(
+            packet,
+            self.v1,
+            self.v2,
+            short_window_signals=self._short_window_routes(packet),
+        )
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+        self.assertEqual(
+            self._selection_bytes(rendered), baseline_selections
+        )
+        self.assertEqual(self.v1, v1_before)
+        self.assertEqual(self.v2, v2_before)
+        self.assertEqual(
+            self._v1_side_total_selections(self.v1),
+            self._v1_side_total_selections(v1_before),
+        )
+        self.assertEqual(_named_contracts(self.v2, "probab"), v2_probabilities)
+        self.assertEqual(_named_contracts(self.v2, "confidence"), v2_confidence)
+        priority = self._priority_bytes(rendered).decode("utf-8")
+        self.assertIn("NC 승", priority)
+        self.assertIn("8.5 언더", priority)
+        self.assertIn("short_window_signal", rendered)
+        self.assertIn("3day=24 PA", rendered)
+        self.assertIn("7day=48 PA", rendered)
+        self.assertIn("30day=120 PA", rendered)
+        self.assertIn("opponent_hand=38 PA (confirmed=true)", rendered)
+        self.assertIn("suppressed=true", rendered)
+        signal_line = next(
+            line
+            for line in rendered.splitlines()
+            if "NC: short_window_signal" in line
+        )
+        self.assertIn(self.early_game, signal_line)
+
+    def test_opponent_hand_disagreement_cannot_reverse_side_or_total(self):
+        packet = deepcopy(self.packet)
+        packet["batting_cycles"]["NC"] = self._short_window_cycle(
+            "NC", confirm_opponent=False
+        )
+        v1_before = deepcopy(self.v1)
+        v2_before = deepcopy(self.v2)
+        v2_probabilities = _named_contracts(self.v2, "probab")
+        v2_confidence = _named_contracts(self.v2, "confidence")
+        baseline_rendered = render_confirmed_report(
+            self.packet, self.v1, self.v2
+        )
+        baseline = self._priority_bytes(baseline_rendered)
+        baseline_selections = self._selection_bytes(baseline_rendered)
+
+        rendered = render_confirmed_report(
+            packet,
+            self.v1,
+            self.v2,
+            short_window_signals=self._short_window_routes(packet),
+        )
+
+        self.assertEqual(self._priority_bytes(rendered), baseline)
+        self.assertEqual(
+            self._selection_bytes(rendered), baseline_selections
+        )
+        self.assertEqual(self.v1, v1_before)
+        self.assertEqual(self.v2, v2_before)
+        self.assertEqual(_named_contracts(self.v2, "probab"), v2_probabilities)
+        self.assertEqual(_named_contracts(self.v2, "confidence"), v2_confidence)
+        self.assertEqual(
+            self._v1_side_total_selections(self.v1),
+            self._v1_side_total_selections(v1_before),
+        )
+        priority = self._priority_bytes(rendered).decode("utf-8")
+        self.assertIn("NC 승", priority)
+        self.assertIn("8.5 언더", priority)
+        self.assertIn("opponent_hand=38 PA (confirmed=false)", rendered)
+        self.assertIn("suppressed=true", rendered)
+
+    def test_confirmed_short_window_cold_records_lower_only_confidence(self):
+        packet = deepcopy(self.packet)
+        packet["batting_cycles"]["NC"] = self._short_window_cycle(
+            "NC"
+        )
+        baseline_v2 = deepcopy(self.v2)
+
+        rendered = render_confirmed_report(
+            packet,
+            self.v1,
+            self.v2,
+            short_window_signals=self._short_window_routes(packet),
+        )
+
+        self.assertIn("suppressed=false", rendered)
+        self.assertIn("narrative_confidence=lower_only", rendered)
+        self.assertEqual(self.v2, baseline_v2)
+        signal = report_module.short_window_signal(
+            packet["batting_cycles"]["NC"],
+            minimum_plate_appearances=20,
+        )
+        floor = signal["samples"]["minimum_plate_appearances"]
+        self.assertTrue(
+            all(
+                signal["windows"][name]["confirmation_passed"]
+                for name in ("3day", "7day", "30day")
+            )
+        )
+        for name, window in signal["windows"].items():
+            if window["confirmation_passed"]:
+                self.assertGreaterEqual(signal["samples"][name], floor)
+        if signal["opponent_hand_confirmation"]["confirmation_passed"]:
+            self.assertGreaterEqual(
+                signal["samples"]["opponent_hand_30day"], floor
+            )
+        else:
+            self.fail("opponent-hand confirmation should pass")
+
+    def test_confirmed_report_uses_non_default_authoritative_pa_floor(self):
+        packet = deepcopy(self.packet)
+        packet["batting_cycles"]["NC"] = self._short_window_cycle("NC")
+
+        rendered = render_confirmed_report(
+            packet,
+            self.v1,
+            self.v2,
+            short_window_signals=self._short_window_routes(packet, floor=40),
+        )
+
+        self.assertIn("floor=40 PA", rendered)
+        self.assertIn("opponent_hand=38 PA (confirmed=false)", rendered)
+        self.assertIn("suppressed=true", rendered)
 
     def test_legacy_v1_opposite_winning_directions_are_filtered(self):
         v1 = deepcopy(self.v1)
@@ -2701,11 +2878,62 @@ class ConfirmedReportTest(unittest.TestCase):
 
         self.assertIn("NC Doubleheader", nc_row.split("|")[3])
 
+    def test_bullpen_lists_consecutive_non_core_relievers(self):
+        packet = deepcopy(self.packet)
+        packet["bullpen"]["NC"]["relievers"].append(
+            {
+                "name": "NC Middle",
+                "player_id": "NC-RP5",
+                "role_tier": "middle",
+                "recent_appearances": [
+                    {"game_date": "2026-07-23", "pitches": 9, "runs": 0},
+                    {"game_date": "2026-07-22", "pitches": 14, "runs": 0},
+                ],
+            }
+        )
+
+        text = render_confirmed_report(packet, self.v1, self.v2)
+        bullpen = text.split("## 불펜", 1)[1].split("## 경기 리뷰", 1)[0]
+        nc_row = next(
+            row for row in bullpen.splitlines() if row.startswith("| NC |")
+        )
+
+        self.assertNotIn("NC Middle", nc_row.split("|")[2])
+        self.assertIn("NC Middle", nc_row.split("|")[3])
+
     @staticmethod
     def _priority_bytes(rendered):
         return rendered.split("## 통합 우선순위", 1)[1].split(
             "## 제한 사항", 1
         )[0].encode("utf-8")
+
+    @staticmethod
+    def _selection_bytes(rendered):
+        return rendered.split("## 상품별 통합표", 1)[1].split(
+            "## 구종·구속 대응", 1
+        )[0].encode("utf-8")
+
+    @staticmethod
+    def _v1_side_total_selections(v1):
+        return {
+            game_id: {
+                "side": game["categorical"]["side"],
+                "first_five": game["categorical"]["first_five"],
+                "totals": deepcopy(game["categorical"]["totals"]),
+                "priority": tuple(
+                    (row["product"], row["selection"])
+                    for row in game["categorical"]["priority_scores"]
+                    if row["product"]
+                    in {
+                        "full_game_side",
+                        "first_five_side",
+                        "full_game_total",
+                        "first_five_total",
+                    }
+                ),
+            }
+            for game_id, game in v1.items()
+        }
 
     @staticmethod
     def _comparison_conflict_pair():
@@ -3266,6 +3494,49 @@ class ConfirmedReportTest(unittest.TestCase):
             },
             "source_as_of": "2026-07-22 final",
         }
+
+    @classmethod
+    def _short_window_cycle(
+        cls,
+        team,
+        *,
+        confirm_30day=True,
+        confirm_opponent=True,
+    ):
+        return {
+            "team_id": team,
+            "overall": {
+                "season": cls._cycle_window(0.350, 0.420, 900),
+                "windows": {
+                    "30day": cls._cycle_window(
+                        0.320 if confirm_30day else 0.370,
+                        0.390 if confirm_30day else 0.450,
+                        120,
+                    ),
+                    "7day": cls._cycle_window(0.290, 0.350, 48),
+                    "3day": cls._cycle_window(0.270, 0.330, 24),
+                },
+            },
+            "opposing_hand": {
+                "season": cls._cycle_window(0.340, 0.410, 420),
+                "windows": {
+                    "30day": cls._cycle_window(
+                        0.300 if confirm_opponent else 0.360,
+                        0.370 if confirm_opponent else 0.430,
+                        38,
+                    ),
+                },
+            },
+            "source_as_of": "2026-07-22 final",
+        }
+
+    @staticmethod
+    def _short_window_routes(packet, *, floor=20):
+        return report_module.short_window_signals_by_game(
+            tuple(packet["confirmed_lineups"].items()),
+            packet["batting_cycles"],
+            minimum_plate_appearances=floor,
+        )
 
 
 if __name__ == "__main__":

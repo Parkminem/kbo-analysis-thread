@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import replace
 from datetime import date, datetime
 from functools import partial
@@ -13,8 +14,10 @@ import types
 import unittest
 from unittest.mock import patch
 
+from analysis_tools.model_v2 import report as report_module
 from analysis_tools.pregame_pipeline.orchestrator import PipelineRun
 from analysis_tools.pregame_pipeline import publisher as publisher_module
+from analysis_tools.pregame_pipeline.bundle import build_frozen_bundle
 from analysis_tools.pregame_pipeline.publisher import (
     PublishOptions,
     V1InputRequiredError,
@@ -24,7 +27,47 @@ from analysis_tools.pregame_pipeline.publisher import (
     verify_checksums,
 )
 from analysis_tools.pregame_operations.report import render_confirmed_report
+from tests.pregame_pipeline.support import make_minimal_bundle_inputs
 from tests.pregame_pipeline.test_v1_adapter import write_valid_v1_fixture
+
+
+def _short_window_cycle(
+    team_id,
+    *,
+    confirm_30day=True,
+    confirm_opponent=True,
+):
+    def window(traffic, damage, plate_appearances):
+        return {
+            "traffic": {"rate": traffic, "opportunities": plate_appearances},
+            "damage": {"rate": damage, "opportunities": plate_appearances},
+        }
+
+    return {
+        "team_id": team_id,
+        "overall": {
+            "season": window(0.350, 0.420, 900),
+            "windows": {
+                "30day": window(
+                    0.320 if confirm_30day else 0.370,
+                    0.390 if confirm_30day else 0.450,
+                    120,
+                ),
+                "7day": window(0.290, 0.350, 48),
+                "3day": window(0.270, 0.330, 24),
+            },
+        },
+        "opposing_hand": {
+            "season": window(0.340, 0.410, 420),
+            "windows": {
+                "30day": window(
+                    0.300 if confirm_opponent else 0.360,
+                    0.370 if confirm_opponent else 0.430,
+                    38,
+                )
+            },
+        },
+    }
 
 
 class PublisherTest(unittest.TestCase):
@@ -2462,6 +2505,149 @@ class PublisherTest(unittest.TestCase):
             r"^sha256:[0-9a-f]{64}$",
         )
 
+    def test_publication_ignores_tampered_packet_and_binds_both_reports(self):
+        options, source = self._publish_options_fixture(self.root)
+        game_id = self._install_short_window_bundle(
+            source, confirm_30day=True
+        )
+        packet = json.loads(
+            (source / "analysis-packet.json").read_text(encoding="utf-8")
+        )
+        packet["confirmed_lineups"][game_id] = {
+            "game_id": game_id,
+            "away_team_id": "AWAY",
+            "home_team_id": "HOME",
+            "scheduled_first_pitch": "2026-07-23T18:30:00+09:00",
+        }
+        packet["batting_cycles"] = {
+            "AWAY": _short_window_cycle("AWAY", confirm_30day=False)
+        }
+        packet_before = deepcopy(packet)
+        config_bytes = (
+            Path(__file__).resolve().parents[2]
+            / "config"
+            / "model_v2.yaml"
+        ).read_bytes().replace(
+            b"cycle_minimum_plate_appearances: 20",
+            b"cycle_minimum_plate_appearances: 40",
+        )
+        rendered_packets = []
+        rendered_signals = []
+
+        def renderer(report_packet, *_args, short_window_signals=None):
+            rendered_packets.append(report_packet)
+            rendered_signals.append(short_window_signals)
+            return "# Confirmed report\n"
+
+        options = replace(options, report_renderer=renderer)
+        supplement = patch.object(
+            publisher_module,
+            "render_live_slate_report",
+            return_value="# V2 supplement\n",
+        )
+        with (
+            patch.object(
+                publisher_module,
+                "project_live_slate",
+                return_value={"blocked": 0, "games": {}},
+            ),
+            supplement as render_supplement,
+        ):
+            publisher_module._build_publication_staging(
+                source=source,
+                build_root=self.root / "build",
+                options=options,
+                packet=packet,
+                game_ids=(game_id,),
+                runtime_snapshots={
+                    "fitted": b"fitted",
+                    "config": config_bytes,
+                },
+                publication_v2_root=self.root / "published-v2",
+            )
+
+        self.assertEqual(rendered_packets, [packet_before])
+        self.assertEqual(packet, packet_before)
+        self.assertNotIn("reporting_config", rendered_packets[0])
+        self.assertIn(
+            "short_window_signals", render_supplement.call_args.kwargs
+        )
+        signals = render_supplement.call_args.kwargs["short_window_signals"]
+        self.assertEqual(rendered_signals, [signals])
+        self.assertEqual(set(signals), {game_id})
+        self.assertEqual(signals[game_id][0]["team_id"], "AWAY")
+        self.assertEqual(
+            signals[game_id][0]["samples"]["minimum_plate_appearances"],
+            40,
+        )
+        self.assertTrue(signals[game_id][0]["suppressed"])
+
+    def test_publication_ignores_stale_packet_cycles(self):
+        options, source = self._publish_options_fixture(self.root)
+        game_id = self._install_short_window_bundle(
+            source, confirm_30day=False
+        )
+        packet = json.loads(
+            (source / "analysis-packet.json").read_text(encoding="utf-8")
+        )
+        packet["confirmed_lineups"][game_id] = {
+            "game_id": game_id,
+            "away_team_id": "AWAY",
+            "home_team_id": "HOME",
+            "scheduled_first_pitch": "2026-07-23T18:30:00+09:00",
+        }
+        packet["batting_cycles"] = {
+            "AWAY": _short_window_cycle("AWAY", confirm_30day=True)
+        }
+        rendered_signals = []
+
+        def renderer(_packet, *_args, short_window_signals=None):
+            rendered_signals.append(short_window_signals)
+            return "# Confirmed report\n"
+
+        options = replace(options, report_renderer=renderer)
+        supplement = patch.object(
+            publisher_module,
+            "render_live_slate_report",
+            return_value="# V2 supplement\n",
+        )
+        with (
+            patch.object(
+                publisher_module,
+                "project_live_slate",
+                return_value={"blocked": 0, "games": {}},
+            ),
+            supplement as render_supplement,
+        ):
+            publisher_module._build_publication_staging(
+                source=source,
+                build_root=self.root / "build",
+                options=options,
+                packet=packet,
+                game_ids=(game_id,),
+                runtime_snapshots={
+                    "fitted": b"fitted",
+                    "config": (
+                        Path(__file__).resolve().parents[2]
+                        / "config"
+                        / "model_v2.yaml"
+                    ).read_bytes(),
+                },
+                publication_v2_root=self.root / "published-v2",
+            )
+
+        signals = render_supplement.call_args.kwargs[
+            "short_window_signals"
+        ]
+        self.assertEqual(rendered_signals, [signals])
+        self.assertTrue(signals[game_id][0]["suppressed"])
+        self.assertFalse(
+            report_module.short_window_signal(
+                packet["batting_cycles"]["AWAY"],
+                minimum_plate_appearances=20,
+            )["suppressed"]
+        )
+
     def test_loaded_dependency_function_ignores_later_disk_replacement(self):
         options, source = self._publish_options_fixture(self.root)
         module_path = self.root / "runtime_dependency.py"
@@ -3137,6 +3323,24 @@ class PublisherTest(unittest.TestCase):
             ),
             staging,
         )
+
+    def _install_short_window_bundle(self, source, *, confirm_30day):
+        inputs = make_minimal_bundle_inputs("2026-07-23", source.parent)
+        cycles = dict(inputs.batting_cycles)
+        cycles["AWAY"] = _short_window_cycle(
+            "AWAY", confirm_30day=confirm_30day
+        )
+        inputs = replace(inputs, batting_cycles=cycles)
+        bundle = build_frozen_bundle(
+            inputs,
+            source.parent / "reporting-v2-input",
+            clock=lambda: datetime.fromisoformat(
+                "2026-07-23T17:00:00+09:00"
+            ),
+        )
+        shutil.rmtree(source / "v2-input")
+        shutil.copytree(bundle.root, source / "v2-input")
+        return inputs.final_slate.games[0].game_id
 
     @staticmethod
     def _write_json(path, payload):

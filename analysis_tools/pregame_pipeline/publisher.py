@@ -577,13 +577,15 @@ def _build_publication_staging(
     runtime_snapshots,
     publication_v2_root,
 ):
-    _copy_v2_input(source / "v2-input", build_root / "v2-input")
+    v2_input_snapshots = _copy_v2_input(
+        source / "v2-input", build_root / "v2-input"
+    )
     _copy_tree(source / "analysis-packet.json", build_root / "derived" / "analysis-packet.json")
     _copy_tree(source / "analysis-packet.md", build_root / "derived" / "analysis-packet.md")
     _copy_tree(source / "pipeline-run.json", build_root / "pipeline-run.json")
-    _copy_tree(
-        source / "v2-input" / "final-snapshot.json",
+    atomic_replace(
         build_root / "final-snapshot.json",
+        v2_input_snapshots["final-snapshot.json"],
     )
     v1_root = build_root / "sources" / "v1"
     runtime_root = build_root / "sources" / "runtime"
@@ -617,19 +619,181 @@ def _build_publication_staging(
         )
     if int(v2_result.get("blocked", 0)):
         raise ValueError("validated V1 publication V2 projection blocked")
-    supplement = render_live_slate_report(v2_result)
+    short_window_signals = _publication_short_window_signals(
+        v2_input_snapshots,
+        game_ids=game_ids,
+        config_bytes=runtime_snapshots["config"],
+    )
+    if short_window_signals is None:
+        supplement = render_live_slate_report(v2_result)
+    else:
+        supplement = render_live_slate_report(
+            v2_result,
+            short_window_signals=short_window_signals,
+        )
     atomic_replace(
         build_root / "v2-prospective-supplement.md", supplement.encode("utf-8")
     )
     if options.report_renderer is None:
         review = _final_review(packet, v1_root, game_ids, supplement)
     else:
-        review = options.report_renderer(
-            packet, v1_root, game_ids, v2_result
-        )
+        renderer_args = (packet, v1_root, game_ids, v2_result)
+        if _accepts_short_window_signals(options.report_renderer):
+            review = options.report_renderer(
+                *renderer_args,
+                short_window_signals=short_window_signals,
+            )
+        else:
+            review = options.report_renderer(*renderer_args)
         if not isinstance(review, str):
             raise TypeError("report renderer must return str")
     atomic_replace(build_root / "final-review.md", review.encode("utf-8"))
+
+
+def _publication_short_window_signals(
+    v2_input_snapshots, *, game_ids, config_bytes
+):
+    from analysis_tools.model_v2.report import short_window_signals_by_game
+
+    manifest = _publication_snapshot_json(
+        v2_input_snapshots.get("manifest.json"),
+        label="frozen V2 input manifest",
+    )
+    sources = manifest.get("sources")
+    if sources is None:
+        return None
+    final_snapshot = _publication_source_snapshot(
+        v2_input_snapshots,
+        sources,
+        kind="final_snapshot",
+        label="frozen final snapshot",
+    )
+    baseball_evidence = _publication_source_snapshot(
+        v2_input_snapshots,
+        sources,
+        kind="baseball_evidence",
+        label="frozen baseball evidence",
+    )
+    final_games = _publication_game_index(
+        final_snapshot, label="frozen final snapshot"
+    )
+    evidence_games = _publication_game_index(
+        baseball_evidence, label="frozen baseball evidence"
+    )
+    config = load_config_bytes(
+        config_bytes, source="publication configuration snapshot"
+    )
+    routes = {}
+    for game_id in game_ids:
+        try:
+            final_game = final_games[game_id]
+            evidence_game = evidence_games[game_id]
+        except KeyError as error:
+            raise ValueError(
+                f"frozen reporting evidence is missing game {game_id}"
+            ) from error
+        teams = {}
+        for side in ("away", "home"):
+            team_key = f"{side}_team_id"
+            team_id = final_game.get(team_key)
+            if type(team_id) is not str or not team_id:
+                raise ValueError(
+                    f"frozen final snapshot {team_key} is invalid"
+                )
+            if evidence_game.get(team_key) != team_id:
+                raise ValueError(
+                    f"frozen reporting evidence team mismatch for {game_id}"
+                )
+            team_evidence = evidence_game.get(side)
+            if not isinstance(team_evidence, Mapping):
+                raise ValueError(
+                    f"frozen reporting evidence {side} team is invalid"
+                )
+            cycle = team_evidence.get("batting_cycle")
+            if not isinstance(cycle, Mapping):
+                raise ValueError(
+                    f"frozen reporting batting cycle is missing for {game_id}"
+                )
+            teams[team_id] = cycle
+        game_routes = short_window_signals_by_game(
+            ((game_id, final_game),),
+            teams,
+            minimum_plate_appearances=(
+                config.live.cycle_minimum_plate_appearances
+            ),
+        )
+        if game_id in game_routes:
+            routes[game_id] = game_routes[game_id]
+    return routes
+
+
+def _accepts_short_window_signals(renderer):
+    try:
+        parameters = inspect.signature(renderer).parameters
+    except (TypeError, ValueError):
+        return False
+    parameter = parameters.get("short_window_signals")
+    if parameter is not None and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY:
+        return True
+    return any(
+        item.kind is inspect.Parameter.VAR_KEYWORD
+        for item in parameters.values()
+    )
+
+
+def _publication_source_snapshot(snapshots, sources, *, kind, label):
+    if not isinstance(sources, Sequence) or isinstance(
+        sources, (str, bytes, bytearray)
+    ):
+        raise ValueError("frozen V2 input manifest sources are invalid")
+    matches = [
+        source
+        for source in sources
+        if isinstance(source, Mapping) and source.get("kind") == kind
+    ]
+    if len(matches) != 1:
+        raise ValueError(f"{label} source must be unique")
+    source = matches[0]
+    path = source.get("path")
+    if type(path) is not str or path not in snapshots:
+        raise ValueError(f"{label} source path is invalid")
+    data = snapshots[path]
+    if source.get("sha256") != _hash_bytes(data):
+        raise ValueError(f"{label} source hash mismatch")
+    return _publication_snapshot_json(data, label=label)
+
+
+def _publication_snapshot_json(data, *, label):
+    if not isinstance(data, bytes):
+        raise ValueError(f"{label} snapshot is unavailable")
+    try:
+        payload = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+        raise ValueError(f"{label} is invalid JSON") from error
+    if not isinstance(payload, dict):
+        raise ValueError(f"{label} root must be an object")
+    return payload
+
+
+def _publication_game_index(payload, *, label):
+    games = payload.get("games")
+    if not isinstance(games, Sequence) or isinstance(
+        games, (str, bytes, bytearray)
+    ):
+        raise ValueError(f"{label} games must be a sequence")
+    indexed = {}
+    for game in games:
+        if not isinstance(game, Mapping):
+            raise ValueError(f"{label} game must be a mapping")
+        game_id = game.get("game_id")
+        if type(game_id) is not str or not game_id or game_id in indexed:
+            raise ValueError(f"{label} game IDs must be unique strings")
+        indexed[game_id] = game
+    return indexed
 
 
 def _copy_precomputed_v2_result(
@@ -1979,6 +2143,7 @@ def _copy_v2_input(source, destination):
     for name, data in snapshots.items():
         atomic_replace(destination / name, data)
     atomic_replace(destination / "SHA256SUMS", _checksum_bytes(actual))
+    return snapshots
 
 
 def _parse_checksum_bytes(data, *, label):

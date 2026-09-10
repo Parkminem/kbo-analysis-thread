@@ -108,6 +108,7 @@ def render_live_game_report(
     *,
     expected_calibration_lineage=None,
     calibration_max_age_days=None,
+    short_window_signals=None,
 ) -> str:
     """Render one projected or blocked game as Korean Markdown."""
 
@@ -129,6 +130,9 @@ def render_live_game_report(
         game.pop("source_schema_version", None)
         game.update(overlay)
     game_id = _text(game.get("game_id"), "확인되지 않은 경기")
+    signal_routes = _normalize_short_window_routes(
+        short_window_signals, ((game_id, game),)
+    )
     matchup = _matchup(game)
     comparison = _optional_mapping(game.get("comparison"))
     lines = [
@@ -138,6 +142,12 @@ def render_live_game_report(
     ]
     lines.extend(_data_quality_section((game,)))
     lines.extend(_matchup_section((game,)))
+    lines.extend(
+        _short_window_section(
+            (game_id, signal)
+            for signal in signal_routes.get(game_id, ())
+        )
+    )
     lines.extend(_review_section((game,)))
     lines.extend(_comparison_section((game,)))
     lines.extend(_product_section((game,)))
@@ -153,6 +163,7 @@ def render_live_slate_report(
     *,
     expected_calibration_lineage=None,
     calibration_max_age_days=None,
+    short_window_signals=None,
 ) -> str:
     """Render a Task 7 game-id keyed slate result as Korean Markdown."""
 
@@ -163,10 +174,14 @@ def render_live_slate_report(
         except ValueError as error:
             raise LiveInputError(str(error)) from error
         slate.pop("source_schema_version", None)
-    games = _slate_games(
+    game_items = _slate_game_items(
         slate,
         expected_calibration_lineage=expected_calibration_lineage,
         calibration_max_age_days=calibration_max_age_days,
+    )
+    games = tuple(game for _game_key, game in game_items)
+    signal_routes = _normalize_short_window_routes(
+        short_window_signals, game_items
     )
     mode = _text(slate.get("mode"), "unknown")
     counts = _optional_mapping(slate.get("counts"))
@@ -188,6 +203,13 @@ def render_live_slate_report(
     ]
     lines.extend(_data_quality_section(games))
     lines.extend(_matchup_section(games))
+    lines.extend(
+        _short_window_section(
+            (game_key, signal)
+            for game_key, _game in game_items
+            for signal in signal_routes.get(game_key, ())
+        )
+    )
     lines.extend(_review_section(games))
     lines.extend(_comparison_section(games))
     lines.extend(_product_section(games))
@@ -203,6 +225,10 @@ def write_live_reports(
     pinned_root=None,
     expected_calibration_lineage=None,
     calibration_max_age_days=None,
+    short_window_signals=None,
+    reporting_manifest_path=None,
+    reporting_repository_root=None,
+    reporting_config_path=None,
 ) -> dict[str, Any]:
     """Write deterministic immutable game and slate reports below one date."""
 
@@ -218,6 +244,25 @@ def write_live_reports(
         expected_calibration_lineage=expected_calibration_lineage,
         calibration_max_age_days=calibration_max_age_days,
     )
+    source_inputs = (
+        reporting_manifest_path,
+        reporting_repository_root,
+        reporting_config_path,
+    )
+    if any(value is not None for value in source_inputs):
+        if not all(value is not None for value in source_inputs):
+            raise ValueError("reporting source inputs must be supplied together")
+        if short_window_signals is not None:
+            raise ValueError(
+                "reporting source inputs and short_window_signals are exclusive"
+            )
+        short_window_signals = _short_window_routes_from_sources(
+            games,
+            manifest_path=reporting_manifest_path,
+            repository_root=reporting_repository_root,
+            config_path=reporting_config_path,
+        )
+    signal_routes = _normalize_short_window_routes(short_window_signals, games)
     game_date = _validated_slate_date(slate, games)
     _safe_component(game_date, "game date")
     game_reports = {
@@ -225,6 +270,9 @@ def write_live_reports(
             game,
             expected_calibration_lineage=expected_calibration_lineage,
             calibration_max_age_days=calibration_max_age_days,
+            short_window_signals={
+                game_key: signal_routes.get(game_key, ())
+            },
         )
         for game_key, game in games
     }
@@ -232,6 +280,7 @@ def write_live_reports(
         slate,
         expected_calibration_lineage=expected_calibration_lineage,
         calibration_max_age_days=calibration_max_age_days,
+        short_window_signals=signal_routes,
     )
     root = Path(os.path.abspath(os.fspath(report_root)))
     date_root = root / game_date
@@ -314,6 +363,303 @@ def _data_quality_section(games):
             + " |"
         )
     return lines
+
+
+def _short_window_section(signals):
+    from .report import short_window_signal_summary
+
+    rows = tuple(() if signals is None else signals)
+    if not rows:
+        return []
+    return [
+        "",
+        "## V1 단기 타격 신호 (`short_window_signal`)",
+        "",
+        *(
+            f"- {_inline(game_id)}: "
+            f"{_inline(short_window_signal_summary(signal))}"
+            for game_id, signal in rows
+        ),
+    ]
+
+
+def _normalize_short_window_routes(signals, games):
+    if signals is None:
+        return {}
+    if not isinstance(signals, Mapping):
+        raise LiveInputError(
+            "short_window_signals must be a game-id keyed mapping"
+        )
+
+    from .report import normalize_short_window_signal
+
+    game_rows = tuple(games)
+    known_games = {game_key: game for game_key, game in game_rows}
+    try:
+        route_keys = tuple(signals)
+    except (LookupError, RuntimeError, TypeError, ValueError) as error:
+        raise LiveInputError(
+            "short_window_signals could not be materialized"
+        ) from error
+    if any(type(game_id) is not str or not game_id for game_id in route_keys):
+        raise LiveInputError("short_window_signals game IDs must be strings")
+    if len(route_keys) != len(set(route_keys)):
+        raise LiveInputError("short_window_signals game IDs must be unique")
+    unknown = sorted(set(route_keys).difference(known_games))
+    if unknown:
+        raise LiveInputError(
+            f"short_window_signals contains unknown game: {unknown[0]}"
+        )
+
+    normalized = {}
+    for game_id in route_keys:
+        try:
+            values = signals[game_id]
+        except (LookupError, RuntimeError, TypeError, ValueError) as error:
+            raise LiveInputError(
+                f"short_window_signals game {game_id} could not be read"
+            ) from error
+        if not isinstance(values, Sequence) or isinstance(
+            values, (str, bytes, bytearray)
+        ):
+            raise LiveInputError(
+                f"short_window_signals game {game_id} must be a sequence"
+            )
+        values = tuple(values)
+        if not values:
+            normalized[game_id] = ()
+            continue
+        teams = _report_game_team_ids(known_games[game_id], game_id)
+        rows = []
+        seen_teams = set()
+        for value in values:
+            try:
+                signal = normalize_short_window_signal(value)
+            except (TypeError, ValueError) as error:
+                raise LiveInputError(
+                    f"invalid short_window_signal for game {game_id}: {error}"
+                ) from error
+            team_id = signal["team_id"]
+            if team_id not in teams:
+                raise LiveInputError(
+                    f"short_window_signal team does not belong to game {game_id}"
+                )
+            if team_id in seen_teams:
+                raise LiveInputError(
+                    f"duplicate short_window_signal team for game {game_id}"
+                )
+            seen_teams.add(team_id)
+            rows.append(signal)
+        normalized[game_id] = tuple(rows)
+    return normalized
+
+
+def _report_game_team_ids(game, game_id):
+    projection = _optional_mapping(game.get("baseball_projection"))
+    full_game = _optional_mapping(projection.get("full_game"))
+    away_team = full_game.get("away_team")
+    home_team = full_game.get("home_team")
+    if (
+        type(away_team) is not str
+        or not away_team
+        or type(home_team) is not str
+        or not home_team
+        or away_team == home_team
+    ):
+        raise LiveInputError(
+            f"short_window_signal team identities are unavailable for game {game_id}"
+        )
+    return frozenset((away_team, home_team))
+
+
+def _short_window_routes_from_sources(
+    games,
+    *,
+    manifest_path,
+    repository_root,
+    config_path,
+):
+    from .config import load_config_bytes
+    from .live_sources import load_live_source_manifest_bytes
+    from .report import short_window_signals_by_game
+
+    try:
+        manifest_bytes = Path(manifest_path).read_bytes()
+        config_bytes = Path(config_path).read_bytes()
+        bundle = load_live_source_manifest_bytes(
+            manifest_bytes, repository_root
+        )
+        config = load_config_bytes(config_bytes, source=str(config_path))
+    except (OSError, TypeError, ValueError) as error:
+        raise LiveInputError(
+            f"authenticated short-window reporting input is invalid: {error}"
+        ) from error
+
+    manifest_hash = _sha256_bytes(manifest_bytes)
+    config_hash = _sha256_bytes(config_bytes)
+    final_source_id = bundle.manifest.final_snapshot_source_id
+    final_reference = bundle.reference(final_source_id)
+    final_payload = bundle.payload(final_source_id)
+    final_games = _source_game_index(final_payload, "final snapshot")
+    routes = {}
+    for game_key, artifact in games:
+        if artifact.get("status") != "projected":
+            continue
+        game_id = artifact.get("game_id")
+        if game_id != game_key or game_id not in final_games:
+            raise LiveInputError(
+                "short-window final snapshot game identity mismatch"
+            )
+        snapshot = final_games[game_id]
+        away_team = snapshot.get("away_team_id")
+        home_team = snapshot.get("home_team_id")
+        if (
+            type(away_team) is not str
+            or not away_team
+            or type(home_team) is not str
+            or not home_team
+            or away_team == home_team
+        ):
+            raise LiveInputError(
+                f"short-window source teams are invalid for game {game_id}"
+            )
+        if _report_game_team_ids(artifact, game_id) != frozenset(
+            (away_team, home_team)
+        ):
+            raise LiveInputError(
+                f"short-window source teams do not match game {game_id}"
+            )
+
+        provenance = _optional_mapping(artifact.get("provenance"))
+        if provenance.get("manifest_hash") != manifest_hash:
+            raise LiveInputError(
+                "short-window manifest does not match V2 provenance"
+            )
+        if provenance.get("config_hash") != config_hash:
+            raise LiveInputError(
+                "short-window config does not match V2 provenance"
+            )
+        referenced_ids = snapshot.get("referenced_source_ids")
+        if not isinstance(referenced_ids, Sequence) or isinstance(
+            referenced_ids, (str, bytes, bytearray)
+        ):
+            raise LiveInputError(
+                f"short-window source references are invalid for game {game_id}"
+            )
+        referenced_ids = tuple(referenced_ids)
+        if (
+            any(
+                type(source_id) is not str or not source_id
+                for source_id in referenced_ids
+            )
+            or len(referenced_ids) != len(set(referenced_ids))
+        ):
+            raise LiveInputError(
+                f"short-window source references are invalid for game {game_id}"
+            )
+        references = [final_reference]
+        for source_id in referenced_ids:
+            reference = bundle.reference(source_id)
+            if reference.game_id not in (None, game_id):
+                raise LiveInputError(
+                    f"short-window source game identity mismatch for {game_id}"
+                )
+            references.append(reference)
+        expected_hashes = sorted(
+            {reference.sha256 for reference in references}
+        )
+        if provenance.get("source_hashes") != expected_hashes:
+            raise LiveInputError(
+                "short-window sources do not match V2 provenance"
+            )
+        evidence_references = [
+            reference
+            for reference in references
+            if reference.kind == "baseball_evidence"
+        ]
+        if len(evidence_references) != 1:
+            raise LiveInputError(
+                f"short-window baseball evidence is ambiguous for game {game_id}"
+            )
+        evidence = _source_game_payload(
+            bundle.payload(evidence_references[0].source_id),
+            game_id,
+            "baseball evidence",
+        )
+        for field, expected in (
+            ("game_id", game_id),
+            ("away_team_id", away_team),
+            ("home_team_id", home_team),
+        ):
+            if evidence.get(field) != expected:
+                raise LiveInputError(
+                    f"short-window baseball evidence {field} mismatch"
+                )
+        cycles = {}
+        for side, team_id in (("away", away_team), ("home", home_team)):
+            team = _optional_mapping(evidence.get(side))
+            cycle = team.get("batting_cycle")
+            if isinstance(cycle, Mapping):
+                cycles[team_id] = {**dict(cycle), "team_id": team_id}
+        try:
+            game_routes = short_window_signals_by_game(
+                (
+                    (
+                        game_id,
+                        {
+                            "game_id": game_id,
+                            "away_team_id": away_team,
+                            "home_team_id": home_team,
+                        },
+                    ),
+                ),
+                cycles,
+                minimum_plate_appearances=(
+                    config.live.cycle_minimum_plate_appearances
+                ),
+            )
+        except (TypeError, ValueError) as error:
+            raise LiveInputError(
+                f"invalid short-window evidence for game {game_id}: {error}"
+            ) from error
+        if game_id in game_routes:
+            routes[game_id] = game_routes[game_id]
+    return routes
+
+
+def _source_game_index(payload, label):
+    games = payload.get("games") if isinstance(payload, Mapping) else None
+    if not isinstance(games, Sequence) or isinstance(
+        games, (str, bytes, bytearray)
+    ):
+        raise LiveInputError(f"short-window {label} games are invalid")
+    indexed = {}
+    for game in games:
+        if not isinstance(game, Mapping):
+            raise LiveInputError(f"short-window {label} game is invalid")
+        game_id = game.get("game_id")
+        if type(game_id) is not str or not game_id or game_id in indexed:
+            raise LiveInputError(f"short-window {label} game ID is invalid")
+        indexed[game_id] = dict(game)
+    return indexed
+
+
+def _source_game_payload(payload, game_id, label):
+    games = payload.get("games") if isinstance(payload, Mapping) else None
+    if games is None:
+        if not isinstance(payload, Mapping):
+            raise LiveInputError(f"short-window {label} is invalid")
+        return dict(payload)
+    indexed = _source_game_index(payload, label)
+    if game_id not in indexed:
+        raise LiveInputError(
+            f"short-window {label} does not contain game {game_id}"
+        )
+    return indexed[game_id]
+
+
+def _sha256_bytes(value):
+    return "sha256:" + hashlib.sha256(value).hexdigest()
 
 
 def _matchup_section(games):

@@ -1063,7 +1063,12 @@ def _project_slate(args: argparse.Namespace) -> int:
         )
         report_store.verify()
         reports = write_live_reports(
-            result, args.report_root, pinned_root=report_store
+            result,
+            args.report_root,
+            pinned_root=report_store,
+            reporting_manifest_path=args.manifest,
+            reporting_repository_root=args.repository_root,
+            reporting_config_path=args.config,
         )
     summary = {
         "schema_version": result["schema_version"],

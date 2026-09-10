@@ -11,6 +11,7 @@ from analysis_tools.model_v2.backfill import backfill_audit
 from analysis_tools.model_v2.cli import main
 from analysis_tools.model_v2.config import load_config
 from analysis_tools.model_v2.live_input import LiveInputError
+from analysis_tools.model_v2 import report as report_module
 from analysis_tools.model_v2.reference_stats import validate_reference_statistics
 from analysis_tools.model_v2.report import (
     audit_consistency_errors,
@@ -71,7 +72,257 @@ def _first_five_build():
     }
 
 
+def _cycle_window(traffic, damage, plate_appearances):
+    return {
+        "traffic": {"rate": traffic, "opportunities": plate_appearances},
+        "damage": {"rate": damage, "opportunities": plate_appearances},
+    }
+
+
+def _cold_cycle(*, confirmed):
+    return {
+        "team_id": "AWAY",
+        "overall": {
+            "season": _cycle_window(0.350, 0.420, 900),
+            "windows": {
+                "30day": _cycle_window(
+                    0.320 if confirmed else 0.370,
+                    0.390 if confirmed else 0.450,
+                    120,
+                ),
+                "7day": _cycle_window(0.290, 0.350, 48),
+                "3day": _cycle_window(0.270, 0.330, 24),
+            },
+        },
+        "opposing_hand": {
+            "season": _cycle_window(0.340, 0.410, 420),
+            "windows": {
+                "30day": _cycle_window(0.300, 0.370, 38),
+            },
+        },
+    }
+
+
 class ReportTest(unittest.TestCase):
+    def test_short_window_signal_suppresses_unconfirmed_cold(self):
+        if not hasattr(report_module, "short_window_signal"):
+            self.fail("short_window_signal reporting helper is missing")
+        signal = report_module.short_window_signal(
+            _cold_cycle(confirmed=False),
+            minimum_plate_appearances=20,
+        )
+
+        self.assertEqual(
+            set(signal),
+            {
+                "team_id",
+                "windows",
+                "samples",
+                "opponent_hand_confirmation",
+                "suppressed",
+                "narrative_confidence",
+            },
+        )
+        self.assertEqual(set(signal["windows"]), {"3day", "7day", "30day"})
+        for row in signal["windows"].values():
+            self.assertEqual(
+                set(row), {"direction", "confirmation_passed"}
+            )
+        self.assertEqual(
+            signal["samples"],
+            {
+                "minimum_plate_appearances": 20,
+                "3day": 24,
+                "7day": 48,
+                "30day": 120,
+                "opponent_hand_30day": 38,
+            },
+        )
+        self.assertEqual(
+            set(signal["opponent_hand_confirmation"]),
+            {"window", "direction", "confirmation_passed"},
+        )
+        self.assertFalse(signal["windows"]["30day"]["confirmation_passed"])
+        self.assertTrue(
+            signal["opponent_hand_confirmation"]["confirmation_passed"]
+        )
+        self.assertTrue(signal["suppressed"])
+        self.assertEqual(signal["narrative_confidence"], "lower_only")
+
+    def test_short_window_signal_strictly_rejects_forged_or_invalid_values(self):
+        normalizer = getattr(
+            report_module, "normalize_short_window_signal", None
+        )
+        if normalizer is None:
+            self.fail("short-window signal normalizer is missing")
+        valid = report_module.short_window_signal(
+            _cold_cycle(confirmed=False),
+            minimum_plate_appearances=20,
+        )
+        corruptions = []
+
+        unknown = deepcopy(valid)
+        unknown["unknown"] = True
+        corruptions.append(("unknown top-level key", unknown))
+
+        nested_unknown = deepcopy(valid)
+        nested_unknown["windows"]["3day"]["unknown"] = True
+        corruptions.append(("unknown window key", nested_unknown))
+
+        sample_unknown = deepcopy(valid)
+        sample_unknown["samples"]["unknown"] = 1
+        corruptions.append(("unknown sample key", sample_unknown))
+
+        opponent_unknown = deepcopy(valid)
+        opponent_unknown["opponent_hand_confirmation"]["unknown"] = True
+        corruptions.append(("unknown opponent-hand key", opponent_unknown))
+
+        missing_window = deepcopy(valid)
+        missing_window["windows"].pop("7day")
+        corruptions.append(("missing window", missing_window))
+
+        nonfinite = deepcopy(valid)
+        nonfinite["samples"]["3day"] = float("nan")
+        corruptions.append(("nonfinite sample", nonfinite))
+
+        inconsistent = deepcopy(valid)
+        inconsistent["windows"]["30day"]["confirmation_passed"] = True
+        corruptions.append(("inconsistent confirmation", inconsistent))
+
+        opponent_inconsistent = deepcopy(valid)
+        opponent_inconsistent["opponent_hand_confirmation"][
+            "confirmation_passed"
+        ] = False
+        corruptions.append(
+            ("inconsistent opponent confirmation", opponent_inconsistent)
+        )
+
+        forged = deepcopy(valid)
+        forged["suppressed"] = False
+        corruptions.append(("forged suppression", forged))
+
+        for label, value in corruptions:
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                normalizer(value)
+
+    def test_standalone_report_records_confirmed_short_window_evidence(self):
+        if not hasattr(report_module, "short_window_signal"):
+            self.fail("short_window_signal reporting helper is missing")
+        signal = report_module.short_window_signal(
+            _cold_cycle(confirmed=True),
+            minimum_plate_appearances=20,
+        )
+        artifact = {
+            "game_id": "20260721-AWAY-HOME-01",
+            "status": "projected",
+            "baseball_projection": {
+                "full_game": {
+                    "away_team": "AWAY",
+                    "home_team": "HOME",
+                }
+            },
+        }
+
+        report = render_live_game_report(
+            artifact,
+            short_window_signals={artifact["game_id"]: [signal]},
+        )
+
+        self.assertIn("short_window_signal", report)
+        self.assertIn("3day=24 PA", report)
+        self.assertIn("7day=48 PA", report)
+        self.assertIn("30day=120 PA", report)
+        self.assertIn("opponent_hand=38 PA (confirmed=true)", report)
+        self.assertIn("suppressed=false", report)
+        self.assertIn("narrative_confidence=lower_only", report)
+
+    def test_empty_short_window_route_does_not_require_team_identity(self):
+        artifact = {
+            "game_id": "20260721-AWAY-HOME-01",
+            "status": "blocked",
+            "error": {"type": "LiveInputError", "message": "blocked"},
+        }
+
+        report = render_live_game_report(
+            artifact,
+            short_window_signals={artifact["game_id"]: ()},
+        )
+
+        self.assertIn("분석 차단", report)
+        self.assertNotIn("short_window_signal", report)
+
+    def test_short_window_signal_requires_confirmation_pa_floors(self):
+        cycle = _cold_cycle(confirmed=True)
+        cycle["opposing_hand"]["windows"]["30day"]["traffic"][
+            "opportunities"
+        ] = 19
+        cycle["opposing_hand"]["windows"]["30day"]["damage"][
+            "opportunities"
+        ] = 19
+
+        signal = report_module.short_window_signal(
+            cycle,
+            minimum_plate_appearances=20,
+        )
+
+        self.assertTrue(signal["suppressed"])
+        self.assertFalse(
+            signal["opponent_hand_confirmation"]["confirmation_passed"]
+        )
+        self.assertLess(
+            signal["samples"]["opponent_hand_30day"],
+            signal["samples"]["minimum_plate_appearances"],
+        )
+
+    def test_short_window_parser_matches_live_input_window_and_rate_aliases(self):
+        def aliased_window(traffic, damage, plate_appearances):
+            return {
+                "traffic": {"avg": traffic, "n": plate_appearances},
+                "damage": {
+                    "observed": damage,
+                    "sample": plate_appearances,
+                },
+            }
+
+        aliased = {
+            "team_id": "AWAY",
+            "overall": {
+                "season": aliased_window(0.350, 0.420, 900),
+                "windows": {
+                    "monthly": aliased_window(0.320, 0.390, 120),
+                    "weekly": aliased_window(0.290, 0.350, 48),
+                    "3-day": aliased_window(0.270, 0.330, 24),
+                },
+            },
+            "opposing_hand": {
+                "season": aliased_window(0.340, 0.410, 420),
+                "windows": {
+                    "monthly": aliased_window(0.300, 0.370, 38),
+                },
+            },
+        }
+
+        self.assertEqual(
+            report_module.short_window_signal(
+                aliased, minimum_plate_appearances=20
+            ),
+            report_module.short_window_signal(
+                _cold_cycle(confirmed=True),
+                minimum_plate_appearances=20,
+            ),
+        )
+
+    def test_short_window_parser_rejects_duplicate_canonical_window_aliases(self):
+        cycle = _cold_cycle(confirmed=True)
+        cycle["overall"]["windows"]["3-day"] = deepcopy(
+            cycle["overall"]["windows"]["3day"]
+        )
+
+        with self.assertRaisesRegex(ValueError, "window labels must be unique"):
+            report_module.short_window_signal(
+                cycle, minimum_plate_appearances=20
+            )
+
     def test_invalid_v2_slate_leaves_no_report_artifacts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

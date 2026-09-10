@@ -24,6 +24,10 @@ from analysis_tools.model_v2.market import (
     validated_integrated_market_evaluation,
 )
 from analysis_tools.model_v2.sources import canonical_json_hash
+from analysis_tools.model_v2.report import (
+    normalize_short_window_signal,
+    short_window_signal_summary,
+)
 from analysis_tools.pregame_pipeline.prepared_cache import read_strict_json
 
 
@@ -94,11 +98,15 @@ def render_confirmed_report(
     v1_captures,
     game_ids_or_v2_result,
     v2_result=None,
+    *,
+    short_window_signals=None,
 ) -> str:
     """Render one confirmed slate using structured packet, V1, and V2 data only.
 
     Direct callers may pass ``(packet, captures, v2_result)``. Publisher hooks
-    pass ``(packet, capture_root, game_ids, v2_result)``.
+    pass ``(packet, capture_root, game_ids, v2_result)``. Authenticated
+    report-only signals are explicit so persisted pre-Task9 packets retain
+    their original rendering when no signal route is supplied.
     """
 
     if v2_result is None:
@@ -124,6 +132,7 @@ def render_confirmed_report(
     lines.extend(_product_section(games, captures, v2_games, packet))
     lines.extend(_response_section(games, packet))
     lines.extend(_cycle_section(games, packet))
+    lines.extend(_short_window_section(games, short_window_signals))
     lines.extend(_bullpen_section(games, packet))
     lines.extend(_review_section(games, captures, v2_games))
     lines.extend(_priority_section(priority_rows))
@@ -288,6 +297,83 @@ def _cycle_section(games, packet):
     return lines
 
 
+def _short_window_section(games, signals):
+    if signals is None:
+        return []
+    routes = _normalize_short_window_routes(games, signals)
+    rows = [
+        (game_id, signal)
+        for game_id, _game in games
+        for signal in routes.get(game_id, ())
+    ]
+    if not rows:
+        return []
+    return [
+        "",
+        "## V1 단기 타격 신호 (`short_window_signal`)",
+        "",
+        *(
+            f"- {_inline(game_id)}: "
+            f"{_inline(short_window_signal_summary(signal))}"
+            for game_id, signal in rows
+        ),
+    ]
+
+
+def _normalize_short_window_routes(games, signals):
+    if not isinstance(signals, Mapping):
+        raise ValueError(
+            "short_window_signals must be a game-id keyed mapping"
+        )
+    known_games = {game_id: game for game_id, game in games}
+    route_keys = tuple(signals)
+    if any(type(game_id) is not str or not game_id for game_id in route_keys):
+        raise ValueError("short_window_signals game IDs must be strings")
+    if len(route_keys) != len(set(route_keys)):
+        raise ValueError("short_window_signals game IDs must be unique")
+    unknown = sorted(set(route_keys).difference(known_games))
+    if unknown:
+        raise ValueError(
+            f"short_window_signals contains unknown game: {unknown[0]}"
+        )
+
+    normalized = {}
+    for game_id in route_keys:
+        values = signals[game_id]
+        if not isinstance(values, Sequence) or isinstance(
+            values, (str, bytes, bytearray)
+        ):
+            raise ValueError(
+                f"short_window_signals game {game_id} must be a sequence"
+            )
+        game = known_games[game_id]
+        teams = {
+            game.get("away_team_id"),
+            game.get("home_team_id"),
+        }
+        if None in teams or len(teams) != 2:
+            raise ValueError(f"short-window game {game_id} teams are invalid")
+        rows = []
+        seen_teams = set()
+        for value in values:
+            signal = normalize_short_window_signal(value)
+            team_id = signal["team_id"]
+            if team_id not in teams:
+                raise ValueError(
+                    "short_window_signal team does not belong to game "
+                    f"{game_id}"
+                )
+            if team_id in seen_teams:
+                raise ValueError(
+                    "duplicate short_window_signal team for game "
+                    f"{game_id}"
+                )
+            seen_teams.add(team_id)
+            rows.append(signal)
+        normalized[game_id] = tuple(rows)
+    return normalized
+
+
 def _bullpen_section(games, packet):
     lines = [
         "",
@@ -309,9 +395,10 @@ def _bullpen_section(games, packet):
                 continue
             seen.add(team_id)
             team = _mapping_or_empty(bullpen.get(team_id))
+            all_relievers = _mapping_rows(team.get("relievers"))
             relievers = [
                 row
-                for row in _mapping_rows(team.get("relievers"))
+                for row in all_relievers
                 if row.get("role_tier") in _TIER_LABELS
             ]
             relievers.sort(
@@ -327,7 +414,7 @@ def _bullpen_section(games, packet):
             )
             consecutive = ", ".join(
                 str(row.get("name") or row.get("player_id"))
-                for row in relievers
+                for row in all_relievers
                 if _is_consecutive(
                     row.get("recent_appearances"),
                     cutoff=cutoff,
@@ -1716,8 +1803,12 @@ def _inline(value):
     return str(value).replace("~", "&#126;")
 
 
-render_confirmed_report.publication_revision = "confirmed-report-runtime-v1"
-render_confirmed_report.publication_config = {}
+render_confirmed_report.publication_revision = "confirmed-report-runtime-v3"
+render_confirmed_report.publication_config = {
+    "cycle_minimum_plate_appearances_source": (
+        "live.cycle_minimum_plate_appearances"
+    )
+}
 render_confirmed_report.publication_dependencies = (
     {
         "identity": "analysis_tools.pregame_pipeline.prepared_cache",

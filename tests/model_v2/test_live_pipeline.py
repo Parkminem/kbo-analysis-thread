@@ -1,8 +1,11 @@
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
+from argparse import Namespace
+from contextlib import redirect_stdout
 from datetime import datetime
 import hashlib
 import inspect
+from io import StringIO
 import json
 import math
 import os
@@ -14,6 +17,8 @@ import unittest
 from unittest.mock import patch
 
 from analysis_tools.model_v2 import live_pipeline
+from analysis_tools.model_v2 import report as report_module
+from analysis_tools.model_v2.cli import _project_slate
 from analysis_tools.model_v2.live_pipeline import (
     _canonical_bytes,
     _write_immutable,
@@ -23,7 +28,11 @@ from analysis_tools.model_v2.identities import IdentityError
 from analysis_tools.model_v2.live_input import LiveInputError
 from analysis_tools.model_v2.live_priors import LivePriorError
 from analysis_tools.model_v2.market import canonical_json_hash as threshold_hash
-from analysis_tools.model_v2.live_report import write_live_reports
+from analysis_tools.model_v2.live_report import (
+    render_live_game_report,
+    render_live_slate_report,
+    write_live_reports,
+)
 from analysis_tools.model_v2.v1_shadow import ShadowValidationError
 from tests.model_v2.live_test_support import (
     bundle as baseball_evidence,
@@ -48,6 +57,75 @@ def _json_bytes(value):
 
 def _sha256(value):
     return "sha256:" + hashlib.sha256(value).hexdigest()
+
+
+def _cycle_window(traffic, damage, plate_appearances):
+    return {
+        "traffic": {"rate": traffic, "opportunities": plate_appearances},
+        "damage": {"rate": damage, "opportunities": plate_appearances},
+    }
+
+
+def _short_window_cycle(
+    team_id,
+    *,
+    confirm_30day=True,
+    confirm_opponent=True,
+):
+    return {
+        "team_id": team_id,
+        "overall": {
+            "season": _cycle_window(0.350, 0.420, 900),
+            "windows": {
+                "30day": _cycle_window(
+                    0.320 if confirm_30day else 0.370,
+                    0.390 if confirm_30day else 0.450,
+                    120,
+                ),
+                "7day": _cycle_window(0.290, 0.350, 48),
+                "3day": _cycle_window(0.270, 0.330, 24),
+            },
+        },
+        "opposing_hand": {
+            "season": _cycle_window(0.340, 0.410, 420),
+            "windows": {
+                "30day": _cycle_window(
+                    0.300 if confirm_opponent else 0.360,
+                    0.370 if confirm_opponent else 0.430,
+                    38,
+                ),
+            },
+        },
+    }
+
+
+def _named_contracts(value, fragment, path="$"):
+    found = {}
+    if isinstance(value, dict):
+        for key, item in value.items():
+            child = f"{path}.{key}"
+            if fragment in key:
+                found[child] = deepcopy(item)
+            found.update(_named_contracts(item, fragment, child))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found.update(
+                _named_contracts(item, fragment, f"{path}[{index}]")
+            )
+    return found
+
+
+def _install_short_window_source_cycles(fixture):
+    for source in fixture.manifest["sources"]:
+        if source["kind"] != "baseball_evidence":
+            continue
+        path = fixture.repository_root / source["path"]
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["away"]["batting_cycle"] = _short_window_cycle("AWAY")
+        encoded = _json_bytes(payload)
+        path.write_bytes(encoded)
+        source["sha256"] = _sha256(encoded)
+    fixture.write_manifest()
 
 
 def _seal_payload(value):
@@ -1253,6 +1331,217 @@ class LivePipelineTest(unittest.TestCase):
         second_game = second["games"]["20260721-AWAY-HOME-01"]
         self.assertEqual(first_game["baseball_hash"], second_game["baseball_hash"])
         self.assertEqual(first_game["draw_hash"], second_game["draw_hash"])
+
+    def test_short_window_reporting_annotation_preserves_projection_bytes(self):
+        fixture = _SlateFixture()
+        self.addCleanup(fixture.cleanup)
+        slate = project_live_slate(**fixture.arguments())
+        artifact_path = Path(
+            slate["games"]["20260721-AWAY-HOME-01"]["artifact_path"]
+        )
+        artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+        before = deepcopy(artifact)
+        probabilities_before = _named_contracts(artifact, "probab")
+        confidence_before = _named_contracts(artifact, "confidence")
+        protected = {
+            "baseball_input": artifact["baseball_input_hash"],
+            "baseball": artifact["baseball_hash"],
+            "draw": artifact["draw_hash"],
+            "score": _sha256(_json_bytes(artifact["baseball_projection"])),
+            "market": _sha256(_json_bytes(artifact["market_evaluation"])),
+            "probabilities": _sha256(_json_bytes(artifact["comparison"])),
+            "confidence": _sha256(_json_bytes(artifact["quality"])),
+        }
+        cycle = {
+            "team_id": "AWAY",
+            "overall": {
+                "season": {
+                    "traffic": {"rate": 0.350, "opportunities": 900},
+                    "damage": {"rate": 0.420, "opportunities": 900},
+                },
+                "windows": {
+                    "30day": {
+                        "traffic": {"rate": 0.320, "opportunities": 120},
+                        "damage": {"rate": 0.390, "opportunities": 120},
+                    },
+                    "7day": {
+                        "traffic": {"rate": 0.290, "opportunities": 48},
+                        "damage": {"rate": 0.350, "opportunities": 48},
+                    },
+                    "3day": {
+                        "traffic": {"rate": 0.270, "opportunities": 24},
+                        "damage": {"rate": 0.330, "opportunities": 24},
+                    },
+                },
+            },
+            "opposing_hand": {
+                "season": {
+                    "traffic": {"rate": 0.340, "opportunities": 420},
+                    "damage": {"rate": 0.410, "opportunities": 420},
+                },
+                "windows": {
+                    "30day": {
+                        "traffic": {"rate": 0.300, "opportunities": 38},
+                        "damage": {"rate": 0.370, "opportunities": 38},
+                    }
+                },
+            },
+        }
+        if not hasattr(report_module, "short_window_signal"):
+            self.fail("short_window_signal reporting helper is missing")
+        annotation = report_module.short_window_signal(
+            cycle,
+            minimum_plate_appearances=20,
+        )
+
+        plain = render_live_game_report(artifact)
+        annotated = render_live_game_report(
+            artifact,
+            short_window_signals={artifact["game_id"]: [annotation]},
+        )
+
+        self.assertNotEqual(plain, annotated)
+        self.assertIn("short_window_signal", annotated)
+        self.assertEqual(artifact, before)
+        self.assertEqual(
+            _named_contracts(artifact, "probab"), probabilities_before
+        )
+        self.assertEqual(
+            _named_contracts(artifact, "confidence"), confidence_before
+        )
+        self.assertEqual(
+            protected,
+            {
+                "baseball_input": artifact["baseball_input_hash"],
+                "baseball": artifact["baseball_hash"],
+                "draw": artifact["draw_hash"],
+                "score": _sha256(_json_bytes(artifact["baseball_projection"])),
+                "market": _sha256(_json_bytes(artifact["market_evaluation"])),
+                "probabilities": _sha256(_json_bytes(artifact["comparison"])),
+                "confidence": _sha256(_json_bytes(artifact["quality"])),
+            },
+        )
+
+    def test_short_window_signal_routes_are_game_keyed_and_team_bound(self):
+        fixture = _SlateFixture(second_game=True)
+        self.addCleanup(fixture.cleanup)
+        slate = project_live_slate(**fixture.arguments())
+        game_ids = tuple(sorted(slate["games"]))
+        away = report_module.short_window_signal(
+            _short_window_cycle("AWAY"),
+            minimum_plate_appearances=20,
+        )
+        home = report_module.short_window_signal(
+            _short_window_cycle("HOME"),
+            minimum_plate_appearances=20,
+        )
+
+        with self.assertRaisesRegex(LiveInputError, "game-id keyed"):
+            render_live_slate_report(
+                slate,
+                short_window_signals=[away],
+            )
+
+        with self.assertRaisesRegex(LiveInputError, "unknown game"):
+            render_live_slate_report(
+                slate,
+                short_window_signals={"20260721-OTHER-GAME": [away]},
+            )
+
+        wrong_team = deepcopy(away)
+        wrong_team["team_id"] = "OTHER"
+        with self.assertRaisesRegex(LiveInputError, "team"):
+            render_live_slate_report(
+                slate,
+                short_window_signals={game_ids[0]: [wrong_team]},
+            )
+
+        report_root = fixture.root / "routed-reports"
+        report_root.mkdir()
+        reports = write_live_reports(
+            slate,
+            report_root,
+            short_window_signals={
+                game_ids[0]: [away],
+                game_ids[1]: [home],
+            },
+        )
+        first = Path(reports["game_report_paths"][game_ids[0]]).read_text(
+            encoding="utf-8"
+        )
+        second = Path(reports["game_report_paths"][game_ids[1]]).read_text(
+            encoding="utf-8"
+        )
+        slate_report = Path(reports["report_path"]).read_text(
+            encoding="utf-8"
+        )
+
+        self.assertEqual(first.count("AWAY: short_window_signal"), 1)
+        self.assertNotIn("HOME: short_window_signal", first)
+        self.assertEqual(second.count("HOME: short_window_signal"), 1)
+        self.assertNotIn("AWAY: short_window_signal", second)
+        self.assertEqual(slate_report.count("AWAY: short_window_signal"), 1)
+        self.assertEqual(slate_report.count("HOME: short_window_signal"), 1)
+
+    def test_slate_signal_lines_keep_game_ids_for_same_team_doubleheader(self):
+        fixture = _SlateFixture(second_game=True)
+        self.addCleanup(fixture.cleanup)
+        slate = project_live_slate(**fixture.arguments())
+        game_ids = tuple(sorted(slate["games"]))
+        confirmed = report_module.short_window_signal(
+            _short_window_cycle("AWAY"),
+            minimum_plate_appearances=20,
+        )
+        suppressed = report_module.short_window_signal(
+            _short_window_cycle("AWAY", confirm_30day=False),
+            minimum_plate_appearances=20,
+        )
+
+        rendered = render_live_slate_report(
+            slate,
+            short_window_signals={
+                game_ids[0]: [confirmed],
+                game_ids[1]: [suppressed],
+            },
+        )
+
+        signal_lines = [
+            line for line in rendered.splitlines()
+            if "AWAY: short_window_signal" in line
+        ]
+        self.assertEqual(len(signal_lines), 2)
+        self.assertIn(game_ids[0], signal_lines[0])
+        self.assertIn("suppressed=false", signal_lines[0])
+        self.assertIn(game_ids[1], signal_lines[1])
+        self.assertIn("suppressed=true", signal_lines[1])
+
+    def test_project_slate_cli_writes_authenticated_short_window_evidence(self):
+        fixture = _SlateFixture()
+        self.addCleanup(fixture.cleanup)
+        _install_short_window_source_cycles(fixture)
+        args = Namespace(
+            manifest=fixture.manifest_path,
+            fitted=fixture.fitted_path,
+            config=fixture.config_path,
+            repository_root=fixture.repository_root,
+            mode=fixture.mode,
+            output_root=fixture.output_root,
+            report_root=fixture.report_root,
+            v1_root=fixture.v1_root,
+            shadow_start=fixture.shadow_start_path,
+        )
+
+        with redirect_stdout(StringIO()):
+            status = _project_slate(args)
+
+        report = (
+            fixture.report_root
+            / "2026-07-21"
+            / "20260721-AWAY-HOME-01.md"
+        ).read_text(encoding="utf-8")
+        self.assertEqual(status, 0)
+        self.assertIn("AWAY: short_window_signal", report)
+        self.assertIn("suppressed=false", report)
 
     def test_fitted_contract_mismatch_is_fatal_before_any_output(self):
         fixture = _SlateFixture(with_shadow_start=True)

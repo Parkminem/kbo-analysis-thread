@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import csv
 import io
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from analysis_tools.model_v2.first_five_monitor import (
     first_five_total_monitor,
     validate_first_five_monitor_row,
 )
+from analysis_tools.model_v2.features import canonical_recency_label
 from analysis_tools.model_v2.schemas import AuditArtifact, PostgameArtifact, PregameArtifact
 from analysis_tools.model_v2.sources import canonical_json_hash
 
@@ -26,6 +28,458 @@ class ReportPaths:
     summary_markdown: Path
     games_csv: Path
     causes_csv: Path
+
+
+_SHORT_WINDOWS = ("3day", "7day")
+_REPORTING_WINDOWS = (*_SHORT_WINDOWS, "30day")
+_SHORT_WINDOW_SIGNAL_KEYS = frozenset(
+    {
+        "team_id",
+        "windows",
+        "samples",
+        "opponent_hand_confirmation",
+        "suppressed",
+        "narrative_confidence",
+    }
+)
+_WINDOW_KEYS = frozenset({"direction", "confirmation_passed"})
+_SAMPLE_KEYS = frozenset(
+    {
+        "minimum_plate_appearances",
+        "3day",
+        "7day",
+        "30day",
+        "opponent_hand_30day",
+    }
+)
+_OPPONENT_CONFIRMATION_KEYS = frozenset(
+    {"window", "direction", "confirmation_passed"}
+)
+_DIRECTIONS = frozenset({"cold", "hot", "flat", "mixed", "unavailable"})
+
+
+def short_window_signal(
+    batting_cycle: Mapping[str, Any],
+    *,
+    minimum_plate_appearances: int,
+) -> dict[str, Any] | None:
+    """Build report-only evidence for a short-window batting decline."""
+
+    if not isinstance(batting_cycle, Mapping):
+        raise TypeError("batting_cycle must be a mapping")
+    if type(minimum_plate_appearances) is not int or minimum_plate_appearances <= 0:
+        raise ValueError("minimum_plate_appearances must be a positive integer")
+    overall = batting_cycle.get("overall", batting_cycle)
+    if not isinstance(overall, Mapping):
+        return None
+    evidence = {
+        name: _short_window_evidence(
+            overall,
+            name,
+            minimum_plate_appearances,
+        )
+        for name in _REPORTING_WINDOWS
+    }
+    signal_windows = [
+        name
+        for name in _SHORT_WINDOWS
+        if evidence[name]["direction"] == "cold"
+    ]
+    if not signal_windows:
+        return None
+
+    opposing = _first_report_mapping(
+        batting_cycle,
+        "opposing_hand",
+        "opponent_hand",
+        "hand_split",
+        "split",
+    )
+    opponent = _short_window_evidence(
+        opposing,
+        "30day",
+        minimum_plate_appearances,
+    )
+    opponent_confirmation = {
+        "window": "30day",
+        "direction": opponent["direction"],
+        "confirmation_passed": opponent["confirmation_passed"],
+    }
+    confirmed = (
+        any(evidence[name]["confirmation_passed"] for name in signal_windows)
+        and evidence["30day"]["confirmation_passed"]
+        and opponent_confirmation["confirmation_passed"]
+    )
+    return normalize_short_window_signal(
+        {
+            "team_id": str(batting_cycle.get("team_id") or "unknown"),
+            "windows": {
+                name: {
+                    "direction": evidence[name]["direction"],
+                    "confirmation_passed": evidence[name][
+                        "confirmation_passed"
+                    ],
+                }
+                for name in _REPORTING_WINDOWS
+            },
+            "samples": {
+                "minimum_plate_appearances": minimum_plate_appearances,
+                **{
+                    name: evidence[name]["plate_appearances"]
+                    for name in _REPORTING_WINDOWS
+                },
+                "opponent_hand_30day": opponent["plate_appearances"],
+            },
+            "opponent_hand_confirmation": opponent_confirmation,
+            "suppressed": not confirmed,
+            "narrative_confidence": "lower_only",
+        }
+    )
+
+
+def normalize_short_window_signal(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and canonicalize one report-only short-window signal."""
+
+    signal = _exact_report_mapping(
+        value, _SHORT_WINDOW_SIGNAL_KEYS, "short_window_signal"
+    )
+    team_id = signal["team_id"]
+    if type(team_id) is not str or not team_id:
+        raise ValueError("short_window_signal team_id must be a nonempty string")
+
+    raw_windows = _exact_report_mapping(
+        signal["windows"], frozenset(_REPORTING_WINDOWS), "windows"
+    )
+    windows = {}
+    for name in _REPORTING_WINDOWS:
+        row = _exact_report_mapping(raw_windows[name], _WINDOW_KEYS, name)
+        direction = _report_direction(row["direction"], f"{name} direction")
+        confirmation = _exact_bool(
+            row["confirmation_passed"], f"{name} confirmation_passed"
+        )
+        windows[name] = {
+            "direction": direction,
+            "confirmation_passed": confirmation,
+        }
+
+    raw_samples = _exact_report_mapping(
+        signal["samples"], _SAMPLE_KEYS, "samples"
+    )
+    samples = {
+        name: _report_sample(
+            raw_samples[name],
+            name,
+            positive=name == "minimum_plate_appearances",
+        )
+        for name in (
+            "minimum_plate_appearances",
+            *_REPORTING_WINDOWS,
+            "opponent_hand_30day",
+        )
+    }
+    floor = samples["minimum_plate_appearances"]
+    for name, row in windows.items():
+        expected = row["direction"] == "cold" and samples[name] >= floor
+        if row["confirmation_passed"] is not expected:
+            raise ValueError(f"{name} confirmation is inconsistent")
+    if not any(windows[name]["direction"] == "cold" for name in _SHORT_WINDOWS):
+        raise ValueError("short_window_signal requires a cold 3day or 7day window")
+
+    raw_opponent = _exact_report_mapping(
+        signal["opponent_hand_confirmation"],
+        _OPPONENT_CONFIRMATION_KEYS,
+        "opponent_hand_confirmation",
+    )
+    if raw_opponent["window"] != "30day":
+        raise ValueError("opponent-hand confirmation window must be 30day")
+    opponent = {
+        "window": "30day",
+        "direction": _report_direction(
+            raw_opponent["direction"], "opponent-hand direction"
+        ),
+        "confirmation_passed": _exact_bool(
+            raw_opponent["confirmation_passed"],
+            "opponent-hand confirmation_passed",
+        ),
+    }
+    expected_opponent = (
+        opponent["direction"] == "cold"
+        and samples["opponent_hand_30day"] >= floor
+    )
+    if opponent["confirmation_passed"] is not expected_opponent:
+        raise ValueError("opponent-hand confirmation is inconsistent")
+
+    expected_suppressed = not (
+        any(windows[name]["confirmation_passed"] for name in _SHORT_WINDOWS)
+        and windows["30day"]["confirmation_passed"]
+        and opponent["confirmation_passed"]
+    )
+    suppressed = _exact_bool(signal["suppressed"], "suppressed")
+    if suppressed is not expected_suppressed:
+        raise ValueError("short_window_signal suppressed is inconsistent")
+    if signal["narrative_confidence"] != "lower_only":
+        raise ValueError("short_window_signal narrative confidence is invalid")
+    return {
+        "team_id": team_id,
+        "windows": windows,
+        "samples": samples,
+        "opponent_hand_confirmation": opponent,
+        "suppressed": suppressed,
+        "narrative_confidence": "lower_only",
+    }
+
+
+def short_window_signals_by_game(
+    games,
+    batting_cycles,
+    *,
+    minimum_plate_appearances,
+):
+    """Build game-keyed signals from authenticated game and cycle evidence."""
+
+    cycles = _report_mapping(batting_cycles, "batting_cycles")
+    routes = {}
+    seen_games = set()
+    for game_id, game in _report_game_rows(games):
+        if game_id in seen_games:
+            raise ValueError("short-window game IDs must be unique")
+        seen_games.add(game_id)
+        away_team_id = game.get("away_team_id")
+        home_team_id = game.get("home_team_id")
+        if away_team_id == home_team_id:
+            raise ValueError("short-window home and away teams must differ")
+        rows = []
+        for field in ("away_team_id", "home_team_id"):
+            team_id = game.get(field)
+            if type(team_id) is not str or not team_id:
+                raise ValueError(f"short-window game {field} is invalid")
+            raw_cycle = cycles.get(team_id)
+            if raw_cycle is None:
+                continue
+            cycle = _report_mapping(raw_cycle, f"batting cycle {team_id}")
+            cycle_team_id = cycle.get("team_id", team_id)
+            if cycle_team_id != team_id:
+                raise ValueError("batting cycle team identity mismatch")
+            signal = short_window_signal(
+                {**cycle, "team_id": team_id},
+                minimum_plate_appearances=minimum_plate_appearances,
+            )
+            if signal is not None:
+                rows.append(signal)
+        if rows:
+            routes[game_id] = rows
+    return routes
+
+
+def short_window_signal_summary(signal: Mapping[str, Any]) -> str:
+    """Render the compact audit text shared by both report paths."""
+
+    signal = normalize_short_window_signal(signal)
+    windows = signal["windows"]
+    sample_summary = ", ".join(
+        (
+            f"{name}={signal['samples'][name]} PA "
+            f"(confirmed={str(windows[name]['confirmation_passed']).lower()})"
+        )
+        for name in _REPORTING_WINDOWS
+    )
+    opponent = signal["opponent_hand_confirmation"]
+    signal_names = "/".join(
+        name for name in _SHORT_WINDOWS if windows[name]["direction"] == "cold"
+    )
+    return (
+        f"{signal['team_id']}: short_window_signal=cold({signal_names}); "
+        f"floor={signal['samples']['minimum_plate_appearances']} PA; "
+        f"windows={sample_summary}; "
+        f"opponent_hand={signal['samples']['opponent_hand_30day']} PA "
+        f"(confirmed={str(opponent['confirmation_passed']).lower()}); "
+        f"suppressed={str(signal['suppressed']).lower()}; "
+        f"narrative_confidence={signal['narrative_confidence']}"
+    )
+
+
+def _short_window_evidence(scope, name, minimum_plate_appearances):
+    season = _report_cycle_rates(
+        scope.get("season") if isinstance(scope, Mapping) else None
+    )
+    row = _report_cycle_window(scope, name)
+    rates = _report_cycle_rates(row)
+    plate_appearances = _report_cycle_opportunities(row)
+    direction = _report_cycle_direction(season, rates)
+    meets_floor = plate_appearances >= minimum_plate_appearances
+    return {
+        "plate_appearances": plate_appearances,
+        "direction": direction,
+        "confirmation_passed": direction == "cold" and meets_floor,
+    }
+
+
+def _exact_report_mapping(value, expected_keys, label):
+    row = _report_mapping(value, label)
+    if set(row) != set(expected_keys):
+        raise ValueError(f"{label} keys must be exact")
+    return row
+
+
+def _report_mapping(value, label):
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be a mapping")
+    try:
+        keys = tuple(value)
+    except (LookupError, RuntimeError, TypeError, ValueError) as error:
+        raise ValueError(f"{label} could not be materialized") from error
+    if any(type(key) is not str for key in keys):
+        raise ValueError(f"{label} keys must be exact strings")
+    if len(keys) != len(set(keys)):
+        raise ValueError(f"{label} keys must be unique")
+    try:
+        return {key: value[key] for key in keys}
+    except (LookupError, RuntimeError, TypeError, ValueError) as error:
+        raise ValueError(f"{label} could not be materialized") from error
+
+
+def _report_direction(value, label):
+    if type(value) is not str or value not in _DIRECTIONS:
+        raise ValueError(f"{label} is invalid")
+    return value
+
+
+def _exact_bool(value, label):
+    if type(value) is not bool:
+        raise ValueError(f"{label} must be a boolean")
+    return value
+
+
+def _report_sample(value, label, *, positive=False):
+    minimum = 1 if positive else 0
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{label} sample must be an exact integer")
+    return value
+
+
+def _report_game_rows(games):
+    if isinstance(games, Mapping):
+        values = tuple(games.items())
+    elif isinstance(games, Sequence) and not isinstance(
+        games, (str, bytes, bytearray)
+    ):
+        values = tuple(games)
+    else:
+        raise ValueError("short-window games must be a mapping or sequence")
+    rows = []
+    for value in values:
+        if (
+            isinstance(value, Sequence)
+            and not isinstance(value, (str, bytes, bytearray))
+            and len(value) == 2
+            and type(value[0]) is str
+            and isinstance(value[1], Mapping)
+        ):
+            game_id, raw_game = value
+        elif isinstance(value, Mapping):
+            raw_game = value
+            game_id = raw_game.get("game_id")
+        else:
+            raise ValueError("short-window game row is invalid")
+        if type(game_id) is not str or not game_id:
+            raise ValueError("short-window game_id is invalid")
+        game = _report_mapping(raw_game, f"short-window game {game_id}")
+        if game.get("game_id", game_id) != game_id:
+            raise ValueError("short-window game identity mismatch")
+        rows.append((game_id, game))
+    return tuple(rows)
+
+
+def _report_cycle_window(scope, name):
+    if not isinstance(scope, Mapping):
+        return {}
+    raw_windows = scope.get("windows")
+    if raw_windows is None:
+        raw_windows = {
+            key: value
+            for key, value in scope.items()
+            if key != "season" and isinstance(value, Mapping)
+        }
+    windows = _report_mapping(raw_windows, "batting cycle windows")
+    canonical = {}
+    for label, value in windows.items():
+        if not isinstance(value, Mapping):
+            raise ValueError(
+                "batting cycle window entries must be named mappings"
+            )
+        canonical_label = canonical_recency_label(label)
+        if canonical_label in canonical:
+            raise ValueError("batting cycle window labels must be unique")
+        canonical[canonical_label] = value
+    return canonical.get(name, {})
+
+
+def _report_cycle_rates(value):
+    if not isinstance(value, Mapping):
+        return None
+    rates = []
+    for metric in ("traffic", "damage"):
+        nested = value.get(metric)
+        source = nested if isinstance(nested, Mapping) else value
+        raw = next(
+            (
+                source[key]
+                for key in (f"{metric}_rate", "rate", "avg", "observed")
+                if key in source
+            ),
+            None,
+        )
+        if type(raw) not in (int, float):
+            return None
+        rate = float(raw)
+        if not math.isfinite(rate) or not 0.0 <= rate <= 1.0:
+            return None
+        rates.append(rate)
+    return tuple(rates)
+
+
+def _report_cycle_opportunities(value):
+    if not isinstance(value, Mapping):
+        return 0
+    samples = []
+    for metric in ("traffic", "damage"):
+        nested = value.get(metric)
+        source = nested if isinstance(nested, Mapping) else value
+        raw = next(
+            (
+                source[key]
+                for key in ("plate_appearances", "opportunities", "pa", "n", "sample")
+                if key in source
+            ),
+            None,
+        )
+        if type(raw) is not int or raw < 0:
+            return 0
+        samples.append(raw)
+    return min(samples)
+
+
+def _report_cycle_direction(season, current):
+    if season is None or current is None:
+        return "unavailable"
+    changes = tuple(value - baseline for value, baseline in zip(current, season))
+    if all(change < 0.0 for change in changes):
+        return "cold"
+    if all(change > 0.0 for change in changes):
+        return "hot"
+    if all(change == 0.0 for change in changes):
+        return "flat"
+    return "mixed"
+
+
+def _first_report_mapping(value, *keys):
+    if not isinstance(value, Mapping):
+        return {}
+    for key in keys:
+        candidate = value.get(key)
+        if isinstance(candidate, Mapping):
+            return candidate
+    return {}
 
 
 def write_audit_reports(
