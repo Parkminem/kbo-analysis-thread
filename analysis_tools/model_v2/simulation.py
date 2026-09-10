@@ -151,8 +151,9 @@ def _baseball_input_hash_from_snapshot(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def simulate_game(payload: Mapping[str, Any]) -> SimulationResult:
-    """Run one reproducible joint first-five/full-game simulation."""
+def _simulate_game(
+    payload: Mapping[str, Any], *, include_evaluation_trace: bool
+) -> SimulationResult:
 
     payload = _simulation_snapshot(payload)
     game_id = str(payload.get("game_id", "unknown-game"))
@@ -239,6 +240,8 @@ def simulate_game(payload: Mapping[str, Any]) -> SimulationResult:
     full_home: list[int] = []
     full_away: list[int] = []
     draw_records: list[tuple[int, int, int, int]] = []
+    bridge_draws = {"home": [], "away": []}
+    late_draws = {"home": [], "away": []}
 
     for index in range(draws):
         durations = {
@@ -255,7 +258,12 @@ def simulate_game(payload: Mapping[str, Any]) -> SimulationResult:
         first_scores = {}
         for offense_side in ("home", "away"):
             pitching_side = "away" if offense_side == "home" else "home"
-            first_scores[offense_side] = _first_five_score(
+            scorer = (
+                _first_five_score_with_trace
+                if include_evaluation_trace
+                else _first_five_score
+            )
+            first_result = scorer(
                 sides[offense_side],
                 sides[pitching_side],
                 durations[pitching_side],
@@ -274,6 +282,12 @@ def simulate_game(payload: Mapping[str, Any]) -> SimulationResult:
                     f"{sides[offense_side].team_id}:{index}"
                 ),
             )
+            if include_evaluation_trace:
+                first_score, bridge = first_result
+                bridge_draws[pitching_side].append(bridge)
+            else:
+                first_score = first_result
+            first_scores[offense_side] = first_score
         late_scores = {}
         for offense_side in ("home", "away"):
             pitching_side = "away" if offense_side == "home" else "home"
@@ -287,6 +301,8 @@ def simulate_game(payload: Mapping[str, Any]) -> SimulationResult:
                     f"{sides[offense_side].team_id}:{index}"
                 ),
             )
+            if include_evaluation_trace:
+                late_draws[offense_side].append(late_scores[offense_side])
         full_scores = {
             side: first_scores[side] + late_scores[side]
             for side in ("home", "away")
@@ -361,7 +377,41 @@ def simulate_game(payload: Mapping[str, Any]) -> SimulationResult:
             for side in ("home", "away")
         },
     }
+    if include_evaluation_trace:
+        result["evaluation_trace"] = {
+            "bridge": {
+                side: _evaluation_bridge_summary(values)
+                for side, values in bridge_draws.items()
+            },
+            "late_draws_sha256": "sha256:"
+            + hashlib.sha256(
+                _canonical_json(late_draws).encode("utf-8")
+            ).hexdigest(),
+        }
     return SimulationResult(result)
+
+
+def simulate_game(payload: Mapping[str, Any]) -> SimulationResult:
+    """Run one reproducible joint first-five/full-game simulation."""
+
+    return _simulate_game(payload, include_evaluation_trace=False)
+
+
+def simulate_game_evaluation_trace(payload: Mapping[str, Any]) -> SimulationResult:
+    """Run the simulator and attach exact evaluation-only component draws."""
+
+    return _simulate_game(payload, include_evaluation_trace=True)
+
+
+def _evaluation_bridge_summary(values):
+    return {
+        "draw_count": len(values),
+        "mean": sum(values) / len(values),
+        "q90": _percentile(values, 90),
+        "draws_sha256": "sha256:"
+        + hashlib.sha256(_canonical_json(values).encode("utf-8")).hexdigest(),
+        "draws": values,
+    }
 
 
 def run_simulation(payload: Mapping[str, Any]) -> SimulationResult:
@@ -460,6 +510,28 @@ def _first_five_score(
     risk_rng: _StableRandom,
     handoff_rng: _StableRandom,
 ) -> int:
+    return _first_five_score_with_trace(
+        offense_side,
+        pitching_side,
+        starter_outs,
+        context,
+        first_five_share,
+        rng,
+        risk_rng,
+        handoff_rng,
+    )[0]
+
+
+def _first_five_score_with_trace(
+    offense_side: _SideInputs,
+    pitching_side: _SideInputs,
+    starter_outs: float,
+    context: Mapping[str, float],
+    first_five_share: float,
+    rng: _StableRandom,
+    risk_rng: _StableRandom,
+    handoff_rng: _StableRandom,
+) -> tuple[int, float]:
     offense = offense_side.offense
     starter = pitching_side.starter
     bridge_exposure = max(0.0, min(1.5, (15.0 - starter_outs) / 6.0))
@@ -531,8 +603,9 @@ def _first_five_score(
         and handoff_rng.uniform() < handoff["cluster_probability"]
     ):
         bridge += handoff["cluster_increment"]
-    return rng.poisson(
-        _validated_rate(rate + bridge, "first-five combined rate")
+    return (
+        rng.poisson(_validated_rate(rate + bridge, "first-five combined rate")),
+        bridge,
     )
 
 

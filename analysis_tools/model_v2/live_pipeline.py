@@ -846,6 +846,9 @@ def _live_acceptance_expected(
     simulator_commit = _source_revision(
         Path(__file__).with_name("simulation.py")
     )
+    implementation_revision = _source_revision(
+        Path(__file__).with_name("evaluate.py")
+    )
     if supplied is None:
         if acceptance_bytes is not None:
             raise LiveInputError(
@@ -855,6 +858,7 @@ def _live_acceptance_expected(
         return {
             "artifact_sha256": dict(artifact_hashes),
             "source_sha256": list(source_hashes),
+            "official_result_sha256": [],
             "config_sha256": config_hash,
             "baseline_sha256": baseline_hash,
             "cohort_sha256": cohort_hash,
@@ -862,11 +866,13 @@ def _live_acceptance_expected(
             "simulator_commit": simulator_commit,
             "model_revision": model_revision,
             "evaluator_schema_version": EVALUATOR_SCHEMA,
+            "implementation_revision": implementation_revision,
         }
     expected = _jsonable(supplied)
     required = {
         "artifact_sha256",
         "source_sha256",
+        "official_result_sha256",
         "config_sha256",
         "baseline_sha256",
         "cohort_sha256",
@@ -874,6 +880,7 @@ def _live_acceptance_expected(
         "simulator_commit",
         "model_revision",
         "evaluator_schema_version",
+        "implementation_revision",
     }
     if set(expected) != required:
         raise LiveInputError("acceptance expected lineage fields are invalid")
@@ -885,6 +892,7 @@ def _live_acceptance_expected(
         "simulator_commit": simulator_commit,
         "model_revision": model_revision,
         "evaluator_schema_version": EVALUATOR_SCHEMA,
+        "implementation_revision": implementation_revision,
     }
     mismatches = sorted(
         name for name, value in actual.items() if expected.get(name) != value

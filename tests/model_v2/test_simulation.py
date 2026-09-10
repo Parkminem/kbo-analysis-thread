@@ -9,9 +9,11 @@ from collections.abc import Mapping
 
 import analysis_tools.model_v2.handoff_residual as handoff_module
 import analysis_tools.model_v2.simulation as simulation_module
+from analysis_tools.model_v2.calibration_acceptance import _handoff_predictions
 from analysis_tools.model_v2.simulation import (
     baseball_input_hash,
     simulate_game,
+    simulate_game_evaluation_trace,
 )
 
 
@@ -599,6 +601,73 @@ class SimulationReproducibilityTest(unittest.TestCase):
         self.assertEqual(first_trace["late"], second_trace["late"])
         self.assertNotEqual(first["first_five"], second["first_five"])
         self.assertNotEqual(first["full_game"], second["full_game"])
+
+    def test_evaluation_trace_exports_exact_empirical_bridge_distribution(self):
+        baseline = fixture()
+        changed = copy.deepcopy(baseline)
+        changed["baseball_input"]["bullpen"]["away"]["handoff_cluster"] = {
+            "residual_mean_delta_runs": 0.1,
+            "residual_sigma_delta": 0.1,
+            "residual_upper_tail_probability": 0.2,
+            "residual_cluster_increment_runs": 0.5,
+        }
+
+        traced = simulate_game_evaluation_trace(baseline).to_dict()
+        changed_trace = simulate_game_evaluation_trace(changed).to_dict()
+        ordinary = simulate_game(baseline).to_dict()
+        evaluation = traced.pop("evaluation_trace")
+
+        self.assertEqual(traced, ordinary)
+        for side in ("home", "away"):
+            bridge = evaluation["bridge"][side]
+            draws = bridge["draws"]
+            self.assertEqual(bridge["draw_count"], len(draws))
+            self.assertAlmostEqual(bridge["mean"], sum(draws) / len(draws))
+            self.assertEqual(
+                bridge["draws_sha256"],
+                "sha256:" + hashlib.sha256(
+                    json.dumps(
+                        draws, sort_keys=True, separators=(",", ":")
+                    ).encode("utf-8")
+                ).hexdigest(),
+            )
+        self.assertEqual(
+            evaluation["late_draws_sha256"],
+            changed_trace["evaluation_trace"]["late_draws_sha256"],
+        )
+        self.assertNotEqual(
+            evaluation["bridge"]["away"]["draws_sha256"],
+            changed_trace["evaluation_trace"]["bridge"]["away"]["draws_sha256"],
+        )
+
+        replay_handoff = _handoff_predictions(
+            baseline["baseball_input"], evaluation
+        )
+        by_team = {row["team_id"]: row for row in replay_handoff}
+        for side in ("home", "away"):
+            team_id = baseline["baseball_input"][f"{side}_team"]
+            self.assertEqual(
+                by_team[team_id]["bridge_mean"],
+                evaluation["bridge"][side]["mean"],
+            )
+            self.assertEqual(
+                by_team[team_id]["bridge_q90"],
+                evaluation["bridge"][side]["q90"],
+            )
+
+    def test_evaluation_trace_is_collected_in_one_simulation_pass(self):
+        payload = fixture()
+        draws = payload["config"]["draws"]
+        scorer = simulation_module._first_five_score_with_trace
+
+        with patch.object(
+            simulation_module,
+            "_first_five_score_with_trace",
+            wraps=scorer,
+        ) as traced_score:
+            simulate_game_evaluation_trace(payload)
+
+        self.assertEqual(traced_score.call_count, draws * 2)
 
     def test_handoff_cluster_preserves_the_declared_bridge_mean(self):
         offense = simulation_module._SideInputs(

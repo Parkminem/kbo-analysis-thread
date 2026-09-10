@@ -23,7 +23,10 @@ from analysis_tools.model_v2.run_conversion_support import (
     RunConversionSupportError,
     normalize_run_conversion_gate,
 )
-from analysis_tools.model_v2.simulation import simulate_game
+from analysis_tools.model_v2.simulation import (
+    simulate_game,
+    simulate_game_evaluation_trace,
+)
 
 
 class MarketThresholdError(ValueError):
@@ -269,14 +272,21 @@ def run_projection(
     calibration_expected_lineage: Mapping[str, Any] | None = None,
     calibration_scheduled_first_pitch: Any = None,
     calibration_max_age_days: int | None = None,
+    include_evaluation_trace: bool = False,
 ) -> ProjectionResult:
     """Run exactly one baseball simulation, then optionally translate thresholds."""
 
     if not isinstance(pregame, Mapping):
         raise TypeError("pregame must be a mapping")
+    if type(include_evaluation_trace) is not bool:
+        raise TypeError("include_evaluation_trace must be boolean")
     _validate_optional_feature_schema(pregame, fitted_model)
     payload = _allowlisted_simulation_payload(pregame)
-    simulation = simulate_game(payload)
+    simulation = (
+        simulate_game_evaluation_trace(payload)
+        if include_evaluation_trace
+        else simulate_game(payload)
+    )
     snapshot = normalize_thresholds(thresholds) if thresholds is not None else None
     if snapshot is None or not _has_threshold_values(snapshot):
         _validated_guardrail_context(

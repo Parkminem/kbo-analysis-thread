@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import stat
 import tempfile
 import threading
@@ -18,7 +19,18 @@ from unittest.mock import patch
 
 from analysis_tools.model_v2 import live_pipeline
 from analysis_tools.model_v2 import report as report_module
+from analysis_tools.model_v2 import simulation as simulation_module
+from analysis_tools.model_v2.calibration_acceptance import (
+    COMPONENTS,
+    canonical_json_hash,
+    compile_repeated_error_replay,
+    load_repeated_error_replay_root,
+)
 from analysis_tools.model_v2.cli import _project_slate
+from analysis_tools.model_v2.evaluate import (
+    _evaluator_revision,
+    evaluate_repeated_error_replay_roots,
+)
 from analysis_tools.model_v2.live_pipeline import (
     _canonical_bytes,
     _write_immutable,
@@ -202,10 +214,589 @@ def _handoff_artifact():
                     "upper": 0.5,
                 },
             },
-            "implementation_revision": "b" * 40,
+            "implementation_revision": _evaluator_revision(),
             "seed": 20260714,
         }
     )
+
+
+def _run_conversion_artifact():
+    components = (
+        "traffic_lift",
+        "damage_lift",
+        "conversion_lift",
+        "top_six_extra_base_hit_density",
+        "top_six_adjacency",
+        "ground_ball_double_play_exposure",
+        "runner_advancement",
+    )
+    return _seal_payload({
+        "schema_version": "run-conversion-support.v1",
+        "created_at": "2026-07-20T12:00:00+09:00",
+        "training_start": "2024-03-01",
+        "training_end": "2025-12-31",
+        "source_sha256": ["sha256:" + "3" * 64],
+        "eligible_rows": 90,
+        "forward_fold_count": 3,
+        "target_definition": "realized_run_conversion_above_pregame_baseline",
+        "feature_names": list(components),
+        "component_weights": {
+            "traffic_lift": 0.28,
+            "damage_lift": 0.18,
+            "conversion_lift": 0.20,
+            "top_six_extra_base_hit_density": 0.14,
+            "top_six_adjacency": 0.10,
+            "ground_ball_double_play_exposure": -0.10,
+            "runner_advancement": 0.0,
+        },
+        "confidence_weights": {
+            **{
+                name: (0.0 if name == "runner_advancement" else 0.10)
+                for name in components
+            },
+            "visual_coverage": 0.20,
+            "effective_plate_appearances": 0.20,
+        },
+        "opportunity_scales": {
+            **{name: 100.0 for name in components},
+            "top_six_adjacency": 5.0,
+            "visual_coverage": 7.0,
+            "effective_plate_appearances": 100.0,
+        },
+        "activation_threshold": 0.01,
+        "support_threshold": -0.25,
+        "minimum_confidence": 0.45,
+        "implementation_revision": _evaluator_revision(),
+        "seed": 20260714,
+    })
+
+
+def _install_replay_frozen_root(fixture):
+    context = _json_bytes({
+        "schema_version": "game-context.v1",
+        "game_id": "20260721-AWAY-HOME-01",
+        "away_team_id": "AWAY",
+        "home_team_id": "HOME",
+        "game_date": "2026-07-21",
+        "captured_at": "2026-07-21T17:10:00+09:00",
+        "context": {
+            "venue_id": "SEOUL",
+            "roof_state": "open",
+            "scheduled_first_pitch": "2026-07-21T18:30:00+09:00",
+        },
+    })
+    context_path = fixture.repository_root / "sources" / "context.json"
+    context_path.write_bytes(context)
+    fixture.manifest["sources"].append(fixture._source_row(
+        "context",
+        "game_context",
+        "sources/context.json",
+        context,
+        "2026-07-21T17:10:00+09:00",
+        "20260721-AWAY-HOME-01",
+    ))
+    final_path = fixture.repository_root / "sources" / "final.json"
+    final_payload = json.loads(final_path.read_text())
+    for game_row in final_payload["games"]:
+        game_row["referenced_source_ids"].append("context")
+    final_bytes = _json_bytes(final_payload)
+    final_path.write_bytes(final_bytes)
+    next(
+        row for row in fixture.manifest["sources"] if row["source_id"] == "final"
+    )["sha256"] = _sha256(final_bytes)
+    fixture.write_manifest()
+    frozen_root = fixture.repository_root / "data" / "pregame"
+    manifest_path = (
+        frozen_root / "2026-07-21" / "final" / "v2-input" / "manifest.json"
+    )
+    manifest_path.parent.mkdir(parents=True)
+    manifest_path.write_bytes(fixture.manifest_path.read_bytes())
+    return frozen_root
+
+
+def _write_component_artifacts(fixture):
+    values = {
+        "first_five": _first_five_artifact(),
+        "handoff": _handoff_artifact(),
+        "run_conversion": _run_conversion_artifact(),
+    }
+    values["first_five"]["implementation_revision"] = _evaluator_revision()
+    _seal_payload(values["first_five"])
+    paths = {}
+    for name, value in values.items():
+        path = fixture.root / f"{name}.json"
+        path.write_bytes(_json_bytes(value))
+        paths[name] = path
+    return values, paths
+
+
+def _reseal_replay_root(root, mutate):
+    row_path = root / "rows.jsonl"
+    manifest_path = root / "manifest.json"
+    rows = [json.loads(line) for line in row_path.read_text().splitlines() if line]
+    manifest = json.loads(manifest_path.read_text())
+    mutate(rows, manifest)
+    for row in rows:
+        row["sha256"] = canonical_json_hash({
+            key: value for key, value in row.items() if key != "sha256"
+        })
+    rows.sort(key=lambda row: (row["game_date"], row["game_id"]))
+    rows_bytes = b"".join(_json_bytes(row) for row in rows)
+    manifest["eligible_n"] = len(rows)
+    manifest["excluded_n"] = len(manifest["exclusions"])
+    manifest["candidate_n"] = manifest["eligible_n"] + manifest["excluded_n"]
+    manifest["snapshot_identity_sha256"] = canonical_json_hash({
+        "identities": [row["identity"] for row in rows]
+    })
+    manifest["rows_file_sha256"] = _sha256(rows_bytes)
+    manifest["rows"] = [
+        {
+            **entry,
+            "sha256": row["sha256"],
+            "score_array_sha256": row["score_array_sha256"],
+            "late_draws_sha256": row["late_draws_sha256"],
+            "product_ids": sorted(
+                product["product_id"] for product in row["market_products"]
+            ),
+        }
+        for entry, row in zip(manifest["rows"], rows)
+    ]
+    manifest["sha256"] = canonical_json_hash({
+        key: value for key, value in manifest.items() if key != "sha256"
+    })
+    row_path.write_bytes(rows_bytes)
+    manifest_path.write_bytes(_json_bytes(manifest))
+
+
+def _acceptance_feature_lineage(game_date, authoritative_sources):
+    families = {}
+    specifications = {
+        "starter": ({"home": {"starter_id": "H"}, "away": {"starter_id": "A"}}, ("final_snapshot", "baseball_evidence")),
+        "offense": ({"home": {"traffic_mean": 1.0}, "away": {"traffic_mean": 1.0}}, ("final_snapshot", "baseball_evidence", "visual_response")),
+        "bullpen": ({"home": {"bridge_runs": 1.0}, "away": {"bridge_runs": 1.0}}, ("baseball_evidence",)),
+        "handoff": ({"home": {"status": "available"}, "away": {"status": "available"}}, ("baseball_evidence",)),
+        "context": ({"uncertainty": 0.1}, ("game_context",)),
+        "market": ({"thresholds": {"full_game_total": 8.5}}, ("market_thresholds",)),
+    }
+    for name, (material, source_kinds) in specifications.items():
+        families[name] = {
+            "material": material,
+            "input_sha256": canonical_json_hash(material),
+            "fields": _acceptance_leaf_paths(material),
+            "sources": [
+                {
+                    **source,
+                    "evidence_class": "immutable_pregame",
+                }
+                for source in authoritative_sources
+                if source["source_kind"] in source_kinds
+            ],
+        }
+    lineage = {
+        "schema_version": "calibration-feature-lineage.v1",
+        "families": families,
+        "sha256": None,
+    }
+    lineage["sha256"] = canonical_json_hash({
+        key: value for key, value in lineage.items() if key != "sha256"
+    })
+    return lineage
+
+
+def _acceptance_leaf_paths(value, prefix=""):
+    if isinstance(value, dict):
+        return [
+            path
+            for key in sorted(value)
+            for path in _acceptance_leaf_paths(
+                value[key], f"{prefix}.{key}" if prefix else key
+            )
+        ]
+    return [prefix]
+
+
+def _write_handoff_frozen_root(repository_root):
+    pregame_root = repository_root / "data" / "pregame"
+    snapshots = {}
+    for game_date in ("2026-03-01", "2026-07-01"):
+        manifest_root = pregame_root / game_date / "final" / "v2-input"
+        manifest_root.mkdir(parents=True)
+        manifest_sources = []
+        authoritative_sources = []
+        for source_id, source_kind in (
+            ("opaque-final", "final_snapshot"),
+            ("opaque-baseball", "baseball_evidence"),
+            ("opaque-visual", "visual_response"),
+            ("opaque-context", "game_context"),
+            ("opaque-market", "market_thresholds"),
+        ):
+            relative = (
+                f"acceptance-frozen-sources/{game_date}/{source_id}.json"
+            )
+            payload = _json_bytes({
+                "source_id": source_id,
+                "source_kind": source_kind,
+                "game_date": game_date,
+            })
+            target = repository_root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+            source_hash = _sha256(payload)
+            as_of = f"{game_date}T12:00:00+09:00"
+            manifest_sources.append({
+                "source_id": source_id,
+                "kind": source_kind,
+                "path": relative,
+                "sha256": source_hash,
+                "captured_at": as_of,
+            })
+            authoritative_sources.append({
+                "source_id": source_id,
+                "source_kind": source_kind,
+                "source_sha256": source_hash,
+                "as_of": as_of,
+            })
+        manifest = {
+            "schema_version": "live-source-manifest.v1",
+            "game_date": game_date,
+            "generated_at": f"{game_date}T17:00:00+09:00",
+            "phase": "FINAL",
+            "final_snapshot_source_id": "opaque-final",
+            "fitted_contract": {
+                "feature_schema_hash": "sha256:" + "5" * 64,
+                "parameter_hash": "sha256:" + "6" * 64,
+                "fitted_artifact_hash": "sha256:" + "2" * 64,
+            },
+            "sources": manifest_sources,
+        }
+        manifest_bytes = _json_bytes(manifest)
+        (manifest_root / "manifest.json").write_bytes(manifest_bytes)
+        snapshots[game_date] = {
+            "snapshot_sha256": _sha256(manifest_bytes),
+            "authoritative_sources": sorted(
+                authoritative_sources,
+                key=lambda source: source["source_id"],
+            ),
+        }
+    return pregame_root, snapshots
+
+
+def _write_handoff_replay_root(
+    root,
+    *,
+    variant,
+    artifact,
+    config_sha256,
+    compiler_commit,
+    simulator_commit,
+    frozen_snapshots,
+    baseline=None,
+):
+    fitted_sha256 = "sha256:" + "2" * 64
+    model_revision = "kbo-v2-fit-v1"
+    rows = []
+    baseline_rows = {} if baseline is None else {
+        row["game_id"]: row for row in baseline["rows"]
+    }
+    game_specs = [
+        ("2026-03-01", index) for index in range(40)
+    ] + [
+        ("2026-07-01", index) for index in range(20)
+    ]
+    for ordinal, (game_date, index) in enumerate(game_specs):
+        game_id = f"{game_date.replace('-', '')}-T{index % 5}-U{index % 5}-{index:03d}"
+        scheduled = f"{game_date}T18:30:00+09:00"
+        frozen_snapshot = frozen_snapshots[game_date]
+        authoritative_sources = frozen_snapshot["authoritative_sources"]
+        source_hashes = sorted({
+            source["source_sha256"] for source in authoritative_sources
+        })
+        lineage = _acceptance_feature_lineage(
+            game_date, authoritative_sources
+        )
+        identity = {
+            "snapshot_sha256": frozen_snapshot["snapshot_sha256"],
+            "source_sha256": source_hashes,
+            "feature_lineage_sha256": lineage["sha256"],
+            "source_reference_map_sha256": canonical_json_hash({
+                "references": authoritative_sources
+            }),
+            "config_sha256": config_sha256,
+            "fitted_sha256": fitted_sha256,
+            "game_id": game_id,
+            "game_date": game_date,
+            "scheduled_first_pitch": scheduled,
+            "home_team": f"T{index % 5}",
+            "away_team": f"U{index % 5}",
+            "model_revision": model_revision,
+            "seed": 20260714,
+        }
+        teams = (f"T{index % 5}", f"U{index % 5}")
+        handoff = [
+            {
+                "team_id": team,
+                "expected_starter_outs": 14.0,
+                "bridge_mean": 1.0 if variant == "baseline" else 0.0,
+                "bridge_q90": 3.0 if variant == "baseline" else 1.0,
+                "bridge_draw_count": 10000,
+                "bridge_draws_sha256": canonical_json_hash({
+                    "variant": variant, "game_id": game_id, "team": team
+                }),
+            }
+            for team in teams
+        ]
+        row = {
+            "schema_version": "calibration-replay-row.v1",
+            "variant": variant,
+            "active_components": [] if variant == "baseline" else ["handoff"],
+            "game_id": game_id,
+            "game_date": game_date,
+            "scheduled_first_pitch": scheduled,
+            "identity": identity,
+            "source_sha256": source_hashes,
+            "artifact_sha256": {
+                "first_five": None,
+                "handoff": None if variant == "baseline" else artifact["sha256"],
+                "run_conversion": None,
+            },
+            "feature_lineage": lineage,
+            "scores": {"first_five_total_mean": 4.0, "full_game_total_mean": 8.0},
+            "score_array_sha256": "sha256:" + "3" * 64,
+            "late_draws_sha256": "sha256:" + "4" * 64,
+            "market_products": [{
+                "product_id": "first_five_total",
+                "selected_event": "over",
+                "selected_probability": 0.6,
+                "probabilities": {"over": 0.6, "under": 0.4, "push": 0.0},
+                "line": 4.5,
+                "response_active": False,
+                "priority_eligible_without_conversion": True,
+                "retained": True,
+            }],
+            "handoff": handoff,
+            "provenance": {
+                "compiler_commit": compiler_commit,
+                "simulator_commit": simulator_commit,
+                "model_revision": model_revision,
+                "fitted_provenance": {
+                    "feature_schema_hash": "sha256:" + "5" * 64,
+                    "fitted_artifact_hash": fitted_sha256,
+                    "model_version": model_revision,
+                    "parameter_hash": "sha256:" + "6" * 64,
+                    "pitcher_only_ratio_bounds_sample_size": "0",
+                    "pitcher_only_ratio_bounds_status": "legacy_neutral",
+                },
+                "authoritative_source_references": authoritative_sources,
+            },
+            "paired_baseline_row_sha256": (
+                None if variant == "baseline" else baseline_rows[game_id]["sha256"]
+            ),
+            "sha256": None,
+        }
+        row["sha256"] = canonical_json_hash({
+            key: value for key, value in row.items() if key != "sha256"
+        })
+        rows.append(row)
+    rows_bytes = b"".join(
+        json.dumps(
+            row, allow_nan=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8") + b"\n"
+        for row in rows
+    )
+    components = [] if variant == "baseline" else ["handoff"]
+    manifest = {
+        "schema_version": "calibration-replay-manifest.v1",
+        "variant": variant,
+        "active_components": components,
+        "created_at": "2026-07-21T17:00:00+09:00",
+        "config_sha256": config_sha256,
+        "fitted_sha256": fitted_sha256,
+        "compiler_commit": compiler_commit,
+        "simulator_commit": simulator_commit,
+        "model_revision": model_revision,
+        "seed": 20260714,
+        "artifact_lineage": {
+            "first_five": None,
+            "handoff": (
+                None if variant == "baseline" else {
+                    "sha256": artifact["sha256"],
+                    "implementation_revision": artifact["implementation_revision"],
+                    "source_sha256": artifact["source_sha256"],
+                }
+            ),
+            "run_conversion": None,
+        },
+        "paired_baseline_sha256": (
+            None if baseline is None else baseline["manifest"]["sha256"]
+        ),
+        "snapshot_identity_sha256": canonical_json_hash({
+            "identities": [
+                row["identity"]
+                for row in sorted(
+                    rows, key=lambda item: (item["game_date"], item["game_id"])
+                )
+            ]
+        }),
+        "candidate_n": len(rows),
+        "eligible_n": len(rows),
+        "excluded_n": 0,
+        "exclusions": [],
+        "rows": [
+            {
+                "game_id": row["game_id"],
+                "game_date": row["game_date"],
+                "scheduled_first_pitch": row["scheduled_first_pitch"],
+                "sha256": row["sha256"],
+                "home_team": row["identity"]["home_team"],
+                "away_team": row["identity"]["away_team"],
+                "product_ids": ["first_five_total"],
+                "late_draws_sha256": row["late_draws_sha256"],
+                "score_array_sha256": row["score_array_sha256"],
+            }
+            for row in rows
+        ],
+        "rows_file_sha256": _sha256(rows_bytes),
+        "sha256": None,
+    }
+    manifest["sha256"] = canonical_json_hash({
+        key: value for key, value in manifest.items() if key != "sha256"
+    })
+    root.mkdir(parents=True)
+    (root / "rows.jsonl").write_bytes(rows_bytes)
+    (root / "manifest.json").write_bytes(_json_bytes(manifest))
+    return {"manifest": manifest, "rows": rows}
+
+
+def _write_handoff_official_root(root):
+    for game_date, count in (("2026-03-01", 40), ("2026-07-01", 20)):
+        games = []
+        for index in range(count):
+            teams = (f"T{index % 5}", f"U{index % 5}")
+            games.append({
+                "game_id": f"{game_date.replace('-', '')}-T{index % 5}-U{index % 5}-{index:03d}",
+                "official_status": "FINAL",
+                "home_team": teams[0],
+                "away_team": teams[1],
+                "final_score": {"home": 4, "away": 4},
+                "first_five_score": {"home": 2, "away": 2},
+                "handoff": [
+                    {
+                        "team_id": team,
+                        "actual_starter_outs": 14,
+                        "actual_bridge_runs": 2 if (2 * index + side) % 10 == 0 else 0,
+                    }
+                    for side, team in enumerate(teams)
+                ],
+            })
+        payload = {
+            "schema_version": "kbo-postgame-review.v1",
+            "game_date": game_date,
+            "audit_record_status": "FINAL",
+            "repeated_error_candidates": [],
+            "games": games,
+        }
+        directory = root / game_date
+        directory.mkdir(parents=True)
+        summary = json.dumps(
+            payload, allow_nan=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        (directory / "summary.json").write_bytes(summary)
+        (directory / "SHA256SUMS").write_text(
+            f"{hashlib.sha256(summary).hexdigest()}  ./summary.json\n",
+            encoding="ascii",
+        )
+
+
+def _generated_handoff_acceptance(fixture, handoff):
+    root = fixture.repository_root / "acceptance-fixtures"
+    frozen_pregame_root, frozen_snapshots = _write_handoff_frozen_root(
+        fixture.repository_root
+    )
+    compiler_commit = live_pipeline._source_revision(Path(live_pipeline.__file__))
+    simulator_commit = live_pipeline._source_revision(
+        Path(live_pipeline.__file__).with_name("simulation.py")
+    )
+    config_sha256 = _sha256(fixture.config_path.read_bytes())
+    baseline = _write_handoff_replay_root(
+        root / "baseline",
+        variant="baseline",
+        artifact=handoff,
+        config_sha256=config_sha256,
+        compiler_commit=compiler_commit,
+        simulator_commit=simulator_commit,
+        frozen_snapshots=frozen_snapshots,
+    )
+    handoff_replay = _write_handoff_replay_root(
+        root / "handoff",
+        variant="handoff",
+        artifact=handoff,
+        config_sha256=config_sha256,
+        compiler_commit=compiler_commit,
+        simulator_commit=simulator_commit,
+        frozen_snapshots=frozen_snapshots,
+        baseline=baseline,
+    )
+    official = root / "official"
+    _write_handoff_official_root(official)
+    output = root / "acceptance.json"
+    artifact_path = root / "handoff-artifact.json"
+    artifact_path.write_bytes(_json_bytes(handoff))
+    loaded_roots = {
+        "first_five": None,
+        "handoff": handoff_replay,
+        "run_conversion": None,
+        "combined": None,
+    }
+    with patch(
+        "analysis_tools.model_v2.evaluate._independently_recompile_replay_roots",
+        return_value=(
+            baseline,
+            loaded_roots,
+            {"config_sha256": config_sha256},
+        ),
+    ):
+        report = evaluate_repeated_error_replay_roots(
+            config=fixture.config_path,
+            fitted=fixture.fitted_path,
+            baseline_root=root / "baseline",
+            frozen_pregame_root=frozen_pregame_root,
+            official_postgame_root=official,
+            implementation_revision=_evaluator_revision(),
+            candidate_roots={
+                "first_five": None,
+                "handoff": root / "handoff",
+                "run_conversion": None,
+                "combined": None,
+            },
+            active_artifacts={
+                "first_five": None,
+                "handoff": artifact_path,
+                "run_conversion": None,
+            },
+            bootstrap_seed=20260714,
+            bootstrap_resamples=2000,
+            output=output,
+        )
+    expected = {
+        "artifact_sha256": {
+            "first_five": None,
+            "handoff": handoff["sha256"],
+            "run_conversion": None,
+        },
+        "source_sha256": sorted(
+            {row["sha256"] for row in fixture.manifest["sources"]}
+        ),
+        "official_result_sha256": report["official_result_sha256"],
+        "config_sha256": report["config_sha256"],
+        "baseline_sha256": report["baseline_sha256"],
+        "cohort_sha256": report["cohort_sha256"],
+        "compiler_commit": report["compiler_commit"],
+        "simulator_commit": report["simulator_commit"],
+        "model_revision": report["model_revision"],
+        "evaluator_schema_version": report["evaluator_schema_version"],
+        "implementation_revision": report["implementation_revision"],
+    }
+    return output, expected, report
 
 
 class _SlateFixture:
@@ -528,6 +1119,168 @@ class _SlateFixture:
 
 
 class LivePipelineTest(unittest.TestCase):
+    def test_replay_projection_and_evaluation_trace_use_one_simulation_pass(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        frozen_root = _install_replay_frozen_root(fixture)
+
+        with patch.object(
+            simulation_module,
+            "_simulate_game",
+            wraps=simulation_module._simulate_game,
+        ) as simulate:
+            compile_repeated_error_replay(
+                variant="baseline",
+                config=fixture.config_path,
+                fitted=fixture.fitted_path,
+                frozen_pregame_root=frozen_root,
+                active_artifacts={name: None for name in COMPONENTS},
+                seed=20260714,
+                output_root=fixture.root / "single-pass-replay",
+            )
+
+        self.assertEqual(simulate.call_count, 1)
+        self.assertTrue(simulate.call_args.kwargs["include_evaluation_trace"])
+
+    def test_replay_compiler_pairs_all_component_variants_without_mutating_inputs(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        frozen_root = _install_replay_frozen_root(fixture)
+        artifacts, artifact_paths = _write_component_artifacts(fixture)
+        roots = {}
+        for variant in ("baseline", "handoff", "run-conversion", "combined"):
+            active = set(() if variant == "baseline" else (
+                COMPONENTS if variant == "combined" else (
+                    "run_conversion" if variant == "run-conversion" else variant,
+                )
+            ))
+            root = fixture.root / f"replay-{variant}"
+            compile_repeated_error_replay(
+                variant=variant,
+                config=fixture.config_path,
+                fitted=fixture.fitted_path,
+                frozen_pregame_root=frozen_root,
+                active_artifacts={
+                    name: artifact_paths[name] if name in active else None
+                    for name in COMPONENTS
+                },
+                seed=20260714,
+                output_root=root,
+            )
+            roots[variant] = load_repeated_error_replay_root(
+                root, frozen_pregame_root=frozen_root
+            )
+
+        baseline = roots["baseline"]
+        self.assertEqual(len(baseline["rows"]), 1)
+        baseline_row = baseline["rows"][0]
+        for variant in ("handoff", "run-conversion", "combined"):
+            with self.subTest(variant=variant):
+                candidate = roots[variant]
+                row = candidate["rows"][0]
+                self.assertEqual(row["identity"], baseline_row["identity"])
+                self.assertEqual(
+                    row["feature_lineage"], baseline_row["feature_lineage"]
+                )
+                self.assertEqual(
+                    row["paired_baseline_row_sha256"], baseline_row["sha256"]
+                )
+                for component in COMPONENTS:
+                    expected = (
+                        artifacts[component]["sha256"]
+                        if component in candidate["manifest"]["active_components"]
+                        else None
+                    )
+                    self.assertEqual(row["artifact_sha256"][component], expected)
+
+        official = fixture.root / "empty-official"
+        official.mkdir()
+        report = evaluate_repeated_error_replay_roots(
+            config=fixture.config_path,
+            fitted=fixture.fitted_path,
+            baseline_root=fixture.root / "replay-baseline",
+            candidate_roots={
+                "first_five": None,
+                "handoff": fixture.root / "replay-handoff",
+                "run_conversion": fixture.root / "replay-run-conversion",
+                "combined": fixture.root / "replay-combined",
+            },
+            active_artifacts=artifact_paths,
+            frozen_pregame_root=frozen_root,
+            official_postgame_root=official,
+            implementation_revision=_evaluator_revision(),
+            bootstrap_seed=20260714,
+            bootstrap_resamples=2000,
+            output=fixture.root / "recompilation-acceptance.json",
+        )
+        self.assertEqual(
+            {decision["status"] for decision in report["decisions"].values()},
+            {"deferred"},
+        )
+
+    def test_evaluator_recompilation_rejects_resealed_replay_forgeries(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        frozen_root = _install_replay_frozen_root(fixture)
+        baseline = fixture.root / "replay-baseline"
+        compile_repeated_error_replay(
+            variant="baseline",
+            config=fixture.config_path,
+            fitted=fixture.fitted_path,
+            frozen_pregame_root=frozen_root,
+            active_artifacts={name: None for name in COMPONENTS},
+            seed=20260714,
+            output_root=baseline,
+        )
+        official = fixture.root / "official"
+        official.mkdir()
+        def force_probability(rows, _manifest):
+            product = rows[0]["market_products"][0]
+            selected = product["selected_event"]
+            product["probabilities"] = {
+                event: 1.0 if event == selected else 0.0
+                for event in product["probabilities"]
+            }
+            product["selected_probability"] = 1.0
+
+        attacks = {
+            "score": lambda rows, _manifest: rows[0]["scores"].update(
+                {"first_five_total_mean": 9999.0}
+            ),
+            "probability": force_probability,
+            "invented exclusion": lambda rows, manifest: (
+                rows.clear(),
+                manifest["exclusions"].append({
+                    "game_id": "20260721-AWAY-HOME-01",
+                    "reason": "baseline_compile_failed:ValueError",
+                }),
+            ),
+        }
+        for name, attack in attacks.items():
+            with self.subTest(name=name):
+                forged = fixture.root / f"forged-{name.replace(' ', '-')}"
+                shutil.copytree(baseline, forged)
+                _reseal_replay_root(forged, attack)
+                with self.assertRaises(ValueError):
+                    evaluate_repeated_error_replay_roots(
+                        config=fixture.config_path,
+                        fitted=fixture.fitted_path,
+                        baseline_root=forged,
+                        candidate_roots={
+                            "first_five": None,
+                            "handoff": None,
+                            "run_conversion": None,
+                            "combined": None,
+                        },
+                        active_artifacts={name: None for name in COMPONENTS},
+                        frozen_pregame_root=frozen_root,
+                        official_postgame_root=official,
+                        implementation_revision=_evaluator_revision(),
+                        bootstrap_seed=20260714,
+                        bootstrap_resamples=2000,
+                        output=fixture.root / f"{name}.json",
+                    )
+
     def test_live_writer_has_no_unverified_promotion_input(self):
         self.assertNotIn(
             "promotion_eligible", inspect.signature(project_live_slate).parameters
@@ -575,71 +1328,13 @@ class LivePipelineTest(unittest.TestCase):
         (fitted_root / "bullpen-handoff-residual-v1.json").write_bytes(
             _json_bytes(handoff)
         )
-        expected = {
-            "artifact_sha256": {
-                "first_five": None,
-                "handoff": handoff["sha256"],
-                "run_conversion": None,
-            },
-            "source_sha256": sorted(
-                {row["sha256"] for row in fixture.manifest["sources"]}
-            ),
-            "config_sha256": _sha256(fixture.config_path.read_bytes()),
-            "baseline_sha256": "sha256:" + "3" * 64,
-            "cohort_sha256": "sha256:" + "4" * 64,
-            "compiler_commit": live_pipeline._source_revision(
-                Path(live_pipeline.__file__)
-            ),
-            "simulator_commit": live_pipeline._source_revision(
-                Path(live_pipeline.__file__).with_name("simulation.py")
-            ),
-            "model_revision": "kbo-v2-fit-v1",
-            "evaluator_schema_version": (
-                "repeated-error-calibration-evaluator.v1"
-            ),
-        }
-        acceptance = _seal_payload(
-            {
-                "schema_version": "repeated-error-calibration-acceptance.v1",
-                "created_at": "2026-07-21T17:00:00+09:00",
-                **{
-                    name: expected[name]
-                    for name in (
-                        "config_sha256",
-                        "baseline_sha256",
-                        "cohort_sha256",
-                        "compiler_commit",
-                        "simulator_commit",
-                        "model_revision",
-                        "evaluator_schema_version",
-                    )
-                },
-                "decisions": {
-                    "first_five": {
-                        "status": "deferred",
-                        "artifact_sha256": None,
-                        "metrics_sha256": None,
-                    },
-                    "handoff": {
-                        "status": "passed",
-                        "artifact_sha256": handoff["sha256"],
-                        "metrics_sha256": "sha256:" + "6" * 64,
-                    },
-                    "run_conversion": {
-                        "status": "deferred",
-                        "artifact_sha256": None,
-                        "metrics_sha256": None,
-                    },
-                    "combined": {
-                        "status": "deferred",
-                        "artifact_sha256": None,
-                        "metrics_sha256": None,
-                    },
-                },
-            }
+        acceptance_path, expected, acceptance = _generated_handoff_acceptance(
+            fixture, handoff
         )
-        acceptance_path = fixture.repository_root / "acceptance.json"
-        acceptance_path.write_bytes(_json_bytes(acceptance))
+        self.assertEqual(acceptance["decisions"]["handoff"]["status"], "passed")
+        self.assertNotEqual(
+            expected["official_result_sha256"], expected["source_sha256"]
+        )
 
         slate = project_live_slate(
             **fixture.arguments(
@@ -678,90 +1373,17 @@ class LivePipelineTest(unittest.TestCase):
         )
 
     def test_v2_writer_applies_only_independently_passing_components(self):
-        from tests.model_v2.test_run_conversion_support import (
-            artifact as run_conversion_artifact,
-        )
-
         fixture = _SlateFixture(mode="replay")
         self.addCleanup(fixture.cleanup)
         fitted_root = fixture.repository_root / "data" / "fitted"
         fitted_root.mkdir(parents=True)
-        first_five = _first_five_artifact()
         handoff = _handoff_artifact()
-        conversion = run_conversion_artifact(
-            created_at="2026-07-20T12:00:00+09:00"
-        )
-        (fitted_root / "first-five-calibration-v1.json").write_bytes(
-            _json_bytes(first_five)
-        )
         (fitted_root / "bullpen-handoff-residual-v1.json").write_bytes(
             _json_bytes(handoff)
         )
-        (fitted_root / "run-conversion-support-v1.json").write_bytes(
-            _json_bytes(conversion)
+        acceptance_path, expected, _acceptance = _generated_handoff_acceptance(
+            fixture, handoff
         )
-        expected = {
-            "artifact_sha256": {
-                "first_five": first_five["sha256"],
-                "handoff": handoff["sha256"],
-                "run_conversion": conversion["sha256"],
-            },
-            "source_sha256": sorted(
-                {row["sha256"] for row in fixture.manifest["sources"]}
-            ),
-            "config_sha256": _sha256(fixture.config_path.read_bytes()),
-            "baseline_sha256": "sha256:" + "3" * 64,
-            "cohort_sha256": "sha256:" + "4" * 64,
-            "compiler_commit": live_pipeline._source_revision(
-                Path(live_pipeline.__file__)
-            ),
-            "simulator_commit": live_pipeline._source_revision(
-                Path(live_pipeline.__file__).with_name("simulation.py")
-            ),
-            "model_revision": "kbo-v2-fit-v1",
-            "evaluator_schema_version": (
-                "repeated-error-calibration-evaluator.v1"
-            ),
-        }
-        acceptance = _seal_payload(
-            {
-                "schema_version": "repeated-error-calibration-acceptance.v1",
-                "created_at": "2026-07-21T17:00:00+09:00",
-                "config_sha256": expected["config_sha256"],
-                "baseline_sha256": expected["baseline_sha256"],
-                "cohort_sha256": expected["cohort_sha256"],
-                "compiler_commit": expected["compiler_commit"],
-                "simulator_commit": expected["simulator_commit"],
-                "model_revision": expected["model_revision"],
-                "evaluator_schema_version": expected[
-                    "evaluator_schema_version"
-                ],
-                "decisions": {
-                    "first_five": {
-                        "status": "passed",
-                        "artifact_sha256": first_five["sha256"],
-                        "metrics_sha256": "sha256:" + "5" * 64,
-                    },
-                    "handoff": {
-                        "status": "passed",
-                        "artifact_sha256": handoff["sha256"],
-                        "metrics_sha256": "sha256:" + "6" * 64,
-                    },
-                    "run_conversion": {
-                        "status": "deferred",
-                        "artifact_sha256": conversion["sha256"],
-                        "metrics_sha256": None,
-                    },
-                    "combined": {
-                        "status": "deferred",
-                        "artifact_sha256": None,
-                        "metrics_sha256": None,
-                    },
-                },
-            }
-        )
-        acceptance_path = fixture.repository_root / "acceptance.json"
-        acceptance_path.write_bytes(_json_bytes(acceptance))
 
         slate = project_live_slate(
             **fixture.arguments(
@@ -784,7 +1406,7 @@ class LivePipelineTest(unittest.TestCase):
             expected["source_sha256"],
         )
         self.assertEqual(artifact["calibration_lifecycle"]["states"], {
-            "first_five": "replay_accepted",
+            "first_five": "legacy_uncalibrated",
             "handoff": "replay_accepted",
             "run_conversion": "legacy_uncalibrated",
         })

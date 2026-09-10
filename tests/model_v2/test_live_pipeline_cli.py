@@ -2980,6 +2980,116 @@ class LivePipelineCliTest(unittest.TestCase):
         )
         self.assertEqual(arguments["builder_revision"], "b" * 40)
 
+    def test_repeated_error_replay_cli_pins_variant_and_explicit_artifacts(self):
+        summary = {
+            "schema_version": "calibration-replay-manifest.v1",
+            "variant": "handoff",
+            "active_components": ["handoff"],
+            "sha256": "sha256:" + "a" * 64,
+        }
+        with patch(
+            "analysis_tools.model_v2.cli.compile_repeated_error_replay",
+            return_value=summary,
+        ) as compile_replay, redirect_stdout(StringIO()):
+            code = main([
+                "replay-repeated-error-calibration",
+                "--variant", "handoff",
+                "--config", "config/model_v2.yaml",
+                "--fitted", "data/fitted/v2-initial.json",
+                "--frozen-pregame-root", "/main/data/pregame",
+                "--handoff-artifact", "/tmp/handoff.json",
+                "--seed", "20260714",
+                "--output-root", "/tmp/replay-handoff",
+            ])
+
+        self.assertEqual(code, 0)
+        arguments = compile_replay.call_args.kwargs
+        self.assertEqual(arguments["variant"], "handoff")
+        self.assertEqual(arguments["active_artifacts"], {
+            "first_five": None,
+            "handoff": Path("/tmp/handoff.json"),
+            "run_conversion": None,
+        })
+        self.assertEqual(arguments["seed"], 20260714)
+
+    def test_repeated_error_replay_cli_rejects_missing_or_extra_component_artifacts(self):
+        common = [
+            "--config", "config/model_v2.yaml",
+            "--fitted", "data/fitted/v2-initial.json",
+            "--frozen-pregame-root", "/main/data/pregame",
+            "--seed", "20260714",
+            "--output-root", "/tmp/replay",
+        ]
+        with redirect_stderr(StringIO()):
+            missing = main([
+                "replay-repeated-error-calibration",
+                "--variant", "first-five",
+                *common,
+            ])
+            extra = main([
+                "replay-repeated-error-calibration",
+                "--variant", "baseline",
+                *common,
+                "--handoff-artifact", "/tmp/handoff.json",
+            ])
+
+        self.assertEqual(missing, 2)
+        self.assertEqual(extra, 2)
+
+    def test_repeated_error_evaluator_cli_forwards_only_available_roots(self):
+        report = {
+            "schema_version": "repeated-error-calibration-acceptance.v1",
+            "decisions": {
+                "first_five": {"status": "deferred"},
+                "handoff": {"status": "deferred"},
+                "run_conversion": {"status": "deferred"},
+                "combined": {"status": "deferred"},
+            },
+            "sha256": "sha256:" + "b" * 64,
+        }
+        with patch(
+            "analysis_tools.model_v2.cli.evaluate_repeated_error_replay_roots",
+            return_value=report,
+        ) as evaluate_replay, redirect_stdout(StringIO()):
+            code = main([
+                "evaluate-repeated-error-calibration",
+                "--config", "config/model_v2.yaml",
+                "--fitted", "data/fitted/v2-initial.json",
+                "--baseline-root", "/tmp/replay-baseline",
+                "--first-five-root", "/tmp/replay-first-five",
+                "--first-five-artifact", "/tmp/first-five.json",
+                "--frozen-pregame-root", "/main/data/pregame",
+                "--official-postgame-root", "/main/data/postgame",
+                "--implementation-revision", "1" * 40,
+                "--bootstrap-seed", "20260714",
+                "--bootstrap-resamples", "2000",
+                "--output", "/tmp/acceptance.json",
+            ])
+
+        self.assertEqual(code, 0)
+        arguments = evaluate_replay.call_args.kwargs
+        self.assertEqual(arguments["candidate_roots"], {
+            "first_five": Path("/tmp/replay-first-five"),
+            "handoff": None,
+            "run_conversion": None,
+            "combined": None,
+        })
+        self.assertEqual(arguments["fitted"], Path("data/fitted/v2-initial.json"))
+        self.assertEqual(arguments["active_artifacts"], {
+            "first_five": Path("/tmp/first-five.json"),
+            "handoff": None,
+            "run_conversion": None,
+        })
+        self.assertEqual(
+            arguments["frozen_pregame_root"], Path("/main/data/pregame")
+        )
+        self.assertEqual(arguments["bootstrap_resamples"], 2000)
+        self.assertEqual(arguments["output"], Path("/tmp/acceptance.json"))
+
+    def test_repository_command_registry_includes_repeated_error_evaluation(self):
+        self.assertIn("replay-repeated-error-calibration", COMMANDS)
+        self.assertIn("evaluate-repeated-error-calibration", COMMANDS)
+
     def test_calibration_preflight_cli_rejects_dirty_or_invalid_builder_revision(self):
         arguments = (
             "calibration-preflight",

@@ -2,15 +2,42 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+import hashlib
 import json
+import math
+import os
 from pathlib import Path
+import random
+import re
+import secrets
+import stat
+import subprocess
+import tempfile
 from typing import Any
 
 from analysis_tools.model_v2.baselines import build_non_market_baseline
+from analysis_tools.model_v2.calibration_acceptance import (
+    ACCEPTANCE_SCHEMA,
+    COMPONENTS,
+    EVALUATOR_SCHEMA,
+    build_paired_cohort,
+    canonical_json_bytes,
+    chronological_blocks,
+    compile_repeated_error_replay,
+    load_repeated_error_replay_root,
+    paired_bootstrap_interval,
+    replay_variant_components,
+    validate_pregame_feature_lineage,
+    _entry_metadata,
+    _open_output_parent,
+    _read_regular_entry,
+    _verify_pinned_directory_path,
+    _write_fsynced_entry,
+)
 from analysis_tools.model_v2.first_five_monitor import first_five_total_monitor
 from analysis_tools.model_v2.sources import canonical_json_hash
 
@@ -630,6 +657,2305 @@ def _calibration_metric(
         "excluded_n": excluded,
         "reasons": dict(sorted(reasons.items())),
     }
+
+
+_INITIAL_VALIDATION_START = date(2026, 3, 1)
+_INITIAL_VALIDATION_END = date(2026, 6, 18)
+_FROZEN_REPLAY_START = date(2026, 6, 19)
+_FROZEN_REPLAY_END = date(2026, 9, 8)
+_REPEATED_ERROR_DIAGNOSTIC_DATES = frozenset({
+    "2026-09-01", "2026-09-02", "2026-09-03", "2026-09-08",
+})
+_REPLAY_VARIANT_BY_COMPONENT = {
+    "first_five": "first-five",
+    "handoff": "handoff",
+    "run_conversion": "run-conversion",
+}
+_OFFICIAL_SUMMARY_FIELDS = frozenset({
+    "aggregate", "audit_population", "audit_record_status", "calibrated_replay",
+    "displayed_integrated_priority_results", "frozen_pipeline_priority_results",
+    "frozen_priority_results", "game_date", "games", "grading_rubric",
+    "guardrail_observations", "limitations", "model_changes_applied",
+    "model_updated", "monitoring_candidates", "official_schedule",
+    "official_schedule_source", "pregame_frozen_at", "pregame_frozen_input_hash",
+    "pregame_publication_build_key", "pregame_publication_metadata_limitations",
+    "pregame_published_at", "pregame_snapshot_id", "priority_results",
+    "repeated_error_candidates", "repeated_improvement_candidates", "reviewed_at",
+    "schema_version", "source_finalization", "v1_generated_at", "v1_only",
+    "v1_priority_results", "v1_summary", "v2_diagnostic",
+    "v2_postgame_backfill_forbidden", "v2_priority_results",
+    "v2_prospective_summary", "variance_observations",
+})
+_OFFICIAL_GAME_FIELDS = frozenset({
+    "audit_candidate", "away", "away_team", "bridge_outcomes",
+    "exclusion_reasons", "final_score", "first_five_score", "game_id",
+    "handoff", "home", "home_team", "inning_runs", "official_status",
+    "predicted_score", "predicted_score_v1", "predicted_score_v2",
+    "primary_cause", "product_results", "record_completion_status",
+    "record_source", "relay_source", "repeated_error_tags", "script_grade",
+    "secondary_tags", "starter_lines", "team_lines", "v1_grade",
+    "v1_product_count", "v1_product_hits", "v1_product_results",
+    "v2_diagnostic_grade", "v2_directional_grade", "v2_predicted_score",
+    "v2_product_count", "v2_product_hits", "v2_product_results",
+})
+
+
+def evaluate_repeated_error_replay_roots(
+    *,
+    config: Path,
+    fitted: Path,
+    baseline_root: Path,
+    candidate_roots: Mapping[str, Path | None],
+    active_artifacts: Mapping[str, Path | None],
+    frozen_pregame_root: Path,
+    official_postgame_root: Path,
+    implementation_revision: str,
+    bootstrap_seed: int,
+    bootstrap_resamples: int,
+    output: Path,
+) -> dict[str, Any]:
+    """Evaluate checksum-bound replay roots and publish one decision report."""
+
+    _require_bootstrap_contract(bootstrap_seed, bootstrap_resamples)
+    authoritative_revision = _evaluator_revision()
+    if implementation_revision != authoritative_revision:
+        raise ValueError(
+            "implementation revision does not match authoritative evaluator revision"
+        )
+    implementation_revision = authoritative_revision
+    expected_root_names = {*COMPONENTS, "combined"}
+    if not isinstance(candidate_roots, Mapping) or set(candidate_roots) != expected_root_names:
+        raise ValueError("candidate roots must name every independent and combined variant")
+    baseline, loaded_roots, pinned_input_hashes = (
+        _independently_recompile_replay_roots(
+            config=Path(config),
+            fitted=Path(fitted),
+            baseline_root=Path(baseline_root),
+            candidate_roots=candidate_roots,
+            active_artifacts=active_artifacts,
+            frozen_pregame_root=Path(frozen_pregame_root),
+            seed=bootstrap_seed,
+            implementation_revision=implementation_revision,
+        )
+    )
+    config_sha256 = pinned_input_hashes["config_sha256"]
+    baseline_manifest = baseline["manifest"]
+    if baseline_manifest["variant"] != "baseline":
+        raise ValueError("baseline replay root must use the baseline variant")
+    if baseline_manifest["config_sha256"] != config_sha256:
+        raise ValueError("baseline replay config does not match evaluator config")
+
+    official_rows, official_lineage = _load_official_postgame_rows(
+        Path(official_postgame_root)
+    )
+    metrics: dict[str, Any] = {}
+    cohorts: dict[str, Any] = {}
+    decisions: dict[str, Any] = {}
+    for component in COMPONENTS:
+        replay = loaded_roots[component]
+        if replay is None:
+            component_result = _deferred_component_result(
+                component, "candidate_root_not_supplied"
+            )
+            component_cohorts: dict[str, Any] = {}
+            artifact_sha256 = None
+        else:
+            component_result, component_cohorts = _evaluate_component_root(
+                component=component,
+                baseline_rows=baseline["rows"],
+                candidate_rows=replay["rows"],
+                official_rows=official_rows,
+                seed=bootstrap_seed,
+                resamples=bootstrap_resamples,
+            )
+            artifact_sha256 = replay["manifest"]["artifact_lineage"][component][
+                "sha256"
+            ]
+        metrics[component] = component_result
+        cohorts[component] = component_cohorts
+        decisions[component] = _acceptance_decision(
+            component_result, artifact_sha256
+        )
+
+    combined = loaded_roots["combined"]
+    if combined is None:
+        combined_result = _deferred_component_result(
+            "combined", "candidate_root_not_supplied"
+        )
+        combined_cohorts: dict[str, Any] = {}
+        combined_artifact_sha256 = None
+    else:
+        combined_components = {}
+        combined_cohorts = {}
+        for component in COMPONENTS:
+            result, paired = _evaluate_component_root(
+                component=component,
+                baseline_rows=baseline["rows"],
+                candidate_rows=combined["rows"],
+                official_rows=official_rows,
+                seed=bootstrap_seed,
+                resamples=bootstrap_resamples,
+            )
+            combined_components[component] = result
+            combined_cohorts[component] = paired
+        statuses = [value["status"] for value in combined_components.values()]
+        independent_statuses = [metrics[name]["status"] for name in COMPONENTS]
+        combined_status = (
+            "failed"
+            if "failed" in (*statuses, *independent_statuses)
+            else "deferred"
+            if "deferred" in (*statuses, *independent_statuses)
+            else "passed"
+        )
+        combined_result = {
+            "component": "combined",
+            "status": combined_status,
+            "independent_component_statuses": dict(zip(COMPONENTS, independent_statuses)),
+            "component_metrics": combined_components,
+        }
+        combined_artifact_sha256 = combined["manifest"]["sha256"]
+    metrics["combined"] = combined_result
+    cohorts["combined"] = combined_cohorts
+    decisions["combined"] = _acceptance_decision(
+        combined_result, combined_artifact_sha256
+    )
+
+    lifecycle = {
+        component: (
+            "replay_accepted"
+            if decisions[component]["status"] == "passed"
+            else "legacy_uncalibrated"
+        )
+        for component in COMPONENTS
+    }
+    evaluation = {
+        "implementation_revision": implementation_revision,
+        "bootstrap": {
+            "seed": bootstrap_seed,
+            "resamples": bootstrap_resamples,
+            "confidence_level": 0.95,
+            "interval": "two_sided_percentile",
+            "resampling_unit": "game",
+        },
+        "date_windows": {
+            "initial_validation": {
+                "start": _INITIAL_VALIDATION_START.isoformat(),
+                "end": _INITIAL_VALIDATION_END.isoformat(),
+            },
+            "frozen_replay": {
+                "start": _FROZEN_REPLAY_START.isoformat(),
+                "end": _FROZEN_REPLAY_END.isoformat(),
+            },
+        },
+        "official_result_lineage": official_lineage,
+        "replay_roots": {
+            "baseline": _replay_root_lineage(baseline_manifest),
+            **{
+                name: (
+                    None
+                    if loaded_roots[name] is None
+                    else _replay_root_lineage(loaded_roots[name]["manifest"])
+                )
+                for name in (*COMPONENTS, "combined")
+            },
+        },
+        "cohorts": cohorts,
+        "metrics": metrics,
+        "lifecycle": lifecycle,
+        "combined_replay_decision": decisions["combined"]["status"],
+    }
+    report = {
+        "schema_version": ACCEPTANCE_SCHEMA,
+        "created_at": baseline_manifest["created_at"],
+        "official_result_sha256": official_lineage["publication_sha256"],
+        "config_sha256": config_sha256,
+        "baseline_sha256": baseline_manifest["sha256"],
+        "cohort_sha256": canonical_json_hash(cohorts),
+        "compiler_commit": baseline_manifest["compiler_commit"],
+        "simulator_commit": baseline_manifest["simulator_commit"],
+        "model_revision": baseline_manifest["model_revision"],
+        "evaluator_schema_version": EVALUATOR_SCHEMA,
+        "implementation_revision": implementation_revision,
+        "decisions": decisions,
+        "evaluation": evaluation,
+        "sha256": None,
+    }
+    checksum_payload = dict(report)
+    checksum_payload.pop("sha256")
+    report["sha256"] = canonical_json_hash(checksum_payload)
+    _write_immutable_evaluation(Path(output), report)
+    return report
+
+
+def _independently_recompile_replay_roots(
+    *, config, fitted, baseline_root, candidate_roots, active_artifacts,
+    frozen_pregame_root, seed, implementation_revision,
+):
+    names = (*COMPONENTS, "combined")
+    if not isinstance(candidate_roots, Mapping) or set(candidate_roots) != set(names):
+        raise ValueError("candidate roots must name every independent and combined variant")
+    if not isinstance(active_artifacts, Mapping) or set(active_artifacts) != set(COMPONENTS):
+        raise ValueError("evaluation artifacts must name every component")
+    required_components = set()
+    for name in names:
+        if candidate_roots[name] is None:
+            continue
+        variant = "combined" if name == "combined" else _REPLAY_VARIANT_BY_COMPONENT[name]
+        required_components.update(replay_variant_components(variant))
+    supplied_components = {
+        name for name, path in active_artifacts.items() if path is not None
+    }
+    if supplied_components != required_components:
+        raise ValueError(
+            "evaluation artifacts must exactly match supplied replay components"
+        )
+
+    published_baseline = load_repeated_error_replay_root(
+        baseline_root, frozen_pregame_root=frozen_pregame_root
+    )
+    if published_baseline["manifest"]["seed"] != seed:
+        raise ValueError("baseline replay seed does not match evaluator seed")
+    config_bytes = _read_pinned_regular_file(config, "evaluation config")
+    fitted_bytes = _read_pinned_regular_file(fitted, "evaluation fitted model")
+    artifact_bytes = {
+        name: (
+            None
+            if active_artifacts[name] is None
+            else _read_pinned_regular_file(
+                active_artifacts[name], f"evaluation {name} artifact"
+            )
+        )
+        for name in COMPONENTS
+    }
+    with tempfile.TemporaryDirectory(prefix="v2-repeated-error-recompile-") as tmp:
+        temporary = Path(tmp)
+        pinned_config = temporary / "config.yaml"
+        pinned_fitted = temporary / "fitted.json"
+        pinned_config.write_bytes(config_bytes)
+        pinned_fitted.write_bytes(fitted_bytes)
+        pinned_artifacts = {}
+        for name, payload in artifact_bytes.items():
+            if payload is None:
+                pinned_artifacts[name] = None
+                continue
+            path = temporary / f"{name}.json"
+            path.write_bytes(payload)
+            pinned_artifacts[name] = path
+        expected_baseline_root = temporary / "baseline"
+        compile_repeated_error_replay(
+            variant="baseline",
+            config=pinned_config,
+            fitted=pinned_fitted,
+            frozen_pregame_root=frozen_pregame_root,
+            active_artifacts={name: None for name in COMPONENTS},
+            seed=seed,
+            output_root=expected_baseline_root,
+        )
+        _require_exact_replay_publication(
+            baseline_root, expected_baseline_root, label="baseline"
+        )
+        baseline = load_repeated_error_replay_root(
+            expected_baseline_root, frozen_pregame_root=frozen_pregame_root
+        )
+        loaded = {}
+        for name in names:
+            published_root = candidate_roots[name]
+            if published_root is None:
+                loaded[name] = None
+                continue
+            variant = "combined" if name == "combined" else _REPLAY_VARIANT_BY_COMPONENT[name]
+            components = set(replay_variant_components(variant))
+            variant_artifacts = {
+                component: (
+                    pinned_artifacts[component]
+                    if component in components
+                    else None
+                )
+                for component in COMPONENTS
+            }
+            expected_root = temporary / name
+            compile_repeated_error_replay(
+                variant=variant,
+                config=pinned_config,
+                fitted=pinned_fitted,
+                frozen_pregame_root=frozen_pregame_root,
+                active_artifacts=variant_artifacts,
+                seed=seed,
+                output_root=expected_root,
+            )
+            published = load_repeated_error_replay_root(
+                Path(published_root), frozen_pregame_root=frozen_pregame_root
+            )
+            _validate_replay_pair(
+                baseline["manifest"],
+                published["manifest"],
+                expected_variant=variant,
+                implementation_revision=implementation_revision,
+            )
+            _require_exact_replay_publication(
+                Path(published_root), expected_root, label=name
+            )
+            loaded[name] = load_repeated_error_replay_root(
+                expected_root, frozen_pregame_root=frozen_pregame_root
+            )
+    return baseline, loaded, {
+        "config_sha256": _bytes_hash(config_bytes),
+        "fitted_sha256": _bytes_hash(fitted_bytes),
+        "artifact_sha256": {
+            name: None if payload is None else _bytes_hash(payload)
+            for name, payload in artifact_bytes.items()
+        },
+    }
+
+
+def _read_pinned_regular_file(path, label):
+    path = Path(path)
+    try:
+        before = path.stat(follow_symlinks=False)
+    except OSError as error:
+        raise ValueError(f"{label} is unavailable") from error
+    if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode):
+        raise ValueError(f"{label} must be a regular file")
+    try:
+        descriptor = os.open(
+            path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        )
+    except OSError as error:
+        raise ValueError(f"{label} cannot be opened safely") from error
+    try:
+        opened = os.fstat(descriptor)
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise ValueError(f"{label} changed while being opened")
+        chunks = []
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def _require_exact_replay_publication(actual_root, expected_root, *, label):
+    actual_root = Path(actual_root)
+    expected_root = Path(expected_root)
+    expected_names = {"manifest.json", "rows.jsonl"}
+    if actual_root.is_symlink() or not actual_root.is_dir():
+        raise ValueError(f"{label} replay publication root is invalid")
+    actual_names = {path.name for path in actual_root.iterdir()}
+    if actual_names != expected_names:
+        raise ValueError(f"{label} replay publication members are invalid")
+    for name in sorted(expected_names):
+        actual = actual_root / name
+        if actual.is_symlink() or not actual.is_file():
+            raise ValueError(f"{label} replay publication member is invalid")
+        if actual.read_bytes() != (expected_root / name).read_bytes():
+            raise ValueError(
+                f"{label} replay differs from independent authoritative recompilation"
+            )
+
+
+def _validate_replay_pair(
+    baseline: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    *,
+    expected_variant: str,
+    implementation_revision: str,
+) -> None:
+    if candidate["variant"] != expected_variant:
+        raise ValueError(f"candidate replay variant must be {expected_variant}")
+    if tuple(candidate["active_components"]) != replay_variant_components(
+        expected_variant
+    ):
+        raise ValueError("candidate replay component set is invalid")
+    if candidate["paired_baseline_sha256"] != baseline["sha256"]:
+        raise ValueError("candidate replay does not name the supplied paired baseline")
+    for field in (
+        "config_sha256",
+        "fitted_sha256",
+        "compiler_commit",
+        "simulator_commit",
+        "model_revision",
+        "seed",
+    ):
+        if candidate[field] != baseline[field]:
+            raise ValueError(f"candidate replay {field} does not match baseline")
+    for component in candidate["active_components"]:
+        lineage = candidate["artifact_lineage"].get(component)
+        if not isinstance(lineage, Mapping):
+            raise ValueError("candidate replay artifact lineage is missing")
+        if lineage.get("implementation_revision") != implementation_revision:
+            raise ValueError("candidate artifact implementation revision mismatch")
+
+
+def _evaluate_component_root(
+    *, component, baseline_rows, candidate_rows, official_rows, seed, resamples
+):
+    paired_rows = {}
+    cohort_reports = {}
+    for phase, bounds in (
+        ("initial_validation", (_INITIAL_VALIDATION_START, _INITIAL_VALIDATION_END)),
+        ("frozen_replay", (_FROZEN_REPLAY_START, _FROZEN_REPLAY_END)),
+    ):
+        baseline_phase = _rows_in_window(baseline_rows, *bounds)
+        candidate_phase = _rows_in_window(candidate_rows, *bounds)
+        official_phase = _rows_in_window(official_rows, *bounds)
+        cohort = build_paired_cohort(
+            baseline_phase, candidate_phase, official_phase, phase=phase
+        )
+        for pair in cohort["pairs"]:
+            baseline_hash = pair["baseline"].get("sha256")
+            paired_hash = pair["candidate"].get("paired_baseline_row_sha256")
+            if paired_hash is not None and paired_hash != baseline_hash:
+                raise ValueError("candidate replay row names the wrong baseline row")
+        paired_rows[phase] = _component_metric_rows(component, cohort["pairs"])
+        cohort_reports[phase] = {
+            key: value for key, value in cohort.items() if key != "pairs"
+        }
+    evaluator = {
+        "first_five": evaluate_first_five_acceptance,
+        "handoff": evaluate_handoff_acceptance,
+        "run_conversion": evaluate_conversion_acceptance,
+    }[component]
+    result = evaluator(
+        paired_rows["initial_validation"],
+        paired_rows["frozen_replay"],
+        seed=seed,
+        resamples=resamples,
+    )
+    exclusion_gates = {}
+    exclusion_failure = False
+    for phase, cohort in cohort_reports.items():
+        gate = dict(cohort["candidate_exclusion_gate"])
+        eligible = cohort["denominators"]["baseline_eligible_games"]
+        if eligible == 0:
+            gate["passed"] = None
+        elif gate["passed"] is False:
+            exclusion_failure = True
+        exclusion_gates[phase] = gate
+    result.setdefault("gates", {})["candidate_specific_exclusion"] = exclusion_gates
+    if exclusion_failure:
+        result["status"] = "failed"
+    return result, cohort_reports
+
+
+def _component_metric_rows(component, pairs):
+    if component == "first_five":
+        return [_first_five_metric_row(pair) for pair in pairs]
+    if component == "handoff":
+        return [
+            row
+            for pair in pairs
+            for row in _handoff_metric_rows(pair)
+        ]
+    if component == "run_conversion":
+        return [
+            row
+            for pair in pairs
+            for row in _conversion_metric_rows(pair)
+        ]
+    raise ValueError("unknown calibration component")
+
+
+def _first_five_metric_row(pair):
+    baseline = pair["baseline"]
+    candidate = pair["candidate"]
+    official = pair["official"]
+    baseline_product = _product_by_id(baseline, "first_five_total")
+    candidate_product = _product_by_id(candidate, "first_five_total")
+    line = _shared_product_value(baseline_product, candidate_product, "line")
+    baseline_event = _selected_total_event(baseline_product)
+    candidate_event = _selected_total_event(candidate_product)
+    baseline_probability = _event_probability(baseline_product, baseline_event)
+    candidate_probability = _event_probability(candidate_product, candidate_event)
+    actual_first = official.get("actual_first_five_total")
+    baseline_outcome = _selected_total_outcome(
+        baseline_event, line=line, actual=actual_first
+    )
+    candidate_outcome = _selected_total_outcome(
+        candidate_event, line=line, actual=actual_first
+    )
+    return {
+        "game_id": pair["game_id"],
+        "game_date": pair["game_date"],
+        "baseline_row_sha256": baseline["sha256"],
+        "candidate_row_sha256": candidate["sha256"],
+        "baseline_first_five_total": baseline.get("scores", {}).get(
+            "first_five_total_mean"
+        ),
+        "candidate_first_five_total": candidate.get("scores", {}).get(
+            "first_five_total_mean"
+        ),
+        "actual_first_five_total": actual_first,
+        "baseline_full_game_total": baseline.get("scores", {}).get(
+            "full_game_total_mean"
+        ),
+        "candidate_full_game_total": candidate.get("scores", {}).get(
+            "full_game_total_mean"
+        ),
+        "actual_full_game_total": official.get("actual_full_game_total"),
+        "market_line": line,
+        "baseline_selected_event": baseline_event,
+        "candidate_selected_event": candidate_event,
+        "baseline_selected_probability": baseline_probability,
+        "candidate_selected_probability": candidate_probability,
+        "baseline_selected_outcome": baseline_outcome,
+        "candidate_selected_outcome": candidate_outcome,
+        "feature_lineage": candidate.get("feature_lineage", ()),
+        "authoritative_source_references": candidate.get("provenance", {}).get(
+            "authoritative_source_references"
+        ),
+        "scheduled_first_pitch": candidate.get("scheduled_first_pitch"),
+        "repeated_error_tags": official.get("repeated_error_tags", ()),
+    }
+
+
+def _handoff_metric_rows(pair):
+    baseline = {row["team_id"]: row for row in pair["baseline"].get("handoff", ())}
+    candidate = {row["team_id"]: row for row in pair["candidate"].get("handoff", ())}
+    official = {
+        row["team_id"]: row for row in pair["official"].get("handoff", ())
+        if isinstance(row, Mapping) and type(row.get("team_id")) is str
+    }
+    rows = []
+    for team_id in sorted(set(baseline) | set(candidate)):
+        base = baseline.get(team_id, {})
+        contender = candidate.get(team_id, {})
+        result = official.get(team_id, {})
+        rows.append({
+            "game_id": pair["game_id"],
+            "game_date": pair["game_date"],
+            "team_id": team_id,
+            "baseline_row_sha256": pair["baseline"]["sha256"],
+            "candidate_row_sha256": pair["candidate"]["sha256"],
+            "expected_starter_outs": _shared_product_value(
+                base, contender, "expected_starter_outs"
+            ),
+            "actual_starter_outs": result.get("actual_starter_outs"),
+            "baseline_bridge_mean": base.get("bridge_mean"),
+            "candidate_bridge_mean": contender.get("bridge_mean"),
+            "baseline_bridge_q90": base.get("bridge_q90"),
+            "candidate_bridge_q90": contender.get("bridge_q90"),
+            "actual_bridge_runs": result.get("actual_bridge_runs"),
+            "baseline_late_draws_sha256": pair["baseline"].get(
+                "late_draws_sha256"
+            ),
+            "candidate_late_draws_sha256": pair["candidate"].get(
+                "late_draws_sha256"
+            ),
+        })
+    return rows
+
+
+def _conversion_metric_rows(pair):
+    baseline = {
+        row["product_id"]: row
+        for row in pair["baseline"].get("market_products", ())
+    }
+    candidate = {
+        row["product_id"]: row
+        for row in pair["candidate"].get("market_products", ())
+    }
+    rows = []
+    for product_id in sorted(set(baseline) | set(candidate)):
+        base = baseline.get(product_id, {})
+        contender = candidate.get(product_id, {})
+        line = _shared_product_value(base, contender, "line")
+        event = _shared_product_value(base, contender, "selected_event")
+        outcome, non_push = _official_product_outcome(
+            pair["official"], product_id, event, line
+        )
+        rows.append({
+            "game_id": pair["game_id"],
+            "game_date": pair["game_date"],
+            "product_id": product_id,
+            "baseline_row_sha256": pair["baseline"]["sha256"],
+            "candidate_row_sha256": pair["candidate"]["sha256"],
+            "response_active": contender.get("response_active"),
+            "non_push": non_push,
+            "baseline_priority_eligible": base.get(
+                "priority_eligible_without_conversion"
+            ),
+            "candidate_retained": contender.get("retained"),
+            "baseline_selected_probability": base.get("selected_probability"),
+            "candidate_selected_probability": contender.get("selected_probability"),
+            "baseline_raw_probabilities": base.get("probabilities"),
+            "candidate_raw_probabilities": contender.get("probabilities"),
+            "selected_outcome": outcome,
+            "baseline_score_array_sha256": pair["baseline"].get(
+                "score_array_sha256"
+            ),
+            "candidate_score_array_sha256": pair["candidate"].get(
+                "score_array_sha256"
+            ),
+        })
+    return rows
+
+
+def _rows_in_window(rows, start, end):
+    selected = []
+    for row in rows:
+        try:
+            game_date = date.fromisoformat(str(row.get("game_date")))
+        except ValueError as error:
+            raise ValueError("replay game_date is invalid") from error
+        if start <= game_date <= end:
+            selected.append(row)
+    return selected
+
+
+def _product_by_id(row, product_id):
+    matches = [
+        product
+        for product in row.get("market_products", ())
+        if isinstance(product, Mapping) and product.get("product_id") == product_id
+    ]
+    if len(matches) > 1:
+        raise ValueError("replay contains duplicate market product")
+    return matches[0] if matches else None
+
+
+def _shared_product_value(baseline, candidate, field):
+    if not isinstance(baseline, Mapping) or not isinstance(candidate, Mapping):
+        return None
+    if field not in baseline or field not in candidate:
+        return None
+    left = baseline[field]
+    right = candidate[field]
+    if canonical_json_bytes({"value": left}) != canonical_json_bytes({"value": right}):
+        raise ValueError(f"candidate replay changed immutable {field}")
+    return left
+
+
+def _event_probability(product, event):
+    if not isinstance(product, Mapping):
+        return None
+    probabilities = product.get("probabilities")
+    if isinstance(probabilities, Mapping) and event in probabilities:
+        return probabilities[event]
+    if product.get("selected_event") == event:
+        return product.get("selected_probability")
+    return None
+
+
+def _selected_total_event(product):
+    if not isinstance(product, Mapping):
+        return None
+    event = product.get("selected_event")
+    return event if event in {"over", "under"} else None
+
+
+def _selected_total_outcome(event, *, line, actual):
+    if (
+        event not in {"over", "under"}
+        or not _finite_number(line)
+        or not _finite_number(actual)
+        or float(actual) == float(line)
+    ):
+        return None
+    if event == "over":
+        return int(float(actual) > float(line))
+    return int(float(actual) < float(line))
+
+
+def _official_product_outcome(official, product_id, event, line):
+    score_key = "first_five_score" if product_id.startswith("first_five") else "final_score"
+    score = official.get(score_key)
+    if not isinstance(score, Mapping):
+        return None, False
+    home = score.get("home")
+    away = score.get("away")
+    if not _finite_number(home) or not _finite_number(away):
+        return None, False
+    home = float(home)
+    away = float(away)
+    if product_id.endswith("total"):
+        if not _finite_number(line) or event not in {"over", "under"}:
+            return None, False
+        total = home + away
+        if total == float(line):
+            return None, False
+        return int(total > float(line)) if event == "over" else int(total < float(line)), True
+    if product_id == "full_game_side":
+        if home == away or event not in {"home", "away"}:
+            return None, False
+        return int(home > away) if event == "home" else int(away > home), True
+    if "handicap" in product_id:
+        if not _finite_number(line) or type(event) is not str:
+            return None, False
+        home_team = official.get("home_team")
+        away_team = official.get("away_team")
+        if event == home_team:
+            selected, opponent = home, away
+        elif event == away_team:
+            selected, opponent = away, home
+        else:
+            return None, False
+        margin = selected + float(line) - opponent
+        if margin == 0:
+            return None, False
+        return int(margin > 0), True
+    return None, False
+
+
+def _load_official_postgame_rows(root):
+    root = Path(root)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        root_fd = os.open(root, flags)
+    except OSError as error:
+        raise ValueError("official postgame root must be a real directory") from error
+    rows = []
+    publications = []
+    excluded_publications = []
+    excluded_games = []
+    publication_hashes = []
+    seen = set()
+    try:
+        names = sorted(os.listdir(root_fd))
+        publications_to_read = []
+        for name in names:
+            if name in {"", ".", ".."} or "/" in name:
+                raise ValueError("official publication path is invalid")
+            try:
+                metadata = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+            except OSError as error:
+                raise ValueError("official publication entry is unavailable") from error
+            if stat.S_ISLNK(metadata.st_mode):
+                raise ValueError("official postgame root contains a symlink")
+            if not stat.S_ISDIR(metadata.st_mode):
+                continue
+            publication_fd = _open_official_child_directory(
+                root_fd, name, metadata
+            )
+            try:
+                try:
+                    summary_metadata = os.stat(
+                        "summary.json",
+                        dir_fd=publication_fd,
+                        follow_symlinks=False,
+                    )
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(summary_metadata.st_mode):
+                    raise ValueError("official publication summary is not a regular file")
+                publications_to_read.append((name, publication_fd))
+                publication_fd = -1
+            finally:
+                if publication_fd >= 0:
+                    os.close(publication_fd)
+
+        while publications_to_read:
+            publication_name, publication_fd = publications_to_read.pop(0)
+            try:
+                snapshot, checksum_manifest_sha256 = (
+                    _read_official_publication_fd(
+                        publication_fd, publication_name=publication_name
+                    )
+                )
+            finally:
+                os.close(publication_fd)
+            path = root / publication_name / "summary.json"
+            source_hash = _bytes_hash(snapshot)
+            publication_hashes.append(source_hash)
+            try:
+                summary = json.loads(
+                    snapshot,
+                    object_pairs_hook=_strict_json_pairs,
+                    parse_constant=_reject_json_constant,
+                )
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise ValueError(f"official summary is malformed: {path}") from error
+            if (
+                not isinstance(summary, Mapping)
+                or summary.get("schema_version") != "kbo-postgame-review.v1"
+                or not isinstance(summary.get("games"), list)
+                or not {"schema_version", "game_date", "games"}.issubset(summary)
+                or set(summary) - _OFFICIAL_SUMMARY_FIELDS
+            ):
+                raise ValueError(f"official summary games are invalid: {path}")
+            game_date = str(summary.get("game_date", publication_name))
+            date.fromisoformat(game_date)
+            if game_date != publication_name:
+                raise ValueError("official publication date identity mismatch")
+            summary_tags = summary.get("repeated_error_candidates", ())
+            if not isinstance(summary_tags, Sequence) or isinstance(
+                summary_tags, (str, bytes)
+            ):
+                raise ValueError("official repeated-error tags are invalid")
+            if any(type(tag) is not str or not tag for tag in summary_tags):
+                raise ValueError("official repeated-error tags are invalid")
+            summary_tags = list(summary_tags)
+            publication_games = []
+            for game in summary["games"]:
+                if (
+                    not isinstance(game, Mapping)
+                    or "game_id" not in game
+                    or set(game) - _OFFICIAL_GAME_FIELDS
+                ):
+                    raise ValueError("official summary game fields are invalid")
+                game_id = game.get("game_id")
+                if type(game_id) is not str or not game_id or game_id in seen:
+                    raise ValueError(
+                        "official postgame game identity is invalid or duplicate"
+                    )
+                if not game_id.startswith(game_date.replace("-", "") + "-"):
+                    raise ValueError("official postgame game date identity is invalid")
+                seen.add(game_id)
+                publication_games.append(game)
+            publication_game_ids = sorted(
+                str(game["game_id"]) for game in publication_games
+            )
+            publication_status = summary.get("audit_record_status")
+            if publication_status != "FINAL":
+                excluded_publications.append({
+                    "game_date": game_date,
+                    "publication_sha256": source_hash,
+                    "checksum_manifest_sha256": checksum_manifest_sha256,
+                    "game_ids": publication_game_ids,
+                    "excluded_game_ids": [],
+                    "reason": (
+                        "publication_status_missing"
+                        if publication_status is None
+                        else "publication_status_not_final"
+                    ),
+                })
+                continue
+            accepted_game_ids = []
+            for game in publication_games:
+                game_id = str(game["game_id"])
+                official_status = game.get("official_status")
+                if official_status != "FINAL":
+                    excluded_games.append({
+                        "game_date": game_date,
+                        "game_id": game_id,
+                        "publication_sha256": source_hash,
+                        "reason": (
+                            "official_status_missing"
+                            if official_status is None
+                            else "official_status_not_final"
+                        ),
+                    })
+                    continue
+                accepted_game_ids.append(game_id)
+                final_score = _official_score(game.get("final_score"))
+                first_five_score = _official_score(game.get("first_five_score"))
+                teams = _official_teams(game, game_id)
+                tags = (
+                    list(summary_tags)
+                    if game_date in _REPEATED_ERROR_DIAGNOSTIC_DATES
+                    else []
+                )
+                game_tags = game.get("repeated_error_tags", ())
+                if not isinstance(game_tags, Sequence) or isinstance(
+                    game_tags, (str, bytes)
+                ) or any(type(tag) is not str or not tag for tag in game_tags):
+                    raise ValueError("official game repeated-error tags are invalid")
+                tags.extend(game_tags)
+                handoff = game.get("handoff", game.get("bridge_outcomes", ()))
+                handoff = _official_handoff(handoff)
+                row = {
+                    "game_id": game_id,
+                    "game_date": game_date,
+                    "home_team": teams["home"],
+                    "away_team": teams["away"],
+                    "final_score": final_score,
+                    "first_five_score": first_five_score,
+                    "actual_full_game_total": _score_total(final_score),
+                    "actual_first_five_total": _score_total(first_five_score),
+                    "handoff": handoff,
+                    "repeated_error_tags": sorted(set(tags)),
+                    "official_result_sha256": canonical_json_hash({
+                        "source_sha256": source_hash,
+                        "game": game,
+                    }),
+                }
+                rows.append(row)
+            publications.append({
+                "game_date": game_date,
+                "publication_sha256": source_hash,
+                "checksum_manifest_sha256": checksum_manifest_sha256,
+                "game_ids": sorted(accepted_game_ids),
+                "excluded_game_ids": sorted(
+                    set(publication_game_ids) - set(accepted_game_ids)
+                ),
+            })
+    finally:
+        for _name, publication_fd in locals().get("publications_to_read", ()):
+            try:
+                os.close(publication_fd)
+            except OSError:
+                pass
+        os.close(root_fd)
+    return rows, {
+        "publications": publications,
+        "publication_sha256": sorted(publication_hashes),
+        "publication_count": len(publications) + len(excluded_publications),
+        "game_count": len(rows),
+        "excluded_publications": excluded_publications,
+        "excluded_games": excluded_games,
+        "excluded_publication_count": len(excluded_publications),
+        "excluded_game_count": (
+            sum(len(item["game_ids"]) for item in excluded_publications)
+            + len(excluded_games)
+        ),
+    }
+
+
+def _read_official_publication(root):
+    root = Path(root)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(root, flags)
+    except OSError as error:
+        raise ValueError("official publication root is invalid") from error
+    try:
+        return _read_official_publication_fd(
+            descriptor, publication_name=root.name
+        )
+    finally:
+        os.close(descriptor)
+
+
+def _open_official_child_directory(parent_fd, name, metadata):
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        descriptor = os.open(name, flags, dir_fd=parent_fd)
+    except OSError as error:
+        raise ValueError("official publication directory is invalid") from error
+    opened = os.fstat(descriptor)
+    if (
+        not stat.S_ISDIR(opened.st_mode)
+        or (opened.st_dev, opened.st_ino) != (metadata.st_dev, metadata.st_ino)
+    ):
+        os.close(descriptor)
+        raise ValueError("official publication changed while being opened")
+    return descriptor
+
+
+def _read_official_publication_fd(descriptor, *, publication_name):
+    files = _read_publication_files(descriptor)
+    checksum_bytes = files.pop("SHA256SUMS", None)
+    if checksum_bytes is None:
+        raise ValueError("official publication checksum manifest is missing")
+    try:
+        lines = checksum_bytes.decode("ascii").splitlines()
+    except UnicodeDecodeError as error:
+        raise ValueError("official publication checksum manifest is invalid") from error
+    declared = {}
+    for line in lines:
+        try:
+            digest, raw_name = line.split("  ", 1)
+        except ValueError as error:
+            raise ValueError("official publication checksum manifest is invalid") from error
+        name = raw_name[2:] if raw_name.startswith("./") else raw_name
+        declared_path = Path(name)
+        parts = declared_path.parts
+        if publication_name in parts:
+            relative = Path(*parts[parts.index(publication_name) + 1 :])
+        else:
+            relative = Path(name)
+        normalized_name = relative.as_posix()
+        if (
+            re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            or not normalized_name
+            or declared_path.is_absolute()
+            or relative.is_absolute()
+            or ".." in relative.parts
+            or normalized_name in declared
+        ):
+            raise ValueError("official publication checksum manifest is invalid")
+        declared[normalized_name] = digest
+    actual = {
+        name: hashlib.sha256(payload).hexdigest()
+        for name, payload in sorted(files.items())
+    }
+    if declared != actual or "summary.json" not in declared:
+        raise ValueError("official publication checksum verification failed")
+    return (
+        files["summary.json"],
+        _bytes_hash(checksum_bytes),
+    )
+
+
+def _read_publication_files(directory_fd, prefix=""):
+    result = {}
+    try:
+        names = sorted(os.listdir(directory_fd))
+    except OSError as error:
+        raise ValueError("official publication cannot be listed") from error
+    for name in names:
+        if name in {"", ".", ".."} or "/" in name:
+            raise ValueError("official publication path is invalid")
+        relative = f"{prefix}/{name}" if prefix else name
+        try:
+            metadata = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        except OSError as error:
+            raise ValueError("official publication member is unavailable") from error
+        if stat.S_ISLNK(metadata.st_mode):
+            raise ValueError("official publication contains a symlink")
+        if stat.S_ISDIR(metadata.st_mode):
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            try:
+                child = os.open(name, flags, dir_fd=directory_fd)
+            except OSError as error:
+                raise ValueError("official publication directory is invalid") from error
+            try:
+                result.update(_read_publication_files(child, relative))
+            finally:
+                os.close(child)
+            continue
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("official publication member is not a regular file")
+        try:
+            file_fd = os.open(
+                name,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=directory_fd,
+            )
+        except OSError as error:
+            raise ValueError("official publication file is invalid") from error
+        try:
+            opened = os.fstat(file_fd)
+            if (opened.st_dev, opened.st_ino) != (metadata.st_dev, metadata.st_ino):
+                raise ValueError("official publication changed while being read")
+            chunks = []
+            while True:
+                chunk = os.read(file_fd, 1024 * 1024)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            result[relative] = b"".join(chunks)
+        finally:
+            os.close(file_fd)
+    return result
+
+
+def _strict_json_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value):
+    raise ValueError(f"non-finite JSON number: {value}")
+
+
+def _official_handoff(value):
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        raise ValueError("official handoff must be a list")
+    result = []
+    teams = set()
+    for raw in value:
+        if not isinstance(raw, Mapping) or set(raw) != {
+            "team_id", "actual_starter_outs", "actual_bridge_runs"
+        }:
+            raise ValueError("official handoff fields are invalid")
+        team_id = raw["team_id"]
+        if type(team_id) is not str or not team_id or team_id in teams:
+            raise ValueError("official handoff team identity is invalid")
+        teams.add(team_id)
+        starter_outs = raw["actual_starter_outs"]
+        bridge_runs = raw["actual_bridge_runs"]
+        if (
+            type(starter_outs) is not int
+            or not 0 <= starter_outs <= 27
+            or type(bridge_runs) is not int
+            or bridge_runs < 0
+        ):
+            raise ValueError("official handoff values are invalid")
+        result.append(dict(raw))
+    return result
+
+
+def _official_score(value):
+    if value is None:
+        return None
+    if not isinstance(value, Mapping) or set(value) != {"home", "away"}:
+        raise ValueError("official score fields are invalid")
+    if any(type(value[side]) is not int or value[side] < 0 for side in ("home", "away")):
+        raise ValueError("official score values are invalid")
+    return {"home": value["home"], "away": value["away"]}
+
+
+def _score_total(value):
+    if value is None:
+        return None
+    return float(value["home"]) + float(value["away"])
+
+
+def _official_teams(game, game_id):
+    home = game.get("home_team", game.get("home"))
+    away = game.get("away_team", game.get("away"))
+    if (
+        game.get("home_team", home) != home
+        or game.get("away_team", away) != away
+    ):
+        raise ValueError("official team aliases disagree")
+    if type(home) is str and home and type(away) is str and away:
+        if home == away:
+            raise ValueError("official teams must be distinct")
+        return {"home": home, "away": away}
+    parts = game_id.split("-")
+    if len(parts) < 3 or not parts[-1] or not parts[-2]:
+        return {"home": None, "away": None}
+    return {"home": parts[-1], "away": parts[-2]}
+
+
+def _acceptance_decision(result, artifact_sha256):
+    return {
+        "status": result["status"],
+        "artifact_sha256": artifact_sha256,
+        "metrics_sha256": canonical_json_hash(result),
+    }
+
+
+def _deferred_component_result(component, reason):
+    return {
+        "component": component,
+        "status": "deferred",
+        "reason": reason,
+    }
+
+
+def _replay_root_lineage(manifest):
+    return {
+        "variant": manifest["variant"],
+        "sha256": manifest["sha256"],
+        "rows_file_sha256": manifest["rows_file_sha256"],
+        "snapshot_identity_sha256": manifest["snapshot_identity_sha256"],
+        "config_sha256": manifest["config_sha256"],
+        "fitted_sha256": manifest["fitted_sha256"],
+        "compiler_commit": manifest["compiler_commit"],
+        "simulator_commit": manifest["simulator_commit"],
+        "model_revision": manifest["model_revision"],
+        "seed": manifest["seed"],
+        "artifact_lineage": manifest["artifact_lineage"],
+        "candidate_n": manifest["candidate_n"],
+        "eligible_n": manifest["eligible_n"],
+        "excluded_n": manifest["excluded_n"],
+        "exclusions": manifest["exclusions"],
+        "rows": manifest["rows"],
+    }
+
+
+def _evaluator_revision():
+    root = Path(__file__).resolve().parents[2]
+    try:
+        revision = subprocess.run(
+            [
+                "git", "log", "-1", "--format=%H", "--",
+                str(Path(__file__).resolve().relative_to(root)),
+            ],
+            cwd=root,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        raise ValueError(
+            "cannot determine authoritative evaluator revision"
+        ) from error
+    if re.fullmatch(r"[0-9a-f]{40}", revision) is None:
+        raise ValueError("authoritative evaluator revision is invalid")
+    return revision
+
+
+def _bytes_hash(value):
+    return "sha256:" + hashlib.sha256(value).hexdigest()
+
+
+def _write_immutable_evaluation(path, report):
+    payload = canonical_json_bytes(report) + b"\n"
+    path, parent_fd = _open_output_parent(path, "acceptance output parent")
+    temporary_name = None
+    temporary_identity = None
+    try:
+        for _attempt in range(32):
+            candidate = f".{path.name}.{secrets.token_hex(16)}.tmp"
+            try:
+                _write_fsynced_entry(parent_fd, candidate, payload)
+            except FileExistsError:
+                continue
+            temporary_name = candidate
+            temporary = _entry_metadata(parent_fd, temporary_name)
+            temporary_identity = (temporary.st_dev, temporary.st_ino)
+            break
+        if temporary_name is None:
+            raise FileExistsError("cannot allocate private acceptance temp file")
+
+        existing = _entry_metadata(parent_fd, path.name)
+        if existing is not None:
+            existing_bytes, _identity = _read_regular_entry(
+                parent_fd, path.name, "existing acceptance output"
+            )
+            if existing_bytes == payload:
+                return
+            raise FileExistsError(f"acceptance output already exists: {path}")
+
+        try:
+            os.link(
+                temporary_name,
+                path.name,
+                src_dir_fd=parent_fd,
+                dst_dir_fd=parent_fd,
+                follow_symlinks=False,
+            )
+        except FileExistsError:
+            existing_bytes, _identity = _read_regular_entry(
+                parent_fd, path.name, "existing acceptance output"
+            )
+            if existing_bytes == payload:
+                return
+            raise FileExistsError(f"acceptance output already exists: {path}")
+
+        published_bytes, published_identity = _read_regular_entry(
+            parent_fd, path.name, "published acceptance output"
+        )
+        if (
+            published_bytes != payload
+            or published_identity != temporary_identity
+        ):
+            raise OSError("acceptance output checksum verification failed")
+        os.fsync(parent_fd)
+        _verify_pinned_directory_path(
+            parent_fd, path.parent, "acceptance output parent"
+        )
+        final_bytes, final_identity = _read_regular_entry(
+            parent_fd, path.name, "published acceptance output"
+        )
+        if final_bytes != payload or final_identity != temporary_identity:
+            raise OSError("acceptance output changed during publication")
+    finally:
+        if temporary_name is not None and temporary_identity is not None:
+            retained = _entry_metadata(parent_fd, temporary_name)
+            if retained is not None and (retained.st_dev, retained.st_ino) == (
+                temporary_identity
+            ):
+                os.unlink(temporary_name, dir_fd=parent_fd)
+        os.close(parent_fd)
+
+
+def evaluate_first_five_acceptance(
+    initial_rows: Sequence[Mapping[str, Any]],
+    replay_rows: Sequence[Mapping[str, Any]],
+    *,
+    seed: int,
+    resamples: int = 2000,
+) -> dict[str, Any]:
+    """Evaluate every first-five implementation gate on both frozen phases."""
+
+    _require_bootstrap_contract(seed, resamples)
+    hindsight_fields = []
+    for row in (*initial_rows, *replay_rows):
+        hindsight_fields.extend(validate_pregame_feature_lineage(
+            row.get("feature_lineage"),
+            scheduled_first_pitch=row.get("scheduled_first_pitch"),
+            authoritative_source_references=row.get(
+                "authoritative_source_references"
+            ),
+        ))
+    phases = {
+        "initial_validation": _first_five_phase(
+            initial_rows,
+            phase="initial_validation",
+            score_floor=100,
+            market_floor=60,
+            block_floor=30,
+            seed=seed,
+            resamples=resamples,
+        ),
+        "frozen_replay": _first_five_phase(
+            replay_rows,
+            phase="frozen_replay",
+            score_floor=50,
+            market_floor=30,
+            block_floor=15,
+            seed=seed,
+            resamples=resamples,
+        ),
+    }
+    lineage_gate = {
+        "passed": not hindsight_fields,
+        "hindsight_fields": sorted(set(hindsight_fields)),
+    }
+    floor_missing = any(
+        not phase["floor_gate"]["passed"] for phase in phases.values()
+    )
+    metric_failure = any(
+        any(gate["passed"] is not True for gate in phase["gates"].values())
+        for phase in phases.values()
+    )
+    status = (
+        "failed"
+        if not lineage_gate["passed"]
+        else "deferred"
+        if floor_missing
+        else "failed"
+        if metric_failure
+        else "passed"
+    )
+    return {
+        "component": "first_five",
+        "status": status,
+        "phases": phases,
+        "gates": {"pregame_feature_lineage": lineage_gate},
+        "diagnostic_slices": {
+            "repeated_error": {
+                name: {
+                    "row_count": sum(
+                        1 for row in rows if row.get("repeated_error_tags")
+                    ),
+                    "acceptance_gate": False,
+                }
+                for name, rows in (
+                    ("initial_validation", initial_rows),
+                    ("frozen_replay", replay_rows),
+                )
+            }
+        },
+    }
+
+
+def _first_five_phase(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    phase: str,
+    score_floor: int,
+    market_floor: int,
+    block_floor: int,
+    seed: int,
+    resamples: int,
+) -> dict[str, Any]:
+    score_rows = sorted(
+        (row for row in rows if _has_first_five_scores(row)),
+        key=lambda row: (str(row["game_date"]), str(row["game_id"])),
+    )
+    market_rows = [row for row in score_rows if _has_first_five_market(row)]
+    score_identities = [_first_five_score_identity(row) for row in score_rows]
+    market_identities = [
+        {**_first_five_score_identity(row), "product_id": "first_five_total"}
+        for row in market_rows
+    ]
+    floor_gate = {
+        "passed": len(score_rows) >= score_floor and len(market_rows) >= market_floor,
+        "required_score_rows": score_floor,
+        "required_market_rows": market_floor,
+        "actual_score_rows": len(score_rows),
+        "actual_market_rows": len(market_rows),
+    }
+    blocks = []
+    block_rows: list[list[Mapping[str, Any]]] = []
+    if len(score_rows) >= 3 * block_floor:
+        blocks = chronological_blocks(
+            score_rows, block_count=3, minimum_rows=block_floor
+        )
+        by_id = defaultdict(list)
+        for row in score_rows:
+            by_id[str(row["game_id"])].append(row)
+        for block in blocks:
+            members = [
+                item
+                for game_id in block["game_ids"]
+                for item in by_id[game_id]
+            ]
+            block_rows.append(members)
+            member_ids = {str(row["game_id"]) for row in members}
+            member_market = [
+                row for row in market_rows if str(row["game_id"]) in member_ids
+            ]
+            block["denominators"] = {
+                "score_rows": len(members),
+                "market_rows": len(member_market),
+            }
+            block["score_row_identities"] = [
+                _first_five_score_identity(row) for row in members
+            ]
+            block["market_row_identities"] = [
+                {
+                    **_first_five_score_identity(row),
+                    "product_id": "first_five_total",
+                }
+                for row in member_market
+            ]
+            block["metrics"] = _first_five_metric_bundle(
+                members,
+                member_market,
+                seed=seed,
+                resamples=resamples,
+            )
+
+    metrics: dict[str, Any] = {
+        **_first_five_metric_bundle(
+            score_rows, market_rows, seed=seed, resamples=resamples
+        ),
+        "block_signed_bias": [
+            {
+                "index": index + 1,
+                "candidate": _mean_or_none([
+                    float(row["candidate_first_five_total"])
+                    - float(row["actual_first_five_total"])
+                    for row in members
+                ]),
+            }
+            for index, members in enumerate(block_rows)
+        ],
+    }
+    gates = {
+        "absolute_signed_bias": _bounded_gate(
+            metrics["signed_bias"]["candidate"], maximum=0.35, absolute=True
+        ),
+        "block_absolute_signed_bias": {
+            "passed": (
+                all(abs(item["candidate"]) <= 0.50 for item in metrics["block_signed_bias"])
+                if len(metrics["block_signed_bias"]) == 3
+                else None
+            ),
+            "maximum": 0.50,
+        },
+        "scoring_share_error": _bounded_gate(
+            metrics["scoring_share_error"], maximum=0.05, absolute=True
+        ),
+        "first_five_mae_point_improvement": _comparison_gate(
+            metrics["first_five_mae_delta"], strict=True
+        ),
+        "first_five_mae_upper_delta": _interval_upper_gate(
+            metrics["first_five_mae_delta"], 0.05
+        ),
+        "first_five_brier_upper_delta": _interval_upper_gate(
+            metrics["first_five_brier_delta"], 0.01
+        ),
+        "full_game_total_mae_upper_delta": _interval_upper_gate(
+            metrics["full_game_total_mae_delta"], 0.10
+        ),
+        "five_bin_ece": _bounded_gate(
+            metrics["five_bin_ece"]["candidate"], maximum=0.08
+        ),
+    }
+    if not floor_gate["passed"]:
+        gates = {name: {**gate, "passed": None} for name, gate in gates.items()}
+    return {
+        "phase": phase,
+        "denominators": {
+            "candidate_rows": len(rows),
+            "score_rows": len(score_rows),
+            "market_rows": len(market_rows),
+            "excluded_score_rows": len(rows) - len(score_rows),
+            "excluded_market_rows": len(score_rows) - len(market_rows),
+        },
+        "exclusion_reasons": {
+            "score": _missing_reason_counts(rows, _has_first_five_scores, "score_fields_missing"),
+            "market": _missing_reason_counts(score_rows, _has_first_five_market, "market_or_non_push_missing"),
+        },
+        "blocks": blocks,
+        "score_row_identities": score_identities,
+        "market_row_identities": market_identities,
+        "floor_gate": floor_gate,
+        "metrics": metrics,
+        "gates": gates,
+    }
+
+
+def _first_five_score_identity(row):
+    return {
+        "game_id": str(row["game_id"]),
+        "game_date": str(row["game_date"]),
+        "baseline_row_sha256": str(row["baseline_row_sha256"]),
+        "candidate_row_sha256": str(row["candidate_row_sha256"]),
+    }
+
+
+def _first_five_metric_bundle(score_rows, market_rows, *, seed, resamples):
+    return {
+        "signed_bias": {
+            "candidate": _mean_or_none([
+                float(row["candidate_first_five_total"])
+                - float(row["actual_first_five_total"])
+                for row in score_rows
+            ]),
+            "baseline": _mean_or_none([
+                float(row["baseline_first_five_total"])
+                - float(row["actual_first_five_total"])
+                for row in score_rows
+            ]),
+        },
+        "scoring_share_error": _first_five_share_error(score_rows),
+        "first_five_mae_delta": _paired_loss_delta(
+            score_rows,
+            baseline_prediction="baseline_first_five_total",
+            candidate_prediction="candidate_first_five_total",
+            actual="actual_first_five_total",
+            seed=seed,
+            resamples=resamples,
+        ),
+        "first_five_brier_delta": _paired_brier_delta(
+            market_rows, seed=seed, resamples=resamples
+        ),
+        "full_game_total_mae_delta": _paired_loss_delta(
+            score_rows,
+            baseline_prediction="baseline_full_game_total",
+            candidate_prediction="candidate_full_game_total",
+            actual="actual_full_game_total",
+            seed=seed,
+            resamples=resamples,
+        ),
+        "five_bin_ece": {
+            "candidate": _five_bin_ece(market_rows, "candidate_selected_probability"),
+            "baseline": _five_bin_ece(market_rows, "baseline_selected_probability"),
+            "bins": [[0.0, 0.2], [0.2, 0.4], [0.4, 0.6], [0.6, 0.8], [0.8, 1.0]],
+        },
+        "selection_share": _selection_share(market_rows),
+    }
+
+
+def evaluate_handoff_acceptance(
+    initial_rows: Sequence[Mapping[str, Any]],
+    replay_rows: Sequence[Mapping[str, Any]],
+    *,
+    seed: int,
+    resamples: int = 2000,
+) -> dict[str, Any]:
+    """Evaluate early-exit bridge residual quality and RNG isolation."""
+
+    _require_bootstrap_contract(seed, resamples)
+    phases = {
+        "initial_validation": _handoff_phase(
+            initial_rows, minimum_games=40, minimum_teams=5,
+            minimum_rows=None,
+            seed=seed, resamples=resamples,
+        ),
+        "frozen_replay": _handoff_phase(
+            replay_rows, minimum_games=None, minimum_teams=1,
+            minimum_rows=20,
+            seed=seed, resamples=resamples,
+        ),
+    }
+    all_rows = (*initial_rows, *replay_rows)
+    late_mismatches = sum(
+        row.get("baseline_late_draws_sha256")
+        != row.get("candidate_late_draws_sha256")
+        for row in all_rows
+    )
+    late_identity = late_mismatches == 0
+    floor_missing = any(
+        not value["floor_gate"]["passed"] for value in phases.values()
+    )
+    metric_failure = any(
+        any(gate["passed"] is not True for gate in phase["gates"].values())
+        for phase in phases.values()
+    )
+    status = (
+        "failed"
+        if not late_identity
+        else "deferred"
+        if floor_missing
+        else "failed"
+        if metric_failure
+        else "passed"
+    )
+    return {
+        "component": "handoff",
+        "status": status,
+        "phases": phases,
+        "gates": {
+            "late_draw_byte_identity": {
+                "passed": late_identity,
+                "compared_rows": len(all_rows),
+                "mismatch_rows": late_mismatches,
+            }
+        },
+    }
+
+
+def _handoff_phase(
+    rows, *, minimum_games, minimum_teams, minimum_rows, seed, resamples
+):
+    ordered = sorted(
+        rows,
+        key=lambda row: (
+            str(row.get("game_date", "")), str(row.get("game_id", "")),
+            str(row.get("team_id", "")),
+        ),
+    )
+    eligible = [row for row in ordered if _eligible_handoff_row(row)]
+    excluded = [row for row in ordered if not _eligible_handoff_row(row)]
+    games = {str(row["game_id"]) for row in eligible}
+    teams = {str(row["team_id"]) for row in eligible}
+    floor = (
+        (minimum_games is None or len(games) >= minimum_games)
+        and (minimum_rows is None or len(eligible) >= minimum_rows)
+        and len(teams) >= minimum_teams
+    )
+    delta = _paired_loss_delta(
+        eligible,
+        baseline_prediction="baseline_bridge_mean",
+        candidate_prediction="candidate_bridge_mean",
+        actual="actual_bridge_runs",
+        seed=seed,
+        resamples=resamples,
+    )
+    baseline_pinball = _mean_or_none([
+        _pinball(float(row["actual_bridge_runs"]), float(row["baseline_bridge_q90"]), 0.9)
+        for row in eligible
+    ])
+    candidate_pinball = _mean_or_none([
+        _pinball(float(row["actual_bridge_runs"]), float(row["candidate_bridge_q90"]), 0.9)
+        for row in eligible
+    ])
+    coverage = _mean_or_none([
+        float(float(row["actual_bridge_runs"]) <= float(row["candidate_bridge_q90"]))
+        for row in eligible
+    ])
+    metrics = {
+        "bridge_mae_delta": delta,
+        "q90_coverage": coverage,
+        "q90_pinball": {"baseline": baseline_pinball, "candidate": candidate_pinball},
+    }
+    gates = {
+        "bridge_mae_nonregression": _comparison_gate(delta, strict=False),
+        "bridge_mae_upper_delta": _interval_upper_gate(delta, 0.10),
+        "q90_coverage": {
+            "passed": None if coverage is None else 0.85 <= coverage <= 0.95,
+            "minimum": 0.85,
+            "maximum": 0.95,
+        },
+        "q90_pinball_improvement": {
+            "passed": (
+                None
+                if baseline_pinball is None or candidate_pinball is None
+                else candidate_pinball < baseline_pinball
+            )
+        },
+    }
+    if not floor:
+        gates = {name: {**gate, "passed": None} for name, gate in gates.items()}
+    return {
+        "population_identities": {
+            "candidate_rows": [_handoff_population_identity(row) for row in ordered],
+            "early_exit_rows": [_handoff_population_identity(row) for row in eligible],
+            "excluded_rows": [_handoff_population_identity(row) for row in excluded],
+        },
+        "denominators": {
+            "candidate_rows": len(ordered),
+            "early_exit_games": len(games),
+            "early_exit_rows": len(eligible),
+            "represented_teams": len(teams),
+        },
+        "exclusion_reasons": {
+            "not_early_exit_or_missing_bridge_label": len(excluded)
+        },
+        "floor_gate": {
+            "passed": floor,
+            "minimum_games": minimum_games,
+            "minimum_rows": minimum_rows,
+            "minimum_teams": minimum_teams,
+        },
+        "metrics": metrics,
+        "gates": gates,
+    }
+
+
+def evaluate_conversion_acceptance(
+    initial_rows: Sequence[Mapping[str, Any]],
+    replay_rows: Sequence[Mapping[str, Any]],
+    *,
+    seed: int,
+    resamples: int = 2000,
+) -> dict[str, Any]:
+    """Evaluate conversion gating as selective risk without score changes."""
+
+    _require_bootstrap_contract(seed, resamples)
+    phases = {
+        "initial_validation": _conversion_phase(
+            initial_rows, minimum_products=60, seed=seed, resamples=resamples
+        ),
+        "frozen_replay": _conversion_phase(
+            replay_rows, minimum_products=30, seed=seed, resamples=resamples
+        ),
+    }
+    all_rows = (*initial_rows, *replay_rows)
+    probability_rows = [
+        row for row in all_rows
+        if row.get("response_active") is True
+        and row.get("non_push") is True
+        and _has_probability_outcome(row)
+    ]
+    probability_mismatches = sum(
+        not _raw_probabilities_identical(row) for row in probability_rows
+    )
+    brier_mismatches = sum(
+        _canonical_scalar(_brier_row(row, "baseline_selected_probability"))
+        != _canonical_scalar(_brier_row(row, "candidate_selected_probability"))
+        for row in probability_rows
+    )
+    score_mismatches = sum(
+        row.get("baseline_score_array_sha256")
+        != row.get("candidate_score_array_sha256")
+        for row in all_rows
+    )
+    probabilities_identical = probability_mismatches == 0
+    brier_values_identical = brier_mismatches == 0
+    scores_identical = score_mismatches == 0
+    floor_missing = any(
+        not value["floor_gate"]["passed"] for value in phases.values()
+    )
+    invariant_failure = (
+        not probabilities_identical
+        or not brier_values_identical
+        or not scores_identical
+    )
+    metric_failure = any(
+        any(gate["passed"] is not True for gate in phase["gates"].values())
+        for phase in phases.values()
+    )
+    status = (
+        "failed"
+        if invariant_failure
+        else "deferred"
+        if floor_missing
+        else "failed"
+        if metric_failure
+        else "passed"
+    )
+    return {
+        "component": "run_conversion",
+        "status": status,
+        "phases": phases,
+        "gates": {
+            "raw_probability_byte_identity": {
+                "passed": probabilities_identical,
+                "compared_rows": len(probability_rows),
+                "mismatch_rows": probability_mismatches,
+            },
+            "per_product_brier_byte_identity": {
+                "passed": brier_values_identical,
+                "compared_rows": len(probability_rows),
+                "mismatch_rows": brier_mismatches,
+            },
+            "score_array_byte_identity": {
+                "passed": scores_identical,
+                "compared_rows": len(all_rows),
+                "mismatch_rows": score_mismatches,
+            },
+        },
+    }
+
+
+def _conversion_phase(rows, *, minimum_products, seed, resamples):
+    rows = sorted(
+        rows,
+        key=lambda row: (
+            str(row.get("game_date", "")), str(row.get("game_id", "")),
+            str(row.get("product_id", "")),
+        ),
+    )
+    active = [
+        row for row in rows
+        if row.get("response_active") is True
+        and row.get("non_push") is True
+        and _has_probability_outcome(row)
+    ]
+    complete = [
+        row for row in active if row.get("baseline_priority_eligible") is True
+    ]
+    invalid_retention = [
+        row for row in complete if type(row.get("candidate_retained")) is not bool
+    ]
+    retained = [row for row in complete if row.get("candidate_retained") is True]
+    rejected = [row for row in complete if row.get("candidate_retained") is not True]
+    inactive = [row for row in rows if row not in active]
+    baseline_ineligible = [row for row in active if row not in complete]
+    retention = len(retained) / len(complete) if complete else None
+    baseline_errors = [_brier_row(row, "baseline_selected_probability") for row in complete]
+    retained_errors = [_brier_row(row, "candidate_selected_probability") for row in retained]
+    rejected_errors = [_brier_row(row, "candidate_selected_probability") for row in rejected]
+    delta = _selective_brier_interval(
+        complete, retained, seed=seed, resamples=resamples
+    )
+    metrics = {
+        "retention": retention,
+        "complete_baseline_brier": _mean_or_none(baseline_errors),
+        "retained_brier": _mean_or_none(retained_errors),
+        "rejected_brier": _mean_or_none(rejected_errors),
+        "selective_brier_delta": delta,
+        "overlap_games": len(
+            {str(row["game_id"]) for row in complete}
+            & {str(row["game_id"]) for row in retained}
+        ),
+    }
+    floor = len(active) >= minimum_products
+    gates = {
+        "retention_partition": {
+            "passed": (
+                not invalid_retention
+                and len(retained) + len(rejected) == len(complete)
+            ),
+            "invalid_boolean_rows": len(invalid_retention),
+        },
+        "retention": _bounded_gate(retention, minimum=0.60),
+        "retained_brier_improvement": {
+            "passed": (
+                None
+                if metrics["retained_brier"] is None
+                or metrics["complete_baseline_brier"] is None
+                else metrics["retained_brier"] < metrics["complete_baseline_brier"]
+            )
+        },
+        "selective_brier_upper_delta": _interval_upper_gate(delta, 0.01),
+        "rejected_brier_worse": {
+            "passed": (
+                None
+                if metrics["rejected_brier"] is None or metrics["retained_brier"] is None
+                else metrics["rejected_brier"] > metrics["retained_brier"]
+            )
+        },
+    }
+    if not floor:
+        gates = {name: {**gate, "passed": None} for name, gate in gates.items()}
+    return {
+        "population_identities": {
+            "candidate_products": [
+                _conversion_population_identity(row) for row in rows
+            ],
+            "active_non_push": [
+                _conversion_population_identity(row) for row in active
+            ],
+            "inactive_push_or_missing": [
+                _conversion_population_identity(row) for row in inactive
+            ],
+            "complete_active_baseline": [
+                _conversion_population_identity(row) for row in complete
+            ],
+            "baseline_priority_ineligible": [
+                _conversion_population_identity(row) for row in baseline_ineligible
+            ],
+            "retained": [
+                _conversion_population_identity(row) for row in retained
+            ],
+            "rejected": [
+                _conversion_population_identity(row) for row in rejected
+            ],
+        },
+        "denominators": {
+            "candidate_products": len(rows),
+            "active_non_push": len(active),
+            "complete_active_baseline": len(complete),
+            "complete_active_games": len(
+                {str(row["game_id"]) for row in complete}
+            ),
+            "retained": len(retained),
+            "retained_games": len(
+                {str(row["game_id"]) for row in retained}
+            ),
+            "rejected": len(rejected),
+        },
+        "exclusion_reasons": {
+            "inactive_push_or_missing": len(rows) - len(active),
+            "baseline_priority_ineligible": len(active) - len(complete),
+        },
+        "floor_gate": {"passed": floor, "minimum_products": minimum_products},
+        "metrics": metrics,
+        "gates": gates,
+    }
+
+
+def _handoff_population_identity(row):
+    return {
+        "game_id": str(row["game_id"]),
+        "game_date": str(row["game_date"]),
+        "team_id": str(row["team_id"]),
+        "baseline_row_sha256": str(row["baseline_row_sha256"]),
+        "candidate_row_sha256": str(row["candidate_row_sha256"]),
+        "baseline_late_draws_sha256": str(row["baseline_late_draws_sha256"]),
+        "candidate_late_draws_sha256": str(row["candidate_late_draws_sha256"]),
+    }
+
+
+def _conversion_population_identity(row):
+    has_outcome = _has_probability_outcome(row)
+    return {
+        "game_id": str(row["game_id"]),
+        "game_date": str(row["game_date"]),
+        "product_id": str(row["product_id"]),
+        "baseline_row_sha256": str(row["baseline_row_sha256"]),
+        "candidate_row_sha256": str(row["candidate_row_sha256"]),
+        "baseline_raw_probability_sha256": canonical_json_hash({
+            "value": row.get("baseline_raw_probabilities")
+        }),
+        "candidate_raw_probability_sha256": canonical_json_hash({
+            "value": row.get("candidate_raw_probabilities")
+        }),
+        "baseline_brier_sha256": (
+            canonical_json_hash({
+                "value": _brier_row(row, "baseline_selected_probability")
+            }) if has_outcome else None
+        ),
+        "candidate_brier_sha256": (
+            canonical_json_hash({
+                "value": _brier_row(row, "candidate_selected_probability")
+            }) if has_outcome else None
+        ),
+        "baseline_score_array_sha256": str(
+            row["baseline_score_array_sha256"]
+        ),
+        "candidate_score_array_sha256": str(
+            row["candidate_score_array_sha256"]
+        ),
+    }
+
+
+def _paired_loss_delta(
+    rows, *, baseline_prediction, candidate_prediction, actual, seed, resamples
+):
+    if not rows:
+        return None
+    losses = [
+        {
+            "game_id": str(row["game_id"]),
+            "baseline": abs(float(row[baseline_prediction]) - float(row[actual])),
+            "candidate": abs(float(row[candidate_prediction]) - float(row[actual])),
+        }
+        for row in rows
+    ]
+    interval = paired_bootstrap_interval(
+        losses,
+        baseline_key="baseline",
+        candidate_key="candidate",
+        seed=seed,
+        resamples=resamples,
+    )
+    return {
+        "baseline": _mean_or_none([row["baseline"] for row in losses]),
+        "candidate": _mean_or_none([row["candidate"] for row in losses]),
+        "delta": interval["point_estimate"],
+        "interval": interval,
+    }
+
+
+def _paired_brier_delta(rows, *, seed, resamples):
+    if not rows:
+        return None
+    losses = [
+        {
+            "game_id": str(row["game_id"]),
+            "baseline": _brier_row(
+                row,
+                "baseline_selected_probability",
+                outcome_key="baseline_selected_outcome",
+            ),
+            "candidate": _brier_row(
+                row,
+                "candidate_selected_probability",
+                outcome_key="candidate_selected_outcome",
+            ),
+        }
+        for row in rows
+    ]
+    interval = paired_bootstrap_interval(
+        losses,
+        baseline_key="baseline",
+        candidate_key="candidate",
+        seed=seed,
+        resamples=resamples,
+    )
+    return {
+        "baseline": _mean_or_none([row["baseline"] for row in losses]),
+        "candidate": _mean_or_none([row["candidate"] for row in losses]),
+        "delta": interval["point_estimate"],
+        "interval": interval,
+    }
+
+
+def _selective_brier_interval(complete, retained, *, seed, resamples):
+    if not complete or not retained:
+        return None
+    _require_bootstrap_contract(seed, resamples)
+    baseline_by_game = defaultdict(list)
+    retained_by_game = defaultdict(list)
+    for row in complete:
+        baseline_by_game[str(row["game_id"])].append(
+            _brier_row(row, "baseline_selected_probability")
+        )
+    for row in retained:
+        retained_by_game[str(row["game_id"])].append(
+            _brier_row(row, "candidate_selected_probability")
+        )
+    game_ids = sorted(baseline_by_game)
+    retained_game_ids = sorted(retained_by_game)
+    rng = random.Random(seed)
+    estimates = []
+    attempts = 0
+    maximum_attempts = resamples * 20
+    while len(estimates) < resamples and attempts < maximum_attempts:
+        attempts += 1
+        sampled = [rng.choice(game_ids) for _ in game_ids]
+        baseline_values = [
+            value for game_id in sampled for value in baseline_by_game[game_id]
+        ]
+        retained_values = [
+            value for game_id in sampled for value in retained_by_game.get(game_id, ())
+        ]
+        if not retained_values:
+            continue
+        estimates.append(
+            sum(retained_values) / len(retained_values)
+            - sum(baseline_values) / len(baseline_values)
+        )
+    if len(estimates) != resamples:
+        raise ValueError(
+            "selective Brier bootstrap cannot produce 2000 retained resamples"
+        )
+    estimates.sort()
+    point = (
+        _mean_or_none([_brier_row(row, "candidate_selected_probability") for row in retained])
+        - _mean_or_none([_brier_row(row, "baseline_selected_probability") for row in complete])
+    )
+    interval = {
+        "point_estimate": point,
+        "lower": _numeric_percentile(estimates, 0.025),
+        "upper": _numeric_percentile(estimates, 0.975),
+        "confidence_level": 0.95,
+        "interval": "two_sided_percentile",
+        "resamples": resamples,
+        "effective_resamples": len(estimates),
+        "attempted_resamples": attempts,
+        "discarded_empty_retained": attempts - len(estimates),
+        "maximum_attempts": maximum_attempts,
+        "sampling_design": "paired_game_cluster_discard_empty_retained",
+        "seed": seed,
+        "resampling_unit": "game",
+        "game_count": len(game_ids),
+        "retained_game_count": len(retained_game_ids),
+        "complete_row_count": len(complete),
+        "retained_row_count": len(retained),
+    }
+    return {"delta": point, "interval": interval}
+
+
+def _first_five_share_error(rows):
+    if not rows:
+        return None
+    predicted_full = sum(float(row["candidate_full_game_total"]) for row in rows)
+    actual_full = sum(float(row["actual_full_game_total"]) for row in rows)
+    if predicted_full <= 0 or actual_full <= 0:
+        return None
+    predicted = sum(float(row["candidate_first_five_total"]) for row in rows) / predicted_full
+    actual = sum(float(row["actual_first_five_total"]) for row in rows) / actual_full
+    return abs(predicted - actual)
+
+
+def _five_bin_ece(rows, probability_key):
+    if not rows:
+        return None
+    total = len(rows)
+    error = 0.0
+    outcome_key = {
+        "baseline_selected_probability": "baseline_selected_outcome",
+        "candidate_selected_probability": "candidate_selected_outcome",
+    }[probability_key]
+    for index in range(5):
+        lower = index / 5.0
+        upper = (index + 1) / 5.0
+        members = [
+            row for row in rows
+            if lower <= float(row[probability_key])
+            and (float(row[probability_key]) < upper or index == 4)
+        ]
+        if members:
+            predicted = sum(float(row[probability_key]) for row in members) / len(members)
+            actual = sum(float(row[outcome_key]) for row in members) / len(members)
+            error += len(members) / total * abs(predicted - actual)
+    return error
+
+
+def _selection_share(rows):
+    if not rows:
+        return {"over": None, "under": None, "acceptance_gate": False}
+    over = sum(
+        row.get("candidate_selected_event") == "over"
+        for row in rows
+    )
+    return {
+        "over": over / len(rows),
+        "under": (len(rows) - over) / len(rows),
+        "acceptance_gate": False,
+    }
+
+
+def _hindsight_lineage_fields(value):
+    forbidden = (
+        "postgame", "official_result", "official_first", "hindsight", "actual_",
+        "final_score", "boxscore", "relay", "realized_", "outcome",
+    )
+    found = []
+
+    def visit(item):
+        if isinstance(item, Mapping):
+            for key, nested in item.items():
+                visit(str(key))
+                visit(nested)
+        elif isinstance(item, Sequence) and not isinstance(item, (str, bytes)):
+            for nested in item:
+                visit(nested)
+        elif isinstance(item, str):
+            lowered = item.lower()
+            if any(token in lowered for token in forbidden):
+                found.append(item)
+
+    visit(value)
+    return found
+
+
+def _eligible_handoff_row(row):
+    numeric = (
+        "expected_starter_outs", "actual_starter_outs", "baseline_bridge_mean",
+        "candidate_bridge_mean", "baseline_bridge_q90", "candidate_bridge_q90",
+        "actual_bridge_runs",
+    )
+    if any(not _finite_number(row.get(name)) for name in numeric):
+        return False
+    return (
+        float(row["expected_starter_outs"]) < 15
+        or float(row["actual_starter_outs"]) < 15
+    )
+
+
+def _has_first_five_scores(row):
+    return all(_finite_number(row.get(name)) for name in (
+        "baseline_first_five_total", "candidate_first_five_total",
+        "actual_first_five_total", "baseline_full_game_total",
+        "candidate_full_game_total", "actual_full_game_total",
+    )) and type(row.get("game_id")) is str and type(row.get("game_date")) is str
+
+
+def _has_first_five_market(row):
+    return (
+        _finite_number(row.get("market_line"))
+        and _finite_number(row.get("baseline_selected_probability"))
+        and _finite_number(row.get("candidate_selected_probability"))
+        and row.get("baseline_selected_outcome") in {0, 1}
+        and row.get("candidate_selected_outcome") in {0, 1}
+        and float(row["actual_first_five_total"]) != float(row["market_line"])
+    )
+
+
+def _has_probability_outcome(row):
+    return (
+        _finite_number(row.get("baseline_selected_probability"))
+        and _finite_number(row.get("candidate_selected_probability"))
+        and row.get("selected_outcome") in {0, 1}
+    )
+
+
+def _brier_row(row, probability_key, *, outcome_key="selected_outcome"):
+    return (float(row[probability_key]) - float(row[outcome_key])) ** 2
+
+
+def _pinball(actual, predicted, quantile):
+    residual = actual - predicted
+    return quantile * residual if residual >= 0 else (quantile - 1.0) * residual
+
+
+def _comparison_gate(metric, *, strict):
+    if metric is None:
+        return {"passed": None}
+    delta = metric["delta"]
+    return {"passed": delta < 0 if strict else delta <= 0, "actual": delta}
+
+
+def _interval_upper_gate(metric, maximum):
+    if metric is None:
+        return {"passed": None, "maximum": maximum}
+    upper = metric["interval"]["upper"]
+    return {"passed": upper <= maximum, "maximum": maximum, "actual": upper}
+
+
+def _bounded_gate(value, *, minimum=None, maximum=None, absolute=False):
+    if value is None:
+        return {"passed": None, "minimum": minimum, "maximum": maximum}
+    tested = abs(value) if absolute else value
+    passed = (minimum is None or tested >= minimum) and (
+        maximum is None or tested <= maximum
+    )
+    return {
+        "passed": passed,
+        "minimum": minimum,
+        "maximum": maximum,
+        "actual": value,
+    }
+
+
+def _mean_or_none(values):
+    return None if not values else sum(values) / len(values)
+
+
+def _finite_number(value):
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(float(value))
+    )
+
+
+def _canonical_scalar(value):
+    try:
+        return json.dumps(value, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError):
+        return b"invalid"
+
+
+def _raw_probabilities_identical(row):
+    baseline = row.get("baseline_raw_probabilities")
+    candidate = row.get("candidate_raw_probabilities")
+    if not isinstance(baseline, Mapping) or not isinstance(candidate, Mapping):
+        return False
+    try:
+        return (
+            canonical_json_bytes({"value": baseline})
+            == canonical_json_bytes({"value": candidate})
+            and _canonical_scalar(row.get("baseline_selected_probability"))
+            == _canonical_scalar(row.get("candidate_selected_probability"))
+        )
+    except ValueError:
+        return False
+
+
+def _numeric_percentile(values, quantile):
+    position = (len(values) - 1) * quantile
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    if lower == upper:
+        return float(values[lower])
+    weight = position - lower
+    return float(values[lower] * (1.0 - weight) + values[upper] * weight)
+
+
+def _missing_reason_counts(rows, predicate, reason):
+    count = sum(1 for row in rows if not predicate(row))
+    return {} if count == 0 else {reason: count}
+
+
+def _require_bootstrap_contract(seed, resamples):
+    if type(seed) is not int or isinstance(seed, bool):
+        raise ValueError("bootstrap seed must be an integer")
+    if type(resamples) is not int or resamples != 2000:
+        raise ValueError("acceptance requires exactly 2,000 bootstrap resamples")
 
 
 @dataclass(frozen=True)
@@ -1277,6 +3603,10 @@ __all__ = [
     "calibration",
     "calibration_buckets",
     "evaluate_games",
+    "evaluate_conversion_acceptance",
+    "evaluate_first_five_acceptance",
+    "evaluate_handoff_acceptance",
+    "evaluate_repeated_error_replay_roots",
     "evaluate_jsonl",
     "evaluate_predictions",
     "load_evaluation_games",

@@ -68,7 +68,14 @@ from analysis_tools.model_v2.first_five_calibration import (
     open_first_five_calibration_output,
     resolve_first_five_calibration_revision,
 )
-from analysis_tools.model_v2.evaluate import evaluate_games, load_evaluation_games
+from analysis_tools.model_v2.calibration_acceptance import (
+    compile_repeated_error_replay,
+)
+from analysis_tools.model_v2.evaluate import (
+    evaluate_games,
+    evaluate_repeated_error_replay_roots,
+    load_evaluation_games,
+)
 from analysis_tools.model_v2.first_five_monitor import (
     build_first_five_monitor_rows,
     load_first_five_monitor_build,
@@ -162,6 +169,7 @@ def build_parser() -> argparse.ArgumentParser:
         "calibration-preflight",
         help="verify calibration coverage and publish an isolated training generation",
     )
+    calibration_preflight.add_argument("--config", type=Path)
     calibration_preflight.add_argument("--training-pointer", type=Path, required=True)
     calibration_preflight.add_argument("--source-cache", type=Path, required=True)
     calibration_preflight.add_argument("--frozen-pregame-root", type=Path, required=True)
@@ -204,6 +212,55 @@ def build_parser() -> argparse.ArgumentParser:
     run_conversion_fit.add_argument("--implementation-revision", required=True)
     run_conversion_fit.add_argument("--seed", type=int, required=True)
     run_conversion_fit.add_argument("--output", type=Path, required=True)
+
+    repeated_error_replay = commands.add_parser(
+        "replay-repeated-error-calibration",
+        help="compile immutable baseline or calibration-candidate replay rows",
+    )
+    repeated_error_replay.add_argument(
+        "--variant",
+        choices=("baseline", "first-five", "handoff", "run-conversion", "combined"),
+        required=True,
+    )
+    repeated_error_replay.add_argument("--config", type=Path, required=True)
+    repeated_error_replay.add_argument("--fitted", type=Path, required=True)
+    repeated_error_replay.add_argument(
+        "--frozen-pregame-root", type=Path, required=True,
+    )
+    repeated_error_replay.add_argument("--first-five-artifact", type=Path)
+    repeated_error_replay.add_argument("--handoff-artifact", type=Path)
+    repeated_error_replay.add_argument("--conversion-artifact", type=Path)
+    repeated_error_replay.add_argument("--seed", type=int, required=True)
+    repeated_error_replay.add_argument("--output-root", type=Path, required=True)
+
+    repeated_error_evaluate = commands.add_parser(
+        "evaluate-repeated-error-calibration",
+        help="evaluate paired repeated-error calibration replay roots",
+    )
+    repeated_error_evaluate.add_argument("--config", type=Path, required=True)
+    repeated_error_evaluate.add_argument("--fitted", type=Path, required=True)
+    repeated_error_evaluate.add_argument("--baseline-root", type=Path, required=True)
+    repeated_error_evaluate.add_argument(
+        "--frozen-pregame-root", type=Path, required=True,
+    )
+    repeated_error_evaluate.add_argument("--first-five-root", type=Path)
+    repeated_error_evaluate.add_argument("--handoff-root", type=Path)
+    repeated_error_evaluate.add_argument("--run-conversion-root", type=Path)
+    repeated_error_evaluate.add_argument("--combined-root", type=Path)
+    repeated_error_evaluate.add_argument("--first-five-artifact", type=Path)
+    repeated_error_evaluate.add_argument("--handoff-artifact", type=Path)
+    repeated_error_evaluate.add_argument("--conversion-artifact", type=Path)
+    repeated_error_evaluate.add_argument(
+        "--official-postgame-root", type=Path, required=True,
+    )
+    repeated_error_evaluate.add_argument(
+        "--implementation-revision", required=True,
+    )
+    repeated_error_evaluate.add_argument("--bootstrap-seed", type=int, required=True)
+    repeated_error_evaluate.add_argument(
+        "--bootstrap-resamples", type=int, required=True,
+    )
+    repeated_error_evaluate.add_argument("--output", type=Path, required=True)
 
     manifest = commands.add_parser("build-manifest", help="build the locked audit candidate manifest")
     _date_arguments(manifest)
@@ -386,6 +443,10 @@ def main(argv: list[str] | None = None) -> int:
             return _fit_handoff_residual(args)
         if args.command == "fit-run-conversion-support":
             return _fit_run_conversion_support(args)
+        if args.command == "replay-repeated-error-calibration":
+            return _replay_repeated_error_calibration(args)
+        if args.command == "evaluate-repeated-error-calibration":
+            return _evaluate_repeated_error_calibration(args)
         if args.command == "build-manifest":
             return _build_manifest(args)
         if args.command == "backfill":
@@ -522,6 +583,8 @@ def _build_training_data(args: argparse.Namespace, start: date, end: date) -> in
 
 
 def _calibration_preflight(args: argparse.Namespace) -> int:
+    if args.config is not None:
+        load_config(args.config)
     builder_revision = _calibration_builder_revision(require_clean=True)
     if (
         len(builder_revision) != 40
@@ -872,6 +935,66 @@ def _fit_run_conversion_support(args: argparse.Namespace) -> int:
             separators=(",", ":"),
         ))
         return EXIT_OK
+
+
+def _replay_repeated_error_calibration(args: argparse.Namespace) -> int:
+    active_artifacts = {
+        "first_five": args.first_five_artifact,
+        "handoff": args.handoff_artifact,
+        "run_conversion": args.conversion_artifact,
+    }
+    expected = {
+        "baseline": frozenset(),
+        "first-five": frozenset({"first_five"}),
+        "handoff": frozenset({"handoff"}),
+        "run-conversion": frozenset({"run_conversion"}),
+        "combined": frozenset(active_artifacts),
+    }[args.variant]
+    supplied = frozenset(
+        name for name, path in active_artifacts.items() if path is not None
+    )
+    if supplied != expected:
+        raise ValueError(
+            "replay artifact arguments must exactly match the selected variant"
+        )
+    report = compile_repeated_error_replay(
+        variant=args.variant,
+        config=args.config,
+        fitted=args.fitted,
+        frozen_pregame_root=args.frozen_pregame_root,
+        active_artifacts=active_artifacts,
+        seed=args.seed,
+        output_root=args.output_root,
+    )
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK
+
+
+def _evaluate_repeated_error_calibration(args: argparse.Namespace) -> int:
+    report = evaluate_repeated_error_replay_roots(
+        config=args.config,
+        fitted=args.fitted,
+        baseline_root=args.baseline_root,
+        candidate_roots={
+            "first_five": args.first_five_root,
+            "handoff": args.handoff_root,
+            "run_conversion": args.run_conversion_root,
+            "combined": args.combined_root,
+        },
+        active_artifacts={
+            "first_five": args.first_five_artifact,
+            "handoff": args.handoff_artifact,
+            "run_conversion": args.conversion_artifact,
+        },
+        frozen_pregame_root=args.frozen_pregame_root,
+        official_postgame_root=args.official_postgame_root,
+        implementation_revision=args.implementation_revision,
+        bootstrap_seed=args.bootstrap_seed,
+        bootstrap_resamples=args.bootstrap_resamples,
+        output=args.output,
+    )
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    return EXIT_OK
 
 
 def _build_manifest(args: argparse.Namespace) -> int:

@@ -22,6 +22,8 @@ COMMANDS = (
     "fit-first-five-calibration",
     "fit-handoff-residual",
     "fit-run-conversion-support",
+    "replay-repeated-error-calibration",
+    "evaluate-repeated-error-calibration",
     "build-reference-stats",
     "validate-reference-stats",
     "backfill",
