@@ -38,6 +38,9 @@ from analysis_tools.model_v2.live_report import (
 )
 from analysis_tools.model_v2.live_sources import LiveSourceError
 from analysis_tools.model_v2.reference_stats import ReferenceStatsError
+from analysis_tools.model_v2.run_conversion_support import (
+    RunConversionSupportFitError,
+)
 from tests.model_v2.test_live_pipeline import _SlateFixture
 from tools.model_v2 import COMMANDS
 
@@ -437,6 +440,16 @@ class LiveReportTest(unittest.TestCase):
                 },
                 "full_game_total",
             ),
+            (
+                "run_conversion_support_artifact_unavailable",
+                "득점 전환 교정 근거가 없어 우선순위 제외",
+                {
+                    "kind": "side",
+                    "segment": "full_game",
+                    "team_id": "HOME",
+                },
+                "full_game_side",
+            ),
         )
         unknown = "unknown_reason ![원격](https://remote.invalid/pixel.png)"
 
@@ -503,6 +516,9 @@ class LiveReportTest(unittest.TestCase):
                 ),
                 "first_five_total_calibration_pending": (
                     "5이닝 득점 교정 검증 중이라 통합 우선순위 제외"
+                ),
+                "run_conversion_support_artifact_unavailable": (
+                    "득점 전환 교정 근거가 없어 우선순위 제외"
                 ),
             },
         )
@@ -2183,6 +2199,133 @@ class LivePipelineCliTest(unittest.TestCase):
         self.assertIn("calibration-preflight", COMMANDS)
         self.assertIn("fit-first-five-calibration", COMMANDS)
         self.assertIn("fit-handoff-residual", COMMANDS)
+        self.assertIn("fit-run-conversion-support", COMMANDS)
+
+    def test_fit_run_conversion_support_cli_writes_only_explicit_atomic_output(self):
+        artifact = {
+            "schema_version": "run-conversion-support.v1",
+            "sha256": "sha256:" + "e" * 64,
+        }
+        generation = SimpleNamespace(
+            manifest={
+                "family_statuses": {"run_conversion": "ready"},
+                "row_counts": {"conversion-support-training": 48},
+                "exclusions": {},
+            },
+            rows=(),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = root / "current"
+            pointer_bytes = _write_mock_calibration_pointer(pointer)
+            output = root / "nested" / "run-conversion.json"
+            with patch(
+                "analysis_tools.model_v2.cli.run_conversion_calibration_builder_revision",
+                return_value=REVISION,
+            ) as builder_revision, patch(
+                "analysis_tools.model_v2.cli.validate_calibration_generation",
+                return_value=generation,
+            ) as validate, patch(
+                "analysis_tools.model_v2.cli.fit_run_conversion_support",
+                return_value=artifact,
+            ) as fit, patch(
+                "analysis_tools.model_v2.cli.load_run_conversion_support",
+                return_value=object(),
+            ) as load:
+                code, summary, error = self._run_cli(
+                    "fit-run-conversion-support",
+                    "--config", "config/model_v2.yaml",
+                    "--training-pointer", str(pointer),
+                    "--implementation-revision", REVISION,
+                    "--seed", "20260910",
+                    "--output", str(output),
+                )
+
+            self.assertEqual((code, error), (0, ""))
+            self.assertEqual(summary["status"], "ready")
+            self.assertEqual(summary["artifact_hash"], artifact["sha256"])
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8")), artifact)
+            validate.assert_called_once_with(
+                pointer,
+                current_pointer_bytes=pointer_bytes,
+                manifest_snapshot_bytes=None,
+            )
+            fit.assert_called_once_with((), revision=REVISION, seed=20260910)
+            load.assert_called_once()
+            builder_revision.assert_called_once_with(require_clean=True)
+
+    def test_fit_run_conversion_support_cli_defers_without_output(self):
+        generation = SimpleNamespace(
+            manifest={
+                "family_statuses": {"run_conversion": "deferred"},
+                "row_counts": {"conversion-support-training": 0},
+                "exclusions": {"missing_runner_advancement": 48},
+            },
+            rows=(),
+        )
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "analysis_tools.model_v2.cli.run_conversion_calibration_builder_revision",
+            return_value=REVISION,
+        ), patch(
+            "analysis_tools.model_v2.cli.validate_calibration_generation",
+            return_value=generation,
+        ), patch(
+            "analysis_tools.model_v2.cli.fit_run_conversion_support",
+        ) as fit:
+            output = Path(directory) / "run-conversion.json"
+            pointer = Path(directory) / "current"
+            _write_mock_calibration_pointer(pointer)
+            code, summary, error = self._run_cli(
+                "fit-run-conversion-support",
+                "--config", "config/model_v2.yaml",
+                "--training-pointer", str(pointer),
+                "--implementation-revision", REVISION,
+                "--seed", "20260910",
+                "--output", str(output),
+            )
+
+            self.assertEqual((code, error), (4, ""))
+            self.assertEqual(summary["status"], "deferred")
+            self.assertEqual(
+                summary["reason"], "run_conversion_support_coverage_insufficient"
+            )
+            self.assertFalse(output.exists())
+            fit.assert_not_called()
+
+    def test_fit_run_conversion_support_training_failure_defers_without_output(self):
+        generation = SimpleNamespace(
+            manifest={
+                "family_statuses": {"run_conversion": "ready"},
+                "row_counts": {"conversion-support-training": 48},
+                "exclusions": {},
+            },
+            rows=(),
+        )
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "analysis_tools.model_v2.cli.run_conversion_calibration_builder_revision",
+            return_value=REVISION,
+        ), patch(
+            "analysis_tools.model_v2.cli.validate_calibration_generation",
+            return_value=generation,
+        ), patch(
+            "analysis_tools.model_v2.cli.fit_run_conversion_support",
+            side_effect=RunConversionSupportFitError("insufficient"),
+        ):
+            output = Path(directory) / "run-conversion.json"
+            pointer = Path(directory) / "current"
+            _write_mock_calibration_pointer(pointer)
+            code, summary, error = self._run_cli(
+                "fit-run-conversion-support",
+                "--config", "config/model_v2.yaml",
+                "--training-pointer", str(pointer),
+                "--implementation-revision", REVISION,
+                "--seed", "20260910",
+                "--output", str(output),
+            )
+
+            self.assertEqual((code, error), (4, ""))
+            self.assertEqual(summary["status"], "deferred")
+            self.assertFalse(output.exists())
 
     def test_fit_handoff_residual_cli_writes_only_explicit_output(self):
         artifact = {

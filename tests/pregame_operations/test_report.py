@@ -8,6 +8,9 @@ from unittest.mock import patch
 
 from analysis_tools.model_v2 import market as market_module
 from analysis_tools.model_v2.comparison import compare_v1_v2
+from analysis_tools.model_v2.run_conversion_support import (
+    build_run_conversion_gate,
+)
 from analysis_tools.pregame_pipeline import orchestrator as orchestrator_module
 from analysis_tools.pregame_operations.report import render_confirmed_report
 
@@ -367,6 +370,33 @@ class ConfirmedReportTest(unittest.TestCase):
 
         self.assertIn("8.5 언더", product_table)
         self.assertEqual(self._priority_bytes(rendered), baseline)
+
+    def test_unavailable_run_conversion_support_renders_korean_reason(self):
+        v2 = deepcopy(self.v2)
+        game = v2["games"][self.early_game]
+        active = self._run_conversion_evidence(traffic_lift=0.08)
+        game["priority_context"]["run_conversion_gate"] = (
+            build_run_conversion_gate(active, active, None)
+        )
+        market = self._install_producer_market(game)
+        game["comparison"] = compare_v1_v2(
+            self.v1[self.early_game], game
+        )
+
+        self.assertIn(
+            "run_conversion_support_artifact_unavailable",
+            {row["reason"] for row in market["priority_blocks"]},
+        )
+        rendered = render_confirmed_report(self.packet, self.v1, v2)
+        priority = self._priority_bytes(rendered).decode("utf-8")
+
+        self.assertNotIn("NC 승", priority)
+        self.assertIn(
+            "득점 전환 교정 근거가 없어 우선순위 제외", rendered
+        )
+        self.assertNotIn(
+            "run_conversion_support_artifact_unavailable", rendered
+        )
 
     def test_partial_first_five_grants_only_mandatory_coexisting_block(self):
         v1 = deepcopy(self.v1)
@@ -2830,6 +2860,42 @@ class ConfirmedReportTest(unittest.TestCase):
                 "pitch_mix_opportunities": 320,
                 "exit_opportunities": 5,
                 "exit_history_available": True,
+            },
+        }
+
+    @staticmethod
+    def _run_conversion_evidence(*, traffic_lift):
+        components = {
+            name: {
+                "value": traffic_lift if name == "traffic_lift" else 0.0,
+                "opportunities": 60,
+                "prior": 0.0,
+                "observed": True,
+                "eligible": True,
+            }
+            for name in (
+                "traffic_lift",
+                "damage_lift",
+                "conversion_lift",
+                "top_six_extra_base_hit_density",
+                "ground_ball_double_play_exposure",
+                "runner_advancement",
+            )
+        }
+        components["top_six_adjacency"] = {
+            "connected_pairs": 5,
+            "lineup_break_count": 0,
+            "opportunities": 5,
+            "prior": 0.0,
+            "observed": True,
+            "eligible": True,
+        }
+        return {
+            "components": components,
+            "coverage": {
+                "visual_players": 7,
+                "lineup_size": 9,
+                "effective_plate_appearances": 360,
             },
         }
 

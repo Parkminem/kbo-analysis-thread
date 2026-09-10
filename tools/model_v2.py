@@ -21,6 +21,7 @@ COMMANDS = (
     "calibration-preflight",
     "fit-first-five-calibration",
     "fit-handoff-residual",
+    "fit-run-conversion-support",
     "build-reference-stats",
     "validate-reference-stats",
     "backfill",

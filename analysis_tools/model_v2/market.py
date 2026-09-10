@@ -15,6 +15,11 @@ from typing import Any
 from analysis_tools.model_v2.guardrail_labels import (
     FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON,
 )
+from analysis_tools.model_v2.run_conversion_support import (
+    RUN_CONVERSION_UNAVAILABLE_REASON,
+    RunConversionSupportError,
+    normalize_run_conversion_gate,
+)
 from analysis_tools.model_v2.simulation import simulate_game
 
 
@@ -60,6 +65,8 @@ _LEGACY_INTEGRATED_GUARDRAIL_REASONS = frozenset(
     {
         "weak_under_low_bullpen_confidence",
         "newcomer_starter_sample_gate",
+        "run_conversion_gate_failed",
+        RUN_CONVERSION_UNAVAILABLE_REASON,
     }
 )
 _GUARDRAIL_PRIORITY_BLOCK_REASONS = frozenset(
@@ -68,6 +75,7 @@ _GUARDRAIL_PRIORITY_BLOCK_REASONS = frozenset(
         FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON,
         "first_five_side_under_collapse_conflict",
         "run_conversion_gate_failed",
+        RUN_CONVERSION_UNAVAILABLE_REASON,
         "starter_survival_uncertainty_gate",
         "weak_under_late_bullpen_tail_risk",
     }
@@ -89,6 +97,7 @@ _KNOWN_PRIORITY_BLOCK_REASONS = frozenset(
         "first_five_side_under_collapse_conflict",
         "linked_side_priority_ineligible",
         "run_conversion_gate_failed",
+        RUN_CONVERSION_UNAVAILABLE_REASON,
         "side_no_tie_probability_below_calibrated_minimum",
         "side_priority_calibration_pending",
         "side_priority_policy_missing",
@@ -2591,20 +2600,10 @@ def _strict_nonnegative_integer(value):
 def _conversion_gate_context(context):
     if "run_conversion_gate" not in context:
         return None
-    raw = context["run_conversion_gate"]
-    if not isinstance(raw, Mapping) or set(raw) != {"home", "away"}:
-        raise MarketThresholdError(
-            "run conversion gate must contain exact home and away entries"
-        )
-    result = {}
-    for side in ("home", "away"):
-        row = raw[side]
-        if not isinstance(row, Mapping) or type(row.get("supported")) is not bool:
-            raise MarketThresholdError(
-                "run conversion gate supported flag must be boolean"
-            )
-        result[side] = row["supported"]
-    return result
+    try:
+        return normalize_run_conversion_gate(context["run_conversion_gate"])
+    except RunConversionSupportError as error:
+        raise MarketThresholdError(str(error)) from error
 
 
 def _starter_collapse_context(context):
@@ -2627,26 +2626,77 @@ def _starter_collapse_context(context):
 
 
 def _conversion_gate_blocks(products, full, first, support):
+    if support["schema_version"] == "run-conversion-gate.v1":
+        return _legacy_conversion_gate_blocks(products, full, first, support)
+
+    blocks = []
+    reason = (
+        RUN_CONVERSION_UNAVAILABLE_REASON
+        if support["status"] == "artifact_unavailable"
+        else "run_conversion_gate_failed"
+    )
+
+    def blocked(side):
+        row = support[side]
+        return row["response_active"] and not row["supported"]
+
+    side = products.get("full_game_side")
+    if side is not None:
+        direction = _selected_product_side(side)
+        if direction is not None and blocked(direction):
+            blocks.append(_guardrail_block("side", "full_game", reason=reason))
+
+    for product_name, segment, simulation in (
+        ("full_game_handicap", "full_game", full),
+        ("first_five_handicap", "first_five", first),
+    ):
+        handicap = products.get(product_name)
+        if handicap is None:
+            continue
+        selected_handicap = _displayed_handicap_selection(handicap, simulation)
+        if blocked(selected_handicap["side"]):
+            blocks.append(
+                _guardrail_block(
+                    "handicap",
+                    segment,
+                    team_id=selected_handicap["team_id"],
+                    line=selected_handicap["line"],
+                    reason=reason,
+                )
+            )
+
+    active = [support[side] for side in ("home", "away") if support[side]["response_active"]]
+    for product_name, segment in (
+        ("full_game_total", "full_game"),
+        ("first_five_total", "first_five"),
+    ):
+        total = products.get(product_name)
+        if total is None:
+            continue
+        probabilities = _decision_probabilities(total, _TOTAL_PROBABILITY_FIELDS)
+        selected_over = (
+            not _probability_order_is_ambiguous(total, "over", "under")
+            and probabilities["over"] > probabilities["under"]
+        )
+        if selected_over and active and all(not row["supported"] for row in active):
+            blocks.append(_guardrail_block("total", segment, reason=reason))
+    return blocks
+
+
+def _legacy_conversion_gate_blocks(products, full, first, support):
     blocks = []
     side = products.get("full_game_side")
     if side is not None:
         direction = _selected_product_side(side)
-        if direction is not None and not support[direction]:
+        if direction is not None and not support[direction]["supported"]:
             blocks.append(_guardrail_block("side", "full_game"))
-
     handicap = products.get("full_game_handicap")
     if handicap is not None:
-        selected_handicap = _displayed_handicap_selection(handicap, full)
-        if not support[selected_handicap["side"]]:
-            blocks.append(
-                _guardrail_block(
-                    "handicap",
-                    "full_game",
-                    team_id=selected_handicap["team_id"],
-                    line=selected_handicap["line"],
-                )
-            )
-
+        selected = _displayed_handicap_selection(handicap, full)
+        if not support[selected["side"]]["supported"]:
+            blocks.append(_guardrail_block(
+                "handicap", "full_game", team_id=selected["team_id"], line=selected["line"]
+            ))
     if first:
         direction = (
             "home"
@@ -2654,10 +2704,9 @@ def _conversion_gate_blocks(products, full, first, support):
             >= float(first.get("away_win_probability", 0.0))
             else "away"
         )
-        if not support[direction]:
+        if not support[direction]["supported"]:
             blocks.append(_guardrail_block("side", "first_five"))
-
-    if not any(support.values()):
+    if not any(support[side]["supported"] for side in ("home", "away")):
         for product_name, segment in (
             ("full_game_total", "full_game"),
             ("first_five_total", "first_five"),
@@ -2665,9 +2714,7 @@ def _conversion_gate_blocks(products, full, first, support):
             total = products.get(product_name)
             if total is None:
                 continue
-            probabilities = _decision_probabilities(
-                total, _TOTAL_PROBABILITY_FIELDS
-            )
+            probabilities = _decision_probabilities(total, _TOTAL_PROBABILITY_FIELDS)
             if (
                 not _probability_order_is_ambiguous(total, "over", "under")
                 and probabilities["over"] > probabilities["under"]
@@ -2676,11 +2723,11 @@ def _conversion_gate_blocks(products, full, first, support):
     return blocks
 
 
-def _guardrail_block(kind, segment, *, team_id=None, line=None):
+def _guardrail_block(kind, segment, *, team_id=None, line=None, reason="run_conversion_gate_failed"):
     block = {
         "kind": kind,
         "segment": segment,
-        "reason": "run_conversion_gate_failed",
+        "reason": reason,
     }
     if team_id is not None:
         block["team_id"] = team_id

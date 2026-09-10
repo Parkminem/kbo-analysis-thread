@@ -12,6 +12,7 @@ from typing import Any
 from analysis_tools.model_v2.comparison import ComparisonError, compare_v1_v2
 from analysis_tools.model_v2.guardrail_labels import (
     FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON,
+    RUN_CONVERSION_SUPPORT_ARTIFACT_UNAVAILABLE_REASON,
     STARTER_SURVIVAL_UNCERTAINTY_REASON,
     WEAK_UNDER_LATE_BULLPEN_TAIL_REASON,
     shadow_guardrail_reason_label,
@@ -84,6 +85,9 @@ _FILTERED_REASON_LABELS = {
     "side_handicap_family_conflict": "승패와 1.5 핸디캡 방향 충돌로 사이드 계열 우선순위 제외",
     "weak_under_low_bullpen_confidence": "낮은 불펜 신뢰도와 근소한 언더가 겹쳐 우선순위 제외",
     "newcomer_starter_sample_gate": "소표본 선발의 이닝·구종 표본이 모두 작아 우선순위 제외",
+    RUN_CONVERSION_SUPPORT_ARTIFACT_UNAVAILABLE_REASON: (
+        "득점 전환 교정 근거가 없어 우선순위 제외"
+    ),
 }
 def render_confirmed_report(
     packet,

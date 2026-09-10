@@ -29,6 +29,10 @@ from .live_sources import (
     _mapping_items,
 )
 from .offense import _DEFAULT_LEAGUE, _RATE_FIELDS, project_lineup
+from .run_conversion_support import (
+    build_run_conversion_gate,
+    load_run_conversion_support,
+)
 from .sources import canonical_json_hash
 from .starter import StarterProjectionError, project_live_starter
 from .simulation import (
@@ -795,6 +799,15 @@ def _compile_live_game(
         )
     if first_five_calibration["status"] == "legacy_uncalibrated":
         quality_flags.append("first_five_calibration_artifact_unavailable")
+    run_conversion_gate = _compile_run_conversion_gate(
+        bundle=bundle,
+        live_config=live_config,
+        scheduled_first_pitch=first_pitch,
+        home_offense=home_offense,
+        away_offense=away_offense,
+    )
+    if run_conversion_gate["status"] == "artifact_unavailable":
+        quality_flags.append("run_conversion_support_artifact_unavailable")
 
     thresholds = (
         market_payload.get("thresholds") if market_payload is not None else None
@@ -822,10 +835,7 @@ def _compile_live_game(
     late_tail_variance_weight = _bullpen_late_tail_variance_weight(live_config)
     priority_context = {
         "priority_guardrails": _priority_guardrail_policy(config),
-        "run_conversion_gate": {
-            "home": _run_conversion_gate(home_offense),
-            "away": _run_conversion_gate(away_offense),
-        },
+        "run_conversion_gate": run_conversion_gate,
         "bullpen_tail_risk": {
             "home": {
                 "risk": home_bullpen.simulation["late_tail_risk"],
@@ -2245,6 +2255,15 @@ def _compile_offense(
         projection=projection,
         response_prior=response_prior,
     )
+    conversion_evidence = _run_conversion_evidence(
+        projection=projection,
+        neutral_projection=neutral_projection,
+        response_summary=response_summary,
+        response_evidence=response_evidence,
+        secured_profile_ids=set(complete_profiles_by_id).intersection(player_ids),
+        ordered_lineup=ordered_lineup,
+        visual_coverage=visual_coverage,
+    )
     detail = {
         "baseline_traffic_mean": neutral_projection["full_lineup"]["traffic_rate"],
         "baseline_damage_mean": neutral_projection["full_lineup"]["damage_rate"],
@@ -2265,6 +2284,7 @@ def _compile_offense(
         "cycle": cycle,
         "response_summary": response_summary,
         "lineup_projection": projection,
+        "run_conversion_evidence": conversion_evidence,
     }
     return CompiledComponent(
         simulation=simulation,
@@ -2274,29 +2294,139 @@ def _compile_offense(
     )
 
 
-def _run_conversion_gate(offense: CompiledComponent) -> dict[str, Any]:
+def _run_conversion_evidence(
+    *,
+    projection: Mapping[str, Any],
+    neutral_projection: Mapping[str, Any],
+    response_summary: Mapping[str, Any],
+    response_evidence: Mapping[str, Mapping[str, Any]],
+    secured_profile_ids: set[str],
+    ordered_lineup: Sequence[Mapping[str, Any]],
+    visual_coverage: int,
+) -> dict[str, Any]:
+    full = projection["full_lineup"]
+    neutral_full = neutral_projection["full_lineup"]
+    top_six = projection["top_six"]
+    neutral_top_six = neutral_projection["top_six"]
+    visual_opportunities = sum(
+        int(evidence["pitch_opportunities"])
+        + int(evidence["velocity_opportunities"])
+        for evidence in response_evidence.values()
+        if evidence["secured"]
+    )
+    visual_observed = visual_opportunities > 0
     traffic_lift = (
-        float(offense.simulation["traffic_mean"])
-        - float(offense.detail["baseline_traffic_mean"])
+        full["traffic_rate"] - neutral_full["traffic_rate"]
+        if visual_observed
+        else None
     )
     damage_lift = (
-        float(offense.simulation["damage_mean"])
-        - float(offense.detail["baseline_damage_mean"])
+        full["damage_rate"] - neutral_full["damage_rate"]
+        if visual_observed
+        else None
     )
     conversion_lift = (
-        float(offense.simulation["conversion_mean"])
-        - float(offense.detail["baseline_conversion_mean"])
+        full["conversion_rate"] - neutral_full["conversion_rate"]
+        if visual_observed
+        else None
     )
-    contact_only = (
-        traffic_lift > 0.0
-        and damage_lift <= 0.0
-        and conversion_lift <= 0.0
+    top_six_player_ids = [
+        _player_id(row, "lineup")
+        for row in ordered_lineup
+        if _slot(row, "lineup") <= 6
+    ]
+    top_six_profile_count = sum(
+        player_id in secured_profile_ids for player_id in top_six_player_ids
     )
+    top_six_opportunities = int(round(
+        sum(
+            batter["expected_pa"]
+            for batter in projection["batters"]
+            if batter["slot"] <= 6
+        )
+    ))
+    good_slots = {
+        int(row["slot"]) for row in response_summary["good_hitters"]
+        if int(row["slot"]) <= 6
+    }
+    adjacency_observed = top_six_profile_count == 6 and visual_coverage >= 6
+    connected_pairs = (
+        sum(slot in good_slots and slot + 1 in good_slots for slot in range(1, 6))
+        if adjacency_observed
+        else 0
+    )
+    adjacency_opportunities = 5 if adjacency_observed else 0
+    effective_pa = int(round(
+        sum(
+            batter["expected_pa"]
+            for batter, lineup_row in zip(projection["batters"], ordered_lineup)
+            if _player_id(lineup_row, "lineup") in secured_profile_ids
+        )
+    ))
+
+    def component(value, opportunities, prior, observed, eligible):
+        return {
+            "value": value,
+            "opportunities": opportunities,
+            "prior": prior,
+            "observed": observed,
+            "eligible": eligible,
+        }
+
     return {
-        "supported": not contact_only,
-        "traffic_lift": traffic_lift,
-        "damage_lift": damage_lift,
-        "conversion_lift": conversion_lift,
+        "components": {
+            "traffic_lift": component(
+                traffic_lift,
+                visual_opportunities,
+                0.0,
+                visual_observed,
+                visual_observed,
+            ),
+            "damage_lift": component(
+                damage_lift,
+                visual_opportunities,
+                0.0,
+                visual_observed,
+                visual_observed,
+            ),
+            "conversion_lift": component(
+                conversion_lift,
+                visual_opportunities,
+                0.0,
+                visual_observed,
+                visual_observed,
+            ),
+            "top_six_extra_base_hit_density": component(
+                top_six["xbh_density"],
+                top_six_opportunities,
+                neutral_top_six["xbh_density"],
+                top_six_profile_count > 0 and top_six_opportunities > 0,
+                top_six_profile_count > 0 and top_six_opportunities > 0,
+            ),
+            "top_six_adjacency": {
+                "connected_pairs": connected_pairs,
+                "lineup_break_count": adjacency_opportunities - connected_pairs,
+                "opportunities": adjacency_opportunities,
+                "prior": 0.5,
+                "observed": adjacency_observed,
+                "eligible": adjacency_observed,
+            },
+            "ground_ball_double_play_exposure": component(
+                full["gdp_runner_drag"],
+                effective_pa,
+                neutral_full["gdp_runner_drag"],
+                effective_pa > 0,
+                effective_pa > 0,
+            ),
+            "runner_advancement": component(
+                None, 0, 0.5, False, False
+            ),
+        },
+        "coverage": {
+            "visual_players": visual_coverage,
+            "lineup_size": _LINEUP_SIZE,
+            "effective_plate_appearances": effective_pa,
+        },
     }
 
 
@@ -2959,6 +3089,56 @@ def _compile_first_five_calibration(
         "bootstrap_standard_error": calibration.bootstrap_standard_error,
         "source_quality_reason": None,
     }
+
+
+def _compile_run_conversion_gate(
+    *,
+    bundle: LiveSourceBundle,
+    live_config: Any,
+    scheduled_first_pitch: datetime,
+    home_offense: CompiledComponent,
+    away_offense: CompiledComponent,
+) -> dict[str, Any]:
+    relative = _config_raw(
+        live_config,
+        ("run_conversion_support_artifact",),
+        "run_conversion_support_artifact",
+    )
+    max_age_days = _config_int(
+        live_config,
+        ("calibration_artifact_max_age_days",),
+        "calibration_artifact_max_age_days",
+        minimum=0,
+    )
+    if type(relative) is not str:
+        raise LiveInputError("run_conversion_support_artifact is invalid")
+    path = PurePosixPath(relative)
+    if (
+        path.is_absolute()
+        or path.as_posix() != relative
+        or path.parts[:2] != ("data", "fitted")
+        or path.name != "run-conversion-support-v1.json"
+        or any(part in {"", ".", ".."} for part in path.parts)
+    ):
+        raise LiveInputError("run_conversion_support_artifact is invalid")
+    artifact = None
+    try:
+        snapshot = _read_first_five_calibration_bytes(
+            bundle.repository_root,
+            path,
+        )
+        artifact = load_run_conversion_support(
+            snapshot,
+            scheduled_first_pitch=scheduled_first_pitch,
+            max_age_days=max_age_days,
+        )
+    except (OSError, ValueError):
+        artifact = None
+    return build_run_conversion_gate(
+        home_offense.detail["run_conversion_evidence"],
+        away_offense.detail["run_conversion_evidence"],
+        artifact,
+    )
 
 
 def _validate_calibrated_offense_input(

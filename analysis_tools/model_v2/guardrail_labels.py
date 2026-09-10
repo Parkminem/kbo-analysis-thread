@@ -10,6 +10,9 @@ WEAK_UNDER_LATE_BULLPEN_TAIL_REASON = "weak_under_late_bullpen_tail_risk"
 FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON = (
     "first_five_total_calibration_pending"
 )
+RUN_CONVERSION_SUPPORT_ARTIFACT_UNAVAILABLE_REASON = (
+    "run_conversion_support_artifact_unavailable"
+)
 
 SHADOW_GUARDRAIL_REASON_LABELS = MappingProxyType(
     {
@@ -21,6 +24,9 @@ SHADOW_GUARDRAIL_REASON_LABELS = MappingProxyType(
         ),
         FIRST_FIVE_TOTAL_CALIBRATION_PENDING_REASON: (
             "5이닝 득점 교정 검증 중이라 통합 우선순위 제외"
+        ),
+        RUN_CONVERSION_SUPPORT_ARTIFACT_UNAVAILABLE_REASON: (
+            "득점 전환 교정 근거가 없어 우선순위 제외"
         ),
     }
 )

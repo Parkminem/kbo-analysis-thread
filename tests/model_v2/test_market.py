@@ -84,6 +84,76 @@ def legacy_priority_guardrail_policy():
     }
 
 
+def run_conversion_v2(
+    *,
+    home_active=True,
+    home_supported=True,
+    away_active=True,
+    away_supported=True,
+    status="available",
+):
+    def component(value=0.05, opportunities=100, prior=0.0):
+        return {
+            "value": value,
+            "opportunities": opportunities,
+            "prior": prior,
+            "observed": True,
+            "eligible": True,
+        }
+
+    def side(active, supported):
+        visual_lift = 0.05 if active else 0.0
+        return {
+            "response_active": active,
+            "supported": supported,
+            "conversion_support_score": None if status == "artifact_unavailable" else 0.10,
+            "confidence": 0.0 if status == "artifact_unavailable" else 0.80,
+            "activation_threshold": None if status == "artifact_unavailable" else 0.01,
+            "support_threshold": None if status == "artifact_unavailable" else 0.05,
+            "components": {
+                "traffic_lift": component(visual_lift),
+                "damage_lift": component(visual_lift),
+                "conversion_lift": component(visual_lift),
+                "top_six_extra_base_hit_density": component(0.12, prior=0.075),
+                "top_six_adjacency": {
+                    "connected_pairs": 4,
+                    "lineup_break_count": 1,
+                    "opportunities": 5,
+                    "prior": 0.5,
+                    "observed": True,
+                    "eligible": True,
+                },
+                "ground_ball_double_play_exposure": component(0.06, prior=0.045),
+                "runner_advancement": component(0.55, prior=0.5),
+            },
+            "coverage": {
+                "visual_players": 7,
+                "lineup_size": 9,
+                "effective_plate_appearances": 200,
+            },
+        }
+
+    return {
+        "schema_version": "run-conversion-gate.v2",
+        "status": status,
+        "reason": (
+            "run_conversion_support_artifact_unavailable"
+            if status == "artifact_unavailable"
+            else None
+        ),
+        "home": side(home_active, home_supported),
+        "away": side(away_active, away_supported),
+        "aggregation_policy": {
+            "full_game_side": "selected_team",
+            "full_game_handicap": "displayed_selected_team",
+            "first_five_handicap": "displayed_selected_team",
+            "full_game_total_over": "any_active_team_supported",
+            "first_five_total_over": "any_active_team_supported",
+            "total_under": "not_applicable",
+        },
+    }
+
+
 def starter_guardrail_context(
     *,
     home_exit=0.40,
@@ -621,12 +691,200 @@ class MarketTranslationTest(unittest.TestCase):
         }
         expected = {
             ("side", "full_game", "run_conversion_gate_failed"),
-            ("handicap", "full_game", "run_conversion_gate_failed"),
             ("side", "first_five", "run_conversion_gate_failed"),
+            ("handicap", "full_game", "run_conversion_gate_failed"),
             ("total", "full_game", "run_conversion_gate_failed"),
             ("total", "first_five", "run_conversion_gate_failed"),
         }
         self.assertTrue(expected.issubset(blocked))
+
+    def test_v2_conversion_gate_maps_side_and_both_displayed_handicaps(self):
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy(),
+            "run_conversion_gate": run_conversion_v2(
+                home_active=True,
+                home_supported=True,
+                away_active=True,
+                away_supported=False,
+            ),
+        }
+        with patch("analysis_tools.model_v2.market._normal_tail", return_value=0.4):
+            result = translate_thresholds(
+                self.simulation,
+                {
+                    "side": {"team_id": "LG"},
+                    "full_game_handicap": {"team_id": "LG", "line": -1.5},
+                    "first_five_handicap": {"team_id": "LG", "line": -1.5},
+                },
+                priority_context=context,
+            )
+
+        conversion_blocks = [
+            row for row in result["priority_blocks"]
+            if row["reason"] == "run_conversion_gate_failed"
+        ]
+        self.assertNotIn(
+            {"kind": "side", "segment": "full_game", "reason": "run_conversion_gate_failed"},
+            conversion_blocks,
+        )
+        self.assertEqual(
+            [
+                (row["kind"], row["segment"], row.get("team_id"), row.get("line"))
+                for row in conversion_blocks
+            ],
+            [
+                ("handicap", "full_game", "DOO", 1.5),
+                ("handicap", "first_five", "DOO", 1.5),
+            ],
+        )
+        self.assertFalse(any(
+            row.get("kind") == "side" and row.get("segment") == "first_five"
+            for row in result["priority_blocks"]
+        ))
+
+    def test_v2_conversion_gate_blocks_only_over_when_all_active_teams_unsupported(self):
+        unsupported = {
+            "priority_guardrails": legacy_priority_guardrail_policy(),
+            "run_conversion_gate": run_conversion_v2(
+                home_active=True,
+                home_supported=False,
+                away_active=False,
+                away_supported=False,
+            ),
+        }
+        mixed = {
+            "priority_guardrails": legacy_priority_guardrail_policy(),
+            "run_conversion_gate": run_conversion_v2(
+                home_active=True,
+                home_supported=False,
+                away_active=True,
+                away_supported=True,
+            ),
+        }
+        for product, line, segment in (
+            ("full_game_total", 4.5, "full_game"),
+            ("first_five_total", 2.5, "first_five"),
+        ):
+            with self.subTest(product=product):
+                blocked = translate_thresholds(
+                    self.simulation, {product: line}, priority_context=unsupported
+                )
+                self.assertIn(
+                    {"kind": "total", "segment": segment, "reason": "run_conversion_gate_failed"},
+                    blocked["priority_blocks"],
+                )
+                allowed = translate_thresholds(
+                    self.simulation, {product: line}, priority_context=mixed
+                )
+                self.assertFalse(any(
+                    row["reason"] == "run_conversion_gate_failed"
+                    for row in allowed["priority_blocks"]
+                ))
+
+                under = translate_thresholds(
+                    self.simulation, {product: 20.5}, priority_context=unsupported
+                )
+                self.assertFalse(any(
+                    row["reason"] == "run_conversion_gate_failed"
+                    for row in under["priority_blocks"]
+                ))
+
+    def test_v2_unavailable_gate_uses_distinct_fail_closed_reason_only_for_active_claims(self):
+        context = {
+            "priority_guardrails": legacy_priority_guardrail_policy(),
+            "run_conversion_gate": run_conversion_v2(
+                home_active=True,
+                home_supported=False,
+                away_active=False,
+                away_supported=False,
+                status="artifact_unavailable",
+            ),
+        }
+        result = translate_thresholds(
+            self.simulation,
+            {"side": {"team_id": "LG"}, "full_game_total": 4.5},
+            priority_context=context,
+        )
+        self.assertEqual(
+            [row["reason"] for row in result["priority_blocks"]
+             if row["reason"].startswith("run_conversion")],
+            [
+                "run_conversion_support_artifact_unavailable",
+                "run_conversion_support_artifact_unavailable",
+            ],
+        )
+
+        inactive = copy.deepcopy(context)
+        inactive["run_conversion_gate"]["home"]["response_active"] = False
+        for name in ("traffic_lift", "damage_lift", "conversion_lift"):
+            inactive["run_conversion_gate"]["home"]["components"][name]["value"] = 0.0
+        result = translate_thresholds(
+            self.simulation,
+            {"side": {"team_id": "LG"}, "full_game_total": 4.5},
+            priority_context=inactive,
+        )
+        self.assertFalse(any(
+            row["reason"] == "run_conversion_support_artifact_unavailable"
+            for row in result["priority_blocks"]
+        ))
+
+    def test_conversion_gate_changes_only_priority_blocks_not_product_probabilities(self):
+        supported = {
+            "priority_guardrails": legacy_priority_guardrail_policy(),
+            "run_conversion_gate": run_conversion_v2(),
+        }
+        unsupported = {
+            "priority_guardrails": legacy_priority_guardrail_policy(),
+            "run_conversion_gate": run_conversion_v2(
+                home_supported=False, away_supported=False
+            ),
+        }
+        thresholds = {
+            "side": {"team_id": "LG"},
+            "full_game_handicap": {"team_id": "LG", "line": -1.5},
+            "first_five_handicap": {"team_id": "LG", "line": -1.5},
+            "full_game_total": 4.5,
+            "first_five_total": 2.5,
+        }
+        allowed = translate_thresholds(
+            self.simulation, thresholds, priority_context=supported
+        )
+        blocked = translate_thresholds(
+            self.simulation, thresholds, priority_context=unsupported
+        )
+        self.assertEqual(
+            json.dumps(allowed["products"], sort_keys=True, separators=(",", ":")),
+            json.dumps(blocked["products"], sort_keys=True, separators=(",", ":")),
+        )
+        self.assertNotEqual(allowed["priority_blocks"], blocked["priority_blocks"])
+
+    def test_v2_conversion_gate_rejects_unknown_missing_nonfinite_bool_and_count_incoherence(self):
+        cases = []
+        unknown = run_conversion_v2()
+        unknown["unknown"] = 1
+        cases.append(unknown)
+        missing = run_conversion_v2()
+        del missing["home"]["coverage"]
+        cases.append(missing)
+        nonfinite = run_conversion_v2()
+        nonfinite["home"]["conversion_support_score"] = float("nan")
+        cases.append(nonfinite)
+        boolean = run_conversion_v2()
+        boolean["home"]["coverage"]["visual_players"] = True
+        cases.append(boolean)
+        incoherent = run_conversion_v2()
+        incoherent["home"]["components"]["top_six_adjacency"]["lineup_break_count"] = 0
+        cases.append(incoherent)
+        for gate in cases:
+            with self.subTest(gate=gate), self.assertRaises(MarketThresholdError):
+                translate_thresholds(
+                    self.simulation,
+                    {"full_game_total": 4.5},
+                    priority_context={
+                        "priority_guardrails": legacy_priority_guardrail_policy(),
+                        "run_conversion_gate": gate,
+                    },
+                )
 
     def test_conversion_gate_uses_flipped_handicap_selection_team(self):
         cases = (

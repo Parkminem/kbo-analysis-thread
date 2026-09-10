@@ -1231,6 +1231,15 @@ class LiveOffenseInputTest(unittest.TestCase):
                 self.assertEqual(summary["good_hitters"], [])
                 self.assertIn("partial_visual_players:0/9", result.quality_flags)
                 self.assertEqual(result.simulation, neutral.simulation)
+                conversion = result.detail["run_conversion_evidence"]
+                for component_name in (
+                    "traffic_lift",
+                    "damage_lift",
+                    "conversion_lift",
+                ):
+                    self.assertIsNone(
+                        conversion["components"][component_name]["value"]
+                    )
 
     def test_good_hitters_require_secured_pitch_and_velocity_evidence(self):
         visual = {
@@ -2151,7 +2160,7 @@ class CompiledLiveGameTest(unittest.TestCase):
             expected,
         )
 
-    def test_priority_context_preserves_conversion_and_starter_collapse_evidence(self):
+    def test_priority_context_preserves_exact_unavailable_conversion_gate_and_starter_collapse_evidence(self):
         result = compile_live_game(
             game(),
             _compiled_game_bundle(),
@@ -2160,16 +2169,45 @@ class CompiledLiveGameTest(unittest.TestCase):
             "prospective",
         )
 
+        conversion_gate = result.priority_context["run_conversion_gate"]
         self.assertEqual(
-            set(result.priority_context["run_conversion_gate"]),
-            {"home", "away"},
+            set(conversion_gate),
+            {
+                "schema_version", "status", "reason", "home", "away",
+                "aggregation_policy",
+            },
+        )
+        self.assertEqual(conversion_gate["schema_version"], "run-conversion-gate.v2")
+        self.assertEqual(conversion_gate["status"], "artifact_unavailable")
+        self.assertEqual(
+            conversion_gate["reason"],
+            "run_conversion_support_artifact_unavailable",
         )
         for side in ("home", "away"):
-            gate = result.priority_context["run_conversion_gate"][side]
-            self.assertIn("supported", gate)
-            self.assertIn("traffic_lift", gate)
-            self.assertIn("damage_lift", gate)
-            self.assertIn("conversion_lift", gate)
+            gate = conversion_gate[side]
+            self.assertEqual(
+                set(gate),
+                {
+                    "response_active", "supported", "conversion_support_score",
+                    "confidence", "activation_threshold", "support_threshold",
+                    "components", "coverage",
+                },
+            )
+            self.assertFalse(gate["supported"])
+            self.assertEqual(gate["confidence"], 0.0)
+            self.assertIsNone(gate["conversion_support_score"])
+            self.assertEqual(
+                set(gate["components"]),
+                {
+                    "traffic_lift", "damage_lift", "conversion_lift",
+                    "top_six_extra_base_hit_density", "top_six_adjacency",
+                    "ground_ball_double_play_exposure", "runner_advancement",
+                },
+            )
+            self.assertEqual(
+                set(gate["coverage"]),
+                {"visual_players", "lineup_size", "effective_plate_appearances"},
+            )
             self.assertEqual(
                 result.priority_context["starter_collapse"][side],
                 result.baseball_input[f"{side}_starter"][
