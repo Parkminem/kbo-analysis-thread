@@ -63,6 +63,7 @@ from analysis_tools.model_v2.run_conversion_support import (
 from analysis_tools.model_v2.first_five_calibration import (
     FirstFiveCalibrationFitError,
     FirstFiveCalibrationRevisionError,
+    calibration_builder_revision as first_five_calibration_builder_revision,
     fit_first_five_calibration,
     load_first_five_calibration,
     open_first_five_calibration_output,
@@ -620,6 +621,14 @@ def _calibration_preflight(args: argparse.Namespace) -> int:
 
 
 def _fit_first_five_calibration(args: argparse.Namespace) -> int:
+    revision, revision_created_at = resolve_first_five_calibration_revision(
+        args.implementation_revision
+    )
+    current_revision = first_five_calibration_builder_revision(require_clean=True)
+    if revision != current_revision:
+        raise FirstFiveCalibrationRevisionError(
+            "implementation revision must equal the current first-five calibration builder revision"
+        )
     with open_first_five_calibration_output(args.output) as output_target:
         config_bytes = output_target.hold_input_bytes(
             "config", args.config, required=True,
@@ -633,9 +642,6 @@ def _fit_first_five_calibration(args: argparse.Namespace) -> int:
         assert config_bytes is not None
         assert training_pointer_bytes is not None
         config = load_config_bytes(config_bytes, source=str(args.config))
-        revision, revision_created_at = resolve_first_five_calibration_revision(
-            args.implementation_revision
-        )
         trust = load_first_five_park_trust(
             args.source_training_pointer, args.frozen_pregame_root,
         )

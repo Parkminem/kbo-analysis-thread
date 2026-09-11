@@ -24,6 +24,9 @@ import pyarrow.parquet as pq
 import analysis_tools.model_v2.calibration_data as calibration_data_module
 import analysis_tools.model_v2.training_data as training_data_module
 from analysis_tools.model_v2.cli import main as model_v2_main
+from analysis_tools.model_v2.first_five_calibration import (
+    calibration_builder_revision as first_five_calibration_builder_revision,
+)
 from analysis_tools.model_v2.calibration_data import (
     CALIBRATION_LOGICAL_SCHEMA_VERSION,
     LEGACY_CALIBRATION_LOGICAL_SCHEMA_HASH,
@@ -70,6 +73,7 @@ KST = timezone(timedelta(hours=9))
 SOURCE_HASH = "sha256:" + "1" * 64
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "model_v2" / "historical_games.jsonl"
 _UNSET_PARK_ANCHORS = object()
+FIRST_FIVE_REVISION = first_five_calibration_builder_revision(require_clean=False)
 
 
 def publish_calibration_generation(
@@ -2079,17 +2083,14 @@ class CalibrationPublicationTest(unittest.TestCase):
                 .manifest["family_statuses"]["first_five"],
                 "ready",
             )
-            revision = subprocess.run(
-                ["git", "rev-parse", "HEAD"],
-                cwd=Path(__file__).resolve().parents[2],
-                check=True,
-                text=True,
-                capture_output=True,
-            ).stdout.strip()
+            revision = FIRST_FIVE_REVISION
             output = root / "first-five-calibration.json"
             stdout = StringIO()
             stderr = StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
+            with patch(
+                "analysis_tools.model_v2.cli.first_five_calibration_builder_revision",
+                return_value=revision,
+            ), redirect_stdout(stdout), redirect_stderr(stderr):
                 code = model_v2_main([
                     "fit-first-five-calibration",
                     "--config", "config/model_v2.yaml",
@@ -2637,13 +2638,7 @@ class CalibrationPublicationTest(unittest.TestCase):
                 "manifest_hash": "sha256:" + "4" * 64,
             }))
             calibration_pointer.chmod(0o600)
-            revision = subprocess.run(
-                ["git", "rev-parse", "HEAD"],
-                cwd=Path(__file__).resolve().parents[2],
-                check=True,
-                text=True,
-                capture_output=True,
-            ).stdout.strip()
+            revision = FIRST_FIVE_REVISION
             generation = SimpleNamespace(
                 manifest={
                     "family_statuses": {"first_five": "ready"},
@@ -2671,6 +2666,9 @@ class CalibrationPublicationTest(unittest.TestCase):
                     ), patch(
                         "analysis_tools.model_v2.cli.load_first_five_calibration",
                         return_value=object(),
+                    ), patch(
+                        "analysis_tools.model_v2.cli.first_five_calibration_builder_revision",
+                        return_value=revision,
                     ), redirect_stdout(stdout), redirect_stderr(stderr):
                         code = model_v2_main([
                             "fit-first-five-calibration",
@@ -2719,13 +2717,7 @@ class CalibrationPublicationTest(unittest.TestCase):
                 for relative, data in original_files.items():
                     (final / relative).write_bytes(data)
 
-            revision = subprocess.run(
-                ["git", "rev-parse", "HEAD"],
-                cwd=Path(__file__).resolve().parents[2],
-                check=True,
-                text=True,
-                capture_output=True,
-            ).stdout.strip()
+            revision = FIRST_FIVE_REVISION
             generation = SimpleNamespace(
                 manifest={
                     "family_statuses": {"first_five": "ready"},
@@ -2762,6 +2754,9 @@ class CalibrationPublicationTest(unittest.TestCase):
             ), patch(
                 "analysis_tools.model_v2.cli.load_first_five_calibration",
                 return_value=object(),
+            ), patch(
+                "analysis_tools.model_v2.cli.first_five_calibration_builder_revision",
+                return_value=revision,
             ), redirect_stdout(stdout), redirect_stderr(stderr):
                 code = model_v2_main([
                     "fit-first-five-calibration",

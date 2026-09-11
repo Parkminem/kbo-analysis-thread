@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ from unittest.mock import ANY, patch
 
 import analysis_tools.model_v2.cli as cli_module
 from analysis_tools.model_v2.cli import EXIT_SOURCE_ERROR, main
+from analysis_tools.model_v2.calibration_data import FirstFiveTrainingRow
 from analysis_tools.model_v2.comparison import compare_v1_v2
 from analysis_tools.model_v2.guardrail_labels import (
     SHADOW_GUARDRAIL_REASON_LABELS,
@@ -25,6 +27,7 @@ from analysis_tools.model_v2.live_input import LiveInputError
 from analysis_tools.model_v2.first_five_calibration import (
     FirstFiveCalibrationFitError,
     FirstFiveCalibrationRevisionError,
+    calibration_builder_revision as first_five_calibration_builder_revision,
 )
 from analysis_tools.model_v2.handoff_residual import (
     CALIBRATION_BUILDER_FILES as HANDOFF_CALIBRATION_BUILDER_FILES,
@@ -71,6 +74,14 @@ REVISION = subprocess.run(
     capture_output=True,
     check=True,
 ).stdout.strip()
+FIRST_FIVE_REVISION = first_five_calibration_builder_revision(require_clean=False)
+HISTORICAL_FIRST_FIVE_REVISION = subprocess.run(
+    ["git", "rev-parse", f"{FIRST_FIVE_REVISION}^"],
+    cwd=REPOSITORY_ROOT,
+    text=True,
+    capture_output=True,
+    check=True,
+).stdout.strip()
 LIVE_SLATE_GAME_IDS = {
     "20260719-KIA-SSG",
     "20260719-KT-LG",
@@ -90,6 +101,39 @@ ORIGINAL_SOURCE_HASHES = {
         "12065a4743ea143a8a07ea230a8ca5b8"
     ),
 }
+
+
+def _partial_causal_first_five_rows():
+    kst = timezone(timedelta(hours=9))
+    start = date(2024, 3, 1)
+    delayed_until = datetime(2024, 4, 15, 12, tzinfo=kst)
+    rows = []
+    for index in range(100):
+        game_date = start + timedelta(days=index)
+        first_pitch = datetime.combine(
+            game_date, datetime.min.time(), kst
+        ) + timedelta(hours=18)
+        source = "sha256:" + hashlib.sha256(
+            f"partial-fold-{index}".encode("utf-8")
+        ).hexdigest()
+        rows.append(
+            FirstFiveTrainingRow(
+                "first-five-training-row.v1",
+                f"{game_date:%Y%m%d}-AA-BB-G1",
+                game_date,
+                first_pitch,
+                (source,),
+                first_pitch - timedelta(hours=2),
+                delayed_until if index < 40 else first_pitch + timedelta(hours=4),
+                (),
+                "AA",
+                5,
+                10,
+                "A",
+                "5",
+            )
+        )
+    return tuple(rows)
 
 
 def _write_mock_calibration_pointer(path: Path) -> bytes:
@@ -1550,9 +1594,14 @@ class LiveReportTest(unittest.TestCase):
 
 
 class LivePipelineCliTest(unittest.TestCase):
-    def _run_cli(self, *arguments):
+    def _run_cli(
+        self,
+        *arguments,
+        first_five_builder=FIRST_FIVE_REVISION,
+    ):
         arguments = list(arguments)
         park_trust = nullcontext()
+        builder_revision = nullcontext()
         if arguments and arguments[0] == "fit-first-five-calibration":
             if "--source-training-pointer" not in arguments:
                 arguments.extend((
@@ -1566,9 +1615,28 @@ class LivePipelineCliTest(unittest.TestCase):
                     consumed_files=(), input_paths=(),
                 ),
             )
+            builder_revision = patch(
+                "analysis_tools.model_v2.cli.first_five_calibration_builder_revision",
+                create=True,
+                side_effect=(
+                    first_five_builder
+                    if isinstance(first_five_builder, BaseException)
+                    else None
+                ),
+                return_value=(
+                    None
+                    if isinstance(first_five_builder, BaseException)
+                    else first_five_builder
+                ),
+            )
         stdout = StringIO()
         stderr = StringIO()
-        with park_trust, redirect_stdout(stdout), redirect_stderr(stderr):
+        with (
+            park_trust,
+            builder_revision,
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
             code = main(arguments)
         payload = json.loads(stdout.getvalue()) if stdout.getvalue().strip() else None
         return code, payload, stderr.getvalue()
@@ -2741,7 +2809,7 @@ class LivePipelineCliTest(unittest.TestCase):
                 "fit-first-five-calibration",
                 "--config", "config/model_v2.yaml",
                 "--training-pointer", "data/calibration/current",
-                "--implementation-revision", REVISION,
+                "--implementation-revision", FIRST_FIVE_REVISION,
                 "--seed", "20260714",
                 "--output", "/tmp/first-five.json",
             ])
@@ -2778,7 +2846,7 @@ class LivePipelineCliTest(unittest.TestCase):
                     "fit-first-five-calibration",
                     "--config", "config/model_v2.yaml",
                     "--training-pointer", str(root / "current"),
-                    "--implementation-revision", REVISION,
+                    "--implementation-revision", FIRST_FIVE_REVISION,
                     "--seed", "20260714",
                     "--output", str(output),
                 )
@@ -2803,7 +2871,7 @@ class LivePipelineCliTest(unittest.TestCase):
                 manifest_snapshot_bytes=None,
             )
             fit.assert_called_once_with(
-                (), revision=REVISION, seed=20260714
+                (), revision=FIRST_FIVE_REVISION, seed=20260714
             )
             load_artifact.assert_called_once()
 
@@ -2815,7 +2883,7 @@ class LivePipelineCliTest(unittest.TestCase):
         generation = SimpleNamespace(
             manifest={
                 "family_statuses": {"first_five": "ready"},
-                "row_counts": {"first-five-training": 40},
+                "row_counts": {"first-five-training": 100},
                 "exclusions": {},
             },
             rows=(),
@@ -2857,7 +2925,7 @@ class LivePipelineCliTest(unittest.TestCase):
                     "fit-first-five-calibration",
                     "--config", str(config),
                     "--training-pointer", str(root / "current"),
-                    "--implementation-revision", REVISION,
+                    "--implementation-revision", FIRST_FIVE_REVISION,
                     "--seed", "20260714",
                     "--output", str(root / "first-five.json"),
                 )
@@ -2892,7 +2960,7 @@ class LivePipelineCliTest(unittest.TestCase):
                 "fit-first-five-calibration",
                 "--config", "config/model_v2.yaml",
                 "--training-pointer", str(Path(directory) / "current"),
-                "--implementation-revision", REVISION,
+                "--implementation-revision", FIRST_FIVE_REVISION,
                 "--seed", "20260714",
                 "--output", str(output),
             )
@@ -2944,6 +3012,59 @@ class LivePipelineCliTest(unittest.TestCase):
             self.assertFalse(output.exists())
             validate.assert_not_called()
 
+    def test_fit_first_five_calibration_cli_rejects_historical_revision_before_output(self):
+        generation = SimpleNamespace(
+            manifest={"family_statuses": {"first_five": "deferred"}},
+            rows=(),
+        )
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "analysis_tools.model_v2.cli.validate_calibration_generation",
+            return_value=generation,
+        ) as validate:
+            root = Path(directory)
+            pointer = root / "current"
+            _write_mock_calibration_pointer(pointer)
+            output = root / "new-parent" / "fit-output.json"
+
+            code, summary, error = self._run_cli(
+                "fit-first-five-calibration",
+                "--config", "config/model_v2.yaml",
+                "--training-pointer", str(pointer),
+                "--implementation-revision", HISTORICAL_FIRST_FIVE_REVISION,
+                "--seed", "20260714",
+                "--output", str(output),
+            )
+
+            self.assertEqual(code, 2)
+            self.assertIsNone(summary)
+            self.assertIn("current first-five", error)
+            self.assertFalse(output.parent.exists())
+            validate.assert_not_called()
+
+    def test_fit_first_five_calibration_cli_rejects_dirty_builder_before_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pointer = root / "current"
+            _write_mock_calibration_pointer(pointer)
+            output = root / "new-parent" / "fit-output.json"
+
+            code, summary, error = self._run_cli(
+                "fit-first-five-calibration",
+                "--config", "config/model_v2.yaml",
+                "--training-pointer", str(pointer),
+                "--implementation-revision", FIRST_FIVE_REVISION,
+                "--seed", "20260714",
+                "--output", str(output),
+                first_five_builder=FirstFiveCalibrationRevisionError(
+                    "first-five calibration builder is dirty or uncommitted"
+                ),
+            )
+
+            self.assertEqual(code, 2)
+            self.assertIsNone(summary)
+            self.assertIn("dirty or uncommitted", error)
+            self.assertFalse(output.parent.exists())
+
     def test_fit_first_five_calibration_cli_reports_training_fit_deferral(self):
         generation = SimpleNamespace(
             manifest={
@@ -2968,7 +3089,7 @@ class LivePipelineCliTest(unittest.TestCase):
                 "fit-first-five-calibration",
                 "--config", "config/model_v2.yaml",
                 "--training-pointer", str(Path(directory) / "current"),
-                "--implementation-revision", REVISION,
+                "--implementation-revision", FIRST_FIVE_REVISION,
                 "--seed", "20260714",
                 "--output", str(output),
             )
@@ -2977,6 +3098,40 @@ class LivePipelineCliTest(unittest.TestCase):
             self.assertEqual(summary["status"], "deferred")
             self.assertEqual(output.read_bytes(), existing)
             self.assertNotIn("too few games", json.dumps(summary))
+
+    def test_fit_first_five_calibration_cli_defers_when_one_planned_fold_is_empty(self):
+        generation = SimpleNamespace(
+            manifest={
+                "family_statuses": {"first_five": "ready"},
+                "row_counts": {"first-five-training": 40},
+                "exclusions": {},
+            },
+            rows=_partial_causal_first_five_rows(),
+        )
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "analysis_tools.model_v2.cli.validate_calibration_generation",
+            return_value=generation,
+        ):
+            root = Path(directory)
+            pointer = root / "current"
+            _write_mock_calibration_pointer(pointer)
+            output = root / "calibration.json"
+
+            code, summary, error = self._run_cli(
+                "fit-first-five-calibration",
+                "--config", "config/model_v2.yaml",
+                "--training-pointer", str(pointer),
+                "--implementation-revision", FIRST_FIVE_REVISION,
+                "--seed", "20260714",
+                "--output", str(output),
+            )
+
+            self.assertEqual((code, error), (4, ""))
+            self.assertEqual(summary["status"], "deferred")
+            self.assertEqual(
+                summary["reason"], "calibration_coverage_insufficient"
+            )
+            self.assertFalse(output.exists())
 
     def test_fit_first_five_calibration_cli_rejects_config_and_pointer_output_aliases(self):
         generation = SimpleNamespace(
@@ -3012,7 +3167,7 @@ class LivePipelineCliTest(unittest.TestCase):
                         "fit-first-five-calibration",
                         "--config", str(config),
                         "--training-pointer", str(training_pointer),
-                        "--implementation-revision", REVISION,
+                        "--implementation-revision", FIRST_FIVE_REVISION,
                         "--seed", "20260714",
                         "--output", str(output),
                     )
@@ -3069,7 +3224,7 @@ class LivePipelineCliTest(unittest.TestCase):
                     "fit-first-five-calibration",
                     "--config", str(config),
                     "--training-pointer", str(root / "current"),
-                    "--implementation-revision", REVISION,
+                    "--implementation-revision", FIRST_FIVE_REVISION,
                     "--seed", "20260714",
                     "--output", str(output),
                 )
@@ -3112,7 +3267,7 @@ class LivePipelineCliTest(unittest.TestCase):
                 "fit-first-five-calibration",
                 "--config", "config/model_v2.yaml",
                 "--training-pointer", str(Path(directory) / "current"),
-                "--implementation-revision", REVISION,
+                "--implementation-revision", FIRST_FIVE_REVISION,
                 "--seed", "20260714",
                 "--output", str(output),
             )
@@ -3161,7 +3316,7 @@ class LivePipelineCliTest(unittest.TestCase):
                         "fit-first-five-calibration",
                         "--config", "config/model_v2.yaml",
                         "--training-pointer", str(root / "current"),
-                        "--implementation-revision", REVISION,
+                        "--implementation-revision", FIRST_FIVE_REVISION,
                         "--seed", "20260714",
                         "--output", str(output),
                     )
@@ -3198,7 +3353,7 @@ class LivePipelineCliTest(unittest.TestCase):
                 "fit-first-five-calibration",
                 "--config", "config/model_v2.yaml",
                 "--training-pointer", str(Path(directory) / "current"),
-                "--implementation-revision", REVISION,
+                "--implementation-revision", FIRST_FIVE_REVISION,
                 "--seed", "20260714",
                 "--output", str(output),
             )

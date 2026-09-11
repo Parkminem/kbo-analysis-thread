@@ -248,10 +248,21 @@ def _temporal_folds(
         next_boundary = boundaries[index + 1] if index + 1 < len(boundaries) else len(dates)
         training_dates = set(dates[:boundary])
         validation_dates = set(dates[boundary:next_boundary])
-        training = tuple(row for row in rows if row.game_date in training_dates)
         validation = tuple(row for row in rows if row.game_date in validation_dates)
-        if training and validation:
-            folds.append((training, validation))
+        if not validation:
+            continue
+        cutoff = min(row.scheduled_first_pitch for row in validation)
+        training = tuple(
+            row
+            for row in rows
+            if row.game_date in training_dates and row.label_as_of < cutoff
+        )
+        if not training:
+            raise FirstFiveCalibrationFitError(
+                "first-five calibration planned forward fold has no causal "
+                "training rows; forward-fold evidence is invalid"
+            )
+        folds.append((training, validation))
     return tuple(folds)
 
 
@@ -634,6 +645,10 @@ def fit_first_five_calibration(
     ):
         raise ValueError("rows must contain strict FirstFiveTrainingRow values")
     full_revision, created_at = resolve_first_five_calibration_revision(revision)
+    if full_revision != calibration_builder_revision(require_clean=False):
+        raise FirstFiveCalibrationRevisionError(
+            "implementation revision must equal the current first-five calibration builder revision"
+        )
     if type(seed) is not int:
         raise ValueError("seed must be an integer")
     identities: set[tuple[str, str]] = set()
@@ -660,6 +675,10 @@ def fit_first_five_calibration(
     if eligible_games < MINIMUM_ELIGIBLE_GAMES:
         raise FirstFiveCalibrationFitError(
             f"first-five calibration requires at least {MINIMUM_ELIGIBLE_GAMES} eligible games"
+        )
+    if not _temporal_folds(training):
+        raise FirstFiveCalibrationFitError(
+            "first-five calibration has no usable forward-fold evidence"
         )
     global_share = _aggregate_share(training)
     strength, retained = _select_shrinkage(training)
@@ -855,6 +874,10 @@ def load_first_five_calibration(
     revision = artifact["implementation_revision"]
     if type(revision) is not str or not _COMMIT.fullmatch(revision):
         raise ValueError("first-five calibration implementation_revision is invalid")
+    if revision != calibration_builder_revision(require_clean=False):
+        raise FirstFiveCalibrationRevisionError(
+            "first-five calibration artifact does not match the current first-five calibration builder revision"
+        )
     return FirstFiveCalibration(
         SCHEMA_VERSION,
         created_at,

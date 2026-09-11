@@ -27,6 +27,9 @@ from analysis_tools.model_v2.live_sources import (
 from analysis_tools.model_v2.starter import project_live_starter
 from analysis_tools.model_v2.simulation import baseball_input_hash, simulate_game
 from analysis_tools.model_v2.features import build_recency_features
+from analysis_tools.model_v2.first_five_calibration import (
+    calibration_builder_revision as first_five_calibration_builder_revision,
+)
 from tests.model_v2.live_test_support import (
     SHA_A,
     SHA_B,
@@ -48,6 +51,7 @@ from tests.model_v2.live_test_support import (
 
 
 FIRST_PITCH = "2026-07-21T18:30:00+09:00"
+FIRST_FIVE_REVISION = first_five_calibration_builder_revision(require_clean=False)
 
 
 def _first_five_artifact(**updates):
@@ -70,7 +74,7 @@ def _first_five_artifact(**updates):
         "shrinkage_strength": 30.0,
         "share_min": 0.45,
         "share_max": 0.55,
-        "implementation_revision": "a" * 40,
+        "implementation_revision": FIRST_FIVE_REVISION,
     }
     artifact.update(updates)
     payload = dict(artifact)

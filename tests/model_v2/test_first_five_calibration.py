@@ -16,6 +16,8 @@ from analysis_tools.model_v2.calibration_data import FirstFiveTrainingRow
 from analysis_tools.model_v2.first_five_calibration import (
     BOOTSTRAP_SAMPLES,
     FirstFiveCalibration,
+    FirstFiveCalibrationFitError,
+    calibration_builder_revision,
     fit_first_five_calibration,
     load_first_five_calibration,
     open_first_five_calibration_output,
@@ -24,8 +26,9 @@ from analysis_tools.model_v2.first_five_calibration import (
 
 KST = timezone(timedelta(hours=9))
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-REVISION = subprocess.run(
-    ["git", "rev-parse", "HEAD"],
+REVISION = calibration_builder_revision(require_clean=False)
+HISTORICAL_REVISION = subprocess.run(
+    ["git", "rev-parse", f"{REVISION}^"],
     cwd=REPOSITORY_ROOT,
     text=True,
     capture_output=True,
@@ -65,7 +68,16 @@ def _hash(value):
     return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def _row(index, *, game_date, first_five, full_game=10, park="A", band="5"):
+def _row(
+    index,
+    *,
+    game_date,
+    first_five,
+    full_game=10,
+    park="A",
+    band="5",
+    label_as_of=None,
+):
     first_pitch = datetime.combine(game_date, datetime.min.time(), KST) + timedelta(
         hours=18
     )
@@ -76,7 +88,7 @@ def _row(index, *, game_date, first_five, full_game=10, park="A", band="5"):
         first_pitch,
         (_hash(f"source-{game_date}-{index}"),),
         first_pitch - timedelta(hours=2),
-        first_pitch + timedelta(hours=4),
+        label_as_of if label_as_of is not None else first_pitch + timedelta(hours=4),
         (),
         "AA",
         first_five,
@@ -252,6 +264,90 @@ class FirstFiveCalibrationTest(unittest.TestCase):
 
         self.assertEqual(first, second)
 
+    def test_temporal_folds_exclude_delayed_and_boundary_equal_labels(self):
+        start = date(2024, 3, 1)
+        march_fifth_pitch = datetime(2024, 3, 5, 18, tzinfo=KST)
+        rows = tuple(
+            _row(
+                index,
+                game_date=start + timedelta(days=index),
+                first_five=5,
+                label_as_of=(
+                    datetime(2024, 3, 6, 12, tzinfo=KST)
+                    if index == 0
+                    else march_fifth_pitch
+                    if index == 1
+                    else None
+                ),
+            )
+            for index in range(10)
+        )
+
+        first_training, first_validation = first_five_module._temporal_folds(rows)[0]
+
+        self.assertEqual(
+            min(row.scheduled_first_pitch for row in first_validation),
+            march_fifth_pitch,
+        )
+        self.assertEqual(
+            tuple(row.game_date for row in first_validation),
+            (date(2024, 3, 5), date(2024, 3, 6)),
+        )
+        self.assertEqual(
+            tuple(row.game_date for row in first_training),
+            (date(2024, 3, 3), date(2024, 3, 4)),
+        )
+        self.assertTrue(
+            all(row.label_as_of < march_fifth_pitch for row in first_training)
+        )
+
+    def test_fit_fails_when_delayed_labels_remove_every_forward_fold(self):
+        unavailable_until = datetime(2026, 1, 1, tzinfo=KST)
+        rows = tuple(
+            _row(
+                index,
+                game_date=date(2024, 3, 1) + timedelta(days=index * 5),
+                first_five=5,
+                label_as_of=unavailable_until,
+            )
+            for index in range(72)
+        )
+
+        with self.assertRaisesRegex(
+            FirstFiveCalibrationFitError, "forward-fold"
+        ):
+            fit_first_five_calibration(rows, revision=REVISION, seed=29)
+
+    def test_fit_rejects_partial_forward_folds_after_one_planned_fold_empties(self):
+        start = date(2024, 3, 1)
+        delayed_until = datetime(2024, 4, 15, 12, tzinfo=KST)
+        rows = tuple(
+            _row(
+                index,
+                game_date=start + timedelta(days=index),
+                first_five=5,
+                label_as_of=delayed_until if index < 40 else None,
+            )
+            for index in range(100)
+        )
+
+        with self.assertRaisesRegex(
+            FirstFiveCalibrationFitError, "planned forward fold"
+        ):
+            fit_first_five_calibration(rows, revision=REVISION, seed=31)
+
+    def test_temporal_folds_keep_small_cohort_no_fold_behavior(self):
+        rows = tuple(
+            _row(
+                index,
+                game_date=date(2024, 3, 1) + timedelta(days=index),
+                first_five=5,
+            )
+            for index in range(7)
+        )
+
+        self.assertEqual(first_five_module._temporal_folds(rows), ())
+
     def test_minimum_confidence_is_selected_by_training_forward_folds(self):
         start = date(2024, 3, 1)
         stable = tuple(
@@ -309,11 +405,32 @@ class FirstFiveCalibrationTest(unittest.TestCase):
             datetime.fromisoformat(full["created_at"]), REVISION_CREATED_AT
         )
 
+    def test_fitter_rejects_valid_historical_builder_revision(self):
+        with self.assertRaisesRegex(ValueError, "current first-five.*builder"):
+            fit_first_five_calibration(
+                self.rows, revision=HISTORICAL_REVISION, seed=23
+            )
+
     def test_nonexistent_revision_is_rejected_without_artifact(self):
         with self.assertRaisesRegex(ValueError, "resolve to a Git commit"):
             fit_first_five_calibration(
                 self.rows, revision="f" * 40, seed=23
             )
+
+    def test_loader_rejects_historical_and_fabricated_builder_revisions(self):
+        scheduled = REVISION_CREATED_AT + timedelta(days=1)
+        for revision in (HISTORICAL_REVISION, "f" * 40):
+            artifact = deepcopy(self.artifact)
+            artifact["implementation_revision"] = revision
+            _rehash(artifact)
+            with self.subTest(revision=revision), self.assertRaisesRegex(
+                ValueError, "current first-five.*builder"
+            ):
+                load_first_five_calibration(
+                    artifact,
+                    scheduled_first_pitch=scheduled,
+                    max_age_days=800,
+                )
 
     def test_predeclared_split_is_retained_only_with_forward_fold_evidence(self):
         start = date(2024, 3, 1)
