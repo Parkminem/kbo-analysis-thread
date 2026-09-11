@@ -10,11 +10,10 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import random
 import re
 import secrets
-import stat
 import subprocess
 import tempfile
 from typing import Any
@@ -28,13 +27,14 @@ from analysis_tools.model_v2.calibration_acceptance import (
     canonical_json_bytes,
     chronological_blocks,
     compile_repeated_error_replay,
-    load_repeated_error_replay_root,
     paired_bootstrap_interval,
     replay_variant_components,
     validate_pregame_feature_lineage,
     _entry_metadata,
+    _load_authoritative_frozen_snapshots,
     _open_output_parent,
     _read_regular_entry,
+    _validate_replay_publication_bytes,
     _verify_pinned_directory_path,
     _write_fsynced_entry,
 )
@@ -48,12 +48,47 @@ from analysis_tools.model_v2.handoff_residual import (
 from analysis_tools.model_v2.run_conversion_support import (
     calibration_builder_revision as run_conversion_calibration_builder_revision,
 )
+from analysis_tools.model_v2.secure_read import (
+    PinnedTreeSnapshot,
+    SecureReadBudget,
+    SecureReadError,
+    TreeReadLimits,
+    read_optional_pinned_regular_file_at,
+    read_pinned_regular_file as _secure_read_pinned_regular_file,
+    read_pinned_tree,
+    read_pinned_tree_descriptor,
+)
+from analysis_tools.model_v2.training_store import (
+    TrainingStoreError,
+    open_root_handle,
+)
 from analysis_tools.model_v2.sources import canonical_json_hash
 
 
 CALIBRATION_EDGES = tuple(index / 10 for index in range(11))
 V1_FIRST_FIVE_UNDER_MINIMUM_SAMPLE_SIZE = 30
 _GIT_COMMIT = re.compile(r"^[0-9a-f]{40}$")
+_MAX_EVALUATOR_INPUT_BYTES = 32 * 1024 * 1024
+_MAX_REPLAY_PUBLICATION_FILE_BYTES = 128 * 1024 * 1024
+_MAX_REPLAY_PUBLICATION_TOTAL_BYTES = 256 * 1024 * 1024
+_MAX_REPLAY_PUBLICATION_MEMBERS = 8
+_MAX_REPLAY_PUBLICATION_DEPTH = 2
+_MAX_FROZEN_INPUT_FILE_BYTES = 32 * 1024 * 1024
+_MAX_FROZEN_INPUT_TOTAL_BYTES = 256 * 1024 * 1024
+_MAX_FROZEN_INPUT_MEMBERS = 16_384
+_MAX_FROZEN_INPUT_DEPTH = 8
+_MAX_EVALUATOR_CAPTURE_TOTAL_BYTES = 512 * 1024 * 1024
+_MAX_EVALUATOR_CAPTURE_MEMBERS = 32_768
+_MAX_OFFICIAL_PUBLICATION_FILE_BYTES = 32 * 1024 * 1024
+_MAX_OFFICIAL_PUBLICATION_TOTAL_BYTES = 128 * 1024 * 1024
+_MAX_OFFICIAL_PUBLICATION_MEMBERS = 4096
+_MAX_OFFICIAL_PUBLICATION_DEPTH = 16
+
+
+@dataclass(frozen=True)
+class _CapturedFrozenInputs:
+    snapshot: PinnedTreeSnapshot
+    source_files: Mapping[str, bytes]
 
 
 def mean_absolute_error(predicted: Sequence[float], actual: Sequence[float]) -> float:
@@ -736,6 +771,13 @@ def evaluate_repeated_error_replay_roots(
     expected_root_names = {*COMPONENTS, "combined"}
     if not isinstance(candidate_roots, Mapping) or set(candidate_roots) != expected_root_names:
         raise ValueError("candidate roots must name every independent and combined variant")
+    capture_budget = SecureReadBudget(
+        max_total_bytes=_MAX_EVALUATOR_CAPTURE_TOTAL_BYTES,
+        max_members=_MAX_EVALUATOR_CAPTURE_MEMBERS,
+    )
+    frozen_inputs = _capture_frozen_inputs(
+        Path(frozen_pregame_root), budget=capture_budget
+    )
     baseline, loaded_roots, pinned_input_hashes = (
         _independently_recompile_replay_roots(
             config=Path(config),
@@ -743,7 +785,8 @@ def evaluate_repeated_error_replay_roots(
             baseline_root=Path(baseline_root),
             candidate_roots=candidate_roots,
             active_artifacts=active_artifacts,
-            frozen_pregame_root=Path(frozen_pregame_root),
+            frozen_inputs=frozen_inputs,
+            capture_budget=capture_budget,
             seed=bootstrap_seed,
         )
     )
@@ -755,7 +798,7 @@ def evaluate_repeated_error_replay_roots(
         raise ValueError("baseline replay config does not match evaluator config")
 
     official_rows, official_lineage = _load_official_postgame_rows(
-        Path(official_postgame_root)
+        Path(official_postgame_root), budget=capture_budget
     )
     metrics: dict[str, Any] = {}
     cohorts: dict[str, Any] = {}
@@ -898,7 +941,7 @@ def evaluate_repeated_error_replay_roots(
 
 def _independently_recompile_replay_roots(
     *, config, fitted, baseline_root, candidate_roots, active_artifacts,
-    frozen_pregame_root, seed,
+    frozen_inputs, capture_budget, seed,
 ):
     names = (*COMPONENTS, "combined")
     if not isinstance(candidate_roots, Mapping) or set(candidate_roots) != set(names):
@@ -919,19 +962,23 @@ def _independently_recompile_replay_roots(
             "evaluation artifacts must exactly match supplied replay components"
         )
 
-    published_baseline = load_repeated_error_replay_root(
-        baseline_root, frozen_pregame_root=frozen_pregame_root
+    published_baseline_files = _capture_replay_publication(
+        baseline_root, label="baseline", budget=capture_budget
     )
-    if published_baseline["manifest"]["seed"] != seed:
-        raise ValueError("baseline replay seed does not match evaluator seed")
-    config_bytes = _read_pinned_regular_file(config, "evaluation config")
-    fitted_bytes = _read_pinned_regular_file(fitted, "evaluation fitted model")
+    config_bytes = _read_pinned_regular_file(
+        config, "evaluation config", budget=capture_budget
+    )
+    fitted_bytes = _read_pinned_regular_file(
+        fitted, "evaluation fitted model", budget=capture_budget
+    )
     artifact_bytes = {
         name: (
             None
             if active_artifacts[name] is None
             else _read_pinned_regular_file(
-                active_artifacts[name], f"evaluation {name} artifact"
+                active_artifacts[name],
+                f"evaluation {name} artifact",
+                budget=capture_budget,
             )
         )
         for name in COMPONENTS
@@ -939,6 +986,18 @@ def _independently_recompile_replay_roots(
     _require_current_calibration_builder_revisions(artifact_bytes)
     with tempfile.TemporaryDirectory(prefix="v2-repeated-error-recompile-") as tmp:
         temporary = Path(tmp)
+        pinned_frozen_root = _materialize_frozen_inputs(
+            frozen_inputs, temporary / "frozen-repository"
+        )
+        authoritative_inventory = _load_authoritative_frozen_snapshots(
+            pinned_frozen_root
+        )
+        published_baseline = _validate_captured_replay_publication(
+            published_baseline_files,
+            authoritative_inventory=authoritative_inventory,
+        )
+        if published_baseline["manifest"]["seed"] != seed:
+            raise ValueError("baseline replay seed does not match evaluator seed")
         pinned_config = temporary / "config.yaml"
         pinned_fitted = temporary / "fitted.json"
         pinned_config.write_bytes(config_bytes)
@@ -956,16 +1015,24 @@ def _independently_recompile_replay_roots(
             variant="baseline",
             config=pinned_config,
             fitted=pinned_fitted,
-            frozen_pregame_root=frozen_pregame_root,
+            frozen_pregame_root=pinned_frozen_root,
             active_artifacts={name: None for name in COMPONENTS},
             seed=seed,
             output_root=expected_baseline_root,
         )
-        _require_exact_replay_publication(
-            baseline_root, expected_baseline_root, label="baseline"
+        expected_baseline_files = _capture_replay_publication(
+            expected_baseline_root,
+            label="expected baseline",
+            budget=capture_budget,
         )
-        baseline = load_repeated_error_replay_root(
-            expected_baseline_root, frozen_pregame_root=frozen_pregame_root
+        baseline = _validate_captured_replay_publication(
+            expected_baseline_files,
+            authoritative_inventory=authoritative_inventory,
+        )
+        _require_exact_replay_snapshot(
+            published_baseline_files,
+            expected_baseline_files,
+            label="baseline",
         )
         loaded = {}
         for name in names:
@@ -984,32 +1051,43 @@ def _independently_recompile_replay_roots(
                 for component in COMPONENTS
             }
             expected_root = temporary / name
-            expected_manifest = compile_repeated_error_replay(
+            compile_repeated_error_replay(
                 variant=variant,
                 config=pinned_config,
                 fitted=pinned_fitted,
-                frozen_pregame_root=frozen_pregame_root,
+                frozen_pregame_root=pinned_frozen_root,
                 active_artifacts=variant_artifacts,
                 seed=seed,
                 output_root=expected_root,
             )
-            published = load_repeated_error_replay_root(
-                Path(published_root), frozen_pregame_root=frozen_pregame_root
+            expected_files = _capture_replay_publication(
+                expected_root,
+                label=f"expected {name}",
+                budget=capture_budget,
+            )
+            expected = _validate_captured_replay_publication(
+                expected_files,
+                authoritative_inventory=authoritative_inventory,
+            )
+            published_files = _capture_replay_publication(
+                Path(published_root), label=name, budget=capture_budget
+            )
+            published = _validate_captured_replay_publication(
+                published_files,
+                authoritative_inventory=authoritative_inventory,
             )
             _validate_replay_pair(
                 baseline["manifest"],
                 published["manifest"],
                 expected_variant=variant,
-                expected_artifact_lineage=expected_manifest[
+                expected_artifact_lineage=expected["manifest"][
                     "artifact_lineage"
                 ],
             )
-            _require_exact_replay_publication(
-                Path(published_root), expected_root, label=name
+            _require_exact_replay_snapshot(
+                published_files, expected_files, label=name
             )
-            loaded[name] = load_repeated_error_replay_root(
-                expected_root, frozen_pregame_root=frozen_pregame_root
-            )
+            loaded[name] = expected
     return baseline, loaded, {
         "config_sha256": _bytes_hash(config_bytes),
         "fitted_sha256": _bytes_hash(fitted_bytes),
@@ -1018,6 +1096,145 @@ def _independently_recompile_replay_roots(
             for name, payload in artifact_bytes.items()
         },
     }
+
+
+def _frozen_input_limits():
+    return TreeReadLimits(
+        max_file_bytes=_MAX_FROZEN_INPUT_FILE_BYTES,
+        max_total_bytes=_MAX_FROZEN_INPUT_TOTAL_BYTES,
+        max_members=_MAX_FROZEN_INPUT_MEMBERS,
+        max_depth=_MAX_FROZEN_INPUT_DEPTH,
+    )
+
+
+def _capture_frozen_inputs(root, *, budget):
+    root = Path(root).absolute()
+    if root.name != "pregame" or root.parent.name != "data":
+        raise ValueError("frozen pregame root must be <repository>/data/pregame")
+    try:
+        snapshot = read_pinned_tree(
+            root,
+            limits=_frozen_input_limits(),
+            label="frozen pregame input",
+            hook=_integrity_read_hook,
+            budget=budget,
+        )
+    except SecureReadError as error:
+        raise ValueError(str(error)) from error
+
+    if any(
+        PurePosixPath(relative).parts[-3:]
+        == ("final", "v2-input", "manifest.json")
+        for relative in snapshot.directories
+    ):
+        raise ValueError("frozen pregame manifest must be a regular file")
+    repository_root = root.parents[1]
+    repository_candidates = {}
+    for relative, manifest_bytes in sorted(snapshot.files.items()):
+        parts = PurePosixPath(relative).parts
+        if len(parts) < 4 or parts[-3:] != ("final", "v2-input", "manifest.json"):
+            continue
+        try:
+            manifest = json.loads(
+                manifest_bytes,
+                object_pairs_hook=_strict_json_pairs,
+                parse_constant=_reject_json_constant,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+            raise ValueError("frozen pregame source manifest is invalid") from error
+        sources = manifest.get("sources") if isinstance(manifest, Mapping) else None
+        if type(sources) is not list:
+            raise ValueError("frozen pregame source manifest is invalid")
+        for source in sources:
+            if not isinstance(source, Mapping) or type(source.get("path")) is not str:
+                raise ValueError("frozen pregame source path is invalid")
+            source_relative = _safe_materialization_relative(
+                source["path"], label="frozen pregame source path"
+            )
+            source_name = source_relative.as_posix()
+            # The complete frozen snapshot already pins and preserves every
+            # manifest-parent-relative candidate, whether valid or corrupt.
+            source_parts = source_relative.parts
+            if source_parts[:2] == ("data", "pregame"):
+                # This repository-relative candidate is also part of the one
+                # pinned frozen-tree capture and needs no second path read.
+                continue
+            if source_name in repository_candidates:
+                continue
+            try:
+                repository_candidates[source_name] = (
+                    read_optional_pinned_regular_file_at(
+                        repository_root,
+                        source_name,
+                        maximum=_MAX_FROZEN_INPUT_FILE_BYTES,
+                        max_depth=_MAX_FROZEN_INPUT_DEPTH,
+                        label=f"frozen pregame source {source_name!r}",
+                        hook=_integrity_read_hook,
+                        budget=budget,
+                    )
+                )
+            except SecureReadError as error:
+                raise ValueError(str(error)) from error
+    return _CapturedFrozenInputs(
+        snapshot=snapshot,
+        source_files={
+            name: payload
+            for name, payload in repository_candidates.items()
+            if payload is not None
+        },
+    )
+
+
+def _materialize_frozen_inputs(captured, repository_root):
+    repository_root = Path(repository_root)
+    frozen_root = repository_root / "data" / "pregame"
+    frozen_root.mkdir(parents=True)
+    for relative in sorted(
+        captured.snapshot.directories,
+        key=lambda value: (len(PurePosixPath(value).parts), value),
+    ):
+        safe = _safe_materialization_relative(
+            relative, label="captured frozen directory"
+        )
+        (frozen_root / Path(*safe.parts)).mkdir()
+    for relative, payload in sorted(captured.snapshot.files.items()):
+        safe = _safe_materialization_relative(
+            relative, label="captured frozen member"
+        )
+        target = frozen_root / Path(*safe.parts)
+        if not target.parent.is_dir() or target.exists():
+            raise ValueError("captured frozen member cannot be materialized")
+        target.write_bytes(payload)
+    for relative, payload in sorted(captured.source_files.items()):
+        safe = _safe_materialization_relative(
+            relative, label="captured frozen source"
+        )
+        target = repository_root / Path(*safe.parts)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            raise ValueError("captured frozen source cannot be materialized")
+        target.write_bytes(payload)
+    return frozen_root
+
+
+def _safe_materialization_relative(value, *, label):
+    if type(value) is not str or not value or "\\" in value:
+        raise ValueError(f"{label} is invalid")
+    relative = PurePosixPath(value)
+    windows = PureWindowsPath(value)
+    if (
+        relative.is_absolute()
+        or windows.is_absolute()
+        or windows.drive
+        or ".." in relative.parts
+    ):
+        raise ValueError(f"{label} is invalid")
+    canonical = tuple(
+        part for part in value.split("/") if part not in {"", "."}
+    )
+    if not canonical:
+        raise ValueError(f"{label} is invalid")
+    return PurePosixPath(*canonical)
 
 
 def _require_current_calibration_builder_revisions(artifacts):
@@ -1055,52 +1272,81 @@ def _require_current_calibration_builder_revisions(artifacts):
             )
 
 
-def _read_pinned_regular_file(path, label):
-    path = Path(path)
+def _read_pinned_regular_file(path, label, *, budget=None):
     try:
-        before = path.stat(follow_symlinks=False)
-    except OSError as error:
-        raise ValueError(f"{label} is unavailable") from error
-    if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode):
-        raise ValueError(f"{label} must be a regular file")
-    try:
-        descriptor = os.open(
-            path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        return _secure_read_pinned_regular_file(
+            path,
+            maximum=_MAX_EVALUATOR_INPUT_BYTES,
+            label=label,
+            hook=_integrity_read_hook,
+            budget=budget,
         )
-    except OSError as error:
-        raise ValueError(f"{label} cannot be opened safely") from error
+    except SecureReadError as error:
+        raise ValueError(str(error)) from error
+
+
+def _integrity_read_hook(stage, root, relative):
+    """Deterministic test hook at immutable evaluator read boundaries."""
+
+
+_REPLAY_PUBLICATION_MEMBERS = frozenset({"manifest.json", "rows.jsonl"})
+
+
+def _replay_publication_limits():
+    return TreeReadLimits(
+        max_file_bytes=_MAX_REPLAY_PUBLICATION_FILE_BYTES,
+        max_total_bytes=_MAX_REPLAY_PUBLICATION_TOTAL_BYTES,
+        max_members=_MAX_REPLAY_PUBLICATION_MEMBERS,
+        max_depth=_MAX_REPLAY_PUBLICATION_DEPTH,
+    )
+
+
+def _capture_replay_publication(root, *, label, budget=None):
     try:
-        opened = os.fstat(descriptor)
-        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
-            raise ValueError(f"{label} changed while being opened")
-        chunks = []
-        while True:
-            chunk = os.read(descriptor, 1024 * 1024)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        return b"".join(chunks)
-    finally:
-        os.close(descriptor)
-
-
-def _require_exact_replay_publication(actual_root, expected_root, *, label):
-    actual_root = Path(actual_root)
-    expected_root = Path(expected_root)
-    expected_names = {"manifest.json", "rows.jsonl"}
-    if actual_root.is_symlink() or not actual_root.is_dir():
-        raise ValueError(f"{label} replay publication root is invalid")
-    actual_names = {path.name for path in actual_root.iterdir()}
-    if actual_names != expected_names:
+        snapshot = read_pinned_tree(
+            root,
+            limits=_replay_publication_limits(),
+            label=f"{label} replay publication",
+            hook=_integrity_read_hook,
+            budget=budget,
+        )
+    except SecureReadError as error:
+        raise ValueError(str(error)) from error
+    if (
+        set(snapshot.files) != _REPLAY_PUBLICATION_MEMBERS
+        or snapshot.directories
+    ):
         raise ValueError(f"{label} replay publication members are invalid")
-    for name in sorted(expected_names):
-        actual = actual_root / name
-        if actual.is_symlink() or not actual.is_file():
-            raise ValueError(f"{label} replay publication member is invalid")
-        if actual.read_bytes() != (expected_root / name).read_bytes():
+    return dict(snapshot.files)
+
+
+def _validate_captured_replay_publication(files, *, authoritative_inventory):
+    return _validate_replay_publication_bytes(
+        files["manifest.json"],
+        files["rows.jsonl"],
+        authoritative_inventory=authoritative_inventory,
+    )
+
+
+def _require_exact_replay_snapshot(actual_files, expected_files, *, label):
+    if (
+        set(actual_files) != _REPLAY_PUBLICATION_MEMBERS
+        or set(expected_files) != _REPLAY_PUBLICATION_MEMBERS
+    ):
+        raise ValueError(f"{label} replay publication members are invalid")
+    for name in sorted(_REPLAY_PUBLICATION_MEMBERS):
+        if actual_files[name] != expected_files[name]:
             raise ValueError(
                 f"{label} replay differs from independent authoritative recompilation"
             )
+
+
+def _require_exact_replay_publication(actual_root, expected_root, *, label):
+    actual_files = _capture_replay_publication(actual_root, label=label)
+    expected_files = _capture_replay_publication(
+        expected_root, label=f"expected {label}"
+    )
+    _require_exact_replay_snapshot(actual_files, expected_files, label=label)
 
 
 def _validate_replay_pair(
@@ -1452,199 +1698,164 @@ def _official_product_outcome(official, product_id, event, line):
     return None, False
 
 
-def _load_official_postgame_rows(root):
+def _load_official_postgame_rows(root, *, budget=None):
     root = Path(root)
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
+    root_snapshot = _read_official_tree(
+        root,
+        label="official postgame root",
+        unavailable="official postgame root must be a real directory",
+        budget=budget,
     )
-    try:
-        root_fd = os.open(root, flags)
-    except OSError as error:
-        raise ValueError("official postgame root must be a real directory") from error
     rows = []
     publications = []
     excluded_publications = []
     excluded_games = []
     publication_hashes = []
     seen = set()
-    try:
-        names = sorted(os.listdir(root_fd))
-        publications_to_read = []
-        for name in names:
-            if name in {"", ".", ".."} or "/" in name:
-                raise ValueError("official publication path is invalid")
-            try:
-                metadata = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
-            except OSError as error:
-                raise ValueError("official publication entry is unavailable") from error
-            if stat.S_ISLNK(metadata.st_mode):
-                raise ValueError("official postgame root contains a symlink")
-            if not stat.S_ISDIR(metadata.st_mode):
-                continue
-            publication_fd = _open_official_child_directory(
-                root_fd, name, metadata
+    files = dict(root_snapshot.files)
+    publication_names = sorted(
+        relative
+        for relative in root_snapshot.directories
+        if "/" not in relative and f"{relative}/summary.json" in files
+    )
+    for publication_name in publication_names:
+        prefix = f"{publication_name}/"
+        publication_files = {
+            name.removeprefix(prefix): payload
+            for name, payload in files.items()
+            if name.startswith(prefix)
+        }
+        snapshot, checksum_manifest_sha256 = (
+            _verify_official_publication_files(
+                publication_files,
+                publication_name=publication_name,
             )
-            try:
-                try:
-                    summary_metadata = os.stat(
-                        "summary.json",
-                        dir_fd=publication_fd,
-                        follow_symlinks=False,
-                    )
-                except FileNotFoundError:
-                    continue
-                if not stat.S_ISREG(summary_metadata.st_mode):
-                    raise ValueError("official publication summary is not a regular file")
-                publications_to_read.append((name, publication_fd))
-                publication_fd = -1
-            finally:
-                if publication_fd >= 0:
-                    os.close(publication_fd)
-
-        while publications_to_read:
-            publication_name, publication_fd = publications_to_read.pop(0)
-            try:
-                snapshot, checksum_manifest_sha256 = (
-                    _read_official_publication_fd(
-                        publication_fd, publication_name=publication_name
-                    )
-                )
-            finally:
-                os.close(publication_fd)
-            path = root / publication_name / "summary.json"
-            source_hash = _bytes_hash(snapshot)
-            publication_hashes.append(source_hash)
-            try:
-                summary = json.loads(
-                    snapshot,
-                    object_pairs_hook=_strict_json_pairs,
-                    parse_constant=_reject_json_constant,
-                )
-            except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                raise ValueError(f"official summary is malformed: {path}") from error
+        )
+        path = root / publication_name / "summary.json"
+        source_hash = _bytes_hash(snapshot)
+        publication_hashes.append(source_hash)
+        try:
+            summary = json.loads(
+                snapshot,
+                object_pairs_hook=_strict_json_pairs,
+                parse_constant=_reject_json_constant,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ValueError(f"official summary is malformed: {path}") from error
+        if (
+            not isinstance(summary, Mapping)
+            or summary.get("schema_version") != "kbo-postgame-review.v1"
+            or not isinstance(summary.get("games"), list)
+            or not {"schema_version", "game_date", "games"}.issubset(summary)
+            or set(summary) - _OFFICIAL_SUMMARY_FIELDS
+        ):
+            raise ValueError(f"official summary games are invalid: {path}")
+        game_date = str(summary.get("game_date", publication_name))
+        date.fromisoformat(game_date)
+        if game_date != publication_name:
+            raise ValueError("official publication date identity mismatch")
+        summary_tags = summary.get("repeated_error_candidates", ())
+        if not isinstance(summary_tags, Sequence) or isinstance(
+            summary_tags, (str, bytes)
+        ):
+            raise ValueError("official repeated-error tags are invalid")
+        if any(type(tag) is not str or not tag for tag in summary_tags):
+            raise ValueError("official repeated-error tags are invalid")
+        summary_tags = list(summary_tags)
+        publication_games = []
+        for game in summary["games"]:
             if (
-                not isinstance(summary, Mapping)
-                or summary.get("schema_version") != "kbo-postgame-review.v1"
-                or not isinstance(summary.get("games"), list)
-                or not {"schema_version", "game_date", "games"}.issubset(summary)
-                or set(summary) - _OFFICIAL_SUMMARY_FIELDS
+                not isinstance(game, Mapping)
+                or "game_id" not in game
+                or set(game) - _OFFICIAL_GAME_FIELDS
             ):
-                raise ValueError(f"official summary games are invalid: {path}")
-            game_date = str(summary.get("game_date", publication_name))
-            date.fromisoformat(game_date)
-            if game_date != publication_name:
-                raise ValueError("official publication date identity mismatch")
-            summary_tags = summary.get("repeated_error_candidates", ())
-            if not isinstance(summary_tags, Sequence) or isinstance(
-                summary_tags, (str, bytes)
-            ):
-                raise ValueError("official repeated-error tags are invalid")
-            if any(type(tag) is not str or not tag for tag in summary_tags):
-                raise ValueError("official repeated-error tags are invalid")
-            summary_tags = list(summary_tags)
-            publication_games = []
-            for game in summary["games"]:
-                if (
-                    not isinstance(game, Mapping)
-                    or "game_id" not in game
-                    or set(game) - _OFFICIAL_GAME_FIELDS
-                ):
-                    raise ValueError("official summary game fields are invalid")
-                game_id = game.get("game_id")
-                if type(game_id) is not str or not game_id or game_id in seen:
-                    raise ValueError(
-                        "official postgame game identity is invalid or duplicate"
-                    )
-                if not game_id.startswith(game_date.replace("-", "") + "-"):
-                    raise ValueError("official postgame game date identity is invalid")
-                seen.add(game_id)
-                publication_games.append(game)
-            publication_game_ids = sorted(
-                str(game["game_id"]) for game in publication_games
-            )
-            publication_status = summary.get("audit_record_status")
-            if publication_status != "FINAL":
-                excluded_publications.append({
-                    "game_date": game_date,
-                    "publication_sha256": source_hash,
-                    "checksum_manifest_sha256": checksum_manifest_sha256,
-                    "game_ids": publication_game_ids,
-                    "excluded_game_ids": [],
-                    "reason": (
-                        "publication_status_missing"
-                        if publication_status is None
-                        else "publication_status_not_final"
-                    ),
-                })
-                continue
-            accepted_game_ids = []
-            for game in publication_games:
-                game_id = str(game["game_id"])
-                official_status = game.get("official_status")
-                if official_status != "FINAL":
-                    excluded_games.append({
-                        "game_date": game_date,
-                        "game_id": game_id,
-                        "publication_sha256": source_hash,
-                        "reason": (
-                            "official_status_missing"
-                            if official_status is None
-                            else "official_status_not_final"
-                        ),
-                    })
-                    continue
-                accepted_game_ids.append(game_id)
-                final_score = _official_score(game.get("final_score"))
-                first_five_score = _official_score(game.get("first_five_score"))
-                teams = _official_teams(game, game_id)
-                tags = (
-                    list(summary_tags)
-                    if game_date in _REPEATED_ERROR_DIAGNOSTIC_DATES
-                    else []
+                raise ValueError("official summary game fields are invalid")
+            game_id = game.get("game_id")
+            if type(game_id) is not str or not game_id or game_id in seen:
+                raise ValueError(
+                    "official postgame game identity is invalid or duplicate"
                 )
-                game_tags = game.get("repeated_error_tags", ())
-                if not isinstance(game_tags, Sequence) or isinstance(
-                    game_tags, (str, bytes)
-                ) or any(type(tag) is not str or not tag for tag in game_tags):
-                    raise ValueError("official game repeated-error tags are invalid")
-                tags.extend(game_tags)
-                handoff = game.get("handoff", game.get("bridge_outcomes", ()))
-                handoff = _official_handoff(handoff)
-                row = {
-                    "game_id": game_id,
-                    "game_date": game_date,
-                    "home_team": teams["home"],
-                    "away_team": teams["away"],
-                    "final_score": final_score,
-                    "first_five_score": first_five_score,
-                    "actual_full_game_total": _score_total(final_score),
-                    "actual_first_five_total": _score_total(first_five_score),
-                    "handoff": handoff,
-                    "repeated_error_tags": sorted(set(tags)),
-                    "official_result_sha256": canonical_json_hash({
-                        "source_sha256": source_hash,
-                        "game": game,
-                    }),
-                }
-                rows.append(row)
-            publications.append({
+            if not game_id.startswith(game_date.replace("-", "") + "-"):
+                raise ValueError("official postgame game date identity is invalid")
+            seen.add(game_id)
+            publication_games.append(game)
+        publication_game_ids = sorted(
+            str(game["game_id"]) for game in publication_games
+        )
+        publication_status = summary.get("audit_record_status")
+        if publication_status != "FINAL":
+            excluded_publications.append({
                 "game_date": game_date,
                 "publication_sha256": source_hash,
                 "checksum_manifest_sha256": checksum_manifest_sha256,
-                "game_ids": sorted(accepted_game_ids),
-                "excluded_game_ids": sorted(
-                    set(publication_game_ids) - set(accepted_game_ids)
+                "game_ids": publication_game_ids,
+                "excluded_game_ids": [],
+                "reason": (
+                    "publication_status_missing"
+                    if publication_status is None
+                    else "publication_status_not_final"
                 ),
             })
-    finally:
-        for _name, publication_fd in locals().get("publications_to_read", ()):
-            try:
-                os.close(publication_fd)
-            except OSError:
-                pass
-        os.close(root_fd)
+            continue
+        accepted_game_ids = []
+        for game in publication_games:
+            game_id = str(game["game_id"])
+            official_status = game.get("official_status")
+            if official_status != "FINAL":
+                excluded_games.append({
+                    "game_date": game_date,
+                    "game_id": game_id,
+                    "publication_sha256": source_hash,
+                    "reason": (
+                        "official_status_missing"
+                        if official_status is None
+                        else "official_status_not_final"
+                    ),
+                })
+                continue
+            accepted_game_ids.append(game_id)
+            final_score = _official_score(game.get("final_score"))
+            first_five_score = _official_score(game.get("first_five_score"))
+            teams = _official_teams(game, game_id)
+            tags = (
+                list(summary_tags)
+                if game_date in _REPEATED_ERROR_DIAGNOSTIC_DATES
+                else []
+            )
+            game_tags = game.get("repeated_error_tags", ())
+            if not isinstance(game_tags, Sequence) or isinstance(
+                game_tags, (str, bytes)
+            ) or any(type(tag) is not str or not tag for tag in game_tags):
+                raise ValueError("official game repeated-error tags are invalid")
+            tags.extend(game_tags)
+            handoff = game.get("handoff", game.get("bridge_outcomes", ()))
+            handoff = _official_handoff(handoff)
+            row = {
+                "game_id": game_id,
+                "game_date": game_date,
+                "home_team": teams["home"],
+                "away_team": teams["away"],
+                "final_score": final_score,
+                "first_five_score": first_five_score,
+                "actual_full_game_total": _score_total(final_score),
+                "actual_first_five_total": _score_total(first_five_score),
+                "handoff": handoff,
+                "repeated_error_tags": sorted(set(tags)),
+                "official_result_sha256": canonical_json_hash({
+                    "source_sha256": source_hash,
+                    "game": game,
+                }),
+            }
+            rows.append(row)
+        publications.append({
+            "game_date": game_date,
+            "publication_sha256": source_hash,
+            "checksum_manifest_sha256": checksum_manifest_sha256,
+            "game_ids": sorted(accepted_game_ids),
+            "excluded_game_ids": sorted(
+                set(publication_game_ids) - set(accepted_game_ids)
+            ),
+        })
     return rows, {
         "publications": publications,
         "publication_sha256": sorted(publication_hashes),
@@ -1662,41 +1873,61 @@ def _load_official_postgame_rows(root):
 
 def _read_official_publication(root):
     root = Path(root)
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(root, flags)
-    except OSError as error:
-        raise ValueError("official publication root is invalid") from error
-    try:
-        return _read_official_publication_fd(
-            descriptor, publication_name=root.name
-        )
-    finally:
-        os.close(descriptor)
-
-
-def _open_official_child_directory(parent_fd, name, metadata):
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
+    snapshot = _read_official_tree(
+        root,
+        label="official publication",
+        unavailable="official publication root is invalid",
     )
+    return _verify_official_publication_files(
+        dict(snapshot.files),
+        publication_name=root.name,
+    )
+
+
+def _read_official_tree(root, *, label, unavailable, budget=None):
+    handle = None
     try:
-        descriptor = os.open(name, flags, dir_fd=parent_fd)
-    except OSError as error:
-        raise ValueError("official publication directory is invalid") from error
-    opened = os.fstat(descriptor)
-    if (
-        not stat.S_ISDIR(opened.st_mode)
-        or (opened.st_dev, opened.st_ino) != (metadata.st_dev, metadata.st_ino)
-    ):
-        os.close(descriptor)
-        raise ValueError("official publication changed while being opened")
-    return descriptor
+        handle = open_root_handle(root)
+    except (OSError, TrainingStoreError) as error:
+        raise ValueError(unavailable) from error
+    try:
+        snapshot = read_pinned_tree_descriptor(
+            handle.root_fd,
+            root,
+            limits=_official_tree_limits(),
+            label=label,
+            hook=_integrity_read_hook,
+            budget=budget,
+        )
+        handle.verify()
+        return snapshot
+    except SecureReadError as error:
+        raise ValueError(str(error)) from error
+    except TrainingStoreError as error:
+        raise ValueError(f"{label} changed while being read") from error
+    finally:
+        handle.close()
 
 
-def _read_official_publication_fd(descriptor, *, publication_name):
-    files = _read_publication_files(descriptor)
+def _read_official_publication_fd(
+    descriptor, *, publication_name, snapshot_root=None
+):
+    files = _read_publication_files(
+        descriptor,
+        snapshot_root=(
+            Path(publication_name)
+            if snapshot_root is None
+            else Path(snapshot_root)
+        ),
+    )
+    return _verify_official_publication_files(
+        files,
+        publication_name=publication_name,
+    )
+
+
+def _verify_official_publication_files(files, *, publication_name):
+    files = dict(files)
     checksum_bytes = files.pop("SHA256SUMS", None)
     if checksum_bytes is None:
         raise ValueError("official publication checksum manifest is missing")
@@ -1740,61 +1971,32 @@ def _read_official_publication_fd(descriptor, *, publication_name):
     )
 
 
-def _read_publication_files(directory_fd, prefix=""):
-    result = {}
+def _read_publication_files(directory_fd, prefix="", *, snapshot_root=Path(".")):
     try:
-        names = sorted(os.listdir(directory_fd))
-    except OSError as error:
-        raise ValueError("official publication cannot be listed") from error
-    for name in names:
-        if name in {"", ".", ".."} or "/" in name:
-            raise ValueError("official publication path is invalid")
-        relative = f"{prefix}/{name}" if prefix else name
-        try:
-            metadata = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-        except OSError as error:
-            raise ValueError("official publication member is unavailable") from error
-        if stat.S_ISLNK(metadata.st_mode):
-            raise ValueError("official publication contains a symlink")
-        if stat.S_ISDIR(metadata.st_mode):
-            flags = (
-                os.O_RDONLY
-                | getattr(os, "O_DIRECTORY", 0)
-                | getattr(os, "O_NOFOLLOW", 0)
-            )
-            try:
-                child = os.open(name, flags, dir_fd=directory_fd)
-            except OSError as error:
-                raise ValueError("official publication directory is invalid") from error
-            try:
-                result.update(_read_publication_files(child, relative))
-            finally:
-                os.close(child)
-            continue
-        if not stat.S_ISREG(metadata.st_mode):
-            raise ValueError("official publication member is not a regular file")
-        try:
-            file_fd = os.open(
-                name,
-                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
-                dir_fd=directory_fd,
-            )
-        except OSError as error:
-            raise ValueError("official publication file is invalid") from error
-        try:
-            opened = os.fstat(file_fd)
-            if (opened.st_dev, opened.st_ino) != (metadata.st_dev, metadata.st_ino):
-                raise ValueError("official publication changed while being read")
-            chunks = []
-            while True:
-                chunk = os.read(file_fd, 1024 * 1024)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            result[relative] = b"".join(chunks)
-        finally:
-            os.close(file_fd)
-    return result
+        snapshot = read_pinned_tree_descriptor(
+            directory_fd,
+            snapshot_root,
+            limits=_official_tree_limits(),
+            label="official publication",
+            hook=_integrity_read_hook,
+        )
+    except SecureReadError as error:
+        raise ValueError(str(error)) from error
+    if not prefix:
+        return dict(snapshot.files)
+    return {
+        f"{prefix}/{name}": payload
+        for name, payload in snapshot.files.items()
+    }
+
+
+def _official_tree_limits():
+    return TreeReadLimits(
+        max_file_bytes=_MAX_OFFICIAL_PUBLICATION_FILE_BYTES,
+        max_total_bytes=_MAX_OFFICIAL_PUBLICATION_TOTAL_BYTES,
+        max_members=_MAX_OFFICIAL_PUBLICATION_MEMBERS,
+        max_depth=_MAX_OFFICIAL_PUBLICATION_DEPTH,
+    )
 
 
 def _strict_json_pairs(pairs):

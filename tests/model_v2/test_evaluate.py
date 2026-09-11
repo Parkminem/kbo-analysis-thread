@@ -3,16 +3,24 @@ import hashlib
 import os
 from pathlib import Path
 import random
+import shutil
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import (
+    ExitStack,
+    contextmanager,
+    nullcontext as _nullcontext,
+    redirect_stderr,
+    redirect_stdout,
+)
 from copy import deepcopy
 from io import StringIO
 from threading import Barrier
 from unittest.mock import patch
 
 from analysis_tools.model_v2.cli import build_parser, main
+from analysis_tools.model_v2 import evaluate as evaluate_module
 from analysis_tools.model_v2.evaluate import (
     brier_score,
     evaluate_conversion_acceptance,
@@ -23,6 +31,8 @@ from analysis_tools.model_v2.evaluate import (
     mean_absolute_error,
     _load_official_postgame_rows,
     _read_official_publication,
+    _read_pinned_regular_file,
+    _require_exact_replay_publication,
     _write_immutable_evaluation,
     _evaluator_revision,
     _first_five_metric_row,
@@ -76,6 +86,23 @@ def _rewrite_official(directory, mutate):
         f"{hashlib.sha256(summary).hexdigest()}  ./summary.json\n",
         encoding="ascii",
     )
+
+
+def _append_official_checksum(directory, relative, payload):
+    marker = directory / "SHA256SUMS"
+    marker.write_text(
+        marker.read_text(encoding="ascii")
+        + f"{hashlib.sha256(payload).hexdigest()}  ./{relative}\n",
+        encoding="ascii",
+    )
+
+
+@contextmanager
+def _stacked_patches(patches):
+    with ExitStack() as stack:
+        for item in patches:
+            stack.enter_context(item)
+        yield
 
 
 def _first_five_acceptance_rows(count, *, replay=False):
@@ -395,7 +422,1360 @@ class MetricPrimitiveTest(unittest.TestCase):
         )
 
 
+class PublicReplayRootIntegrityTest(unittest.TestCase):
+    def _public_replay_case(self, *, include_candidate=False):
+        from analysis_tools.model_v2.calibration_acceptance import (
+            compile_repeated_error_replay,
+        )
+        from tests.model_v2.test_live_pipeline import (
+            _SlateFixture,
+            _install_replay_frozen_root,
+            _write_component_artifacts,
+        )
+
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        frozen_root = _install_replay_frozen_root(fixture)
+        baseline_root = fixture.root / "integrity-baseline"
+        baseline_manifest = compile_repeated_error_replay(
+            variant="baseline",
+            config=fixture.config_path,
+            fitted=fixture.fitted_path,
+            frozen_pregame_root=frozen_root,
+            active_artifacts={
+                "first_five": None,
+                "handoff": None,
+                "run_conversion": None,
+            },
+            seed=20260714,
+            output_root=baseline_root,
+        )
+        candidate_roots = {
+            "first_five": None,
+            "handoff": None,
+            "run_conversion": None,
+            "combined": None,
+        }
+        active_artifacts = {
+            "first_five": None,
+            "handoff": None,
+            "run_conversion": None,
+        }
+        if include_candidate:
+            _artifacts, artifact_paths = _write_component_artifacts(fixture)
+            candidate_root = fixture.root / "integrity-first-five"
+            compile_repeated_error_replay(
+                variant="first-five",
+                config=fixture.config_path,
+                fitted=fixture.fitted_path,
+                frozen_pregame_root=frozen_root,
+                active_artifacts={
+                    "first_five": artifact_paths["first_five"],
+                    "handoff": None,
+                    "run_conversion": None,
+                },
+                seed=20260714,
+                output_root=candidate_root,
+            )
+            candidate_roots["first_five"] = candidate_root
+            active_artifacts["first_five"] = artifact_paths["first_five"]
+        official_root = fixture.root / "empty-official"
+        official_root.mkdir()
+        return {
+            "fixture": fixture,
+            "baseline_root": baseline_root,
+            "baseline_manifest": baseline_manifest,
+            "candidate_roots": candidate_roots,
+            "kwargs": {
+                "config": fixture.config_path,
+                "fitted": fixture.fitted_path,
+                "baseline_root": baseline_root,
+                "candidate_roots": candidate_roots,
+                "active_artifacts": active_artifacts,
+                "frozen_pregame_root": frozen_root,
+                "official_postgame_root": official_root,
+                "implementation_revision": _evaluator_revision(),
+                "bootstrap_seed": 20260714,
+                "bootstrap_resamples": 2000,
+                "output": fixture.root / "integrity-acceptance.json",
+            },
+        }
+
+    @staticmethod
+    def _legacy_loader_guard():
+        return patch.object(
+            evaluate_module,
+            "load_repeated_error_replay_root",
+            side_effect=AssertionError("legacy replay loader was called"),
+            create=True,
+        )
+
+    @staticmethod
+    def _frozen_manifest(case):
+        return next(
+            case["kwargs"]["frozen_pregame_root"].glob(
+                "*/final/v2-input/manifest.json"
+            )
+        )
+
+    def _source_candidates(self, case):
+        manifest_path = self._frozen_manifest(case)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return [
+            (
+                source["path"],
+                case["fixture"].repository_root / source["path"],
+                manifest_path.parent / source["path"],
+            )
+            for source in manifest["sources"]
+        ]
+
+    def _install_local_source_candidates(self, case):
+        candidates = self._source_candidates(case)
+        for _relative, repository_path, local_path in candidates:
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            local_path.write_bytes(repository_path.read_bytes())
+        return candidates
+
+    @staticmethod
+    def _corrupt_same_size(path):
+        payload = path.read_bytes()
+        path.write_bytes(bytes([payload[0] ^ 1]) + payload[1:])
+
+    @staticmethod
+    def _authoritative_semantics(root):
+        try:
+            inventory = evaluate_module._load_authoritative_frozen_snapshots(root)
+        except ValueError as error:
+            return ("error", str(error))
+        return (
+            "ok",
+            tuple(
+                (record["status"], record["snapshot_sha256"])
+                for record in inventory["ordered_snapshots"]
+            ),
+            tuple(inventory["game_ids"]),
+        )
+
+    def _materialized_authoritative_semantics(self, case):
+        budget = evaluate_module.SecureReadBudget(
+            max_total_bytes=evaluate_module._MAX_EVALUATOR_CAPTURE_TOTAL_BYTES,
+            max_members=evaluate_module._MAX_EVALUATOR_CAPTURE_MEMBERS,
+        )
+        captured = evaluate_module._capture_frozen_inputs(
+            case["kwargs"]["frozen_pregame_root"], budget=budget
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            private_root = evaluate_module._materialize_frozen_inputs(
+                captured, Path(directory) / "repository"
+            )
+            semantics = self._authoritative_semantics(private_root)
+        return semantics, budget, captured
+
+    def test_frozen_capture_preserves_both_valid_source_root_ambiguity(self):
+        case = self._public_replay_case()
+        self._install_local_source_candidates(case)
+        expected = self._authoritative_semantics(
+            case["kwargs"]["frozen_pregame_root"]
+        )
+
+        actual, _budget, _captured = self._materialized_authoritative_semantics(case)
+
+        self.assertEqual(expected[0], "error")
+        self.assertIn("ambiguous", expected[1])
+        self.assertEqual(actual, expected)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+    def test_frozen_capture_preserves_local_corrupt_repository_valid(self):
+        case = self._public_replay_case()
+        candidates = self._install_local_source_candidates(case)
+        final_local = next(
+            local for relative, _repository, local in candidates
+            if relative.endswith("final.json")
+        )
+        self._corrupt_same_size(final_local)
+        expected = self._authoritative_semantics(
+            case["kwargs"]["frozen_pregame_root"]
+        )
+
+        actual, _budget, _captured = self._materialized_authoritative_semantics(case)
+
+        self.assertEqual(expected[0], "ok")
+        self.assertEqual(actual, expected)
+        with self._legacy_loader_guard() as legacy_loader:
+            report = evaluate_repeated_error_replay_roots(**case["kwargs"])
+        legacy_loader.assert_not_called()
+        self.assertEqual(
+            report["baseline_sha256"], case["baseline_manifest"]["sha256"]
+        )
+
+    def test_frozen_capture_preserves_repository_corrupt_local_valid(self):
+        case = self._public_replay_case()
+        candidates = self._install_local_source_candidates(case)
+        final_repository = next(
+            repository for relative, repository, _local in candidates
+            if relative.endswith("final.json")
+        )
+        self._corrupt_same_size(final_repository)
+        expected = self._authoritative_semantics(
+            case["kwargs"]["frozen_pregame_root"]
+        )
+
+        actual, _budget, _captured = self._materialized_authoritative_semantics(case)
+
+        self.assertEqual(expected[0], "ok")
+        self.assertEqual(actual, expected)
+        with self._legacy_loader_guard() as legacy_loader:
+            report = evaluate_repeated_error_replay_roots(**case["kwargs"])
+        legacy_loader.assert_not_called()
+        self.assertEqual(
+            report["baseline_sha256"], case["baseline_manifest"]["sha256"]
+        )
+
+    def test_frozen_capture_preserves_missing_source_candidates(self):
+        case = self._public_replay_case()
+        candidates = self._source_candidates(case)
+        for _relative, repository_path, _local_path in candidates:
+            repository_path.unlink()
+        candidates[0][1].parent.rmdir()
+        expected = self._authoritative_semantics(
+            case["kwargs"]["frozen_pregame_root"]
+        )
+
+        actual, _budget, _captured = self._materialized_authoritative_semantics(case)
+
+        self.assertEqual(expected[0], "error")
+        self.assertIn("unavailable", expected[1])
+        self.assertEqual(actual, expected)
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+    def test_frozen_capture_deduplicates_identical_repository_candidate_paths(self):
+        case = self._public_replay_case()
+        manifest_path = self._frozen_manifest(case)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        repeated = deepcopy(
+            next(source for source in manifest["sources"] if source["kind"] != "final_snapshot")
+        )
+        repeated["source_id"] = repeated["source_id"] + "-duplicate"
+        manifest["sources"].append(repeated)
+        manifest_path.write_bytes(
+            (
+                json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+                + "\n"
+            ).encode("utf-8")
+        )
+        expected = self._authoritative_semantics(
+            case["kwargs"]["frozen_pregame_root"]
+        )
+        reads = []
+        real_hook = evaluate_module._integrity_read_hook
+
+        def record(stage, root, relative):
+            if stage == "after_read_file" and Path(root) == case["fixture"].repository_root:
+                reads.append(relative)
+            return real_hook(stage, root, relative)
+
+        with patch.object(evaluate_module, "_integrity_read_hook", side_effect=record):
+            actual, _budget, captured = self._materialized_authoritative_semantics(case)
+
+        self.assertEqual(actual, expected)
+        self.assertEqual(reads.count(repeated["path"]), 1)
+        self.assertEqual(set(captured.source_files), set(reads))
+
+    def test_frozen_capture_accepts_loader_valid_dot_and_slash_aliases(self):
+        case = self._public_replay_case()
+        manifest_path = self._frozen_manifest(case)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for source in manifest["sources"]:
+            parent, name = source["path"].split("/", 1)
+            source["path"] = f"./{parent}//./{name}"
+        manifest_path.write_bytes(
+            (
+                json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+                + "\n"
+            ).encode("utf-8")
+        )
+        expected = self._authoritative_semantics(
+            case["kwargs"]["frozen_pregame_root"]
+        )
+
+        actual, _budget, _captured = self._materialized_authoritative_semantics(case)
+
+        self.assertEqual(expected[0], "ok")
+        self.assertEqual(actual, expected)
+
+    def test_frozen_capture_canonical_aliases_share_one_read_and_budget_charge(self):
+        case = self._public_replay_case()
+        manifest_path = self._frozen_manifest(case)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        repeated = deepcopy(
+            next(source for source in manifest["sources"] if source["kind"] != "final_snapshot")
+        )
+        repeated["source_id"] = repeated["source_id"] + "-alias"
+        repeated["path"] = "./" + repeated["path"].replace("/", "//./", 1)
+        manifest["sources"].append(repeated)
+        manifest_path.write_bytes(
+            (
+                json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+                + "\n"
+            ).encode("utf-8")
+        )
+        expected = self._authoritative_semantics(
+            case["kwargs"]["frozen_pregame_root"]
+        )
+        reads = []
+
+        def record(stage, root, relative):
+            if stage == "after_read_file" and Path(root) == case["fixture"].repository_root:
+                reads.append(relative)
+
+        budget = evaluate_module.SecureReadBudget(
+            max_total_bytes=evaluate_module._MAX_EVALUATOR_CAPTURE_TOTAL_BYTES,
+            max_members=evaluate_module._MAX_EVALUATOR_CAPTURE_MEMBERS,
+        )
+        with patch.object(evaluate_module, "_integrity_read_hook", side_effect=record):
+            captured = evaluate_module._capture_frozen_inputs(
+                case["kwargs"]["frozen_pregame_root"], budget=budget
+            )
+        with tempfile.TemporaryDirectory() as directory:
+            private_root = evaluate_module._materialize_frozen_inputs(
+                captured, Path(directory) / "repository"
+            )
+            actual = self._authoritative_semantics(private_root)
+        canonical_sources = {
+            Path(source["path"]).as_posix() for source in manifest["sources"]
+        }
+        source_bytes = sum(
+            (case["fixture"].repository_root / path).stat().st_size
+            for path in canonical_sources
+        )
+        traversal_members = sum(len(Path(path).parts) for path in canonical_sources)
+
+        self.assertEqual(actual, expected)
+        self.assertEqual(set(reads), canonical_sources)
+        self.assertEqual(len(reads), len(canonical_sources))
+        self.assertEqual(
+            budget.used_bytes,
+            captured.snapshot.total_bytes + source_bytes,
+        )
+        self.assertEqual(
+            budget.used_members,
+            captured.snapshot.member_count + traversal_members,
+        )
+
+    def test_frozen_capture_rejects_unsafe_source_path_aliases(self):
+        unsafe = (
+            "../sources/final.json",
+            "sources/../final.json",
+            "/sources/final.json",
+            "C:/sources/final.json",
+            "C:\\sources\\final.json",
+            "sources\\final.json",
+            ".",
+        )
+        for source_path in unsafe:
+            with self.subTest(source_path=source_path):
+                case = self._public_replay_case()
+                manifest_path = self._frozen_manifest(case)
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest["sources"][0]["path"] = source_path
+                manifest_path.write_bytes(
+                    (
+                        json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+                        + "\n"
+                    ).encode("utf-8")
+                )
+
+                with self.assertRaisesRegex(ValueError, "path.*invalid|invalid.*path"):
+                    evaluate_module._capture_frozen_inputs(
+                        case["kwargs"]["frozen_pregame_root"],
+                        budget=evaluate_module.SecureReadBudget(
+                            max_total_bytes=evaluate_module._MAX_EVALUATOR_CAPTURE_TOTAL_BYTES,
+                            max_members=evaluate_module._MAX_EVALUATOR_CAPTURE_MEMBERS,
+                        ),
+                    )
+
+    def test_frozen_capture_rejects_symlink_and_fifo_source_candidates(self):
+        for candidate_kind in ("symlink", "fifo"):
+            with self.subTest(candidate_kind=candidate_kind):
+                case = self._public_replay_case()
+                _relative, repository_path, _local = self._source_candidates(case)[0]
+                payload = repository_path.read_bytes()
+                repository_path.unlink()
+                if candidate_kind == "symlink":
+                    target = case["fixture"].root / "source-target.json"
+                    target.write_bytes(payload)
+                    repository_path.symlink_to(target)
+                else:
+                    os.mkfifo(repository_path)
+
+                with self.assertRaisesRegex(
+                    ValueError, "symlink|regular|safely"
+                ):
+                    evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+    def test_optional_source_candidates_close_fds_and_obey_run_budget(self):
+        case = self._public_replay_case()
+        candidates = self._install_local_source_candidates(case)
+        repository_bytes = sum(
+            repository.stat().st_size for _relative, repository, _local in candidates
+        )
+        frozen_bytes = sum(
+            path.stat().st_size
+            for path in case["kwargs"]["frozen_pregame_root"].rglob("*")
+            if path.is_file()
+        )
+        opened = []
+        outstanding = {}
+        real_open = os.open
+        real_close = os.close
+
+        def recording_open(*args, **kwargs):
+            descriptor = real_open(*args, **kwargs)
+            opened.append(descriptor)
+            outstanding[descriptor] = outstanding.get(descriptor, 0) + 1
+            return descriptor
+
+        def recording_close(descriptor):
+            if outstanding.get(descriptor, 0):
+                outstanding[descriptor] -= 1
+            return real_close(descriptor)
+
+        with patch.object(
+            evaluate_module.os, "open", side_effect=recording_open
+        ), patch.object(
+            evaluate_module.os, "close", side_effect=recording_close
+        ), self.assertRaisesRegex(ValueError, "aggregate.*byte|byte.*budget"):
+            evaluate_module._capture_frozen_inputs(
+                case["kwargs"]["frozen_pregame_root"],
+                budget=evaluate_module.SecureReadBudget(
+                    max_total_bytes=frozen_bytes + repository_bytes - 1,
+                    max_members=evaluate_module._MAX_EVALUATOR_CAPTURE_MEMBERS,
+                ),
+            )
+
+        self.assertTrue(opened)
+        self.assertEqual(sum(outstanding.values()), 0)
+
+    def test_public_evaluator_captures_frozen_root_once_and_uses_private_copy(self):
+        case = self._public_replay_case(include_candidate=True)
+        original_frozen = case["kwargs"]["frozen_pregame_root"]
+        captured_roots = []
+        consumed_frozen_roots = []
+        real_read_pinned_tree = evaluate_module.read_pinned_tree
+        real_inventory_loader = evaluate_module._load_authoritative_frozen_snapshots
+        real_compiler = evaluate_module.compile_repeated_error_replay
+
+        def recording_read_pinned_tree(root, **kwargs):
+            captured_roots.append(Path(root))
+            return real_read_pinned_tree(root, **kwargs)
+
+        def private_inventory(root):
+            root = Path(root)
+            self.assertNotEqual(root, original_frozen)
+            self.assertTrue(root.is_relative_to(case["fixture"].root) is False)
+            consumed_frozen_roots.append(root)
+            return real_inventory_loader(root)
+
+        def private_compile(**kwargs):
+            root = Path(kwargs["frozen_pregame_root"])
+            self.assertNotEqual(root, original_frozen)
+            consumed_frozen_roots.append(root)
+            return real_compiler(**kwargs)
+
+        with self._legacy_loader_guard() as legacy_loader, patch.object(
+            evaluate_module,
+            "read_pinned_tree",
+            side_effect=recording_read_pinned_tree,
+        ), patch.object(
+            evaluate_module,
+            "_load_authoritative_frozen_snapshots",
+            side_effect=private_inventory,
+        ), patch.object(
+            evaluate_module,
+            "compile_repeated_error_replay",
+            side_effect=private_compile,
+        ):
+            report = evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+        legacy_loader.assert_not_called()
+        self.assertEqual(captured_roots.count(original_frozen), 1)
+        self.assertTrue(consumed_frozen_roots)
+        self.assertEqual(len(set(consumed_frozen_roots)), 1)
+        self.assertEqual(
+            report["baseline_sha256"], case["baseline_manifest"]["sha256"]
+        )
+
+    def test_public_evaluator_rejects_oversized_frozen_member(self):
+        case = self._public_replay_case()
+
+        with patch.object(
+            evaluate_module,
+            "_MAX_FROZEN_INPUT_FILE_BYTES",
+            16,
+            create=True,
+        ), self._legacy_loader_guard() as legacy_loader, self.assertRaisesRegex(
+            ValueError, "size|limit"
+        ):
+            evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+        legacy_loader.assert_not_called()
+
+    def test_public_evaluator_rejects_hardlink_and_nonregular_frozen_member(self):
+        for member_kind in ("hardlink", "directory"):
+            with self.subTest(member_kind=member_kind):
+                case = self._public_replay_case()
+                manifest = self._frozen_manifest(case)
+                if member_kind == "hardlink":
+                    os.link(manifest, case["fixture"].root / "frozen-hardlink")
+                else:
+                    manifest.unlink()
+                    manifest.mkdir()
+
+                with self._legacy_loader_guard() as legacy_loader, self.assertRaisesRegex(
+                    ValueError, "frozen|hardlink|regular"
+                ):
+                    evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+                legacy_loader.assert_not_called()
+
+    def test_public_evaluator_rejects_frozen_fifo_substitution_without_hanging(self):
+        case = self._public_replay_case()
+        frozen_root = case["kwargs"]["frozen_pregame_root"]
+        manifest = self._frozen_manifest(case)
+        relative = manifest.relative_to(frozen_root).as_posix()
+        attacked = False
+
+        def attack(stage, root, member):
+            nonlocal attacked
+            if (
+                not attacked
+                and stage == "after_lstat_file"
+                and Path(root) == frozen_root
+                and member == relative
+            ):
+                attacked = True
+                manifest.unlink()
+                os.mkfifo(manifest)
+
+        with patch.object(
+            evaluate_module,
+            "_integrity_read_hook",
+            side_effect=attack,
+        ), self._legacy_loader_guard() as legacy_loader, self.assertRaisesRegex(
+            ValueError, "changed|regular|safely"
+        ):
+            evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+        self.assertTrue(attacked)
+        legacy_loader.assert_not_called()
+
+    def test_public_evaluator_rejects_same_size_frozen_mutation(self):
+        case = self._public_replay_case()
+        frozen_root = case["kwargs"]["frozen_pregame_root"]
+        manifest = self._frozen_manifest(case)
+        relative = manifest.relative_to(frozen_root).as_posix()
+        attacked = False
+
+        def attack(stage, root, member):
+            nonlocal attacked
+            if (
+                not attacked
+                and stage == "after_read_file"
+                and Path(root) == frozen_root
+                and member == relative
+            ):
+                attacked = True
+                payload = manifest.read_bytes()
+                manifest.write_bytes(bytes([payload[0] ^ 1]) + payload[1:])
+
+        with patch.object(
+            evaluate_module,
+            "_integrity_read_hook",
+            side_effect=attack,
+        ), self._legacy_loader_guard() as legacy_loader, self.assertRaisesRegex(
+            ValueError, "changed|safely"
+        ):
+            evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+        self.assertTrue(attacked)
+        legacy_loader.assert_not_called()
+
+    def test_public_evaluator_rejects_frozen_member_replacement(self):
+        case = self._public_replay_case()
+        frozen_root = case["kwargs"]["frozen_pregame_root"]
+        manifest = self._frozen_manifest(case)
+        relative = manifest.relative_to(frozen_root).as_posix()
+        attacked = False
+
+        def attack(stage, root, member):
+            nonlocal attacked
+            if (
+                not attacked
+                and stage == "after_read_file"
+                and Path(root) == frozen_root
+                and member == relative
+            ):
+                attacked = True
+                replacement = case["fixture"].root / "replacement-frozen-manifest"
+                replacement.write_bytes(manifest.read_bytes())
+                os.replace(replacement, manifest)
+
+        with patch.object(
+            evaluate_module,
+            "_integrity_read_hook",
+            side_effect=attack,
+        ), self._legacy_loader_guard() as legacy_loader, self.assertRaisesRegex(
+            ValueError, "changed|safely"
+        ):
+            evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+        self.assertTrue(attacked)
+        legacy_loader.assert_not_called()
+
+    def test_public_evaluator_rejects_frozen_root_replacement(self):
+        case = self._public_replay_case()
+        frozen_root = case["kwargs"]["frozen_pregame_root"]
+        attacked = False
+
+        def attack(stage, root, relative):
+            nonlocal attacked
+            if (
+                not attacked
+                and stage == "before_final_verify"
+                and Path(root) == frozen_root
+                and relative == ""
+            ):
+                attacked = True
+                displaced = case["fixture"].root / "displaced-frozen-root"
+                frozen_root.rename(displaced)
+                shutil.copytree(displaced, frozen_root)
+
+        with patch.object(
+            evaluate_module,
+            "_integrity_read_hook",
+            side_effect=attack,
+        ), self._legacy_loader_guard() as legacy_loader, self.assertRaisesRegex(
+            ValueError, "changed|safely"
+        ):
+            evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+        self.assertTrue(attacked)
+        legacy_loader.assert_not_called()
+
+    def test_public_evaluator_rejects_frozen_nested_directory_replacement(self):
+        case = self._public_replay_case()
+        frozen_root = case["kwargs"]["frozen_pregame_root"]
+        date_root = next(path for path in frozen_root.iterdir() if path.is_dir())
+        replacement = case["fixture"].root / "replacement-frozen-date"
+        displaced = case["fixture"].root / "displaced-frozen-date"
+        shutil.copytree(date_root, replacement)
+        attacked = False
+
+        def attack(stage, root, relative):
+            nonlocal attacked
+            if (
+                not attacked
+                and stage == "after_read_file"
+                and Path(root) == frozen_root
+            ):
+                attacked = True
+                date_root.rename(displaced)
+                replacement.rename(date_root)
+
+        with patch.object(
+            evaluate_module,
+            "_integrity_read_hook",
+            side_effect=attack,
+        ), self._legacy_loader_guard() as legacy_loader, self.assertRaisesRegex(
+            ValueError, "changed|safely"
+        ):
+            evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+        self.assertTrue(attacked)
+        legacy_loader.assert_not_called()
+
+    def test_public_evaluator_enforces_run_aggregate_byte_budget(self):
+        case = self._public_replay_case()
+        frozen_root = case["kwargs"]["frozen_pregame_root"]
+        manifest = json.loads(self._frozen_manifest(case).read_text(encoding="utf-8"))
+        source_sizes = [
+            (case["fixture"].repository_root / source["path"]).stat().st_size
+            for source in manifest["sources"]
+        ]
+        group_sizes = [
+            sum(path.stat().st_size for path in frozen_root.rglob("*") if path.is_file()),
+            sum(
+                path.stat().st_size
+                for path in case["baseline_root"].iterdir()
+                if path.is_file()
+            ),
+            case["fixture"].config_path.stat().st_size,
+            case["fixture"].fitted_path.stat().st_size,
+            *source_sizes,
+        ]
+        aggregate_limit = max(group_sizes)
+
+        with patch.object(
+            evaluate_module,
+            "_MAX_EVALUATOR_CAPTURE_TOTAL_BYTES",
+            aggregate_limit,
+            create=True,
+        ), self._legacy_loader_guard() as legacy_loader, self.assertRaisesRegex(
+            ValueError, "aggregate.*byte|byte.*budget"
+        ):
+            evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+        self.assertTrue(all(size <= aggregate_limit for size in group_sizes))
+        legacy_loader.assert_not_called()
+
+    def test_public_evaluator_enforces_run_aggregate_member_budget(self):
+        case = self._public_replay_case()
+        frozen_root = case["kwargs"]["frozen_pregame_root"]
+        largest_individual_tree = max(
+            sum(1 for _entry in frozen_root.rglob("*")),
+            sum(1 for _entry in case["baseline_root"].iterdir()),
+        )
+
+        with patch.object(
+            evaluate_module,
+            "_MAX_EVALUATOR_CAPTURE_MEMBERS",
+            largest_individual_tree,
+            create=True,
+        ), self._legacy_loader_guard() as legacy_loader, self.assertRaisesRegex(
+            ValueError, "aggregate.*member|member.*budget"
+        ):
+            evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+        legacy_loader.assert_not_called()
+
+    def test_public_evaluator_never_uses_legacy_loader_for_published_roots(self):
+        case = self._public_replay_case(include_candidate=True)
+        captured_roots = []
+        real_read_pinned_tree = evaluate_module.read_pinned_tree
+
+        def recording_read_pinned_tree(root, **kwargs):
+            captured_roots.append(Path(root))
+            return real_read_pinned_tree(root, **kwargs)
+
+        with self._legacy_loader_guard() as legacy_loader, patch.object(
+            evaluate_module,
+            "read_pinned_tree",
+            side_effect=recording_read_pinned_tree,
+        ):
+            report = evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+        legacy_loader.assert_not_called()
+        self.assertEqual(captured_roots.count(case["baseline_root"]), 1)
+        self.assertEqual(
+            captured_roots.count(case["candidate_roots"]["first_five"]),
+            1,
+        )
+        self.assertEqual(
+            report["baseline_sha256"],
+            case["baseline_manifest"]["sha256"],
+        )
+        self.assertEqual(
+            report["config_sha256"],
+            _sha256(case["fixture"].config_path.read_bytes()),
+        )
+        self.assertEqual(
+            report["evaluation"]["replay_roots"]["first_five"]["variant"],
+            "first-five",
+        )
+
+    def test_public_evaluator_rejects_oversized_replay_member(self):
+        case = self._public_replay_case()
+
+        with patch.object(
+            evaluate_module,
+            "_MAX_REPLAY_PUBLICATION_FILE_BYTES",
+            16,
+        ), self._legacy_loader_guard() as legacy_loader, self.assertRaisesRegex(
+            ValueError, "size|limit"
+        ):
+            evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+        legacy_loader.assert_not_called()
+
+    def test_public_evaluator_rejects_hardlink_and_nonregular_member(self):
+        for member_kind in ("hardlink", "directory"):
+            with self.subTest(member_kind=member_kind):
+                case = self._public_replay_case()
+                rows = case["baseline_root"] / "rows.jsonl"
+                if member_kind == "hardlink":
+                    os.link(rows, case["fixture"].root / "rows-hardlink")
+                else:
+                    rows.unlink()
+                    rows.mkdir()
+
+                with self._legacy_loader_guard() as legacy_loader, self.assertRaisesRegex(
+                    ValueError, "hardlink|regular|members"
+                ):
+                    evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+                legacy_loader.assert_not_called()
+
+    def test_public_evaluator_rejects_fifo_substitution(self):
+        case = self._public_replay_case()
+        attacked = False
+
+        def attack(stage, root, relative):
+            nonlocal attacked
+            if (
+                not attacked
+                and stage == "after_lstat_file"
+                and Path(root) == case["baseline_root"]
+                and relative == "rows.jsonl"
+            ):
+                attacked = True
+                target = case["baseline_root"] / relative
+                target.unlink()
+                os.mkfifo(target)
+
+        with patch.object(
+            evaluate_module,
+            "_integrity_read_hook",
+            side_effect=attack,
+        ), self._legacy_loader_guard() as legacy_loader, self.assertRaisesRegex(
+            ValueError, "changed|regular|safely"
+        ):
+            evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+        self.assertTrue(attacked)
+        legacy_loader.assert_not_called()
+
+    def test_public_evaluator_rejects_same_size_in_place_mutation(self):
+        case = self._public_replay_case()
+        attacked = False
+
+        def attack(stage, root, relative):
+            nonlocal attacked
+            if (
+                not attacked
+                and stage == "after_read_file"
+                and Path(root) == case["baseline_root"]
+                and relative == "manifest.json"
+            ):
+                attacked = True
+                target = case["baseline_root"] / relative
+                payload = target.read_bytes()
+                target.write_bytes(bytes([payload[0] ^ 1]) + payload[1:])
+
+        with patch.object(
+            evaluate_module,
+            "_integrity_read_hook",
+            side_effect=attack,
+        ), self._legacy_loader_guard() as legacy_loader, self.assertRaisesRegex(
+            ValueError, "changed|safely"
+        ):
+            evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+        self.assertTrue(attacked)
+        legacy_loader.assert_not_called()
+
+    def test_public_evaluator_rejects_member_replacement(self):
+        case = self._public_replay_case(include_candidate=True)
+        candidate_root = case["candidate_roots"]["first_five"]
+        attacked = False
+
+        def attack(stage, root, relative):
+            nonlocal attacked
+            if (
+                not attacked
+                and stage == "after_read_file"
+                and Path(root) == candidate_root
+                and relative == "rows.jsonl"
+            ):
+                attacked = True
+                target = candidate_root / relative
+                replacement = case["fixture"].root / "replacement-rows"
+                replacement.write_bytes(target.read_bytes())
+                os.replace(replacement, target)
+
+        with patch.object(
+            evaluate_module,
+            "_integrity_read_hook",
+            side_effect=attack,
+        ), self._legacy_loader_guard() as legacy_loader, self.assertRaisesRegex(
+            ValueError, "changed|safely"
+        ):
+            evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+        self.assertTrue(attacked)
+        legacy_loader.assert_not_called()
+
+    def test_public_evaluator_rejects_expected_member_replacement(self):
+        case = self._public_replay_case()
+        attacked = False
+
+        def attack(stage, root, relative):
+            nonlocal attacked
+            expected_root = Path(root)
+            if (
+                not attacked
+                and stage == "after_read_file"
+                and expected_root != case["baseline_root"]
+                and expected_root.name == "baseline"
+                and relative == "rows.jsonl"
+            ):
+                attacked = True
+                target = expected_root / relative
+                replacement = case["fixture"].root / "replacement-expected-rows"
+                replacement.write_bytes(target.read_bytes())
+                os.replace(replacement, target)
+
+        with patch.object(
+            evaluate_module,
+            "_integrity_read_hook",
+            side_effect=attack,
+        ), self._legacy_loader_guard() as legacy_loader, self.assertRaisesRegex(
+            ValueError, "changed|safely"
+        ):
+            evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+        self.assertTrue(attacked)
+        legacy_loader.assert_not_called()
+
+    def test_public_evaluator_rejects_root_replacement(self):
+        case = self._public_replay_case()
+        attacked = False
+
+        def attack(stage, root, relative):
+            nonlocal attacked
+            if (
+                not attacked
+                and stage == "before_final_verify"
+                and Path(root) == case["baseline_root"]
+                and relative == ""
+            ):
+                attacked = True
+                displaced = case["fixture"].root / "displaced-baseline"
+                case["baseline_root"].rename(displaced)
+                shutil.copytree(displaced, case["baseline_root"])
+
+        with patch.object(
+            evaluate_module,
+            "_integrity_read_hook",
+            side_effect=attack,
+        ), self._legacy_loader_guard() as legacy_loader, self.assertRaisesRegex(
+            ValueError, "changed|safely"
+        ):
+            evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+        self.assertTrue(attacked)
+        legacy_loader.assert_not_called()
+
+    def test_public_evaluator_closes_descriptors_on_success_and_failure(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                case = self._public_replay_case(include_candidate=True)
+                opened = []
+                outstanding = {}
+                real_open = os.open
+                real_close = os.close
+
+                def recording_open(*args, **kwargs):
+                    descriptor = real_open(*args, **kwargs)
+                    opened.append(descriptor)
+                    outstanding[descriptor] = outstanding.get(descriptor, 0) + 1
+                    return descriptor
+
+                def recording_close(descriptor):
+                    if outstanding.get(descriptor, 0):
+                        outstanding[descriptor] -= 1
+                    return real_close(descriptor)
+
+                def attack(stage, root, relative):
+                    if (
+                        fail
+                        and stage == "after_read_file"
+                        and Path(root)
+                        == case["kwargs"]["frozen_pregame_root"]
+                    ):
+                        raise OSError("synthetic replay read failure")
+
+                context = self.assertRaises(ValueError) if fail else _nullcontext()
+                with patch.object(
+                    evaluate_module,
+                    "_integrity_read_hook",
+                    side_effect=attack,
+                ), self._legacy_loader_guard() as legacy_loader, patch.object(
+                    evaluate_module.os,
+                    "open",
+                    side_effect=recording_open,
+                ), patch.object(
+                    evaluate_module.os,
+                    "close",
+                    side_effect=recording_close,
+                ), context:
+                    evaluate_repeated_error_replay_roots(**case["kwargs"])
+
+                legacy_loader.assert_not_called()
+                self.assertTrue(opened)
+                self.assertEqual(sum(outstanding.values()), 0)
+
+
+class SecureOptionalCandidateReadTest(unittest.TestCase):
+    def _read(self, root, relative, *, budget=None, hook=None):
+        return evaluate_module.read_optional_pinned_regular_file_at(
+            root,
+            relative,
+            maximum=1024,
+            max_depth=8,
+            label="optional source candidate",
+            hook=hook,
+            budget=budget,
+        )
+
+    def test_rejects_over_depth_existing_and_missing_candidates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            existing = root
+            for index in range(9):
+                existing /= f"d{index}"
+                existing.mkdir()
+            (existing / "source.json").write_bytes(b"{}")
+            over_depth = "/".join(
+                [*(f"d{index}" for index in range(9)), "source.json"]
+            )
+            missing = "/".join(
+                [*(f"m{index}" for index in range(9)), "source.json"]
+            )
+
+            for relative in (over_depth, missing):
+                with self.subTest(relative=relative), self.assertRaisesRegex(
+                    evaluate_module.SecureReadError, "depth"
+                ):
+                    self._read(root, relative)
+
+    def test_accepts_boundary_depth_and_accounts_for_every_traversed_member(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root
+            directories = [f"d{index}" for index in range(8)]
+            for name in directories:
+                target /= name
+                target.mkdir()
+            payload = b'{"ok":true}'
+            (target / "source.json").write_bytes(payload)
+            relative = "/".join([*directories, "source.json"])
+            budget = evaluate_module.SecureReadBudget(
+                max_total_bytes=len(payload), max_members=9
+            )
+
+            result = self._read(root, relative, budget=budget)
+
+            self.assertEqual(result, payload)
+            self.assertEqual(budget.used_bytes, len(payload))
+            self.assertEqual(budget.used_members, 9)
+
+    def test_many_missing_candidates_exhaust_shared_lookup_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            budget = evaluate_module.SecureReadBudget(
+                max_total_bytes=1024, max_members=3
+            )
+
+            for index in range(3):
+                self.assertIsNone(
+                    self._read(root, f"missing-{index}.json", budget=budget)
+                )
+            with self.assertRaisesRegex(
+                evaluate_module.SecureReadError, "aggregate member budget"
+            ):
+                self._read(root, "missing-3.json", budget=budget)
+
+            self.assertEqual(budget.used_bytes, 0)
+            self.assertEqual(budget.used_members, 3)
+
+    def test_closes_descriptors_for_existing_missing_and_budget_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            nested = root / "one" / "two"
+            nested.mkdir(parents=True)
+            (nested / "source.json").write_bytes(b"{}")
+            opened = []
+            outstanding = {}
+            real_open = os.open
+            real_close = os.close
+
+            def recording_open(*args, **kwargs):
+                descriptor = real_open(*args, **kwargs)
+                opened.append(descriptor)
+                outstanding[descriptor] = outstanding.get(descriptor, 0) + 1
+                return descriptor
+
+            def recording_close(descriptor):
+                if outstanding.get(descriptor, 0):
+                    outstanding[descriptor] -= 1
+                return real_close(descriptor)
+
+            with patch.object(
+                evaluate_module.os, "open", side_effect=recording_open
+            ), patch.object(
+                evaluate_module.os, "close", side_effect=recording_close
+            ):
+                self.assertEqual(self._read(root, "one/two/source.json"), b"{}")
+                self.assertIsNone(self._read(root, "one/missing.json"))
+                with self.assertRaisesRegex(
+                    evaluate_module.SecureReadError, "aggregate member budget"
+                ):
+                    self._read(
+                        root,
+                        "one/two/source.json",
+                        budget=evaluate_module.SecureReadBudget(
+                            max_total_bytes=1024, max_members=2
+                        ),
+                    )
+
+            self.assertTrue(opened)
+            self.assertEqual(sum(outstanding.values()), 0)
+
+
 class EvaluationContractTest(unittest.TestCase):
+    def test_standalone_evaluator_input_is_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "input.json"
+            path.write_bytes(b"x" * 4096)
+            with patch.object(
+                evaluate_module,
+                "_MAX_EVALUATOR_INPUT_BYTES",
+                1024,
+                create=True,
+            ), self.assertRaisesRegex(ValueError, "size|limit"):
+                _read_pinned_regular_file(path, "evaluation input")
+
+    def test_standalone_evaluator_input_rejects_hardlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "input.json"
+            path.write_bytes(b"payload")
+            os.link(path, Path(tmp) / "second-name.json")
+
+            with self.assertRaisesRegex(ValueError, "regular|hardlink|link"):
+                _read_pinned_regular_file(path, "evaluation input")
+
+    def test_standalone_evaluator_input_rejects_symlink_fifo_and_device(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target.json"
+            target.write_bytes(b"payload")
+            symlink = root / "symlink.json"
+            symlink.symlink_to(target)
+            fifo = root / "fifo"
+            os.mkfifo(fifo)
+
+            for name, path in (
+                ("symlink", symlink),
+                ("fifo", fifo),
+                ("device", Path("/dev/null")),
+            ):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    _read_pinned_regular_file(path, "evaluation input")
+
+    def test_standalone_evaluator_input_rejects_same_size_rewrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "input.json"
+            path.write_bytes(b"original")
+            attacked = False
+
+            def attack(stage, root, relative):
+                nonlocal attacked
+                if stage == "after_read_file":
+                    attacked = True
+                    path.write_bytes(b"mutated!")
+
+            with patch.object(
+                evaluate_module,
+                "_integrity_read_hook",
+                side_effect=attack,
+                create=True,
+            ), self.assertRaisesRegex(ValueError, "changed"):
+                _read_pinned_regular_file(path, "evaluation input")
+
+            self.assertTrue(attacked)
+
+    def test_standalone_evaluator_input_rejects_entry_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "input.json"
+            path.write_bytes(b"original")
+            replacement = Path(tmp) / "replacement.json"
+            replacement.write_bytes(b"original")
+            attacked = False
+
+            def attack(stage, root, relative):
+                nonlocal attacked
+                if stage == "after_read_file":
+                    attacked = True
+                    os.replace(replacement, path)
+
+            with patch.object(
+                evaluate_module,
+                "_integrity_read_hook",
+                side_effect=attack,
+                create=True,
+            ), self.assertRaisesRegex(ValueError, "changed"):
+                _read_pinned_regular_file(path, "evaluation input")
+
+            self.assertTrue(attacked)
+
+    def test_standalone_evaluator_input_rejects_replacement_before_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "input.json"
+            path.write_bytes(b"original")
+            replacement = Path(tmp) / "replacement.json"
+            replacement.write_bytes(b"original")
+            attacked = False
+
+            def attack(stage, root, relative):
+                nonlocal attacked
+                if stage == "after_lstat_file":
+                    attacked = True
+                    os.replace(replacement, path)
+
+            with patch.object(
+                evaluate_module,
+                "_integrity_read_hook",
+                side_effect=attack,
+                create=True,
+            ), self.assertRaisesRegex(ValueError, "changed|opened"):
+                _read_pinned_regular_file(path, "evaluation input")
+
+            self.assertTrue(attacked)
+
+    def test_standalone_evaluator_input_does_not_block_on_fifo_swap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "input.json"
+            path.write_bytes(b"original")
+            attacked = False
+
+            def attack(stage, root, relative):
+                nonlocal attacked
+                if stage == "after_lstat_file":
+                    attacked = True
+                    path.unlink()
+                    os.mkfifo(path)
+
+            with patch.object(
+                evaluate_module,
+                "_integrity_read_hook",
+                side_effect=attack,
+            ), self.assertRaises(ValueError):
+                _read_pinned_regular_file(path, "evaluation input")
+
+            self.assertTrue(attacked)
+
+    def test_exact_replay_rejects_member_substitution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            actual = root / "actual"
+            expected = root / "expected"
+            actual.mkdir()
+            expected.mkdir()
+            for name, payload in (
+                ("manifest.json", b"manifest"),
+                ("rows.jsonl", b"rows-old"),
+            ):
+                (actual / name).write_bytes(payload)
+                (expected / name).write_bytes(payload)
+            replacement = root / "replacement"
+            replacement.write_bytes(b"rows-new")
+            attacked = False
+
+            def attack(stage, snapshot_root, relative):
+                nonlocal attacked
+                if (
+                    stage == "after_read_file"
+                    and Path(snapshot_root) == actual
+                    and relative == "rows.jsonl"
+                ):
+                    attacked = True
+                    os.replace(replacement, actual / "rows.jsonl")
+
+            with patch.object(
+                evaluate_module,
+                "_integrity_read_hook",
+                side_effect=attack,
+                create=True,
+            ), self.assertRaisesRegex(ValueError, "changed|replay"):
+                _require_exact_replay_publication(
+                    actual, expected, label="candidate"
+                )
+
+            self.assertTrue(attacked)
+
+    def test_exact_replay_rejects_root_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            actual = root / "actual"
+            expected = root / "expected"
+            replacement = root / "replacement"
+            displaced = root / "displaced"
+            for directory in (actual, expected, replacement):
+                directory.mkdir()
+                (directory / "manifest.json").write_bytes(b"manifest")
+                (directory / "rows.jsonl").write_bytes(b"rows")
+            attacked = False
+
+            def attack(stage, snapshot_root, relative):
+                nonlocal attacked
+                if stage == "before_final_verify" and Path(snapshot_root) == actual:
+                    attacked = True
+                    actual.rename(displaced)
+                    replacement.rename(actual)
+
+            with patch.object(
+                evaluate_module,
+                "_integrity_read_hook",
+                side_effect=attack,
+                create=True,
+            ), self.assertRaisesRegex(ValueError, "changed|replay"):
+                _require_exact_replay_publication(
+                    actual, expected, label="candidate"
+                )
+
+            self.assertTrue(attacked)
+
+    def test_exact_replay_rejects_expected_member_substitution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            actual = root / "actual"
+            expected = root / "expected"
+            actual.mkdir()
+            expected.mkdir()
+            for name, payload in (
+                ("manifest.json", b"manifest"),
+                ("rows.jsonl", b"rows-old"),
+            ):
+                (actual / name).write_bytes(payload)
+                (expected / name).write_bytes(payload)
+            replacement = root / "replacement"
+            replacement.write_bytes(b"rows-new")
+            attacked = False
+
+            def attack(stage, snapshot_root, relative):
+                nonlocal attacked
+                if (
+                    stage == "after_read_file"
+                    and Path(snapshot_root) == expected
+                    and relative == "rows.jsonl"
+                ):
+                    attacked = True
+                    os.replace(replacement, expected / "rows.jsonl")
+
+            with patch.object(
+                evaluate_module,
+                "_integrity_read_hook",
+                side_effect=attack,
+            ), self.assertRaisesRegex(ValueError, "changed|replay"):
+                _require_exact_replay_publication(
+                    actual, expected, label="candidate"
+                )
+
+            self.assertTrue(attacked)
+
     def test_evaluator_rejects_caller_asserted_implementation_revision(self):
         missing = Path("/definitely/missing/repeated-error-evaluation")
         with self.assertRaisesRegex(ValueError, "authoritative|revision"):
@@ -591,7 +1971,7 @@ class EvaluationContractTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     _load_official_postgame_rows(Path(tmp))
 
-    def test_official_reader_returns_the_same_bytes_it_checksum_verified(self):
+    def test_official_reader_rejects_member_replacement_after_read(self):
         payload = {
             "schema_version": "kbo-postgame-review.v1",
             "game_date": "2026-09-01",
@@ -607,37 +1987,27 @@ class EvaluationContractTest(unittest.TestCase):
             directory = Path(tmp) / "2026-09-01"
             _write_official_publication(directory, payload)
             summary_path = directory / "summary.json"
-            expected = summary_path.read_bytes()
-            summary_metadata = os.stat(summary_path, follow_symlinks=False)
-            original_read = os.read
             attacked = False
 
-            def replace_after_open_file_read(file_descriptor, size):
+            def replace_after_open_file_read(stage, root, relative):
                 nonlocal attacked
-                value = original_read(file_descriptor, size)
-                opened = os.fstat(file_descriptor)
-                if (
-                    value
-                    and not attacked
-                    and (opened.st_dev, opened.st_ino)
-                    == (summary_metadata.st_dev, summary_metadata.st_ino)
-                ):
+                if stage == "after_read_file" and relative == "summary.json":
                     attacked = True
                     replacement_path = directory / "replacement.json"
                     replacement_path.write_bytes(replacement)
                     os.replace(replacement_path, summary_path)
-                return value
 
-            with patch(
-                "analysis_tools.model_v2.evaluate.os.read",
+            with patch.object(
+                evaluate_module,
+                "_integrity_read_hook",
                 side_effect=replace_after_open_file_read,
-            ):
-                actual, _checksum = _read_official_publication(directory)
+                create=True,
+            ), self.assertRaisesRegex(ValueError, "changed"):
+                _read_official_publication(directory)
 
         self.assertTrue(attacked)
-        self.assertEqual(actual, expected)
 
-    def test_official_loader_keeps_the_original_root_pinned_during_replacement(self):
+    def test_official_loader_rejects_root_replacement_during_read(self):
         def payload(game_id, home_team, away_team):
             return {
                 "schema_version": "kbo-postgame-review.v1",
@@ -669,32 +2039,260 @@ class EvaluationContractTest(unittest.TestCase):
                 replacement / "2026-09-01",
                 payload("20260901-NEWAWAY-NEWHOME", "NEWHOME", "NEWAWAY"),
             )
-            original_listdir = os.listdir
-            original_identity = (
-                os.stat(root, follow_symlinks=False).st_dev,
-                os.stat(root, follow_symlinks=False).st_ino,
-            )
             swapped = False
 
-            def replace_root_after_enumeration(directory_fd):
+            def replace_root_after_enumeration(stage, snapshot_root, relative):
                 nonlocal swapped
-                names = original_listdir(directory_fd)
-                opened = os.fstat(directory_fd)
-                if not swapped and (opened.st_dev, opened.st_ino) == original_identity:
+                if stage == "before_final_verify" and Path(snapshot_root) == root:
                     root.rename(displaced)
                     replacement.rename(root)
                     swapped = True
-                return names
 
-            with patch(
-                "analysis_tools.model_v2.evaluate.os.listdir",
+            with patch.object(
+                evaluate_module,
+                "_integrity_read_hook",
                 side_effect=replace_root_after_enumeration,
-            ):
-                rows, lineage = _load_official_postgame_rows(root)
+                create=True,
+            ), self.assertRaisesRegex(ValueError, "changed"):
+                _load_official_postgame_rows(root)
 
         self.assertTrue(swapped)
-        self.assertEqual([row["game_id"] for row in rows], ["20260901-AWAY-HOME"])
-        self.assertEqual(lineage["game_count"], 1)
+
+    def test_official_loader_rejects_cross_publication_mixed_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "postgame"
+            root.mkdir()
+            for game_date in ("2026-09-01", "2026-09-02"):
+                _write_official_publication(
+                    root / game_date,
+                    {
+                        "schema_version": "kbo-postgame-review.v1",
+                        "game_date": game_date,
+                        "audit_record_status": "FINAL",
+                        "games": [],
+                    },
+                )
+            first_summary = root / "2026-09-01" / "summary.json"
+            original = first_summary.read_bytes()
+            attacked = False
+
+            def attack(stage, snapshot_root, relative):
+                nonlocal attacked
+                if (
+                    not attacked
+                    and stage == "after_read_file"
+                    and (
+                        (
+                            Path(snapshot_root).name == "2026-09-02"
+                            and relative == "summary.json"
+                        )
+                        or relative == "2026-09-02/summary.json"
+                    )
+                ):
+                    attacked = True
+                    first_summary.write_bytes(
+                        bytes([original[0] ^ 1]) + original[1:]
+                    )
+
+            with patch.object(
+                evaluate_module,
+                "_integrity_read_hook",
+                side_effect=attack,
+            ), self.assertRaisesRegex(ValueError, "changed"):
+                _load_official_postgame_rows(root)
+
+            self.assertTrue(attacked)
+
+    def test_official_loader_applies_aggregate_limit_across_publications(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "postgame"
+            root.mkdir()
+            for game_date in ("2026-09-01", "2026-09-02"):
+                _write_official_publication(
+                    root / game_date,
+                    {
+                        "schema_version": "kbo-postgame-review.v1",
+                        "game_date": game_date,
+                        "audit_record_status": "FINAL",
+                        "games": [],
+                    },
+                )
+            one_publication_bytes = sum(
+                path.stat().st_size
+                for path in (root / "2026-09-01").iterdir()
+                if path.is_file()
+            )
+
+            with patch.object(
+                evaluate_module,
+                "_MAX_OFFICIAL_PUBLICATION_TOTAL_BYTES",
+                one_publication_bytes + 1,
+            ), self.assertRaisesRegex(ValueError, "aggregate"):
+                _load_official_postgame_rows(root)
+
+    def test_official_publication_rejects_tree_limits_and_hardlinks(self):
+        payload = {
+            "schema_version": "kbo-postgame-review.v1",
+            "game_date": "2026-09-01",
+            "audit_record_status": "FINAL",
+            "games": [],
+        }
+        cases = (
+            "depth",
+            "members",
+            "per_file",
+            "aggregate",
+            "hardlink",
+            "symlink",
+            "fifo",
+        )
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp) / "2026-09-01"
+                _write_official_publication(directory, payload)
+                patches = []
+                if case == "depth":
+                    leaf = directory / "one" / "two" / "three.bin"
+                    leaf.parent.mkdir(parents=True)
+                    leaf.write_bytes(b"x")
+                    _append_official_checksum(directory, "one/two/three.bin", b"x")
+                    patches.append(
+                        patch.object(
+                            evaluate_module,
+                            "_MAX_OFFICIAL_PUBLICATION_DEPTH",
+                            1,
+                            create=True,
+                        )
+                    )
+                elif case == "members":
+                    for index in range(3):
+                        name = f"extra-{index}.bin"
+                        (directory / name).write_bytes(b"x")
+                        _append_official_checksum(directory, name, b"x")
+                    patches.append(
+                        patch.object(
+                            evaluate_module,
+                            "_MAX_OFFICIAL_PUBLICATION_MEMBERS",
+                            3,
+                            create=True,
+                        )
+                    )
+                elif case == "per_file":
+                    patches.append(
+                        patch.object(
+                            evaluate_module,
+                            "_MAX_OFFICIAL_PUBLICATION_FILE_BYTES",
+                            16,
+                            create=True,
+                        )
+                    )
+                elif case == "aggregate":
+                    patches.append(
+                        patch.object(
+                            evaluate_module,
+                            "_MAX_OFFICIAL_PUBLICATION_TOTAL_BYTES",
+                            32,
+                            create=True,
+                        )
+                    )
+                elif case == "hardlink":
+                    os.link(
+                        directory / "summary.json",
+                        Path(tmp) / "summary-hardlink.json",
+                    )
+                elif case == "symlink":
+                    outside = Path(tmp) / "outside.bin"
+                    outside.write_bytes(b"x")
+                    (directory / "linked.bin").symlink_to(outside)
+                else:
+                    os.mkfifo(directory / "named-pipe")
+
+                with _stacked_patches(patches), self.assertRaises(ValueError):
+                    _read_official_publication(directory)
+
+    def test_official_publication_rejects_nested_directory_replacement(self):
+        payload = {
+            "schema_version": "kbo-postgame-review.v1",
+            "game_date": "2026-09-01",
+            "audit_record_status": "FINAL",
+            "games": [],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            directory = base / "2026-09-01"
+            _write_official_publication(directory, payload)
+            nested = directory / "nested"
+            nested.mkdir()
+            (nested / "evidence.bin").write_bytes(b"evidence")
+            _append_official_checksum(
+                directory, "nested/evidence.bin", b"evidence"
+            )
+            replacement = base / "replacement-nested"
+            displaced = base / "displaced-nested"
+            shutil.copytree(nested, replacement)
+            attacked = False
+
+            def attack(stage, root, relative):
+                nonlocal attacked
+                if stage == "after_read_file" and relative == "nested/evidence.bin":
+                    attacked = True
+                    nested.rename(displaced)
+                    replacement.rename(nested)
+
+            with patch.object(
+                evaluate_module,
+                "_integrity_read_hook",
+                side_effect=attack,
+                create=True,
+            ), self.assertRaisesRegex(ValueError, "changed"):
+                _read_official_publication(directory)
+
+            self.assertTrue(attacked)
+
+    def test_official_publication_closes_descriptors_on_success_and_failure(self):
+        payload = {
+            "schema_version": "kbo-postgame-review.v1",
+            "game_date": "2026-09-01",
+            "audit_record_status": "FINAL",
+            "games": [],
+        }
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp) / "2026-09-01"
+                _write_official_publication(directory, payload)
+                opened = []
+                closed = []
+                real_open = os.open
+                real_close = os.close
+
+                def recording_open(*args, **kwargs):
+                    descriptor = real_open(*args, **kwargs)
+                    opened.append(descriptor)
+                    return descriptor
+
+                def recording_close(descriptor):
+                    closed.append(descriptor)
+                    return real_close(descriptor)
+
+                def attack(stage, root, relative):
+                    if fail and stage == "after_read_file":
+                        raise OSError("synthetic read failure")
+
+                context = self.assertRaises(ValueError) if fail else _nullcontext()
+                with patch.object(
+                    evaluate_module,
+                    "_integrity_read_hook",
+                    side_effect=attack,
+                    create=True,
+                ), patch.object(
+                    evaluate_module.os, "open", side_effect=recording_open
+                ), patch.object(
+                    evaluate_module.os, "close", side_effect=recording_close
+                ), context:
+                    _read_official_publication(directory)
+
+                self.assertTrue(opened)
+                self.assertEqual(sorted(opened), sorted(closed))
 
     def test_evaluation_writer_is_atomic_and_never_clobbers_a_conflict(self):
         first = {"writer": "first"}

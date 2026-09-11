@@ -19,6 +19,11 @@ from analysis_tools.model_v2.schemas import (
     JSON_MAX_NODES,
     PostgameArtifact,
 )
+from analysis_tools.model_v2.secure_read import (
+    SecureReadError,
+    TreeReadLimits,
+    read_pinned_tree,
+)
 from analysis_tools.model_v2.snapshots import (
     ArtifactConflictError,
     ArtifactCorruptionError,
@@ -27,9 +32,9 @@ from analysis_tools.model_v2.snapshots import (
     UnsafeArtifactPathError,
     read_latest_artifact,
 )
-from analysis_tools.pregame_pipeline.publisher import (
-    verify_checksums,
-    verify_publication_binding,
+from analysis_tools.model_v2.training_store import (
+    TrainingStoreError,
+    open_root_handle,
 )
 
 
@@ -68,8 +73,17 @@ _V1_MONITOR_FIELDS = frozenset(
 )
 _SHA256 = re.compile(r"sha256:[0-9a-f]{64}")
 _STABLE_ID = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._:-]*[A-Za-z0-9])?")
+_NESTED_BUNDLE_MEMBER = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json"
+)
 _PROBABILITY_TOLERANCE = 2e-6
 _MAX_BUILD_BYTES = 64 * 1024 * 1024
+_MAX_PUBLICATION_MARKER_BYTES = 64 * 1024
+_MAX_PUBLICATION_CHECKSUM_BYTES = 8 * 1024 * 1024
+_MAX_PUBLICATION_MEMBER_BYTES = 32 * 1024 * 1024
+_MAX_PUBLICATION_TOTAL_BYTES = 256 * 1024 * 1024
+_MAX_PUBLICATION_MEMBERS = 4096
+_MAX_PUBLICATION_DEPTH = 16
 _MAX_TIMESTAMP_DEPTH = JSON_MAX_DEPTH
 _MAX_TIMESTAMP_NODES = JSON_MAX_NODES
 _V2_TIMESTAMP_AREAS = frozenset(
@@ -165,11 +179,11 @@ def build_first_five_monitor_rows(
 
     final_root = Path(final_root)
     postgame_root = Path(postgame_root)
-    if not verify_checksums(final_root):
-        raise FirstFiveMonitorError("publication_checksums_invalid")
-    checksums = _checksum_manifest(final_root / "SHA256SUMS")
+    files, checksums, publication_root_identity = _read_monitor_publication(
+        final_root
+    )
     snapshot_bytes, _snapshot_hash, snapshot_reason = _verified_file(
-        final_root,
+        files,
         "final-snapshot.json",
         checksums,
         missing_reason="final_snapshot_missing",
@@ -178,8 +192,14 @@ def build_first_five_monitor_rows(
         raise FirstFiveMonitorError(snapshot_reason)
     snapshot = _json_object(snapshot_bytes, "final snapshot")
     schedules = _schedules(snapshot, final_root)
-    _verify_remaining_checksums(final_root, checksums, schedules)
-    published_at = _published_at(final_root / "FINALIZED", snapshot, final_root)
+    marker = _final_marker(files["FINALIZED"], snapshot, final_root)
+    published_at = _validate_publication_binding(
+        files,
+        snapshot,
+        final_root,
+        marker=marker,
+        publication_root_identity=publication_root_identity,
+    )
 
     rows: list[dict[str, Any]] = []
     exclusions: list[dict[str, str]] = []
@@ -203,7 +223,7 @@ def build_first_five_monitor_rows(
             assert postgame is not None and official_hash is not None
             row, reason = _model_row(
                 model,
-                final_root,
+                files,
                 checksums,
                 schedule,
                 postgame,
@@ -592,7 +612,7 @@ def _monitor_group(model_rows, rows, direction):
     }
 
 
-def _model_row(model, final_root, checksums, schedule, postgame, official_hash):
+def _model_row(model, files, checksums, schedule, postgame, official_hash):
     relative = (
         f"sources/v1/{schedule['game_id']}.json"
         if model == "v1"
@@ -602,7 +622,7 @@ def _model_row(model, final_root, checksums, schedule, postgame, official_hash):
         )
     )
     raw, source_hash, reason = _verified_file(
-        final_root,
+        files,
         relative,
         checksums,
         missing_reason=f"{model}_artifact_missing",
@@ -1043,39 +1063,78 @@ def _schedules(snapshot, final_root):
     return schedules
 
 
-def _published_at(path, snapshot, final_root):
+def _publication_snapshot_hook(stage, root, relative):
+    """Deterministic test hook at immutable publication read boundaries."""
+
+
+def _publication_member_limit(relative):
+    if relative == "FINALIZED":
+        return _MAX_PUBLICATION_MARKER_BYTES
+    if relative.endswith("SHA256SUMS"):
+        return _MAX_PUBLICATION_CHECKSUM_BYTES
+    return _MAX_PUBLICATION_MEMBER_BYTES
+
+
+def _read_monitor_publication(final_root):
     try:
-        marker = _json_object(path.read_bytes(), "final marker")
-    except OSError as error:
-        raise FirstFiveMonitorError("final_marker_missing") from error
+        snapshot = read_pinned_tree(
+            final_root,
+            limits=TreeReadLimits(
+                max_file_bytes=_MAX_PUBLICATION_MEMBER_BYTES,
+                max_total_bytes=_MAX_PUBLICATION_TOTAL_BYTES,
+                max_members=_MAX_PUBLICATION_MEMBERS,
+                max_depth=_MAX_PUBLICATION_DEPTH,
+            ),
+            label="pregame publication",
+            file_limit=_publication_member_limit,
+            hook=_publication_snapshot_hook,
+        )
+    except SecureReadError as error:
+        raise FirstFiveMonitorError("publication_checksums_invalid") from error
+    files = dict(snapshot.files)
+    if "FINALIZED" not in files or "SHA256SUMS" not in files:
+        raise FirstFiveMonitorError("publication_checksums_invalid")
+    try:
+        checksums = _checksum_manifest(files["SHA256SUMS"])
+        actual = set(files) - {"FINALIZED", "SHA256SUMS"}
+        if set(checksums) != actual:
+            raise FirstFiveMonitorError("checksum_manifest_invalid")
+        if any(
+            hashlib.sha256(files[name]).hexdigest() != digest
+            for name, digest in checksums.items()
+        ):
+            raise FirstFiveMonitorError("pregame_bundle_hash_mismatch")
+        _verify_nested_bundle_checksum(files)
+    except FirstFiveMonitorError as error:
+        raise FirstFiveMonitorError("publication_checksums_invalid") from error
+    return files, checksums, snapshot.root_identity
+
+
+def _final_marker(raw, snapshot, final_root):
+    marker = _json_object(raw, "final marker")
     if set(marker) != {"schema_version", "run_id", "game_date", "published_at"}:
         raise FirstFiveMonitorError("final_marker_invalid")
     if (
         marker.get("schema_version") != "pregame-final-marker.v1"
         or type(marker.get("run_id")) is not str
         or not marker["run_id"]
+        or type(marker.get("game_date")) is not str
         or marker.get("game_date") != snapshot.get("game_date")
         or final_root.parent.name != marker.get("game_date")
     ):
         raise FirstFiveMonitorError("final_marker_invalid")
     try:
-        game_date = date.fromisoformat(marker["game_date"])
+        date.fromisoformat(marker["game_date"])
     except ValueError as error:
         raise FirstFiveMonitorError("final_marker_invalid") from error
-    if not verify_publication_binding(
-        final_root,
-        run_id=marker["run_id"],
-        game_date=game_date,
-    ):
-        raise FirstFiveMonitorError("publication_binding_invalid")
-    return _aware_datetime(marker.get("published_at"), "published_at")
+    return marker
 
 
-def _checksum_manifest(path):
+def _checksum_manifest(raw, *, allow_empty=False):
     try:
-        lines = path.read_text(encoding="ascii").splitlines()
-    except OSError as error:
-        raise FirstFiveMonitorError("checksum_manifest_missing") from error
+        lines = raw.decode("ascii").splitlines()
+    except UnicodeError as error:
+        raise FirstFiveMonitorError("checksum_manifest_invalid") from error
     checksums = {}
     for line in lines:
         try:
@@ -1093,18 +1152,14 @@ def _checksum_manifest(path):
         ):
             raise FirstFiveMonitorError("checksum_manifest_invalid")
         checksums[relative] = digest
-    if not checksums:
+    if not checksums and not allow_empty:
         raise FirstFiveMonitorError("checksum_manifest_invalid")
     return checksums
 
 
-def _verified_file(root, relative, checksums, *, missing_reason):
-    path = root.joinpath(*PurePosixPath(relative).parts)
-    try:
-        if path.is_symlink() or not path.is_file():
-            return None, None, missing_reason
-        raw = path.read_bytes()
-    except OSError:
+def _verified_file(files, relative, checksums, *, missing_reason):
+    raw = files.get(relative)
+    if raw is None:
         return None, None, missing_reason
     if relative not in checksums:
         return None, None, "pregame_artifact_checksum_missing"
@@ -1114,36 +1169,152 @@ def _verified_file(root, relative, checksums, *, missing_reason):
     return raw, "sha256:" + digest, None
 
 
-def _verify_remaining_checksums(root, checksums, schedules):
-    candidate_paths = {
-        path
-        for schedule in schedules
-        for path in (
-            f"sources/v1/{schedule['game_id']}.json",
-            (
-                f"derived/v2-output/{schedule['game_date']}/"
-                f"{schedule['game_id']}.json"
-            ),
-        )
-    }
-    deferred = candidate_paths | {"final-snapshot.json"}
-    actual = set()
-    try:
-        for path in root.rglob("*"):
-            if path.is_symlink():
-                raise FirstFiveMonitorError("pregame publication contains a symlink")
-            if path.is_file() and path.name not in {"SHA256SUMS", "FINALIZED"}:
-                actual.add(path.relative_to(root).as_posix())
-    except OSError as error:
-        raise FirstFiveMonitorError("pregame publication cannot be verified") from error
-    if (actual ^ set(checksums)) - deferred:
+def _verify_nested_bundle_checksum(files):
+    marker_name = "v2-input/SHA256SUMS"
+    marker = files.get(marker_name)
+    if marker is None:
+        return
+    declared = _checksum_manifest(marker, allow_empty=True)
+    if any(_NESTED_BUNDLE_MEMBER.fullmatch(name) is None for name in declared):
         raise FirstFiveMonitorError("checksum_manifest_invalid")
-    for relative in sorted((actual & set(checksums)) - deferred):
-        digest = hashlib.sha256(
-            root.joinpath(*PurePosixPath(relative).parts).read_bytes()
-        ).hexdigest()
-        if digest != checksums[relative]:
-            raise FirstFiveMonitorError("pregame_bundle_hash_mismatch")
+    actual = {
+        name.removeprefix("v2-input/")
+        for name in files
+        if name.startswith("v2-input/")
+        and name != marker_name
+        and "/" not in name.removeprefix("v2-input/")
+    }
+    if set(declared) != actual or any(
+        hashlib.sha256(files[f"v2-input/{name}"]).hexdigest() != digest
+        for name, digest in declared.items()
+    ):
+        raise FirstFiveMonitorError("pregame_bundle_hash_mismatch")
+
+
+def _validate_publication_binding(
+    files,
+    snapshot,
+    final_root,
+    *,
+    marker,
+    publication_root_identity,
+):
+    try:
+        pipeline = _json_object(files["pipeline-run.json"], "published pipeline run")
+        build = _json_object(
+            files["PUBLICATION-BUILD.json"], "publication build marker"
+        )
+        game_date = date.fromisoformat(marker["game_date"])
+        inputs = build.get("inputs")
+        publication = pipeline.get("publication")
+        expected_artifacts = {
+            name: hashlib.sha256(payload).hexdigest()
+            for name, payload in files.items()
+            if name not in {
+                "PUBLICATION-BUILD.json",
+                "FINALIZED",
+                "SHA256SUMS",
+            }
+        }
+        staging_root_bound = _directory_has_identity(
+            pipeline.get("staging_root"), publication_root_identity
+        )
+        if (
+            marker.get("game_date") != snapshot.get("game_date")
+            or final_root.parent.name != marker.get("game_date")
+            or not isinstance(inputs, dict)
+            or set(build)
+            != {
+                "schema_version",
+                "build_key",
+                "inputs",
+                "artifact_checksums",
+            }
+            or build.get("schema_version") != "pregame-publication-build.v1"
+            or inputs.get("run_id") != marker.get("run_id")
+            or inputs.get("game_date") != game_date.isoformat()
+            or build.get("build_key")
+            != hashlib.sha256(_canonical_json_bytes(inputs)).hexdigest()
+            or build.get("artifact_checksums") != expected_artifacts
+            or pipeline.get("schema_version") != "pregame-pipeline-run.v1"
+            or pipeline.get("status") != "complete"
+            or pipeline.get("run_id") != marker.get("run_id")
+            or pipeline.get("game_date") != game_date.isoformat()
+            or not isinstance(publication, dict)
+            or set(publication)
+            != {
+                "published_at",
+                "immutable_root",
+                "frozen_input_hash",
+                "build_key",
+                "build_input_hash",
+                "source_tree_hash",
+                "v1_capture_hashes",
+                "fitted_artifact_hash",
+                "config_hash",
+            }
+            or publication.get("published_at") != marker.get("published_at")
+            or publication.get("immutable_root")
+            != f"data/pregame/{game_date.isoformat()}/final"
+            or publication.get("frozen_input_hash")
+            != inputs.get("frozen_input_hash")
+            or publication.get("build_key") != build.get("build_key")
+            or publication.get("build_input_hash")
+            != "sha256:" + hashlib.sha256(_canonical_json_bytes(inputs)).hexdigest()
+            or publication.get("source_tree_hash")
+            != inputs.get("source_tree_hash")
+            or publication.get("v1_capture_hashes")
+            != inputs.get("v1_capture_hashes")
+            or publication.get("fitted_artifact_hash")
+            != inputs.get("fitted_artifact_hash")
+            or publication.get("config_hash") != inputs.get("config_hash")
+            or not staging_root_bound
+        ):
+            raise FirstFiveMonitorError("publication_binding_invalid")
+        return _aware_datetime(marker.get("published_at"), "published_at")
+    except (KeyError, TypeError, UnicodeError, ValueError) as error:
+        raise FirstFiveMonitorError("publication_binding_invalid") from error
+
+
+def _directory_has_identity(path, expected_identity):
+    if type(path) is not str or not path:
+        return False
+    handle = None
+    try:
+        handle = open_root_handle(path)
+        if _directory_identity(os.fstat(handle.root_fd)) != expected_identity:
+            return False
+        handle.verify()
+        return True
+    except (OSError, TrainingStoreError):
+        return False
+    finally:
+        if handle is not None:
+            handle.close()
+
+
+def _directory_identity(value):
+    return (
+        value.st_dev,
+        value.st_ino,
+        value.st_mode,
+        value.st_nlink,
+        value.st_size,
+        value.st_mtime_ns,
+        value.st_ctime_ns,
+    )
+
+
+def _canonical_json_bytes(value):
+    return (
+        json.dumps(
+            value,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
 
 
 def _json_object(raw, label):

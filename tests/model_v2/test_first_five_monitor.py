@@ -1,5 +1,5 @@
 from copy import deepcopy
-from contextlib import redirect_stdout
+from contextlib import nullcontext as _nullcontext, redirect_stdout
 from datetime import datetime
 import hashlib
 from io import StringIO
@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -22,6 +23,7 @@ from analysis_tools.model_v2.first_five_monitor import (
 from analysis_tools.model_v2.schemas import PostgameArtifact
 from analysis_tools.model_v2.snapshots import ArtifactStore
 from analysis_tools.model_v2.cli import main
+from analysis_tools.pregame_pipeline import publisher
 from tests.model_v2.test_schemas import minimal_postgame_payload
 
 
@@ -131,6 +133,7 @@ class ImmutableMonitorFixture:
             self.root / "data" / "pregame" / GAME_DATE / "final"
         )
         self.artifact_root = self.root / "artifacts"
+        self.staging_root = self.final_root
         self.final_root.mkdir(parents=True)
         (self.final_root / "sources" / "v1").mkdir(parents=True)
         self.v2_root = (
@@ -253,7 +256,7 @@ class ImmutableMonitorFixture:
             "status": "complete",
             "run_id": "run-1",
             "game_date": GAME_DATE,
-            "staging_root": str(self.final_root),
+            "staging_root": str(self.staging_root),
             "publication": {
                 "published_at": published_at,
                 "immutable_root": f"data/pregame/{GAME_DATE}/final",
@@ -310,6 +313,427 @@ class ImmutableMonitorFixture:
                 "postgame", artifact, correction=True
             )
         self.postgame_root = self.artifact_root
+
+
+class FirstFivePublicationIntegrityTest(unittest.TestCase):
+    def test_preserves_final_marker_reason_for_date_identity_mismatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            marker_path = fixture.final_root / "FINALIZED"
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+            marker["game_date"] = "2026-07-15"
+            marker_path.write_bytes(_json_bytes(marker))
+
+            with self.assertRaisesRegex(
+                FirstFiveMonitorError, "final_marker_invalid"
+            ):
+                build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+    def test_accepts_equivalent_descriptor_anchored_staging_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            fixture.staging_root = (
+                fixture.final_root.parent / "ignored" / ".." / "final"
+            )
+            fixture.write()
+
+            result = build_first_five_monitor_rows(
+                fixture.final_root, fixture.postgame_root
+            )
+
+            self.assertEqual(result["eligible_n"], 1)
+
+    def test_preserves_binding_reason_for_malformed_build_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            build_path = fixture.final_root / "PUBLICATION-BUILD.json"
+            build_path.write_bytes(b"{")
+            checksum_path = fixture.final_root / "SHA256SUMS"
+            lines = checksum_path.read_text(encoding="ascii").splitlines()
+            checksum_path.write_text(
+                "\n".join(
+                    (
+                        f"{hashlib.sha256(build_path.read_bytes()).hexdigest()}  "
+                        "PUBLICATION-BUILD.json"
+                        if line.endswith("  PUBLICATION-BUILD.json")
+                        else line
+                    )
+                    for line in lines
+                )
+                + "\n",
+                encoding="ascii",
+            )
+
+            with self.assertRaisesRegex(
+                FirstFiveMonitorError, "publication_binding_invalid"
+            ):
+                build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+    def test_preserves_nested_bundle_member_name_policy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            bundle = fixture.final_root / "v2-input"
+            bundle.mkdir()
+            payload = b"not a JSON member"
+            (bundle / "bad.txt").write_bytes(payload)
+            nested_checksum = (
+                f"{hashlib.sha256(payload).hexdigest()}  bad.txt\n"
+            ).encode("ascii")
+            (bundle / "SHA256SUMS").write_bytes(nested_checksum)
+            root_checksum = fixture.final_root / "SHA256SUMS"
+            root_checksum.write_text(
+                root_checksum.read_text(encoding="ascii")
+                + f"{hashlib.sha256(nested_checksum).hexdigest()}  "
+                "v2-input/SHA256SUMS\n"
+                + f"{hashlib.sha256(payload).hexdigest()}  v2-input/bad.txt\n",
+                encoding="ascii",
+            )
+
+            with self.assertRaisesRegex(
+                FirstFiveMonitorError, "publication_checksums_invalid"
+            ):
+                build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+    def test_accepts_publisher_valid_empty_nested_bundle_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            bundle = fixture.final_root / "v2-input"
+            bundle.mkdir()
+            nested_marker = bundle / "SHA256SUMS"
+            nested_marker.write_bytes(b"")
+            build_path = fixture.final_root / "PUBLICATION-BUILD.json"
+            build = json.loads(build_path.read_text(encoding="utf-8"))
+            build["artifact_checksums"]["v2-input/SHA256SUMS"] = (
+                hashlib.sha256(b"").hexdigest()
+            )
+            build_path.write_bytes(_json_bytes(build))
+            root_marker = fixture.final_root / "SHA256SUMS"
+            lines = root_marker.read_text(encoding="ascii").splitlines()
+            lines = [
+                (
+                    f"{hashlib.sha256(build_path.read_bytes()).hexdigest()}  "
+                    "PUBLICATION-BUILD.json"
+                    if line.endswith("  PUBLICATION-BUILD.json")
+                    else line
+                )
+                for line in lines
+            ]
+            lines.append(
+                f"{hashlib.sha256(b'').hexdigest()}  v2-input/SHA256SUMS"
+            )
+            root_marker.write_text("\n".join(lines) + "\n", encoding="ascii")
+
+            self.assertTrue(publisher.verify_checksums(fixture.final_root))
+            result = build_first_five_monitor_rows(
+                fixture.final_root, fixture.postgame_root
+            )
+
+            self.assertEqual(result["eligible_n"], 1)
+
+    def test_preserves_binding_reason_for_invalid_published_at(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            fixture.write(published_at="not-a-timestamp")
+
+            with self.assertRaisesRegex(
+                FirstFiveMonitorError, "publication_binding_invalid"
+            ):
+                build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+    def test_rejects_oversized_final_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            marker = fixture.final_root / "FINALIZED"
+            marker.write_bytes(marker.read_bytes() + b" " * 4096)
+
+            with mock.patch.object(
+                monitor_module,
+                "_MAX_PUBLICATION_MARKER_BYTES",
+                1024,
+                create=True,
+            ), self.assertRaisesRegex(FirstFiveMonitorError, "publication"):
+                build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+    def test_rejects_oversized_publication_member(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            fixture.v2["padding"] = "x" * 4096
+            fixture.write()
+
+            with mock.patch.object(
+                monitor_module,
+                "_MAX_PUBLICATION_MEMBER_BYTES",
+                1024,
+                create=True,
+            ), self.assertRaisesRegex(FirstFiveMonitorError, "publication"):
+                build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+    def test_rejects_hardlinked_publication_member(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            artifact = fixture.v2_root / f"{GAME_ID}.json"
+            os.link(artifact, fixture.root / "outside-hardlink.json")
+
+            with self.assertRaisesRegex(FirstFiveMonitorError, "publication"):
+                build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+    def test_rejects_same_size_in_place_rewrite_during_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            artifact = fixture.v2_root / f"{GAME_ID}.json"
+            original = artifact.read_bytes()
+            replacement = bytes([original[0] ^ 1]) + original[1:]
+            attacked = False
+
+            def attack(stage, root, relative):
+                nonlocal attacked
+                if stage == "after_read_file" and relative == (
+                    f"derived/v2-output/{GAME_DATE}/{GAME_ID}.json"
+                ):
+                    attacked = True
+                    artifact.write_bytes(replacement)
+
+            with mock.patch.object(
+                monitor_module,
+                "_publication_snapshot_hook",
+                side_effect=attack,
+                create=True,
+            ), self.assertRaisesRegex(FirstFiveMonitorError, "publication"):
+                build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+            self.assertTrue(attacked)
+
+    def test_rejects_file_replacement_during_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            artifact = fixture.v2_root / f"{GAME_ID}.json"
+            replacement = fixture.root / "replacement.json"
+            replacement.write_bytes(artifact.read_bytes())
+            attacked = False
+
+            def attack(stage, root, relative):
+                nonlocal attacked
+                if stage == "after_read_file" and relative == (
+                    f"derived/v2-output/{GAME_DATE}/{GAME_ID}.json"
+                ):
+                    attacked = True
+                    os.replace(replacement, artifact)
+
+            with mock.patch.object(
+                monitor_module,
+                "_publication_snapshot_hook",
+                side_effect=attack,
+                create=True,
+            ), self.assertRaisesRegex(FirstFiveMonitorError, "publication"):
+                build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+            self.assertTrue(attacked)
+
+    def test_rejects_file_replacement_between_stat_and_open(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            artifact = fixture.v2_root / f"{GAME_ID}.json"
+            replacement = fixture.root / "replacement.json"
+            replacement.write_bytes(artifact.read_bytes())
+            attacked = False
+
+            def attack(stage, root, relative):
+                nonlocal attacked
+                if stage == "after_lstat_file" and relative == (
+                    f"derived/v2-output/{GAME_DATE}/{GAME_ID}.json"
+                ):
+                    attacked = True
+                    os.replace(replacement, artifact)
+
+            with mock.patch.object(
+                monitor_module,
+                "_publication_snapshot_hook",
+                side_effect=attack,
+            ), self.assertRaisesRegex(FirstFiveMonitorError, "publication"):
+                build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+            self.assertTrue(attacked)
+
+    def test_rejects_symlink_and_fifo_publication_members_without_blocking(self):
+        for kind in ("symlink", "fifo"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                fixture = ImmutableMonitorFixture(directory)
+                artifact = fixture.v2_root / f"{GAME_ID}.json"
+                original = artifact.read_bytes()
+                artifact.unlink()
+                if kind == "symlink":
+                    outside = fixture.root / "outside.json"
+                    outside.write_bytes(original)
+                    artifact.symlink_to(outside)
+                else:
+                    os.mkfifo(artifact)
+
+                with self.assertRaisesRegex(FirstFiveMonitorError, "publication"):
+                    build_first_five_monitor_rows(
+                        fixture.final_root, fixture.postgame_root
+                    )
+
+    def test_rejects_root_replacement_during_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            replacement = fixture.root / "replacement-final"
+            displaced = fixture.root / "displaced-final"
+            shutil.copytree(fixture.final_root, replacement)
+            attacked = False
+
+            def attack(stage, root, relative):
+                nonlocal attacked
+                if stage == "before_final_verify":
+                    attacked = True
+                    fixture.final_root.rename(displaced)
+                    replacement.rename(fixture.final_root)
+
+            with mock.patch.object(
+                monitor_module,
+                "_publication_snapshot_hook",
+                side_effect=attack,
+                create=True,
+            ), self.assertRaisesRegex(FirstFiveMonitorError, "publication"):
+                build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+            self.assertTrue(attacked)
+
+    def test_rejects_nested_directory_replacement_during_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            sources = fixture.final_root / "sources"
+            replacement = fixture.root / "replacement-sources"
+            displaced = fixture.root / "displaced-sources"
+            shutil.copytree(sources, replacement)
+            attacked = False
+
+            def attack(stage, root, relative):
+                nonlocal attacked
+                if stage == "after_read_file" and relative.startswith("sources/"):
+                    attacked = True
+                    sources.rename(displaced)
+                    replacement.rename(sources)
+
+            with mock.patch.object(
+                monitor_module,
+                "_publication_snapshot_hook",
+                side_effect=attack,
+                create=True,
+            ), self.assertRaisesRegex(FirstFiveMonitorError, "publication"):
+                build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+            self.assertTrue(attacked)
+
+    def test_snapshot_closes_every_opened_descriptor_on_success_and_failure(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as directory:
+                fixture = ImmutableMonitorFixture(directory)
+                opened = []
+                closed = []
+                real_open = os.open
+                real_close = os.close
+
+                def recording_open(*args, **kwargs):
+                    descriptor = real_open(*args, **kwargs)
+                    opened.append(descriptor)
+                    return descriptor
+
+                def recording_close(descriptor):
+                    closed.append(descriptor)
+                    return real_close(descriptor)
+
+                def attack(stage, root, relative):
+                    if fail and stage == "after_read_file":
+                        raise OSError("synthetic read failure")
+
+                context = (
+                    self.assertRaises(FirstFiveMonitorError)
+                    if fail
+                    else _nullcontext()
+                )
+                with mock.patch.object(
+                    monitor_module,
+                    "_publication_snapshot_hook",
+                    side_effect=attack,
+                    create=True,
+                ), mock.patch.object(
+                    monitor_module.os, "open", side_effect=recording_open
+                ), mock.patch.object(
+                    monitor_module.os, "close", side_effect=recording_close
+                ), context:
+                    build_first_five_monitor_rows(
+                        fixture.final_root, fixture.postgame_root
+                    )
+
+                self.assertTrue(opened)
+                self.assertEqual(sorted(opened), sorted(closed))
+
+    def test_snapshot_closes_new_directory_if_fstat_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            opened = []
+            closed = []
+            directory_descriptors = set()
+            real_open = os.open
+            real_close = os.close
+            real_fstat = os.fstat
+            failed = False
+
+            def recording_open(*args, **kwargs):
+                descriptor = real_open(*args, **kwargs)
+                opened.append(descriptor)
+                if args[0] == "sources":
+                    directory_descriptors.add(descriptor)
+                return descriptor
+
+            def recording_close(descriptor):
+                closed.append(descriptor)
+                return real_close(descriptor)
+
+            def failing_fstat(descriptor):
+                nonlocal failed
+                if descriptor in directory_descriptors and not failed:
+                    failed = True
+                    raise OSError("synthetic directory fstat failure")
+                return real_fstat(descriptor)
+
+            with mock.patch.object(
+                monitor_module.os, "open", side_effect=recording_open
+            ), mock.patch.object(
+                monitor_module.os, "close", side_effect=recording_close
+            ), mock.patch.object(
+                monitor_module.os, "fstat", side_effect=failing_fstat
+            ), self.assertRaises(FirstFiveMonitorError):
+                build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+            self.assertTrue(failed)
+            self.assertEqual(sorted(opened), sorted(closed))
 
 
 class FirstFiveMonitorRowTest(unittest.TestCase):
