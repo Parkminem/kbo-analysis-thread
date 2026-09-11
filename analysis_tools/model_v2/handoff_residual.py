@@ -810,6 +810,10 @@ def load_handoff_residual(
         or any(character not in "0123456789abcdef" for character in revision)
     ):
         raise ValueError("handoff residual implementation_revision is invalid")
+    if revision != calibration_builder_revision(require_clean=False):
+        raise HandoffResidualRevisionError(
+            "handoff residual artifact does not match the current handoff residual builder revision"
+        )
     seed = artifact["seed"]
     if type(seed) is not int or not 0 <= seed <= _MAX_SEED:
         raise ValueError("handoff residual seed is invalid")

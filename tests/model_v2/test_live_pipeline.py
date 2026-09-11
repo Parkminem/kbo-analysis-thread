@@ -1609,6 +1609,52 @@ class LivePipelineTest(unittest.TestCase):
         )
         self.assertTrue(Path(reports["report_path"]).is_file())
 
+    def test_v2_writer_rejects_resealed_stale_handoff_builder_artifact(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        fitted_root = fixture.repository_root / "data" / "fitted"
+        fitted_root.mkdir(parents=True)
+        handoff = _handoff_artifact()
+        handoff["implementation_revision"] = (
+            "0" * 40
+            if _HANDOFF_BUILDER_REVISION != "0" * 40
+            else "1" * 40
+        )
+        _seal_payload(handoff)
+        (fitted_root / "bullpen-handoff-residual-v1.json").write_bytes(
+            _json_bytes(handoff)
+        )
+        with patch.object(
+            evaluate_module,
+            "_require_current_calibration_builder_revisions",
+        ):
+            acceptance_path, expected, acceptance = _generated_handoff_acceptance(
+                fixture, handoff
+            )
+        self.assertEqual(acceptance["decisions"]["handoff"]["status"], "passed")
+        self.assertEqual(expected["artifact_sha256"]["handoff"], handoff["sha256"])
+        for field in (
+            "compiler_commit",
+            "simulator_commit",
+            "evaluator_schema_version",
+            "implementation_revision",
+        ):
+            self.assertEqual(acceptance[field], expected[field])
+
+        slate = project_live_slate(
+            **fixture.arguments(
+                live_artifact_version="v2",
+                acceptance_manifest_path=acceptance_path,
+                acceptance_expected_lineage=expected,
+            )
+        )
+
+        self.assertEqual(slate["counts"]["blocked"], 1)
+        row = slate["games"]["20260721-AWAY-HOME-01"]
+        self.assertIn(
+            "current handoff residual builder revision", row["error"]["message"]
+        )
+
     def test_checked_in_v1_replay_bytes_remain_exact_and_are_not_upgraded(self):
         fixture_root = (
             Path(__file__).resolve().parents[1]

@@ -13,6 +13,7 @@ from analysis_tools.model_v2.calibration_data import HandoffTrainingRow
 from analysis_tools.model_v2.handoff_residual import (
     HandoffResidualArtifact,
     HandoffEvidenceError,
+    HandoffResidualRevisionError,
     compile_handoff_evidence,
     fit_handoff_residual,
     load_handoff_residual,
@@ -247,6 +248,23 @@ class HandoffResidualFitTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "fields"):
             load_handoff_residual(
                 unknown,
+                scheduled_first_pitch=created_at + timedelta(days=1),
+                max_age_days=365,
+            )
+
+    def test_artifact_loader_rejects_resealed_stale_builder_revision(self):
+        artifact = fit_handoff_residual(training_rows(), revision=REVISION, seed=7)
+        created_at = datetime.fromisoformat(artifact["created_at"])
+        artifact["implementation_revision"] = (
+            "0" * 40 if REVISION != "0" * 40 else "1" * 40
+        )
+        rehash_artifact(artifact)
+
+        with self.assertRaisesRegex(
+            HandoffResidualRevisionError, "current.*builder revision"
+        ):
+            load_handoff_residual(
+                artifact,
                 scheduled_first_pitch=created_at + timedelta(days=1),
                 max_age_days=365,
             )
