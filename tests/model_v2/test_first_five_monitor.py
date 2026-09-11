@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from analysis_tools.model_v2 import first_five_monitor as monitor_module
 from analysis_tools.model_v2.first_five_monitor import (
     FirstFiveMonitorError,
     build_first_five_monitor_rows,
@@ -61,6 +62,16 @@ def _json_bytes(value):
 
 def _sha256(value):
     return "sha256:" + hashlib.sha256(value).hexdigest()
+
+
+def _v2_timing_reason(artifact):
+    return monitor_module._v2_artifact_timing_reason(
+        artifact,
+        {
+            "scheduled_first_pitch": datetime.fromisoformat(FIRST_PITCH),
+            "scheduled_first_pitch_raw": FIRST_PITCH,
+        },
+    )
 
 
 def _row(
@@ -150,10 +161,45 @@ class ImmutableMonitorFixture:
             "categorical": {"totals": {"first_five": "under"}},
         }
         self.v2 = {
-            "schema_version": "v2-live-game.v1",
+            "schema_version": "v2-live-game.v2",
             "game_id": GAME_ID,
             "game_date": GAME_DATE,
+            "scheduled_first_pitch": FIRST_PITCH,
             "status": "projected",
+            "provenance": {
+                "manifest_hash": "sha256:" + "1" * 64,
+                "config_hash": "sha256:" + "2" * 64,
+                "feature_schema_hash": "sha256:" + "3" * 64,
+                "parameter_hash": "sha256:" + "4" * 64,
+                "fitted_artifact_hash": "sha256:" + "5" * 64,
+                "fitted_artifact_revision": "sha256:" + "6" * 64,
+                "source_hashes": [
+                    "sha256:" + "a" * 64,
+                    "sha256:" + "b" * 64,
+                ],
+                "source_timestamps": {
+                    "manifest": {
+                        "generated_at": "2026-07-14T17:00:00+09:00",
+                    },
+                    "sources": {
+                        "sha256:" + "a" * 64: {
+                            "captured_at": "2026-07-14T16:45:00+09:00",
+                        },
+                        "sha256:" + "b" * 64: {
+                            "captured_at": "2026-07-14T16:46:00+09:00",
+                        },
+                    },
+                    "snapshot": {
+                        "source_captured_at": "2026-07-14T16:50:00+09:00",
+                    },
+                    "components": {
+                        "/baseball_evidence/away/hitters/players/0": {
+                            "updated_at": "2026-07-14T16:55:00+09:00",
+                        },
+                    },
+                },
+                "fitted": {},
+            },
             "baseball_projection": {
                 "score_summary": {
                     "first_five_total": {"mean": 5.1},
@@ -271,7 +317,8 @@ class FirstFiveMonitorRowTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             fixture = ImmutableMonitorFixture(directory)
             self.assertNotIn("game_date", fixture.v1)
-            self.assertNotIn("scheduled_first_pitch", fixture.v2)
+            self.assertEqual(fixture.v2["scheduled_first_pitch"], FIRST_PITCH)
+            self.assertEqual(fixture.v2["schema_version"], "v2-live-game.v2")
             self.assertNotIn("generated_at", fixture.v2)
             self.assertNotIn("stored_at", fixture.v2)
 
@@ -534,6 +581,501 @@ class FirstFiveMonitorRowTest(unittest.TestCase):
                 )
 
                 self.assertEqual(result["reasons"].get(expected_reason), 1)
+
+    def test_requires_v2_source_first_pitch_identity(self):
+        cases = (
+            (
+                "missing",
+                lambda fixture: fixture.v2.pop("scheduled_first_pitch"),
+                "source_scheduled_first_pitch_missing",
+            ),
+            (
+                "mismatched",
+                lambda fixture: fixture.v2.update(
+                    scheduled_first_pitch="2026-07-14T09:30:00Z"
+                ),
+                "source_scheduled_first_pitch_mismatch",
+            ),
+        )
+        for name, mutate, expected_reason in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                fixture = ImmutableMonitorFixture(directory)
+                mutate(fixture)
+                fixture.write()
+
+                result = build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+                self.assertEqual(result["reasons"].get(expected_reason), 1)
+                self.assertNotIn(
+                    "v2", {row["model"] for row in result["rows"]}
+                )
+
+    def test_requires_complete_v2_source_timestamp_structure(self):
+        source_hash = "sha256:" + "a" * 64
+        second_source_hash = "sha256:" + "b" * 64
+        component_path = "/baseball_evidence/away/hitters/players/0"
+        cases = (
+            ("provenance", lambda fixture: fixture.v2.pop("provenance")),
+            (
+                "source timestamps",
+                lambda fixture: fixture.v2["provenance"].pop("source_timestamps"),
+            ),
+            (
+                "manifest",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"].pop(
+                    "manifest"
+                ),
+            ),
+            (
+                "manifest generated_at",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"][
+                    "manifest"
+                ].pop("generated_at"),
+            ),
+            (
+                "sources",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"].pop(
+                    "sources"
+                ),
+            ),
+            (
+                "empty sources",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"].update(
+                    sources={}
+                ),
+            ),
+            (
+                "source hashes",
+                lambda fixture: fixture.v2["provenance"].pop("source_hashes"),
+            ),
+            (
+                "source timestamp hash coverage",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"][
+                    "sources"
+                ].pop(second_source_hash),
+            ),
+            (
+                "source captured_at",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"][
+                    "sources"
+                ][source_hash].pop("captured_at"),
+            ),
+            (
+                "snapshot",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"].pop(
+                    "snapshot"
+                ),
+            ),
+            (
+                "components",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"].pop(
+                    "components"
+                ),
+            ),
+            (
+                "top-level generated_at null",
+                lambda fixture: fixture.v2.update(generated_at=None),
+            ),
+            (
+                "top-level stored_at null",
+                lambda fixture: fixture.v2.update(stored_at=None),
+            ),
+            (
+                "snapshot timestamp null",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"][
+                    "snapshot"
+                ].update(source_captured_at=None),
+            ),
+            (
+                "component timestamp null",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"][
+                    "components"
+                ][component_path].update(updated_at=None),
+            ),
+            (
+                "empty component timestamp object",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"][
+                    "components"
+                ].update({component_path: {}}),
+            ),
+        )
+        for name, mutate in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                fixture = ImmutableMonitorFixture(directory)
+                mutate(fixture)
+                fixture.write()
+
+                result = build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+                self.assertEqual(result["reasons"].get("source_timestamp_missing"), 1)
+                self.assertNotIn(
+                    "v2", {row["model"] for row in result["rows"]}
+                )
+
+    def test_accepts_legitimate_empty_v2_snapshot_and_components(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            fixture.v2["provenance"]["source_timestamps"].update(
+                snapshot={},
+                components={},
+            )
+            fixture.write()
+
+            result = build_first_five_monitor_rows(
+                fixture.final_root, fixture.postgame_root
+            )
+
+        self.assertIn("v2", {row["model"] for row in result["rows"]})
+
+    def test_rejects_noncanonical_v2_source_hashes(self):
+        source_hash = "sha256:" + "a" * 64
+
+        def replace_bound_hash(fixture, replacement):
+            provenance = fixture.v2["provenance"]
+            provenance["source_hashes"] = [
+                replacement if value == source_hash else value
+                for value in provenance["source_hashes"]
+            ]
+            sources = provenance["source_timestamps"]["sources"]
+            sources[replacement] = sources.pop(source_hash)
+
+        cases = (
+            (
+                "not a hash",
+                lambda fixture: replace_bound_hash(fixture, "not-a-hash"),
+            ),
+            (
+                "uppercase hash",
+                lambda fixture: replace_bound_hash(
+                    fixture, "sha256:" + "A" * 64
+                ),
+            ),
+            (
+                "malformed source mapping key",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"][
+                    "sources"
+                ].update(
+                    {
+                        "sha256:short": fixture.v2["provenance"][
+                            "source_timestamps"
+                        ]["sources"].pop(source_hash)
+                    }
+                ),
+            ),
+            (
+                "duplicate provenance hash",
+                lambda fixture: fixture.v2["provenance"].update(
+                    source_hashes=[source_hash, source_hash]
+                ),
+            ),
+        )
+        for name, mutate in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                fixture = ImmutableMonitorFixture(directory)
+                mutate(fixture)
+                fixture.write()
+
+                result = build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+                self.assertEqual(result["reasons"].get("source_timestamp_invalid"), 1)
+                self.assertNotIn(
+                    "v2", {row["model"] for row in result["rows"]}
+                )
+
+    def test_rejects_unknown_v2_source_timestamp_area(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            fixture.v2["provenance"]["source_timestamps"]["hidden"] = {
+                "captured_at": "2026-07-14T18:31:00+09:00",
+            }
+            fixture.write()
+
+            result = build_first_five_monitor_rows(
+                fixture.final_root, fixture.postgame_root
+            )
+
+        self.assertEqual(result["reasons"].get("source_timestamp_invalid"), 1)
+        self.assertNotIn("v2", {row["model"] for row in result["rows"]})
+
+    def test_rejects_unexpected_v2_manifest_or_source_timestamp_keys(self):
+        def add_manifest_key(fixture):
+            fixture.v2["provenance"]["source_timestamps"]["manifest"][
+                "captured_at"
+            ] = "2026-07-14T17:15:00+09:00"
+
+        cases = [("manifest", add_manifest_key)]
+        for source_hash in ("sha256:" + "a" * 64, "sha256:" + "b" * 64):
+            def add_source_key(fixture, source_hash=source_hash):
+                fixture.v2["provenance"]["source_timestamps"]["sources"][
+                    source_hash
+                ]["generated_at"] = "2026-07-14T17:15:00+09:00"
+
+            cases.append((f"source {source_hash}", add_source_key))
+
+        for name, mutate in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                fixture = ImmutableMonitorFixture(directory)
+                mutate(fixture)
+                fixture.write()
+
+                result = build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+                self.assertEqual(
+                    result["reasons"].get("source_timestamp_invalid"), 1
+                )
+                self.assertNotIn(
+                    "v2", {row["model"] for row in result["rows"]}
+                )
+
+    def test_rejects_unsorted_or_nonlist_v2_source_hashes(self):
+        with self.subTest(name="reversed"), tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            fixture.v2["provenance"]["source_hashes"].reverse()
+            fixture.write()
+
+            result = build_first_five_monitor_rows(
+                fixture.final_root, fixture.postgame_root
+            )
+
+            self.assertEqual(
+                result["reasons"].get("source_timestamp_invalid"), 1
+            )
+            self.assertNotIn("v2", {row["model"] for row in result["rows"]})
+
+        for name, replacement in (
+            ("tuple", ("sha256:" + "a" * 64, "sha256:" + "b" * 64)),
+            ("mapping", {"sha256:" + "a" * 64: True}),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                fixture = ImmutableMonitorFixture(directory)
+                fixture.v2["provenance"]["source_hashes"] = replacement
+
+                self.assertEqual(
+                    _v2_timing_reason(fixture.v2), "source_timestamp_invalid"
+                )
+
+    def test_rejects_bounded_or_cyclic_v2_timestamp_structures(self):
+        component_path = "/baseball_evidence/away/hitters/players/0"
+
+        class RecursingValuesDict(dict):
+            def values(self):
+                raise RecursionError("synthetic mapping recursion")
+
+        def nested_timestamp(depth):
+            value = "2026-07-14T17:00:00+09:00"
+            for _ in range(depth):
+                value = {"updated_at": value}
+            return value
+
+        def apply_cycle(fixture):
+            cycle = {}
+            cycle["updated_at"] = cycle
+            fixture.v2["provenance"]["source_timestamps"]["components"][
+                component_path
+            ] = cycle
+
+        def apply_shared_container(fixture):
+            shared = {"updated_at": "2026-07-14T17:00:00+09:00"}
+            fixture.v2["provenance"]["source_timestamps"]["components"] = {
+                "/component/a": shared,
+                "/component/b": shared,
+            }
+
+        def apply_shared_empty_top_level(fixture):
+            shared = {}
+            timestamps = fixture.v2["provenance"]["source_timestamps"]
+            timestamps["snapshot"] = shared
+            timestamps["components"] = shared
+
+        def apply_recursing_source_mapping(fixture):
+            timestamps = fixture.v2["provenance"]["source_timestamps"]
+            timestamps["sources"] = RecursingValuesDict(timestamps["sources"])
+
+        cases = (
+            (
+                "depth overflow",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"][
+                    "components"
+                ].update({component_path: nested_timestamp(66)}),
+            ),
+            (
+                "node overflow",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"][
+                    "components"
+                ].update(
+                    {
+                        component_path: {
+                            "updated_at": [
+                                "2026-07-14T17:00:00+09:00"
+                            ]
+                            * 10_001
+                        }
+                    }
+                ),
+            ),
+            ("cycle", apply_cycle),
+            ("repeated container identity", apply_shared_container),
+            ("repeated empty top-level identity", apply_shared_empty_top_level),
+            ("mapping recursion", apply_recursing_source_mapping),
+        )
+        for name, mutate in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                fixture = ImmutableMonitorFixture(directory)
+                mutate(fixture)
+
+                self.assertEqual(
+                    _v2_timing_reason(fixture.v2), "source_timestamp_invalid"
+                )
+
+    def test_json_decoding_recursion_excludes_v2_row_stably(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            original_loads = json.loads
+
+            def recursive_v2_decode(raw, *args, **kwargs):
+                if '"schema_version":"v2-live-game.v2"' in raw:
+                    raise RecursionError("synthetic JSON recursion")
+                return original_loads(raw, *args, **kwargs)
+
+            with mock.patch.object(
+                monitor_module.json,
+                "loads",
+                side_effect=recursive_v2_decode,
+            ):
+                result = build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+        self.assertEqual(
+            result["reasons"],
+            {
+                "v1_required_fields_missing": 1,
+                "v2_artifact_invalid": 1,
+            },
+        )
+
+    def test_rejects_invalid_v2_timestamps_at_every_source_depth(self):
+        source_hash = "sha256:" + "a" * 64
+        component_path = "/baseball_evidence/away/hitters/players/0"
+        cases = (
+            (
+                "malformed manifest",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"][
+                    "manifest"
+                ].update(generated_at="not-a-timestamp"),
+            ),
+            (
+                "naive source",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"][
+                    "sources"
+                ][source_hash].update(captured_at="2026-07-14T17:00:00"),
+            ),
+            (
+                "malformed snapshot",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"][
+                    "snapshot"
+                ].update(source_captured_at="not-a-timestamp"),
+            ),
+            (
+                "naive component",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"][
+                    "components"
+                ][component_path].update(updated_at="2026-07-14T17:00:00"),
+            ),
+        )
+        for name, mutate in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                fixture = ImmutableMonitorFixture(directory)
+                mutate(fixture)
+                fixture.write()
+
+                result = build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+                self.assertEqual(result["reasons"].get("source_timestamp_invalid"), 1)
+                self.assertNotIn(
+                    "v2", {row["model"] for row in result["rows"]}
+                )
+
+    def test_rejects_v2_timestamps_at_or_after_first_pitch(self):
+        source_hash = "sha256:" + "a" * 64
+        component_path = "/baseball_evidence/away/hitters/players/0"
+        cases = (
+            (
+                "manifest exact boundary",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"][
+                    "manifest"
+                ].update(generated_at=FIRST_PITCH),
+            ),
+            (
+                "source after pitch",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"][
+                    "sources"
+                ][source_hash].update(captured_at="2026-07-14T18:30:01+09:00"),
+            ),
+            (
+                "snapshot exact boundary",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"][
+                    "snapshot"
+                ].update(source_captured_at=FIRST_PITCH),
+            ),
+            (
+                "component after pitch",
+                lambda fixture: fixture.v2["provenance"]["source_timestamps"][
+                    "components"
+                ][component_path].update(
+                    updated_at="2026-07-14T18:31:00+09:00"
+                ),
+            ),
+            (
+                "top-level generated at boundary",
+                lambda fixture: fixture.v2.update(generated_at=FIRST_PITCH),
+            ),
+            (
+                "top-level stored after pitch",
+                lambda fixture: fixture.v2.update(
+                    stored_at="2026-07-14T18:31:00+09:00"
+                ),
+            ),
+        )
+        for name, mutate in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                fixture = ImmutableMonitorFixture(directory)
+                mutate(fixture)
+                fixture.write()
+
+                result = build_first_five_monitor_rows(
+                    fixture.final_root, fixture.postgame_root
+                )
+
+                self.assertEqual(result["reasons"].get("post_first_pitch_source"), 1)
+                self.assertNotIn(
+                    "v2", {row["model"] for row in result["rows"]}
+                )
+
+    def test_accepts_causal_v2_top_level_timestamps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ImmutableMonitorFixture(directory)
+            fixture.v2.update(
+                generated_at="2026-07-14T17:01:00+09:00",
+                stored_at="2026-07-14T17:02:00+09:00",
+            )
+            fixture.write()
+
+            result = build_first_five_monitor_rows(
+                fixture.final_root, fixture.postgame_root
+            )
+
+        self.assertIn("v2", {row["model"] for row in result["rows"]})
 
     def test_monitor_rejects_duplicate_game_model_identity(self):
         row = _row("v2", "over")

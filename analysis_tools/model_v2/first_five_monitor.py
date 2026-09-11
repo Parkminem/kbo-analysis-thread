@@ -14,7 +14,11 @@ import re
 import stat
 from typing import Any
 
-from analysis_tools.model_v2.schemas import PostgameArtifact
+from analysis_tools.model_v2.schemas import (
+    JSON_MAX_DEPTH,
+    JSON_MAX_NODES,
+    PostgameArtifact,
+)
 from analysis_tools.model_v2.snapshots import (
     ArtifactConflictError,
     ArtifactCorruptionError,
@@ -66,6 +70,13 @@ _SHA256 = re.compile(r"sha256:[0-9a-f]{64}")
 _STABLE_ID = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._:-]*[A-Za-z0-9])?")
 _PROBABILITY_TOLERANCE = 2e-6
 _MAX_BUILD_BYTES = 64 * 1024 * 1024
+_MAX_TIMESTAMP_DEPTH = JSON_MAX_DEPTH
+_MAX_TIMESTAMP_NODES = JSON_MAX_NODES
+_V2_TIMESTAMP_AREAS = frozenset(
+    {"manifest", "sources", "snapshot", "components"}
+)
+_V2_MANIFEST_TIMESTAMP_FIELDS = frozenset({"generated_at"})
+_V2_SOURCE_TIMESTAMP_FIELDS = frozenset({"captured_at"})
 _BUILD_FIELDS = frozenset(
     {
         "schema_version",
@@ -746,6 +757,9 @@ def _artifact_identity_reason(artifact, schedule, model):
 
     if artifact.get("game_date") != schedule["game_date"]:
         return "identity_mismatch"
+    timing_reason = _v2_artifact_timing_reason(artifact, schedule)
+    if timing_reason is not None:
+        return timing_reason
 
     baseball = artifact.get("baseball_projection")
     if not isinstance(baseball, Mapping):
@@ -782,6 +796,160 @@ def _artifact_timing_reason(artifact, schedule):
     if any(timestamp >= schedule["scheduled_first_pitch"] for timestamp in source_timestamps):
         return "post_first_pitch_source"
     return None
+
+
+def _v2_artifact_timing_reason(artifact, schedule):
+    try:
+        return _v2_artifact_timing_reason_impl(artifact, schedule)
+    except RecursionError:
+        return "source_timestamp_invalid"
+
+
+def _v2_artifact_timing_reason_impl(artifact, schedule):
+    if "scheduled_first_pitch" not in artifact:
+        return "source_scheduled_first_pitch_missing"
+    if artifact.get("scheduled_first_pitch") != schedule["scheduled_first_pitch_raw"]:
+        return "source_scheduled_first_pitch_mismatch"
+
+    provenance = artifact.get("provenance")
+    if not isinstance(provenance, Mapping):
+        return "source_timestamp_missing"
+    timestamps = provenance.get("source_timestamps")
+    if not isinstance(timestamps, Mapping):
+        return "source_timestamp_missing"
+    if not _V2_TIMESTAMP_AREAS.issubset(timestamps):
+        return "source_timestamp_missing"
+    if set(timestamps) != _V2_TIMESTAMP_AREAS:
+        return "source_timestamp_invalid"
+
+    manifest = timestamps.get("manifest")
+    sources = timestamps.get("sources")
+    snapshot = timestamps.get("snapshot")
+    components = timestamps.get("components")
+    source_hashes = provenance.get("source_hashes")
+    top_level_timestamp_fields = tuple(
+        field for field in ("generated_at", "stored_at") if field in artifact
+    )
+    if (
+        not isinstance(manifest, Mapping)
+        or not isinstance(sources, Mapping)
+        or not sources
+        or not isinstance(snapshot, Mapping)
+        or not isinstance(components, Mapping)
+        or any(artifact[field] is None for field in top_level_timestamp_fields)
+    ):
+        return "source_timestamp_missing"
+    if set(manifest) - _V2_MANIFEST_TIMESTAMP_FIELDS:
+        return "source_timestamp_invalid"
+    if manifest.get("generated_at") is None:
+        return "source_timestamp_missing"
+    if source_hashes is None:
+        return "source_timestamp_missing"
+    if type(source_hashes) is not list:
+        return "source_timestamp_invalid"
+    if not source_hashes:
+        return "source_timestamp_missing"
+    if any(not isinstance(details, Mapping) for details in sources.values()):
+        return "source_timestamp_missing"
+    if any(
+        set(details) - _V2_SOURCE_TIMESTAMP_FIELDS
+        for details in sources.values()
+    ):
+        return "source_timestamp_invalid"
+    if any(details.get("captured_at") is None for details in sources.values()):
+        return "source_timestamp_missing"
+    if (
+        any(
+            type(value) is not str or _SHA256.fullmatch(value) is None
+            for value in source_hashes
+        )
+        or source_hashes != sorted(set(source_hashes))
+        or any(
+            type(value) is not str or _SHA256.fullmatch(value) is None
+            for value in sources
+        )
+    ):
+        return "source_timestamp_invalid"
+    if set(sources) != set(source_hashes):
+        return "source_timestamp_missing"
+
+    timestamp_roots = [
+        (artifact[field], False)
+        for field in top_level_timestamp_fields
+    ]
+    timestamp_roots.extend(
+        (
+            (manifest, False),
+            (sources, False),
+            (snapshot, True),
+            (components, True),
+        )
+    )
+    for details in components.values():
+        if not isinstance(details, Mapping) or not details:
+            return "source_timestamp_missing"
+    raw_timestamps, traversal_reason = _bounded_timestamp_leaves(
+        timestamp_roots
+    )
+    if traversal_reason is not None:
+        return traversal_reason
+    assert raw_timestamps is not None
+    try:
+        parsed = tuple(
+            _aware_datetime(value, "v2 source timestamp")
+            for value in raw_timestamps
+        )
+    except FirstFiveMonitorError:
+        return "source_timestamp_invalid"
+    if any(value >= schedule["scheduled_first_pitch"] for value in parsed):
+        return "post_first_pitch_source"
+    return None
+
+
+def _bounded_timestamp_leaves(roots):
+    stack = [
+        (value, 0, allow_empty)
+        for value, allow_empty in reversed(roots)
+    ]
+    seen_containers = set()
+    leaves = []
+    node_count = 0
+    try:
+        while stack:
+            value, depth, allow_empty = stack.pop()
+            if depth > _MAX_TIMESTAMP_DEPTH:
+                return None, "source_timestamp_invalid"
+            node_count += 1
+            if node_count > _MAX_TIMESTAMP_NODES:
+                return None, "source_timestamp_invalid"
+
+            is_mapping = isinstance(value, Mapping)
+            is_sequence = isinstance(value, Sequence) and not isinstance(
+                value, (str, bytes, bytearray)
+            )
+            if is_mapping or is_sequence:
+                identity = id(value)
+                if identity in seen_containers:
+                    return None, "source_timestamp_invalid"
+                seen_containers.add(identity)
+                nested_values = (
+                    tuple(value.values()) if is_mapping else tuple(value)
+                )
+                if not nested_values:
+                    if allow_empty:
+                        continue
+                    return None, "source_timestamp_missing"
+                stack.extend(
+                    (nested, depth + 1, False)
+                    for nested in reversed(nested_values)
+                )
+            elif value is None:
+                return None, "source_timestamp_missing"
+            else:
+                leaves.append(value)
+    except RecursionError:
+        return None, "source_timestamp_invalid"
+    return leaves, None
 
 
 def _official_result(postgame_root, schedule):
@@ -996,7 +1164,7 @@ def _json_object(raw, label):
             object_pairs_hook=object_pairs,
             parse_constant=reject_constant,
         )
-    except (UnicodeError, json.JSONDecodeError) as error:
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as error:
         raise FirstFiveMonitorError(f"{label} is not strict JSON") from error
     if not isinstance(value, dict):
         raise FirstFiveMonitorError(f"{label} must be an object")
