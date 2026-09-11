@@ -34,9 +34,12 @@ The command surface is exposed by `tools/model_v2.py`:
 
 ```text
 build-manifest cache-sources preflight-sources build-training-data
-build-reference-stats validate-reference-stats backfill validate-audit
-fit build-thresholds project project-slate start-shadow capture-v1 enroll-shadow
-attach-postgame grade report-audit evaluate promotion
+build-reference-stats validate-reference-stats validate-training-data
+calibration-preflight fit-first-five-calibration fit-handoff-residual
+fit-run-conversion-support replay-repeated-error-calibration
+evaluate-repeated-error-calibration backfill validate-audit fit
+build-thresholds project project-slate start-shadow capture-v1 enroll-shadow
+attach-postgame grade build-first-five-monitor report-audit evaluate promotion
 ```
 
 Typical audit preparation is:
@@ -234,9 +237,30 @@ Attach only an official result for the locked game, then grade the immutable pai
   --reference-stats data/fitted/reference-stats-v1.json \
   --config config/model_v2.yaml \
   --output data/audits/2026-07-17/20260717-LG-DOO.json
+.venv/bin/python tools/model_v2.py build-first-five-monitor \
+  --final-root data/pregame/YYYY-MM-DD/final \
+  --artifact-root data \
+  --output /tmp/v2-repeated-error-calibration/first-five-monitor-build-v1.json
 .venv/bin/python tools/model_v2.py report-audit \
-  --summary reports/model_v2/backfill-summary.json --output-root reports/model_v2
+  --summary reports/model_v2/backfill-summary.json \
+  --first-five-monitor-build /tmp/v2-repeated-error-calibration/first-five-monitor-build-v1.json \
+  --output-root reports/model_v2
+.venv/bin/python tools/model_v2.py evaluate \
+  --predictions data/pregame \
+  --postgame data/postgame \
+  --v1 data/shadow/v1 \
+  --enrollment data/shadow/enrollment.jsonl \
+  --first-five-monitor-build /tmp/v2-repeated-error-calibration/first-five-monitor-build-v1.json \
+  --output reports/model_v2/evaluation.json
 ```
+
+방향 인지형 5이닝 모니터는 동결된 최종 프리게임 아티팩트와 체크섬으로
+검증된 공식 포스트게임 아티팩트만 결합한다. 누락, 불일치, 경기 시작 이후
+아티팩트는 복원하거나 추정하지 않고 제외하며, `report-audit`와 `evaluate`는
+동일한 모니터 빌드를 입력으로 받아야 한다. 이 빌드는 진단 근거일 뿐 fitted
+아티팩트를 설치하거나 quarantine을 해제하지 않으며, shadow 승인 또는 자동
+promotion을 수행하지 않는다. 검증에 실패하면 해당 근거는 fail-closed로
+처리한다.
 
 Pass `--v1-capture` and `--v2-projection` together when market-result auditing
 is required. The grader binds the immutable V1 total direction to the exact V2
@@ -244,6 +268,221 @@ threshold snapshot and records `source_model: V1`; an unattributed total result
 does not enter the V1 first-five-under monitor.
 
 Candidate, scored, excluded, and A/B/C counts remain separate. Missing pregame evidence is excluded or unscorable; it is never reconstructed from the result. A single postgame result can create a review tag but cannot change production weights, thresholds, or promotion gates.
+
+## Repeated-Error Calibration Lifecycle
+
+Repeated-error calibration is a local, immutable lifecycle. Run it from the
+repository root, write every candidate to a new temporary location, and review
+the machine-readable reports before considering an install. None of these
+commands authorizes V1 replacement, V2 promotion, or first-five shadow use.
+
+Start each daily run with the source and training preflight:
+
+```bash
+rm -rf /tmp/v2-repeated-error-calibration
+CALIBRATION_REVISION="$(
+  .venv/bin/python -c \
+    'from analysis_tools.model_v2.handoff_residual import calibration_builder_revision; print(calibration_builder_revision(require_clean=True))'
+)"
+RUN_CONVERSION_REVISION="$(
+  .venv/bin/python -c \
+    'from analysis_tools.model_v2.run_conversion_support import calibration_builder_revision; print(calibration_builder_revision(require_clean=True))'
+)"
+EVALUATOR_REVISION="$(
+  git log -1 --format=%H -- analysis_tools/model_v2/evaluate.py
+)"
+.venv/bin/python tools/model_v2.py calibration-preflight \
+  --config config/model_v2.yaml \
+  --training-pointer data/training/current \
+  --source-cache cache/model-v2-sources \
+  --frozen-pregame-root data/pregame \
+  --official-postgame-root data/postgame \
+  --output-generation-root /tmp/v2-repeated-error-calibration/training \
+  --output /tmp/v2-repeated-error-calibration/preflight.json
+```
+
+The preflight reads the lowercase `data/training/current` JSON pointer,
+validates its generation and hashes, inventories each calibration family, and
+writes a successor generation only below `/tmp`. It does not fetch missing
+sources. A family whose verified inputs or sample floor are incomplete is
+`deferred`; continue checking its runtime fallback, but do not invent rows or
+install an artifact for it.
+
+Fit the three families independently. The first-five fit also receives the
+source training pointer and frozen pregame root used to re-establish its park
+trust boundary:
+
+```bash
+.venv/bin/python tools/model_v2.py fit-first-five-calibration \
+  --config config/model_v2.yaml \
+  --training-pointer /tmp/v2-repeated-error-calibration/training/current \
+  --source-training-pointer data/training/current \
+  --frozen-pregame-root data/pregame \
+  --implementation-revision "$CALIBRATION_REVISION" \
+  --seed 20260714 \
+  --output /tmp/v2-repeated-error-calibration/first-five-calibration-v1.json
+
+.venv/bin/python tools/model_v2.py fit-handoff-residual \
+  --config config/model_v2.yaml \
+  --training-pointer /tmp/v2-repeated-error-calibration/training/current \
+  --implementation-revision "$CALIBRATION_REVISION" \
+  --seed 20260714 \
+  --output /tmp/v2-repeated-error-calibration/bullpen-handoff-residual-v1.json
+
+.venv/bin/python tools/model_v2.py fit-run-conversion-support \
+  --config config/model_v2.yaml \
+  --training-pointer /tmp/v2-repeated-error-calibration/training/current \
+  --implementation-revision "$RUN_CONVERSION_REVISION" \
+  --seed 20260714 \
+  --output /tmp/v2-repeated-error-calibration/run-conversion-support-v1.json
+```
+
+A ready fit validates its own closed schema, finite values, temporal bounds,
+implementation revision, and canonical checksum before publishing. A
+not-ready fit returns its family-specific deferred report and does not publish
+the requested artifact. Before replay, verify each file still has the exact
+checksum reported by its fit command. The replay loaders validate the checksum
+again against every frozen scheduled first pitch; a missing, stale, malformed,
+future-dated, or hash-mismatched artifact is not usable.
+
+Always compile a fresh legacy baseline. Compile a component replay only when
+that component produced a ready artifact:
+
+```bash
+.venv/bin/python tools/model_v2.py replay-repeated-error-calibration \
+  --variant baseline \
+  --config config/model_v2.yaml \
+  --fitted data/fitted/v2-initial.json \
+  --frozen-pregame-root data/pregame \
+  --seed 20260714 \
+  --output-root /tmp/v2-repeated-error-calibration/replay-baseline
+
+.venv/bin/python tools/model_v2.py replay-repeated-error-calibration \
+  --variant first-five \
+  --config config/model_v2.yaml \
+  --fitted data/fitted/v2-initial.json \
+  --frozen-pregame-root data/pregame \
+  --first-five-artifact /tmp/v2-repeated-error-calibration/first-five-calibration-v1.json \
+  --seed 20260714 \
+  --output-root /tmp/v2-repeated-error-calibration/replay-first-five
+
+.venv/bin/python tools/model_v2.py replay-repeated-error-calibration \
+  --variant handoff \
+  --config config/model_v2.yaml \
+  --fitted data/fitted/v2-initial.json \
+  --frozen-pregame-root data/pregame \
+  --handoff-artifact /tmp/v2-repeated-error-calibration/bullpen-handoff-residual-v1.json \
+  --seed 20260714 \
+  --output-root /tmp/v2-repeated-error-calibration/replay-handoff
+
+.venv/bin/python tools/model_v2.py replay-repeated-error-calibration \
+  --variant run-conversion \
+  --config config/model_v2.yaml \
+  --fitted data/fitted/v2-initial.json \
+  --frozen-pregame-root data/pregame \
+  --conversion-artifact /tmp/v2-repeated-error-calibration/run-conversion-support-v1.json \
+  --seed 20260714 \
+  --output-root /tmp/v2-repeated-error-calibration/replay-run-conversion
+
+.venv/bin/python tools/model_v2.py replay-repeated-error-calibration \
+  --variant combined \
+  --config config/model_v2.yaml \
+  --fitted data/fitted/v2-initial.json \
+  --frozen-pregame-root data/pregame \
+  --first-five-artifact /tmp/v2-repeated-error-calibration/first-five-calibration-v1.json \
+  --handoff-artifact /tmp/v2-repeated-error-calibration/bullpen-handoff-residual-v1.json \
+  --conversion-artifact /tmp/v2-repeated-error-calibration/run-conversion-support-v1.json \
+  --seed 20260714 \
+  --output-root /tmp/v2-repeated-error-calibration/replay-combined
+```
+
+Compile `--variant combined` only when all three artifacts are ready. Every
+replay must use the same config, fitted model, frozen snapshots, and seed.
+Component variants activate exactly their named component; they are evaluation
+artifacts, not live v2 artifacts.
+
+Evaluate every available replay root. Omit a component root and artifact
+together when that fit was deferred, and omit the combined root unless all
+three component replays exist:
+
+```bash
+.venv/bin/python tools/model_v2.py evaluate-repeated-error-calibration \
+  --config config/model_v2.yaml \
+  --fitted data/fitted/v2-initial.json \
+  --baseline-root /tmp/v2-repeated-error-calibration/replay-baseline \
+  --frozen-pregame-root data/pregame \
+  --first-five-root /tmp/v2-repeated-error-calibration/replay-first-five \
+  --handoff-root /tmp/v2-repeated-error-calibration/replay-handoff \
+  --run-conversion-root /tmp/v2-repeated-error-calibration/replay-run-conversion \
+  --combined-root /tmp/v2-repeated-error-calibration/replay-combined \
+  --first-five-artifact /tmp/v2-repeated-error-calibration/first-five-calibration-v1.json \
+  --handoff-artifact /tmp/v2-repeated-error-calibration/bullpen-handoff-residual-v1.json \
+  --conversion-artifact /tmp/v2-repeated-error-calibration/run-conversion-support-v1.json \
+  --official-postgame-root data/postgame \
+  --implementation-revision "$EVALUATOR_REVISION" \
+  --bootstrap-seed 20260714 \
+  --bootstrap-resamples 2000 \
+  --output /tmp/v2-repeated-error-calibration/acceptance-v1.json
+```
+
+The evaluator does not trust supplied replay scores. The `--config`,
+`--fitted`, `--frozen-pregame-root`, and active artifact options are mandatory
+recompilation inputs introduced with the acceptance evaluator. It independently
+recompiles the baseline and every candidate, then requires their bytes,
+identities, lineages, probabilities, score-array hashes, and late-draw hashes
+to match the supplied replay publications before scoring. The official
+postgame root is read through one pinned descriptor and every publication must
+have a valid checksum manifest.
+
+Revision inputs are also path-pinned. The handoff and run-conversion builders
+reject a dirty allowlist or a revision other than their latest allowlisted
+commit. The first-five revision must resolve to a commit, and the evaluator
+rejects a supplied revision other than the latest commit affecting
+`evaluate.py`. Recompute the three shell variables after changing code.
+
+Inspect each independent decision, the combined decision when present,
+candidate exclusions, chronological block sizes, all 2,000-resample intervals,
+and the score and RNG invariants. A missing floor is `deferred`, never a pass.
+Deferred first-five stays on the internal `5 / 9` diagnostic fallback with no
+published first-five probability and remains quarantined. Deferred conversion
+emits the exact `artifact_unavailable` gate and fails closed only for active
+response claims without changing scores or probabilities. Deferred handoff has
+no strict-v2 fallback, so a strict v2 writer blocks that game.
+
+The Task 10 run found first-five fit coverage ready, but handoff and
+run-conversion coverage deferred. Its complete `data/postgame` evidence root
+also contains publications without the required checksum manifests, so the
+authoritative evaluation is blocked. No acceptance manifest exists, no fitted
+calibration artifact has been installed in `data/fitted`, nothing has been
+promoted, and no shadow approval manifest has been created. A smaller
+checksum-valid publication selection is diagnostic only and cannot replace the
+complete evidence root.
+
+Only a checksum-valid `passed` component named by the acceptance manifest may
+later be atomically installed at its versioned `data/fitted` path. Installation
+advances that component to `replay_accepted`; it is not model promotion. The
+first-five product remains quarantined at this state. After a human reviews the
+acceptance report and gives a separate explicit approval, a later operation may
+create `repeated-error-calibration-approval.v1` with the acceptance manifest
+hash, `approved_components: ["first_five"]`,
+`approved_by: "explicit-user-approval"`, an approval timestamp no earlier than
+the acceptance timestamp, and its own canonical `sha256`. That separate,
+immutable manifest advances only first-five to `shadow_monitoring`. Do not
+create it during fitting or evaluation, and do not reuse it after any pinned
+hash or revision changes.
+
+There is no YAML switch for lifecycle state. Editing artifact paths, thresholds,
+or other YAML values cannot clear first-five quarantine, manufacture an
+acceptance decision, or authorize shadow use. The live reader re-derives state
+from exact artifact, config, source, baseline, cohort, compiler, simulator,
+model, evaluator, acceptance, and approval hashes; any mismatch returns to the
+fail-closed state.
+
+Legacy `v2-live-game.v1` and `v2-live-slate.v1` replays remain byte-compatible.
+With no new artifacts they retain their historical projections, first-five
+probabilities, priorities, hashes, normalized values, and rendered Korean text.
+Compatibility readers may add `source_schema_version` to the read-only view,
+but they do not upgrade the source artifact or apply v2 lifecycle state to it.
 
 ## Shadow and Promotion
 

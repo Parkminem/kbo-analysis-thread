@@ -549,6 +549,12 @@ def _allowlisted_simulation_payload(pregame: Mapping[str, Any]) -> dict[str, Any
     if not isinstance(source, Mapping):
         raise ValueError("baseball_input must be a mapping")
     baseball = {key: _jsonable(source[key]) for key in _BASEBALL_KEYS if key in source}
+    first_five_calibration = source.get("first_five_calibration")
+    if (
+        isinstance(first_five_calibration, Mapping)
+        and first_five_calibration.get("status") == "calibrated"
+    ):
+        baseball["first_five_calibration"] = _jsonable(first_five_calibration)
     return {
         "game_id": str(pregame.get("game_id", source.get("game_id", "unknown-game"))),
         "model_version": str(pregame.get("model_version", "unknown-model")),

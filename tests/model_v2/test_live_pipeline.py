@@ -25,6 +25,7 @@ from analysis_tools.model_v2.calibration_acceptance import (
     canonical_json_hash,
     compile_repeated_error_replay,
     load_repeated_error_replay_root,
+    normalize_live_game_artifact,
 )
 from analysis_tools.model_v2.cli import _project_slate
 from analysis_tools.model_v2.evaluate import (
@@ -1461,6 +1462,20 @@ class LivePipelineTest(unittest.TestCase):
             "20260719-OB-NC": "1bcee7eb84ab8845ba8ce2ddd0af6ce7f43b131e4a1fe8cf504c135614026dcf",
             "20260719-WO-HH": "6058bdfc9867198f779ecc3209600a87e0f2e3650975605391b64dd055f456b5",
         }
+        v1_sources = {
+            path: path.read_bytes()
+            for path in sorted((fixture_root / "v1").rglob("*.json"))
+        }
+        self.assertFalse(
+            any(
+                (fixture_root / "data" / "fitted" / name).exists()
+                for name in (
+                    "first-five-calibration-v1.json",
+                    "bullpen-handoff-residual-v1.json",
+                    "run-conversion-support-v1.json",
+                )
+            )
+        )
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             slate = project_live_slate(
@@ -1480,16 +1495,17 @@ class LivePipelineTest(unittest.TestCase):
             self.assertEqual(slate["schema_version"], "v2-live-slate.v1")
             actual_game_hashes = {}
             actual_report_hashes = {}
+            artifacts = {}
             for game_id, row in slate["games"].items():
                 artifact = Path(row["artifact_path"])
                 actual_game_hashes[game_id] = hashlib.sha256(
                     artifact.read_bytes()
                 ).hexdigest()
+                artifacts[game_id] = json.loads(
+                    artifact.read_text(encoding="utf-8")
+                )
                 self.assertEqual(
-                    json.loads(artifact.read_text(encoding="utf-8"))[
-                        "schema_version"
-                    ],
-                    "v2-live-game.v1",
+                    artifacts[game_id]["schema_version"], "v2-live-game.v1"
                 )
                 actual_report_hashes[game_id] = hashlib.sha256(
                     Path(reports["game_report_paths"][game_id]).read_bytes()
@@ -1501,6 +1517,126 @@ class LivePipelineTest(unittest.TestCase):
                 hashlib.sha256(Path(reports["report_path"]).read_bytes()).hexdigest(),
                 "ec2de5b6ba1c8d05ca2c1edad4a6bb462e86d38f1b56b342e4727f4ee3727bbf",
             )
+            self.assertEqual(
+                {path: path.read_bytes() for path in v1_sources}, v1_sources
+            )
+
+            representative = artifacts["20260719-KIA-SSG"]
+            self.assertEqual(
+                representative["baseball_projection"]["first_five"],
+                {
+                    "away": {
+                        "mean": 2.7369,
+                        "p10": 0.0,
+                        "p25": 0.0,
+                        "p50": 2.0,
+                        "p75": 3.0,
+                        "p90": 7.0,
+                        "stddev": 4.238358,
+                    },
+                    "away_team": "KIA",
+                    "away_win_probability": 0.4205,
+                    "home": {
+                        "mean": 2.7505,
+                        "p10": 0.0,
+                        "p25": 0.0,
+                        "p50": 1.0,
+                        "p75": 3.0,
+                        "p90": 7.0,
+                        "stddev": 4.179145,
+                    },
+                    "home_team": "SSG",
+                    "home_win_probability": 0.4083,
+                    "tie_probability": 0.1712,
+                    "total": {
+                        "mean": 5.4874,
+                        "p10": 1.0,
+                        "p25": 2.0,
+                        "p50": 4.0,
+                        "p75": 7.0,
+                        "p90": 12.0,
+                        "stddev": 5.924765,
+                    },
+                },
+            )
+            self.assertEqual(
+                representative["market_evaluation"]["products"][
+                    "first_five_total"
+                ],
+                {
+                    "available": True,
+                    "line": 6.5,
+                    "probabilities": {
+                        "over": 0.432147,
+                        "push": 0.0,
+                        "under": 0.567853,
+                    },
+                },
+            )
+            self.assertEqual(
+                representative["comparison"]["v1_final_priority"],
+                [
+                    {
+                        "product": "first_five_side",
+                        "selection": "KIA 5이닝 승",
+                    },
+                    {
+                        "product": "full_game_handicap",
+                        "selection": "KIA -1.5",
+                    },
+                    {"product": "full_game_side", "selection": "KIA 승"},
+                    {
+                        "product": "first_five_total",
+                        "selection": "언더",
+                    },
+                    {"product": "full_game_total", "selection": "언더"},
+                ],
+            )
+            self.assertEqual(
+                {
+                    name: representative[name]
+                    for name in (
+                        "baseball_hash",
+                        "baseball_input_hash",
+                        "draw_hash",
+                        "simulation_hash",
+                    )
+                },
+                {
+                    "baseball_hash": "sha256:7e58fcfdd89a1b4fdcca04bfa58ac5be3916bc92675bbf9be5472ae50488917c",
+                    "baseball_input_hash": "sha256:03c48d72ed0750f8753b88dee67eea226b648e8b661970521c31c346cfcc34ba",
+                    "draw_hash": "sha256:47a7c77024817c53dc5f1bc6543785299d2646ed984106be5c0600a2353a7cda",
+                    "simulation_hash": "sha256:7e58fcfdd89a1b4fdcca04bfa58ac5be3916bc92675bbf9be5472ae50488917c",
+                },
+            )
+
+            normalized = normalize_live_game_artifact(representative)
+            self.assertEqual(normalized["source_schema_version"], "v2-live-game.v1")
+            self.assertEqual(
+                {
+                    key: value
+                    for key, value in normalized.items()
+                    if key != "source_schema_version"
+                },
+                representative,
+            )
+            for v2_only in (
+                "calibration_lineage",
+                "calibration_lifecycle",
+                "calibration_evidence",
+                "diagnostics",
+            ):
+                self.assertNotIn(v2_only, normalized)
+
+            rendered = Path(
+                reports["game_report_paths"]["20260719-KIA-SSG"]
+            ).read_text(encoding="utf-8")
+            for exact_line in (
+                "- **20260719-KIA-SSG**: 예상 득점 KIA 3.8점, SSG 3.9점. 시장 상태는 available입니다.",
+                "| 4 | 20260719&#45;KIA&#45;SSG | 5이닝 언더오버 | 언더 |",
+                "| 2 | 20260719&#45;KIA&#45;SSG | 5이닝 언더오버 | 6.5 언더 | 56.8% |",
+            ):
+                self.assertIn(exact_line, rendered.splitlines())
 
     def test_v2_writer_treats_missing_handoff_artifact_as_game_fatal(self):
         import inspect
