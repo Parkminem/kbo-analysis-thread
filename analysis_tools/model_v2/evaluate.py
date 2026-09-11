@@ -38,12 +38,22 @@ from analysis_tools.model_v2.calibration_acceptance import (
     _verify_pinned_directory_path,
     _write_fsynced_entry,
 )
+from analysis_tools.model_v2.first_five_calibration import (
+    calibration_builder_revision as first_five_calibration_builder_revision,
+)
 from analysis_tools.model_v2.first_five_monitor import first_five_total_monitor
+from analysis_tools.model_v2.handoff_residual import (
+    calibration_builder_revision as handoff_calibration_builder_revision,
+)
+from analysis_tools.model_v2.run_conversion_support import (
+    calibration_builder_revision as run_conversion_calibration_builder_revision,
+)
 from analysis_tools.model_v2.sources import canonical_json_hash
 
 
 CALIBRATION_EDGES = tuple(index / 10 for index in range(11))
 V1_FIRST_FIVE_UNDER_MINIMUM_SAMPLE_SIZE = 30
+_GIT_COMMIT = re.compile(r"^[0-9a-f]{40}$")
 
 
 def mean_absolute_error(predicted: Sequence[float], actual: Sequence[float]) -> float:
@@ -735,7 +745,6 @@ def evaluate_repeated_error_replay_roots(
             active_artifacts=active_artifacts,
             frozen_pregame_root=Path(frozen_pregame_root),
             seed=bootstrap_seed,
-            implementation_revision=implementation_revision,
         )
     )
     config_sha256 = pinned_input_hashes["config_sha256"]
@@ -889,7 +898,7 @@ def evaluate_repeated_error_replay_roots(
 
 def _independently_recompile_replay_roots(
     *, config, fitted, baseline_root, candidate_roots, active_artifacts,
-    frozen_pregame_root, seed, implementation_revision,
+    frozen_pregame_root, seed,
 ):
     names = (*COMPONENTS, "combined")
     if not isinstance(candidate_roots, Mapping) or set(candidate_roots) != set(names):
@@ -927,6 +936,7 @@ def _independently_recompile_replay_roots(
         )
         for name in COMPONENTS
     }
+    _require_current_calibration_builder_revisions(artifact_bytes)
     with tempfile.TemporaryDirectory(prefix="v2-repeated-error-recompile-") as tmp:
         temporary = Path(tmp)
         pinned_config = temporary / "config.yaml"
@@ -974,7 +984,7 @@ def _independently_recompile_replay_roots(
                 for component in COMPONENTS
             }
             expected_root = temporary / name
-            compile_repeated_error_replay(
+            expected_manifest = compile_repeated_error_replay(
                 variant=variant,
                 config=pinned_config,
                 fitted=pinned_fitted,
@@ -990,7 +1000,9 @@ def _independently_recompile_replay_roots(
                 baseline["manifest"],
                 published["manifest"],
                 expected_variant=variant,
-                implementation_revision=implementation_revision,
+                expected_artifact_lineage=expected_manifest[
+                    "artifact_lineage"
+                ],
             )
             _require_exact_replay_publication(
                 Path(published_root), expected_root, label=name
@@ -1006,6 +1018,41 @@ def _independently_recompile_replay_roots(
             for name, payload in artifact_bytes.items()
         },
     }
+
+
+def _require_current_calibration_builder_revisions(artifacts):
+    resolvers = {
+        "first_five": first_five_calibration_builder_revision,
+        "handoff": handoff_calibration_builder_revision,
+        "run_conversion": run_conversion_calibration_builder_revision,
+    }
+    for component in COMPONENTS:
+        snapshot = artifacts[component]
+        if snapshot is None:
+            continue
+        try:
+            artifact = json.loads(
+                snapshot,
+                object_pairs_hook=_strict_json_pairs,
+                parse_constant=_reject_json_constant,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
+            raise ValueError(
+                f"evaluation {component} artifact is invalid JSON"
+            ) from error
+        if not isinstance(artifact, Mapping):
+            raise ValueError(f"evaluation {component} artifact must be an object")
+        revision = artifact.get("implementation_revision")
+        if type(revision) is not str or _GIT_COMMIT.fullmatch(revision) is None:
+            raise ValueError(
+                f"evaluation {component} artifact implementation_revision is invalid"
+            )
+        current = resolvers[component](require_clean=False)
+        if revision != current:
+            raise ValueError(
+                f"evaluation {component} artifact implementation_revision "
+                "does not match current builder revision"
+            )
 
 
 def _read_pinned_regular_file(path, label):
@@ -1061,7 +1108,7 @@ def _validate_replay_pair(
     candidate: Mapping[str, Any],
     *,
     expected_variant: str,
-    implementation_revision: str,
+    expected_artifact_lineage: Mapping[str, Any],
 ) -> None:
     if candidate["variant"] != expected_variant:
         raise ValueError(f"candidate replay variant must be {expected_variant}")
@@ -1085,7 +1132,13 @@ def _validate_replay_pair(
         lineage = candidate["artifact_lineage"].get(component)
         if not isinstance(lineage, Mapping):
             raise ValueError("candidate replay artifact lineage is missing")
-        if lineage.get("implementation_revision") != implementation_revision:
+        expected_lineage = expected_artifact_lineage.get(component)
+        if not isinstance(expected_lineage, Mapping):
+            raise ValueError("expected replay artifact lineage is missing")
+        if (
+            lineage.get("implementation_revision")
+            != expected_lineage.get("implementation_revision")
+        ):
             raise ValueError("candidate artifact implementation revision mismatch")
 
 

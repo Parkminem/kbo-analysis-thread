@@ -22,6 +22,7 @@ from .calibration_acceptance import (
     normalize_live_game_artifact,
     normalize_live_slate_artifact,
     resolve_calibration_lifecycle,
+    validate_expected_lineage_shape,
 )
 from .comparison import compare_v1_v2
 from .config import load_config_bytes
@@ -106,6 +107,45 @@ class _PinnedRoot:
             os.close(descriptor)
 
 
+def validate_live_artifact_request(
+    *,
+    live_artifact_version,
+    acceptance_manifest_path,
+    approval_manifest_path,
+    acceptance_expected_lineage,
+) -> None:
+    if live_artifact_version not in {"v1", "v2"}:
+        raise ValueError("live_artifact_version must be v1 or v2")
+    lifecycle_supplied = any(
+        value is not None
+        for value in (
+            acceptance_manifest_path,
+            approval_manifest_path,
+            acceptance_expected_lineage,
+        )
+    )
+    if live_artifact_version == "v1" and lifecycle_supplied:
+        raise ValueError("calibration lifecycle options are only valid for v2")
+    if approval_manifest_path is not None and acceptance_manifest_path is None:
+        raise ValueError("an acceptance manifest is required for an approval manifest")
+    if (
+        acceptance_expected_lineage is not None
+        and acceptance_manifest_path is None
+    ):
+        raise ValueError(
+            "an acceptance manifest is required for acceptance expected lineage"
+        )
+    if (
+        acceptance_manifest_path is not None
+        and acceptance_expected_lineage is None
+    ):
+        raise ValueError(
+            "acceptance expected lineage is required for an acceptance manifest"
+        )
+    if acceptance_expected_lineage is not None:
+        validate_expected_lineage_shape(acceptance_expected_lineage)
+
+
 def project_live_slate(
     manifest_path,
     fitted_path,
@@ -125,8 +165,12 @@ def project_live_slate(
 
     if mode not in {"prospective", "replay"}:
         raise ValueError("mode must be prospective or replay")
-    if live_artifact_version not in {"v1", "v2"}:
-        raise ValueError("live_artifact_version must be v1 or v2")
+    validate_live_artifact_request(
+        live_artifact_version=live_artifact_version,
+        acceptance_manifest_path=acceptance_manifest_path,
+        approval_manifest_path=approval_manifest_path,
+        acceptance_expected_lineage=acceptance_expected_lineage,
+    )
 
     try:
         config_bytes = Path(config_path).read_bytes()
@@ -300,7 +344,14 @@ def _project_pinned_slate(
         try:
             game_id = _game_id(raw_game_id)
             artifact_path = _artifact_path(output, game_date, f"{game_id}.json")
-            compiled = compile_live_game(game, bundle, priors, config, mode)
+            compiled = compile_live_game(
+                game,
+                bundle,
+                priors,
+                config,
+                mode,
+                live_artifact_version=live_artifact_version,
+            )
             v2_calibration = None
             baseball_input = _jsonable(compiled.baseball_input)
             priority_context = _jsonable(compiled.priority_context)
@@ -868,22 +919,12 @@ def _live_acceptance_expected(
             "evaluator_schema_version": EVALUATOR_SCHEMA,
             "implementation_revision": implementation_revision,
         }
-    expected = _jsonable(supplied)
-    required = {
-        "artifact_sha256",
-        "source_sha256",
-        "official_result_sha256",
-        "config_sha256",
-        "baseline_sha256",
-        "cohort_sha256",
-        "compiler_commit",
-        "simulator_commit",
-        "model_revision",
-        "evaluator_schema_version",
-        "implementation_revision",
-    }
-    if set(expected) != required:
-        raise LiveInputError("acceptance expected lineage fields are invalid")
+    try:
+        expected = validate_expected_lineage_shape(supplied)
+    except ValueError as error:
+        raise LiveInputError(
+            f"acceptance expected lineage is invalid: {error}"
+        ) from error
     actual = {
         "artifact_sha256": dict(artifact_hashes),
         "source_sha256": list(source_hashes),
@@ -945,10 +986,90 @@ def _source_revision(path):
 def _read_optional_snapshot(path, label):
     if path is None:
         return None
+    # A module-level import would cycle through pregame_pipeline.orchestrator.
+    from .calibration_data import MAX_JSON_BYTES
+
+    return _read_pinned_bounded_regular_file(
+        path,
+        label,
+        max_bytes=MAX_JSON_BYTES,
+    )
+
+
+def _read_pinned_bounded_regular_file(path, label, *, max_bytes):
+    """Read one stable, bounded regular-file snapshot without following links."""
+
     try:
-        return Path(path).read_bytes()
+        source = os.fspath(path)
+        before = os.lstat(source)
     except (OSError, TypeError) as error:
-        raise ValueError(f"cannot read {label} snapshot") from error
+        raise ValueError(f"cannot read {label}") from error
+    if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode):
+        raise ValueError(f"{label} must be a regular file")
+    if before.st_size <= 0:
+        raise ValueError(f"{label} must not be empty")
+    if before.st_size > max_bytes:
+        raise ValueError(f"{label} exceeds the size limit")
+
+    flags = os.O_RDONLY
+    for name in ("O_CLOEXEC", "O_NONBLOCK", "O_NOFOLLOW"):
+        flags |= getattr(os, name, 0)
+    descriptor = -1
+    try:
+        descriptor = os.open(source, flags)
+        opened = os.fstat(descriptor)
+        if _authority_file_signature(opened) != _authority_file_signature(
+            before
+        ):
+            raise ValueError(f"{label} changed while being opened")
+        chunks = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(
+                descriptor,
+                min(65_536, max_bytes + 1 - total),
+            )
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b"".join(chunks)
+        after = os.fstat(descriptor)
+        try:
+            final = os.lstat(source)
+        except OSError as error:
+            raise ValueError(f"{label} changed while reading") from error
+    except ValueError:
+        raise
+    except OSError as error:
+        raise ValueError(f"cannot read {label} safely") from error
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+    if len(raw) > max_bytes:
+        raise ValueError(f"{label} exceeds the size limit")
+    signature = _authority_file_signature(before)
+    if (
+        len(raw) != before.st_size
+        or _authority_file_signature(opened) != signature
+        or _authority_file_signature(after) != signature
+        or _authority_file_signature(final) != signature
+    ):
+        raise ValueError(f"{label} changed while reading")
+    return raw
+
+
+def _authority_file_signature(file_stat):
+    return (
+        file_stat.st_dev,
+        file_stat.st_ino,
+        file_stat.st_mode,
+        file_stat.st_nlink,
+        file_stat.st_size,
+        file_stat.st_mtime_ns,
+        file_stat.st_ctime_ns,
+    )
 
 
 def _aware_datetime(value, label):

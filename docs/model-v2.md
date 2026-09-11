@@ -101,6 +101,11 @@ Betman totals are the U/O threshold source. OddsPortal supplies the moneyline pr
 
 `project-slate` compiles every game in one frozen final-lineup manifest. Known source, input, identity, and market-threshold errors are isolated to their game; a fitted-contract mismatch stops the slate before simulation. `prospective` mode can compare a captured V1 artifact and enroll an eligible game in the pinned shadow epoch. `replay` mode never enrolls a game.
 
+The default `--live-artifact-version v1` route is legacy-only. It never
+discovers or applies first-five, handoff-residual, or run-conversion calibration
+artifacts, even when the configured files exist. It also rejects lifecycle
+manifest options. Keep this default for historical production compatibility:
+
 ```bash
 .venv/bin/python tools/model_v2.py project-slate \
   --manifest data/pregame/2026-07-21/live-source-manifest.json \
@@ -109,12 +114,45 @@ Betman totals are the U/O threshold source. OddsPortal supplies the moneyline pr
   --repository-root . \
   --v1-root data/shadow/v1 \
   --shadow-start data/shadow/shadow-start.json \
+  --live-artifact-version v1 \
   --mode prospective \
   --output-root data/predictions \
   --report-root reports/model_v2/live
 ```
 
 For a retrospective run, use `--mode replay`; `--v1-root` remains optional for a historical V1/V2 comparison and `--shadow-start` is ignored for enrollment.
+
+Request `v2-live-game.v2` and `v2-live-slate.v2` explicitly. A live acceptance
+manifest must be accompanied by a separately supplied strict JSON object that
+pins the expected artifact, source, official-result, config, baseline, cohort,
+compiler, simulator, model, evaluator, and implementation lineage. This file is
+an independent current-input assertion; it is not read from the acceptance
+manifest. After the acceptance report and any separate user approval have been
+reviewed, run:
+
+```bash
+.venv/bin/python tools/model_v2.py project-slate \
+  --manifest data/pregame/2026-07-21/live-source-manifest.json \
+  --fitted data/fitted/v2-initial.json \
+  --config config/model_v2.yaml \
+  --repository-root . \
+  --v1-root data/shadow/v1 \
+  --shadow-start data/shadow/shadow-start.json \
+  --live-artifact-version v2 \
+  --acceptance-manifest data/fitted/repeated-error-calibration-acceptance-v1.json \
+  --approval-manifest data/fitted/repeated-error-calibration-approval-v1.json \
+  --acceptance-expected-lineage data/fitted/repeated-error-calibration-expected-lineage-v1.json \
+  --mode prospective \
+  --output-root data/predictions-v2 \
+  --report-root reports/model_v2/live-v2
+```
+
+Omit `--approval-manifest` until explicit approval exists; a valid acceptance
+manifest alone can produce `replay_accepted` but cannot clear first-five
+quarantine. Approval without acceptance, acceptance without expected lineage,
+expected lineage without acceptance, and any lifecycle option on v1 fail before
+publication. Missing or invalid handoff lifecycle evidence blocks a v2 game;
+the v1 route remains isolated and unchanged.
 
 The checked-in five-game replay fixture is under
 `tests/fixtures/model_v2/live_slate/`. It freezes the exact game IDs,
@@ -479,10 +517,12 @@ model, evaluator, acceptance, and approval hashes; any mismatch returns to the
 fail-closed state.
 
 Legacy `v2-live-game.v1` and `v2-live-slate.v1` replays remain byte-compatible.
-With no new artifacts they retain their historical projections, first-five
-probabilities, priorities, hashes, normalized values, and rendered Korean text.
-Compatibility readers may add `source_schema_version` to the read-only view,
-but they do not upgrade the source artifact or apply v2 lifecycle state to it.
+They retain their historical projections, first-five probabilities, priorities,
+hashes, normalized values, and rendered Korean text whether or not new
+calibration files exist. The legacy-only compiler path does not open those
+files. Compatibility readers may add `source_schema_version` to the read-only
+view, but they do not upgrade the source artifact or apply v2 lifecycle state
+to it.
 
 ## Shadow and Promotion
 

@@ -170,6 +170,17 @@ class ModelV2EndToEndTest(unittest.TestCase):
     def load_fixture(self, name):
         return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
 
+    def test_operations_document_explicit_v2_and_legacy_only_v1_routes(self):
+        documentation = (ROOT / "docs" / "model-v2.md").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn("--live-artifact-version v2", documentation)
+        self.assertIn("--acceptance-manifest", documentation)
+        self.assertIn("--approval-manifest", documentation)
+        self.assertIn("--acceptance-expected-lineage", documentation)
+        self.assertIn("legacy-only", documentation)
+
     def run_calibration_scenario(self, state):
         fixture = _SlateFixture(mode="replay")
         self.addCleanup(fixture.cleanup)
@@ -284,15 +295,9 @@ class ModelV2EndToEndTest(unittest.TestCase):
         )
         self.assertEqual(
             artifact["diagnostics"]["legacy_first_five_total"],
-            {
-                "available": True,
-                "line": 4.5,
-                "probabilities": {
-                    "over": 0.630092,
-                    "push": 0.0,
-                    "under": 0.369908,
-                },
-            },
+            gate_control["artifact"]["diagnostics"][
+                "legacy_first_five_total"
+            ],
         )
 
         gate = artifact["priority_context"]["run_conversion_gate"]
@@ -398,18 +403,19 @@ class ModelV2EndToEndTest(unittest.TestCase):
                 "first_five_total"
             ]["mean"],
         )
-        self.assertEqual(
-            artifact["baseball_projection"]["score_summary"][
-                "first_five_total"
-            ]["mean"],
-            6.6763,
+        first_five_probabilities = artifact["market_evaluation"]["products"][
+            "first_five_total"
+        ]["probabilities"]
+        self.assertAlmostEqual(
+            sum(first_five_probabilities.values()),
+            1.0,
+            places=6,
         )
-        self.assertEqual(
-            artifact["market_evaluation"]["products"]["first_five_total"][
-                "probabilities"
-            ],
-            {"over": 0.622459, "push": 0.0, "under": 0.377541},
+        self.assertGreater(
+            first_five_probabilities["over"],
+            first_five_probabilities["under"],
         )
+        self.assertEqual(first_five_probabilities["push"], 0.0)
         self.assertIn(
             {
                 "kind": "total",

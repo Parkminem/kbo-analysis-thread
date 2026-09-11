@@ -83,7 +83,11 @@ from analysis_tools.model_v2.first_five_monitor import (
 )
 from analysis_tools.model_v2.fit import fit_model, load_training_rows, serialize_fitted_artifact
 from analysis_tools.model_v2.live_input import LiveInputError
-from analysis_tools.model_v2.live_pipeline import project_live_slate
+from analysis_tools.model_v2.live_pipeline import (
+    _read_pinned_bounded_regular_file,
+    project_live_slate,
+    validate_live_artifact_request,
+)
 from analysis_tools.model_v2.live_report import PinnedReportRoot, write_live_reports
 from analysis_tools.model_v2.live_sources import LiveSourceError
 from analysis_tools.model_v2.v1_shadow import (
@@ -118,6 +122,9 @@ from analysis_tools.model_v2.training_data import (
     read_training_dataset,
     write_training_dataset,
 )
+
+
+_MAX_ACCEPTANCE_EXPECTED_LINEAGE_BYTES = 1024 * 1024
 
 
 EXIT_OK = 0
@@ -322,6 +329,14 @@ def build_parser() -> argparse.ArgumentParser:
     slate.add_argument("--repository-root", type=Path, default=Path.cwd())
     slate.add_argument("--v1-root", type=Path)
     slate.add_argument("--shadow-start", type=Path)
+    slate.add_argument(
+        "--live-artifact-version",
+        choices=("v1", "v2"),
+        default="v1",
+    )
+    slate.add_argument("--acceptance-manifest", type=Path)
+    slate.add_argument("--approval-manifest", type=Path)
+    slate.add_argument("--acceptance-expected-lineage", type=Path)
     slate.add_argument(
         "--mode", choices=("prospective", "replay"), required=True
     )
@@ -1172,6 +1187,23 @@ def _project(args: argparse.Namespace) -> int:
 
 
 def _project_slate(args: argparse.Namespace) -> int:
+    live_artifact_version = getattr(args, "live_artifact_version", "v1")
+    acceptance_manifest = getattr(args, "acceptance_manifest", None)
+    approval_manifest = getattr(args, "approval_manifest", None)
+    expected_lineage = _read_acceptance_expected_lineage(
+        getattr(args, "acceptance_expected_lineage", None)
+    )
+    validate_live_artifact_request(
+        live_artifact_version=live_artifact_version,
+        acceptance_manifest_path=acceptance_manifest,
+        approval_manifest_path=approval_manifest,
+        acceptance_expected_lineage=expected_lineage,
+    )
+    calibration_max_age_days = None
+    if live_artifact_version == "v2":
+        calibration_max_age_days = load_config(
+            args.config
+        ).live.calibration_artifact_max_age_days
     with PinnedReportRoot(args.report_root) as report_store:
         result = project_live_slate(
             manifest_path=args.manifest,
@@ -1183,6 +1215,10 @@ def _project_slate(args: argparse.Namespace) -> int:
             report_root=args.report_root,
             v1_root=args.v1_root,
             shadow_start_path=args.shadow_start,
+            live_artifact_version=live_artifact_version,
+            acceptance_manifest_path=acceptance_manifest,
+            approval_manifest_path=approval_manifest,
+            acceptance_expected_lineage=expected_lineage,
         )
         report_store.verify()
         reports = write_live_reports(
@@ -1192,6 +1228,8 @@ def _project_slate(args: argparse.Namespace) -> int:
             reporting_manifest_path=args.manifest,
             reporting_repository_root=args.repository_root,
             reporting_config_path=args.config,
+            expected_calibration_lineage=expected_lineage,
+            calibration_max_age_days=calibration_max_age_days,
         )
     summary = {
         "schema_version": result["schema_version"],
@@ -1211,6 +1249,43 @@ def _project_slate(args: argparse.Namespace) -> int:
         )
     )
     return EXIT_OK
+
+
+def _read_acceptance_expected_lineage(path: Path | None) -> dict[str, Any] | None:
+    if path is None:
+        return None
+    raw = _read_pinned_bounded_regular_file(
+        path,
+        "acceptance expected lineage",
+        max_bytes=_MAX_ACCEPTANCE_EXPECTED_LINEAGE_BYTES,
+    )
+
+    def unique_object(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError(
+                    f"acceptance expected lineage contains duplicate key: {key}"
+                )
+            value[key] = item
+        return value
+
+    def reject_constant(value):
+        raise ValueError(
+            f"acceptance expected lineage contains nonfinite value: {value}"
+        )
+
+    try:
+        value = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=unique_object,
+            parse_constant=reject_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
+        raise ValueError("acceptance expected lineage is invalid JSON") from error
+    if type(value) is not dict:
+        raise ValueError("acceptance expected lineage must contain a JSON object")
+    return value
 
 
 def _identity_lock(pregame: dict[str, Any], registry_path: Path | None) -> dict[str, Any] | None:

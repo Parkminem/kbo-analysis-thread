@@ -390,11 +390,22 @@ def compile_live_game(
     priors: Any,
     config: Any,
     mode: str,
+    *,
+    live_artifact_version: str | None = None,
 ) -> CompiledLiveGame:
     """Compile one final snapshot into isolated baseball and market inputs."""
 
+    if live_artifact_version not in {None, "v1", "v2"}:
+        raise LiveInputError("live_artifact_version must be v1 or v2")
     try:
-        return _compile_live_game(game, bundle, priors, config, mode)
+        return _compile_live_game(
+            game,
+            bundle,
+            priors,
+            config,
+            mode,
+            live_artifact_version=live_artifact_version,
+        )
     except LiveInputError:
         raise
     except (LiveSourceError, StarterProjectionError) as error:
@@ -458,6 +469,8 @@ def _compile_live_game(
     priors: Any,
     config: Any,
     mode: str,
+    *,
+    live_artifact_version: str | None,
 ) -> CompiledLiveGame:
     if mode not in {"prospective", "replay"}:
         raise LiveInputError("mode must be prospective or replay")
@@ -783,14 +796,17 @@ def _compile_live_game(
     if mode == "replay":
         quality_flags.append("retrospective_replay")
 
-    first_five_calibration = _compile_first_five_calibration(
-        bundle=bundle,
-        live_config=live_config,
-        scheduled_first_pitch=first_pitch,
-        park_id=_required_text(snapshot, "venue_id", "game"),
-        away_starter=away_starter.to_dict(),
-        home_starter=home_starter.to_dict(),
-    )
+    if live_artifact_version == "v1":
+        first_five_calibration = _legacy_first_five_calibration()
+    else:
+        first_five_calibration = _compile_first_five_calibration(
+            bundle=bundle,
+            live_config=live_config,
+            scheduled_first_pitch=first_pitch,
+            park_id=_required_text(snapshot, "venue_id", "game"),
+            away_starter=away_starter.to_dict(),
+            home_starter=home_starter.to_dict(),
+        )
     if first_five_calibration["status"] == "calibrated":
         _validate_calibrated_offense_input(
             away_offense_simulation, "away", away_team
@@ -800,13 +816,20 @@ def _compile_live_game(
         )
     if first_five_calibration["status"] == "legacy_uncalibrated":
         quality_flags.append("first_five_calibration_artifact_unavailable")
-    run_conversion_gate = _compile_run_conversion_gate(
-        bundle=bundle,
-        live_config=live_config,
-        scheduled_first_pitch=first_pitch,
-        home_offense=home_offense,
-        away_offense=away_offense,
-    )
+    if live_artifact_version == "v1":
+        run_conversion_gate = build_run_conversion_gate(
+            home_offense.detail["run_conversion_evidence"],
+            away_offense.detail["run_conversion_evidence"],
+            None,
+        )
+    else:
+        run_conversion_gate = _compile_run_conversion_gate(
+            bundle=bundle,
+            live_config=live_config,
+            scheduled_first_pitch=first_pitch,
+            home_offense=home_offense,
+            away_offense=away_offense,
+        )
     if run_conversion_gate["status"] == "artifact_unavailable":
         quality_flags.append("run_conversion_support_artifact_unavailable")
 
@@ -3074,6 +3097,16 @@ def _response_prior_strength(priors: Any) -> float:
     return _positive_number(value, "response prior strength")
 
 
+def _legacy_first_five_calibration() -> dict[str, Any]:
+    return {
+        "schema_version": "first-five-calibration-runtime.v1",
+        "status": "legacy_uncalibrated",
+        "artifact_sha256": None,
+        "effective_share": 5.0 / 9.0,
+        "source_quality_reason": "first_five_calibration_artifact_unavailable",
+    }
+
+
 def _compile_first_five_calibration(
     *,
     bundle: LiveSourceBundle,
@@ -3087,13 +3120,7 @@ def _compile_first_five_calibration(
     # rebuilds trusted training rows.
     from .first_five_calibration import load_first_five_calibration
 
-    unavailable = {
-        "schema_version": "first-five-calibration-runtime.v1",
-        "status": "legacy_uncalibrated",
-        "artifact_sha256": None,
-        "effective_share": 5.0 / 9.0,
-        "source_quality_reason": "first_five_calibration_artifact_unavailable",
-    }
+    unavailable = _legacy_first_five_calibration()
     relative = _config_raw(
         live_config,
         ("first_five_calibration_artifact",),

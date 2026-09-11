@@ -17,6 +17,8 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from analysis_tools.model_v2 import calibration_data as calibration_data_module
+from analysis_tools.model_v2 import evaluate as evaluate_module
 from analysis_tools.model_v2 import live_pipeline
 from analysis_tools.model_v2 import report as report_module
 from analysis_tools.model_v2 import simulation as simulation_module
@@ -32,6 +34,12 @@ from analysis_tools.model_v2.evaluate import (
     _evaluator_revision,
     evaluate_repeated_error_replay_roots,
 )
+from analysis_tools.model_v2.first_five_calibration import (
+    calibration_builder_revision as first_five_calibration_builder_revision,
+)
+from analysis_tools.model_v2.handoff_residual import (
+    calibration_builder_revision as handoff_calibration_builder_revision,
+)
 from analysis_tools.model_v2.live_pipeline import (
     _canonical_bytes,
     _write_immutable,
@@ -46,11 +54,25 @@ from analysis_tools.model_v2.live_report import (
     render_live_slate_report,
     write_live_reports,
 )
+from analysis_tools.model_v2.run_conversion_support import (
+    calibration_builder_revision as run_conversion_calibration_builder_revision,
+)
 from analysis_tools.model_v2.v1_shadow import ShadowValidationError
 from tests.model_v2.live_test_support import (
     bundle as baseball_evidence,
     fitted_artifact,
     game,
+)
+
+
+_HANDOFF_BUILDER_REVISION = handoff_calibration_builder_revision(
+    require_clean=False
+)
+_FIRST_FIVE_BUILDER_REVISION = first_five_calibration_builder_revision(
+    require_clean=False
+)
+_RUN_CONVERSION_BUILDER_REVISION = (
+    run_conversion_calibration_builder_revision(require_clean=False)
 )
 
 
@@ -70,6 +92,26 @@ def _json_bytes(value):
 
 def _sha256(value):
     return "sha256:" + hashlib.sha256(value).hexdigest()
+
+
+def _placeholder_expected_lineage():
+    return {
+        "artifact_sha256": {
+            "first_five": None,
+            "handoff": None,
+            "run_conversion": None,
+        },
+        "source_sha256": ["sha256:" + "1" * 64],
+        "official_result_sha256": [],
+        "config_sha256": "sha256:" + "2" * 64,
+        "baseline_sha256": "sha256:" + "3" * 64,
+        "cohort_sha256": "sha256:" + "4" * 64,
+        "compiler_commit": "5" * 40,
+        "simulator_commit": "6" * 40,
+        "model_revision": "kbo-v2-fit-v1",
+        "evaluator_schema_version": "calibration-acceptance.v1",
+        "implementation_revision": "7" * 40,
+    }
 
 
 def _cycle_window(traffic, damage, plate_appearances):
@@ -173,7 +215,7 @@ def _first_five_artifact():
             "shrinkage_strength": 8.0,
             "share_min": 0.40,
             "share_max": 0.65,
-            "implementation_revision": "a" * 40,
+            "implementation_revision": _FIRST_FIVE_BUILDER_REVISION,
         }
     )
 
@@ -215,7 +257,7 @@ def _handoff_artifact():
                     "upper": 0.5,
                 },
             },
-            "implementation_revision": _evaluator_revision(),
+            "implementation_revision": _HANDOFF_BUILDER_REVISION,
             "seed": 20260714,
         }
     )
@@ -267,7 +309,7 @@ def _run_conversion_artifact():
         "activation_threshold": 0.01,
         "support_threshold": -0.25,
         "minimum_confidence": 0.45,
-        "implementation_revision": _evaluator_revision(),
+        "implementation_revision": _RUN_CONVERSION_BUILDER_REVISION,
         "seed": 20260714,
     })
 
@@ -321,8 +363,6 @@ def _write_component_artifacts(fixture):
         "handoff": _handoff_artifact(),
         "run_conversion": _run_conversion_artifact(),
     }
-    values["first_five"]["implementation_revision"] = _evaluator_revision()
-    _seal_payload(values["first_five"])
     paths = {}
     for name, value in values.items():
         path = fixture.root / f"{name}.json"
@@ -1120,6 +1160,20 @@ class _SlateFixture:
 
 
 class LivePipelineTest(unittest.TestCase):
+    def test_component_fixtures_track_their_committed_builder_revisions(self):
+        self.assertEqual(
+            _first_five_artifact()["implementation_revision"],
+            first_five_calibration_builder_revision(require_clean=False),
+        )
+        self.assertEqual(
+            _handoff_artifact()["implementation_revision"],
+            handoff_calibration_builder_revision(require_clean=False),
+        )
+        self.assertEqual(
+            _run_conversion_artifact()["implementation_revision"],
+            run_conversion_calibration_builder_revision(require_clean=False),
+        )
+
     def test_replay_projection_and_evaluation_trace_use_one_simulation_pass(self):
         fixture = _SlateFixture(mode="replay")
         self.addCleanup(fixture.cleanup)
@@ -1219,6 +1273,92 @@ class LivePipelineTest(unittest.TestCase):
             {"deferred"},
         )
 
+    def test_evaluator_rejects_every_noncurrent_builder_revision_before_recompile(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        frozen_root = _install_replay_frozen_root(fixture)
+        artifacts, artifact_paths = _write_component_artifacts(fixture)
+        baseline_root = fixture.root / "builder-baseline"
+        compile_repeated_error_replay(
+            variant="baseline",
+            config=fixture.config_path,
+            fitted=fixture.fitted_path,
+            frozen_pregame_root=frozen_root,
+            active_artifacts={name: None for name in COMPONENTS},
+            seed=20260714,
+            output_root=baseline_root,
+        )
+        variants = {
+            "first_five": "first-five",
+            "handoff": "handoff",
+            "run_conversion": "run-conversion",
+        }
+        invalid_revisions = {
+            "first_five": "b8e3b8af781169bd731245a46d67e9c69812fa36",
+            "handoff": "f" * 40,
+            "run_conversion": "b8e3b8af781169bd731245a46d67e9c69812fa36",
+        }
+        candidate_roots = {}
+        for component, variant in variants.items():
+            candidate_root = fixture.root / f"builder-{component}"
+            compile_repeated_error_replay(
+                variant=variant,
+                config=fixture.config_path,
+                fitted=fixture.fitted_path,
+                frozen_pregame_root=frozen_root,
+                active_artifacts={
+                    name: artifact_paths[name] if name == component else None
+                    for name in COMPONENTS
+                },
+                seed=20260714,
+                output_root=candidate_root,
+            )
+            candidate_roots[component] = candidate_root
+
+        for component in COMPONENTS:
+            with self.subTest(component=component):
+                stale = deepcopy(artifacts[component])
+                stale["implementation_revision"] = invalid_revisions[component]
+                _seal_payload(stale)
+                stale_path = fixture.root / f"stale-{component}.json"
+                stale_path.write_bytes(_json_bytes(stale))
+                selected_roots = {
+                    name: candidate_roots[name] if name == component else None
+                    for name in COMPONENTS
+                }
+                selected_roots["combined"] = None
+                selected_artifacts = {
+                    name: stale_path if name == component else None
+                    for name in COMPONENTS
+                }
+
+                with patch.object(
+                    evaluate_module,
+                    "compile_repeated_error_replay",
+                    wraps=compile_repeated_error_replay,
+                ) as authoritative_compile, self.assertRaises(
+                    ValueError
+                ) as caught:
+                    evaluate_repeated_error_replay_roots(
+                        config=fixture.config_path,
+                        fitted=fixture.fitted_path,
+                        baseline_root=baseline_root,
+                        candidate_roots=selected_roots,
+                        active_artifacts=selected_artifacts,
+                        frozen_pregame_root=frozen_root,
+                        official_postgame_root=fixture.root / "unused-official",
+                        implementation_revision=_evaluator_revision(),
+                        bootstrap_seed=20260714,
+                        bootstrap_resamples=2000,
+                        output=fixture.root / f"unused-{component}.json",
+                    )
+
+                self.assertIn(
+                    "does not match current builder revision",
+                    str(caught.exception),
+                )
+                authoritative_compile.assert_not_called()
+
     def test_evaluator_recompilation_rejects_resealed_replay_forgeries(self):
         fixture = _SlateFixture(mode="replay")
         self.addCleanup(fixture.cleanup)
@@ -1304,6 +1444,34 @@ class LivePipelineTest(unittest.TestCase):
                 config_hash="sha256:" + "1" * 64,
                 model_revision="kbo-v2-fit-v1",
                 source_hashes=("sha256:" + "5" * 64,),
+            )
+
+    def test_acceptance_compares_shape_valid_lineage_to_current_inputs(self):
+        inputs = {
+            "artifact_hashes": {
+                "first_five": None,
+                "handoff": "sha256:" + "2" * 64,
+                "run_conversion": None,
+            },
+            "config_hash": "sha256:" + "1" * 64,
+            "model_revision": "kbo-v2-fit-v1",
+            "source_hashes": ("sha256:" + "5" * 64,),
+        }
+        expected = live_pipeline._live_acceptance_expected(
+            acceptance_bytes=None,
+            supplied=None,
+            **inputs,
+        )
+        expected["config_sha256"] = "sha256:" + "9" * 64
+
+        with self.assertRaisesRegex(
+            LiveInputError,
+            "acceptance expected lineage mismatch: config_sha256",
+        ):
+            live_pipeline._live_acceptance_expected(
+                acceptance_bytes=b"{}\n",
+                supplied=expected,
+                **inputs,
             )
 
     def test_v2_missing_first_five_is_local_diagnostic_fallback(self):
@@ -1637,6 +1805,263 @@ class LivePipelineTest(unittest.TestCase):
                 "| 2 | 20260719&#45;KIA&#45;SSG | 5이닝 언더오버 | 6.5 언더 | 56.8% |",
             ):
                 self.assertIn(exact_line, rendered.splitlines())
+
+    def test_v1_writer_ignores_installed_calibration_artifacts_byte_for_byte(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        baseline_output = fixture.root / "baseline-output"
+        baseline_reports = fixture.root / "baseline-reports"
+        candidate_output = fixture.root / "candidate-output"
+        candidate_reports = fixture.root / "candidate-reports"
+
+        baseline = project_live_slate(
+            **fixture.arguments(
+                output_root=baseline_output,
+                report_root=baseline_reports,
+            )
+        )
+        game_id = "20260721-AWAY-HOME-01"
+        baseline_game = Path(
+            baseline["games"][game_id]["artifact_path"]
+        ).read_bytes()
+
+        fitted_root = fixture.repository_root / "data" / "fitted"
+        fitted_root.mkdir(parents=True)
+        installed = {
+            "first-five-calibration-v1.json": _first_five_artifact(),
+            "bullpen-handoff-residual-v1.json": _handoff_artifact(),
+            "run-conversion-support-v1.json": _run_conversion_artifact(),
+        }
+        for name, artifact in installed.items():
+            (fitted_root / name).write_bytes(_json_bytes(artifact))
+
+        candidate = project_live_slate(
+            **fixture.arguments(
+                output_root=candidate_output,
+                report_root=candidate_reports,
+            )
+        )
+        candidate_game = Path(
+            candidate["games"][game_id]["artifact_path"]
+        ).read_bytes()
+
+        self.assertEqual(baseline["schema_version"], "v2-live-slate.v1")
+        self.assertEqual(candidate["schema_version"], "v2-live-slate.v1")
+        self.assertEqual(candidate_game, baseline_game)
+        baseline_row = baseline["games"][game_id]
+        candidate_row = candidate["games"][game_id]
+        for key in (
+            "artifact_hash",
+            "baseball_hash",
+            "draw_hash",
+            "market_status",
+            "prospective_eligible",
+        ):
+            self.assertEqual(candidate_row[key], baseline_row[key])
+
+    def test_lifecycle_options_fail_before_publication_without_exact_v2_request(self):
+        cases = (
+            (
+                "v1 acceptance",
+                {"acceptance_manifest_path": "acceptance"},
+                "only valid for v2",
+            ),
+            (
+                "v1 approval",
+                {"approval_manifest_path": "approval"},
+                "only valid for v2",
+            ),
+            (
+                "v1 expected lineage",
+                {"acceptance_expected_lineage": {"independent": True}},
+                "only valid for v2",
+            ),
+            (
+                "v2 acceptance without expected lineage",
+                {
+                    "live_artifact_version": "v2",
+                    "acceptance_manifest_path": "acceptance",
+                },
+                "expected lineage is required",
+            ),
+            (
+                "v2 expected lineage without acceptance",
+                {
+                    "live_artifact_version": "v2",
+                    "acceptance_expected_lineage": {"independent": True},
+                },
+                "acceptance manifest is required",
+            ),
+            (
+                "v2 approval without acceptance",
+                {
+                    "live_artifact_version": "v2",
+                    "approval_manifest_path": "approval",
+                },
+                "acceptance manifest is required",
+            ),
+        )
+        for name, changes, message in cases:
+            with self.subTest(name=name):
+                fixture = _SlateFixture(mode="replay")
+                self.addCleanup(fixture.cleanup)
+                (fixture.root / "acceptance").write_bytes(b"{}\n")
+                (fixture.root / "approval").write_bytes(b"{}\n")
+                resolved = {
+                    key: fixture.root / value
+                    if key.endswith("_path")
+                    else value
+                    for key, value in changes.items()
+                }
+
+                with self.assertRaisesRegex(ValueError, message):
+                    project_live_slate(**fixture.arguments(**resolved))
+
+                self.assertEqual(list(fixture.output_root.iterdir()), [])
+                self.assertEqual(list(fixture.report_root.iterdir()), [])
+
+    def test_lifecycle_authority_symlinks_fail_before_output_roots(self):
+        for option in (
+            "acceptance_manifest_path",
+            "approval_manifest_path",
+        ):
+            with self.subTest(option=option):
+                fixture = _SlateFixture(mode="replay")
+                self.addCleanup(fixture.cleanup)
+                target = fixture.root / "authority-target.json"
+                target.write_bytes(b"{}\n")
+                authority = fixture.root / "authority.json"
+                authority.symlink_to(target)
+                acceptance = fixture.root / "acceptance.json"
+                acceptance.write_bytes(b"{}\n")
+                output_root = fixture.root / "uncreated-output"
+                report_root = fixture.root / "uncreated-reports"
+                lifecycle = {
+                    "acceptance_manifest_path": acceptance,
+                    option: authority,
+                }
+
+                with self.assertRaisesRegex(ValueError, "regular file|safely"):
+                    project_live_slate(
+                        **fixture.arguments(
+                            output_root=output_root,
+                            report_root=report_root,
+                            live_artifact_version="v2",
+                            acceptance_expected_lineage=(
+                                _placeholder_expected_lineage()
+                            ),
+                            **lifecycle,
+                        )
+                    )
+
+                self.assertFalse(output_root.exists())
+                self.assertFalse(report_root.exists())
+
+    def test_lifecycle_authority_oversize_fails_before_output_roots(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        acceptance = fixture.root / "acceptance.json"
+        acceptance.write_bytes(b"{}\n")
+        output_root = fixture.root / "uncreated-output"
+        report_root = fixture.root / "uncreated-reports"
+
+        with patch.object(
+            calibration_data_module,
+            "MAX_JSON_BYTES",
+            2,
+        ), self.assertRaisesRegex(ValueError, "size limit"):
+            project_live_slate(
+                **fixture.arguments(
+                    output_root=output_root,
+                    report_root=report_root,
+                    live_artifact_version="v2",
+                    acceptance_manifest_path=acceptance,
+                    acceptance_expected_lineage=_placeholder_expected_lineage(),
+                )
+            )
+
+        self.assertFalse(output_root.exists())
+        self.assertFalse(report_root.exists())
+
+    def test_lifecycle_authority_same_size_mutation_fails_before_output_roots(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        acceptance = fixture.root / "acceptance.json"
+        acceptance.write_bytes(b'{"value":0}\n')
+        output_root = fixture.root / "uncreated-output"
+        report_root = fixture.root / "uncreated-reports"
+        real_read = os.read
+        mutated = False
+
+        def mutate_after_read(descriptor, size):
+            nonlocal mutated
+            raw = real_read(descriptor, size)
+            if raw and not mutated:
+                mutated = True
+                acceptance.write_bytes(b'{"value":1}\n')
+            return raw
+
+        with patch.object(
+            live_pipeline.os,
+            "read",
+            side_effect=mutate_after_read,
+        ), self.assertRaisesRegex(ValueError, "changed while reading"):
+            project_live_slate(
+                **fixture.arguments(
+                    output_root=output_root,
+                    report_root=report_root,
+                    live_artifact_version="v2",
+                    acceptance_manifest_path=acceptance,
+                    acceptance_expected_lineage=_placeholder_expected_lineage(),
+                )
+            )
+
+        self.assertFalse(output_root.exists())
+        self.assertFalse(report_root.exists())
+
+    def test_lifecycle_authority_rejects_fifo_and_device_before_output_roots(self):
+        cases = []
+        if hasattr(os, "mkfifo"):
+            cases.append("fifo")
+        if Path("/dev/null").exists():
+            cases.append("device")
+        for kind in cases:
+            with self.subTest(kind=kind):
+                fixture = _SlateFixture(mode="replay")
+                self.addCleanup(fixture.cleanup)
+                authority = fixture.root / "authority"
+                if kind == "fifo":
+                    os.mkfifo(authority)
+                else:
+                    authority = Path("/dev/null")
+                output_root = fixture.root / "uncreated-output"
+                report_root = fixture.root / "uncreated-reports"
+                original_read_bytes = Path.read_bytes
+
+                def read_bytes(path):
+                    if kind == "fifo" and path == authority:
+                        return b"{}\n"
+                    return original_read_bytes(path)
+
+                with patch.object(
+                    Path,
+                    "read_bytes",
+                    read_bytes,
+                ), self.assertRaisesRegex(ValueError, "regular file"):
+                    project_live_slate(
+                        **fixture.arguments(
+                            output_root=output_root,
+                            report_root=report_root,
+                            live_artifact_version="v2",
+                            acceptance_manifest_path=authority,
+                            acceptance_expected_lineage=(
+                                _placeholder_expected_lineage()
+                            ),
+                        )
+                    )
+
+                self.assertFalse(output_root.exists())
+                self.assertFalse(report_root.exists())
 
     def test_v2_writer_treats_missing_handoff_artifact_as_game_fatal(self):
         import inspect

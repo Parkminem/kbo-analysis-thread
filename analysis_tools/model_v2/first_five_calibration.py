@@ -39,6 +39,23 @@ from analysis_tools.model_v2.training_store import (
 SCHEMA_VERSION = "first-five-calibration.v1"
 BOOTSTRAP_SAMPLES = 2_000
 MINIMUM_ELIGIBLE_GAMES = 30
+CALIBRATION_BUILDER_FILES = (
+    "analysis_tools/model_v2/calibration_data.py",
+    "analysis_tools/model_v2/cli.py",
+    "analysis_tools/model_v2/first_five_calibration.py",
+    "tools/model_v2.py",
+    "analysis_tools/model_v2/training_data.py",
+    "analysis_tools/model_v2/training_store.py",
+    "analysis_tools/model_v2/sources.py",
+    "analysis_tools/model_v2/config.py",
+    "analysis_tools/model_v2/live_input.py",
+    "analysis_tools/model_v2/offense.py",
+    "analysis_tools/model_v2/live_priors.py",
+    "analysis_tools/model_v2/live_sources.py",
+    "analysis_tools/model_v2/schemas.py",
+    "analysis_tools/model_v2/snapshots.py",
+    "analysis_tools/pregame_pipeline/publisher.py",
+)
 _MINIMUM_SPLIT_LEVEL_ROWS = 20
 _MINIMUM_FORWARD_GAIN = 0.0005
 _MINIMUM_POSITIVE_FOLD_SHARE = 2 / 3
@@ -553,6 +570,60 @@ def resolve_first_five_calibration_revision(
         full_revision,
         created_at.astimezone(timezone(timedelta(hours=9))),
     )
+
+
+def calibration_builder_revision(*, require_clean: bool) -> str:
+    """Return the latest committed revision of the first-five builder."""
+
+    root = Path(__file__).resolve().parents[2]
+    if require_clean:
+        try:
+            status = subprocess.run(
+                [
+                    "git",
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--",
+                    *CALIBRATION_BUILDER_FILES,
+                ],
+                cwd=root,
+                text=True,
+                capture_output=True,
+                check=True,
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError) as error:
+            raise FirstFiveCalibrationRevisionError(
+                "cannot inspect first-five calibration builder"
+            ) from error
+        if status:
+            raise FirstFiveCalibrationRevisionError(
+                "first-five calibration builder is dirty or uncommitted"
+            )
+    try:
+        revision = subprocess.run(
+            [
+                "git",
+                "log",
+                "-1",
+                "--format=%H",
+                "--",
+                *CALIBRATION_BUILDER_FILES,
+            ],
+            cwd=root,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise FirstFiveCalibrationRevisionError(
+            "cannot determine committed first-five calibration builder revision"
+        ) from error
+    if not _COMMIT.fullmatch(revision):
+        raise FirstFiveCalibrationRevisionError(
+            "cannot determine committed first-five calibration builder revision"
+        )
+    return revision
 
 
 def fit_first_five_calibration(
@@ -1232,10 +1303,12 @@ def write_first_five_calibration(path: Path, artifact: Mapping[str, Any]) -> Non
 
 __all__ = [
     "BOOTSTRAP_SAMPLES",
+    "CALIBRATION_BUILDER_FILES",
     "FirstFiveCalibration",
     "FirstFiveCalibrationOutput",
     "FirstFiveCalibrationFitError",
     "FirstFiveCalibrationRevisionError",
+    "calibration_builder_revision",
     "fit_first_five_calibration",
     "load_first_five_calibration",
     "open_first_five_calibration_output",

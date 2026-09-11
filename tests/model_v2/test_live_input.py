@@ -2082,6 +2082,53 @@ class CompiledLiveGameTest(unittest.TestCase):
             baseball_input_hash(result.baseball_input),
         )
 
+    def test_explicit_v1_writer_intent_does_not_discover_first_five_artifact(self):
+        self.assertIn(
+            "live_artifact_version",
+            __import__("inspect").signature(compile_live_game).parameters,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifact = _first_five_artifact()
+            bundle = _bundle_with_first_five_artifact(root, artifact)
+
+            compatible = compile_live_game(
+                game(),
+                bundle,
+                fitted_priors(),
+                repository_config(),
+                "prospective",
+            )
+            legacy = compile_live_game(
+                game(),
+                bundle,
+                fitted_priors(),
+                repository_config(),
+                "prospective",
+                live_artifact_version="v1",
+            )
+
+        self.assertEqual(
+            compatible.baseball_input["first_five_calibration"]["status"],
+            "calibrated",
+        )
+        self.assertEqual(
+            dict(legacy.baseball_input["first_five_calibration"]),
+            {
+                "schema_version": "first-five-calibration-runtime.v1",
+                "status": "legacy_uncalibrated",
+                "artifact_sha256": None,
+                "effective_share": 5.0 / 9.0,
+                "source_quality_reason": (
+                    "first_five_calibration_artifact_unavailable"
+                ),
+            },
+        )
+        self.assertIn(
+            "first_five_calibration_artifact_unavailable",
+            legacy.quality["flags"],
+        )
+
     def test_calibrated_compile_rejects_unbacked_full_lineup_runs(self):
         original = compile_offense
 

@@ -2895,7 +2895,7 @@ def validate_acceptance_manifest(
         max_age_days=max_age_days,
         label="acceptance manifest",
     )
-    expected_value = _expected_lineage(expected)
+    expected_value = validate_expected_lineage_shape(expected)
     official_results = _hash_list_allow_empty(
         manifest["official_result_sha256"],
         "acceptance official_result_sha256",
@@ -4926,7 +4926,7 @@ def resolve_calibration_lifecycle(
 ) -> dict[str, Any]:
     """Derive component lifecycle states; caller input cannot request a state."""
 
-    expected_value = _expected_lineage(expected)
+    expected_value = validate_expected_lineage_shape(expected)
     accepted = None
     if acceptance is not None:
         accepted = validate_acceptance_manifest(
@@ -5009,8 +5009,10 @@ def validate_lifecycle_proof(
     _closed(proof, _LIFECYCLE_FIELDS, "calibration lifecycle proof")
     if proof["schema_version"] != "v2-calibration-lifecycle-proof.v1":
         raise ValueError("calibration lifecycle proof schema_version is invalid")
-    embedded_expected = _expected_lineage(proof["expected_lineage"])
-    authoritative_expected = _expected_lineage(expected)
+    embedded_expected = validate_expected_lineage_shape(
+        proof["expected_lineage"]
+    )
+    authoritative_expected = validate_expected_lineage_shape(expected)
     _require_current_expected_lineage(
         embedded_expected, authoritative_expected
     )
@@ -5222,7 +5224,9 @@ def _validate_v2_game(
                 "v2 projected game requires authoritative current expected lineage"
             )
         _validate_max_age_days(max_age_days, required=True)
-        authoritative_expected = _expected_lineage(expected_lineage)
+        authoritative_expected = validate_expected_lineage_shape(
+            expected_lineage
+        )
     _text(artifact["game_id"], "v2 live game game_id")
     try:
         datetime.strptime(artifact["game_date"], "%Y-%m-%d")
@@ -5785,7 +5789,11 @@ def _validate_evidence_timestamps(
     visit(timestamps, "source_timestamps")
 
 
-def _expected_lineage(value: Mapping[str, Any]) -> dict[str, Any]:
+def validate_expected_lineage_shape(
+    value: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Validate and normalize the closed expected-lineage schema."""
+
     expected = _mapping(value, "expected lineage")
     _closed(expected, _EXPECTED_FIELDS, "expected lineage")
     artifacts = _mapping(expected["artifact_sha256"], "expected artifact_sha256")

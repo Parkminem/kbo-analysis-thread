@@ -1573,6 +1573,316 @@ class LivePipelineCliTest(unittest.TestCase):
         payload = json.loads(stdout.getvalue()) if stdout.getvalue().strip() else None
         return code, payload, stderr.getvalue()
 
+    def _project_slate_lifecycle_options(self):
+        parser = cli_module.build_parser()
+        commands = next(
+            action for action in parser._actions if action.dest == "command"
+        )
+        slate = commands.choices["project-slate"]
+        options = {
+            option
+            for action in slate._actions
+            for option in action.option_strings
+        }
+        required = {
+            "--live-artifact-version",
+            "--acceptance-manifest",
+            "--approval-manifest",
+            "--acceptance-expected-lineage",
+        }
+        self.assertTrue(required <= options)
+        return options
+
+    @staticmethod
+    def _project_slate_arguments(
+        fixture,
+        *,
+        output_root=None,
+        report_root=None,
+    ):
+        return (
+            "project-slate",
+            "--manifest", str(fixture.manifest_path),
+            "--fitted", str(fixture.fitted_path),
+            "--config", str(fixture.config_path),
+            "--repository-root", str(fixture.repository_root),
+            "--mode", "replay",
+            "--output-root", str(output_root or fixture.output_root),
+            "--report-root", str(report_root or fixture.report_root),
+        )
+
+    def test_project_slate_cli_explicit_v2_forwards_independent_lifecycle_inputs(self):
+        self._project_slate_lifecycle_options()
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        acceptance = fixture.root / "acceptance.json"
+        approval = fixture.root / "approval.json"
+        expected_path = fixture.root / "expected-lineage.json"
+        acceptance.write_bytes(b"{}\n")
+        approval.write_bytes(b"{}\n")
+        expected = {
+            "artifact_sha256": {
+                "first_five": None,
+                "handoff": None,
+                "run_conversion": None,
+            },
+            "source_sha256": ["sha256:" + "1" * 64],
+            "official_result_sha256": [],
+            "config_sha256": "sha256:" + "2" * 64,
+            "baseline_sha256": "sha256:" + "3" * 64,
+            "cohort_sha256": "sha256:" + "4" * 64,
+            "compiler_commit": "5" * 40,
+            "simulator_commit": "6" * 40,
+            "model_revision": "kbo-v2-fit-v1",
+            "evaluator_schema_version": "calibration-acceptance.v1",
+            "implementation_revision": "7" * 40,
+        }
+        expected_path.write_text(
+            json.dumps(expected, sort_keys=True, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        projected = {
+            "schema_version": "v2-live-slate.v2",
+            "game_date": "2026-07-21",
+            "mode": "replay",
+            "counts": {"projected": 1, "blocked": 0, "market_partial": 0},
+            "shadow": {"eligible": False},
+            "slate_path": str(fixture.output_root / "slate.json"),
+        }
+        reports = {
+            "report_path": str(fixture.report_root / "report.md"),
+            "game_report_paths": {},
+        }
+
+        with patch(
+            "analysis_tools.model_v2.cli.project_live_slate",
+            return_value=projected,
+        ) as project, patch(
+            "analysis_tools.model_v2.cli.write_live_reports",
+            return_value=reports,
+        ):
+            code, summary, error = self._run_cli(
+                *self._project_slate_arguments(fixture),
+                "--live-artifact-version", "v2",
+                "--acceptance-manifest", str(acceptance),
+                "--approval-manifest", str(approval),
+                "--acceptance-expected-lineage", str(expected_path),
+            )
+
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(summary["schema_version"], "v2-live-slate.v2")
+        project.assert_called_once_with(
+            manifest_path=fixture.manifest_path,
+            fitted_path=fixture.fitted_path,
+            config_path=fixture.config_path,
+            repository_root=fixture.repository_root,
+            mode="replay",
+            output_root=fixture.output_root,
+            report_root=fixture.report_root,
+            v1_root=None,
+            shadow_start_path=None,
+            live_artifact_version="v2",
+            acceptance_manifest_path=acceptance,
+            approval_manifest_path=approval,
+            acceptance_expected_lineage=expected,
+        )
+
+    def test_project_slate_cli_rejects_incompatible_lifecycle_options_before_publication(self):
+        self._project_slate_lifecycle_options()
+        cases = (
+            ("v1 acceptance", ("--acceptance-manifest", "acceptance.json")),
+            (
+                "v2 acceptance without expected lineage",
+                (
+                    "--live-artifact-version", "v2",
+                    "--acceptance-manifest", "acceptance.json",
+                ),
+            ),
+            (
+                "v2 expected lineage without acceptance",
+                (
+                    "--live-artifact-version", "v2",
+                    "--acceptance-expected-lineage", "expected.json",
+                ),
+            ),
+            (
+                "v2 approval without acceptance",
+                (
+                    "--live-artifact-version", "v2",
+                    "--approval-manifest", "approval.json",
+                ),
+            ),
+        )
+        for name, lifecycle_arguments in cases:
+            with self.subTest(name=name):
+                fixture = _SlateFixture(mode="replay")
+                self.addCleanup(fixture.cleanup)
+                for filename in ("acceptance.json", "approval.json"):
+                    (fixture.root / filename).write_bytes(b"{}\n")
+                (fixture.root / "expected.json").write_bytes(b"{}\n")
+                resolved = tuple(
+                    str(fixture.root / value)
+                    if value.endswith(".json")
+                    else value
+                    for value in lifecycle_arguments
+                )
+
+                with patch(
+                    "analysis_tools.model_v2.cli.project_live_slate"
+                ) as project:
+                    code, payload, error = self._run_cli(
+                        *self._project_slate_arguments(fixture),
+                        *resolved,
+                    )
+
+                self.assertNotEqual(code, 0)
+                self.assertIsNone(payload)
+                self.assertIn("error:", error)
+                project.assert_not_called()
+                self.assertEqual(list(fixture.output_root.iterdir()), [])
+                self.assertEqual(list(fixture.report_root.iterdir()), [])
+
+    def test_project_slate_cli_reads_expected_lineage_as_strict_bounded_json_object(self):
+        self._project_slate_lifecycle_options()
+        malformed = {
+            "invalid JSON": b"{",
+            "non-object": b"[]",
+            "duplicate key": b'{"value":1,"value":2}',
+            "nonfinite": b'{"value":NaN}',
+        }
+        for name, raw in malformed.items():
+            with self.subTest(name=name):
+                fixture = _SlateFixture(mode="replay")
+                self.addCleanup(fixture.cleanup)
+                acceptance = fixture.root / "acceptance.json"
+                expected_path = fixture.root / "expected.json"
+                acceptance.write_bytes(b"{}\n")
+                expected_path.write_bytes(raw)
+
+                with patch(
+                    "analysis_tools.model_v2.cli.project_live_slate"
+                ) as project:
+                    code, payload, error = self._run_cli(
+                        *self._project_slate_arguments(fixture),
+                        "--live-artifact-version", "v2",
+                        "--acceptance-manifest", str(acceptance),
+                        "--acceptance-expected-lineage", str(expected_path),
+                    )
+
+                self.assertNotEqual(code, 0)
+                self.assertIsNone(payload)
+                self.assertIn("expected lineage", error)
+                project.assert_not_called()
+                self.assertEqual(list(fixture.output_root.iterdir()), [])
+                self.assertEqual(list(fixture.report_root.iterdir()), [])
+
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        acceptance = fixture.root / "acceptance.json"
+        expected_path = fixture.root / "expected.json"
+        acceptance.write_bytes(b"{}\n")
+        expected_path.write_bytes(b'{"value":"too-large"}')
+        with patch.object(
+            cli_module,
+            "_MAX_ACCEPTANCE_EXPECTED_LINEAGE_BYTES",
+            8,
+            create=True,
+        ), patch(
+            "analysis_tools.model_v2.cli.project_live_slate"
+        ) as project:
+            code, payload, error = self._run_cli(
+                *self._project_slate_arguments(fixture),
+                "--live-artifact-version", "v2",
+                "--acceptance-manifest", str(acceptance),
+                "--acceptance-expected-lineage", str(expected_path),
+            )
+
+        self.assertNotEqual(code, 0)
+        self.assertIsNone(payload)
+        self.assertIn("size limit", error)
+        project.assert_not_called()
+        self.assertEqual(list(fixture.output_root.iterdir()), [])
+        self.assertEqual(list(fixture.report_root.iterdir()), [])
+
+    def test_expected_lineage_reader_rejects_same_size_in_place_mutation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "expected.json"
+            path.write_bytes(b'{"value":0}\n')
+            real_read = os.read
+            mutated = False
+
+            def mutate_after_read(descriptor, size):
+                nonlocal mutated
+                raw = real_read(descriptor, size)
+                if raw and not mutated:
+                    mutated = True
+                    path.write_bytes(b'{"value":1}\n')
+                return raw
+
+            with patch.object(
+                cli_module.os,
+                "read",
+                side_effect=mutate_after_read,
+            ), self.assertRaisesRegex(ValueError, "changed while reading"):
+                cli_module._read_acceptance_expected_lineage(path)
+
+    def test_expected_lineage_reader_rejects_unsafe_file_types_and_oversize(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target.json"
+            target.write_bytes(b"{}\n")
+            symlink = root / "symlink.json"
+            symlink.symlink_to(target)
+            directory = root / "directory"
+            directory.mkdir()
+
+            for name, path in (
+                ("symlink", symlink),
+                ("directory", directory),
+                ("device", Path("/dev/null")),
+            ):
+                if not path.exists() and not path.is_symlink():
+                    continue
+                with self.subTest(name=name), self.assertRaisesRegex(
+                    ValueError,
+                    "regular file|safely",
+                ):
+                    cli_module._read_acceptance_expected_lineage(path)
+
+            with patch.object(
+                cli_module,
+                "_MAX_ACCEPTANCE_EXPECTED_LINEAGE_BYTES",
+                2,
+            ), self.assertRaisesRegex(ValueError, "size limit"):
+                cli_module._read_acceptance_expected_lineage(target)
+
+    def test_project_slate_cli_rejects_invalid_expected_lineage_shape_before_roots_exist(self):
+        fixture = _SlateFixture(mode="replay")
+        self.addCleanup(fixture.cleanup)
+        acceptance = fixture.root / "acceptance.json"
+        expected_path = fixture.root / "expected.json"
+        output_root = fixture.root / "uncreated-output"
+        report_root = fixture.root / "uncreated-reports"
+        acceptance.write_bytes(b"{}\n")
+        expected_path.write_bytes(b"{}\n")
+
+        code, payload, error = self._run_cli(
+            *self._project_slate_arguments(
+                fixture,
+                output_root=output_root,
+                report_root=report_root,
+            ),
+            "--live-artifact-version", "v2",
+            "--acceptance-manifest", str(acceptance),
+            "--acceptance-expected-lineage", str(expected_path),
+        )
+
+        self.assertNotEqual(code, 0)
+        self.assertIsNone(payload)
+        self.assertIn("expected lineage fields are invalid", error)
+        self.assertFalse(output_root.exists())
+        self.assertFalse(report_root.exists())
+
     def test_synthetic_fixture_profile_marker_matches_documentation(self):
         evidence = json.loads(
             (LIVE_SLATE_FIXTURE / "baseball-evidence.json").read_text(
